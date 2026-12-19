@@ -2832,6 +2832,39 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     ]);
   });
 
+  it('rejects incomplete Studio discovery across page loss and malformed directory replies', async () => {
+    const opts = {
+      workspaceUrl: 'https://ws.example',
+      directoryPath: '/Volumes/cat/s/v',
+      catalog: 'cat',
+      authenticate: () => {},
+      requireComplete: true,
+    };
+    const first = () =>
+      Response.json({
+        contents: [{ name: 'a', path: '/Volumes/cat/s/v/a/', is_directory: true }],
+        next_page_token: 'page2',
+      });
+    for (const response of [
+      new Response('', { status: 404 }),
+      first(),
+      Response.json({ contents: [{}] }),
+      Response.json({ contents: 'bad' }),
+      new Response('unreadable'),
+    ]) {
+      const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(first()).mockResolvedValueOnce(response);
+      await expect(listVolumeDirectoryAsUser({ ...opts, fetchImpl })).rejects.toThrow();
+    }
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(first());
+    await expect(listVolumeDirectoryAsUser({ ...opts, fetchImpl, maxPages: 1 })).rejects.toThrow();
+    expect(
+      await listVolumeDirectoryAsUser({
+        ...opts,
+        fetchImpl: vi.fn<typeof fetch>().mockResolvedValueOnce(new Response('', { status: 404 })),
+      })
+    ).toBeNull();
+  });
+
   it('listVolumeDirectoryAsUser and getVolumeFileAsUser omit overwrite param, paginate, and enforce maxBytes', async () => {
     const fetchedUrls: string[] = [];
     const fetchImpl = vi.fn<typeof fetch>((input) => {

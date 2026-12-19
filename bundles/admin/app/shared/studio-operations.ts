@@ -12,13 +12,21 @@ export interface StudioProofReference extends StudioTaskReference {
 }
 
 export type StudioOperationCommand =
-  | { kind: 'prepare'; taskSlugs?: string[]; refreshTaskNames?: true }
+  | {
+      kind: 'prepare';
+      taskSlugs?: string[];
+      refreshTaskNames?: true;
+      reuse?: StudioTaskReference[];
+      replaceUnconfirmed?: true;
+    }
   | { kind: 'prove'; tasks: StudioTaskReference[] };
 
 /** POST /api/cc/studies/:id/operations. The study ID comes only from the path. */
 export interface StudioOperationRequest {
   revision: number;
   command: StudioOperationCommand;
+  /** Older servers reject this field instead of starting an unbounded batch. */
+  checkpoint?: 1;
   /** Explicit continuation of interrupted work. Never supplied on a transport retry. */
   resumeFrom?: string;
 }
@@ -50,6 +58,7 @@ export function canResumeStudioDraft(category: StudioFailureCategory) {
 
 export type StudioOperationProgress =
   | { phase: 'preparing' | 'repairing' | 'proving'; taskSlug: string }
+  | ({ phase: 'staging' } & StudioTaskReference)
   | { phase: 'failed'; taskSlug: string; category?: StudioFailureCategory }
   | ({ phase: 'ready' } & StudioTaskReference)
   | ({ phase: 'submitted' } & StudioProofReference);
@@ -60,13 +69,13 @@ export type StudioOperationResult =
   | { status: 'submitted'; tasks?: StudioProofReference[] }
   | { status: 'failed' | 'reconcile' };
 
-export type StudioOperationStatus = 'running' | 'ready' | 'submitted' | 'failed' | 'cancelled' | 'reconcile';
+export type StudioOperationStatus = 'running' | 'paused' | 'ready' | 'submitted' | 'failed' | 'cancelled' | 'reconcile';
 
 export interface StudioOperationEvent {
   operationId: string;
   version: number;
   at: string;
-  phase: StudioOperationProgress['phase'] | 'accepted' | 'cancelled' | 'reconcile';
+  phase: StudioOperationProgress['phase'] | 'accepted' | 'paused' | 'cancelled' | 'reconcile';
   taskSlug?: string;
   category?: StudioFailureCategory;
   stagingId?: string;
@@ -90,16 +99,35 @@ export interface StudioOperation {
   /** Fixed categories only. Never include model output or upstream errors. */
   failures?: Array<{ taskSlug: string; category: StudioFailureCategory }>;
   pendingRuns: number[];
+  /** Untouched portion of this exact request after a successful checkpoint. */
+  remainingTaskSlugs?: string[];
+  replacedDraft?: string;
   latestEvent: StudioOperationEvent;
 }
 
 export interface StudioExperienceResponse {
+  /** Only a complete lookup may start new drafting from design approval. */
+  draftDiscovery?: 'complete' | 'partial' | 'unavailable';
+  /** Caller-scoped hints only. A separate read validates the full package before review. */
+  savedDrafts?: Pick<StudioTaskReference, 'taskSlug' | 'stagingId'>[];
+  savedDraftsUnavailable?: true;
+  /** Only an explicit new draft may replace one of these stalled preparations. */
+  replaceableDrafts?: string[];
+  /** An upload intent without a matching save. Check the exact bytes before reattaching it. */
+  pendingUploads?: StudioTaskReference[];
   /** Requested cases without a per-task event. The journal rechecks every continuation. */
   unstartedDrafts?: string[];
   refreshTaskNames?: true;
   study: StudySpecRevision;
   operations: StudioOperation[];
   pendingRuns: number[];
+}
+
+export interface StudioDraftPreview extends StudioTaskReference {
+  studyId: string;
+  revision: number;
+  instruction: string;
+  files: { path: string; content: string }[];
 }
 
 /** Both POST endpoints return this envelope. Check status even on HTTP success. */

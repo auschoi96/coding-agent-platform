@@ -16,6 +16,13 @@ export type StudioProofReceipt = { run: number; proofId: string; taskSlug: strin
 export type FindStudioProof = (req: Request, task: StudioProofInput) => Promise<StudioProofReceipt | null>;
 export type ProveForStudio = (req: Request, task: StudioProofInput) => Promise<StudioProofReceipt>;
 
+// Only errors raised before calling Jobs can release the dispatch slot.
+export class ProofNotStarted extends Error {
+  constructor(readonly status: number) {
+    super('The verification request did not reach Jobs.');
+  }
+}
+
 const hash = (...parts: string[]) => createHash('sha256').update(JSON.stringify(parts)).digest('hex');
 
 // The run's proof_id binds its operation and exact input. Recovery can check the
@@ -29,4 +36,15 @@ export function studioDispatch(task: StudioProofInput, taskDir: string, target: 
   const operation = hash('studio-proof', target, task.operationId).slice(0, 20);
   const proofId = studioProofId(operation, taskDir, task);
   return { proofId, token: hash('prove_uploaded', proofId) };
+}
+
+// A recoverable package can also be submitted in the manual editor. Both
+// routes must present the same Jobs idempotency key for the same bytes,
+// including after a lost response, a restart or a new study revision.
+export function stagedDispatch(task: z.infer<typeof staged>, taskDir: string, target: string) {
+  return studioDispatch(
+    { ...task, operationId: hash('studio-package', target, taskDir, task.taskSlug, task.taskChecksum) },
+    taskDir,
+    target
+  );
 }

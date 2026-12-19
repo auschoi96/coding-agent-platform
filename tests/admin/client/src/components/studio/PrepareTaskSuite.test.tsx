@@ -3,6 +3,7 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { PrepareTaskSuite } from '@/components/studio/PrepareTaskSuite';
 import { AgentSetup } from '@/components/studio/AgentSetup';
+import { prepareMissingTests, proveBatch } from '@/lib/studio-operations';
 import type { StudioOperation } from '@app/shared/studio-operations';
 import type { StudySpecRevision } from '@app/shared/study-types';
 import { installTestDom, mountReact } from '../../lib/test-dom';
@@ -218,6 +219,16 @@ beforeEach(async () => {
     }
     if (path === '/api/cc/context') return reply({ ...kit });
     if (path === experience) return reply({ study, operations: [saved] });
+    if (path.startsWith(studyApi + '/saved-tests/')) {
+      const row = prepared.find((r) => path === studyApi + '/saved-tests/' + r.taskSlug + '/' + r.stagingId);
+      return reply({
+        ...row,
+        studyId: study.study_id,
+        revision: study.revision_num,
+        instruction: 'Write the account total.',
+        files: [{ path: 'instruction.md', content: 'Write the account total.' }],
+      });
+    }
     if (path === operations) return reply({ operation: submitted });
     if (path.startsWith(operations + '/' + digest + '/tasks/'))
       return reply({ ...drafts.find((d) => path.endsWith('/' + d.taskSlug)) });
@@ -415,6 +426,141 @@ async function advance(ms: number) {
     await vi.advanceTimersByTimeAsync(ms);
   });
 }
+
+it.each(['partial', 'unavailable', undefined])(
+  'avoids automatic drafting if the saved test list is %s',
+  async (draftDiscovery) => {
+    respond = (path, v) => (path === experience ? { study, operations: [], pendingRuns: [], draftDiscovery } : v);
+    await prepareMissingTests(study);
+    expect(writes()).toEqual([]);
+  }
+);
+
+it('checks an unconfirmed upload with its exact reference and does not redraft it', async () => {
+  const { previous, snapshot, open } = pausedCases(6);
+  const old = { ...previous, failures: [{ taskSlug: 'case-6', category: 'staging' as const }] };
+  const ref = { ...prepared[0], taskSlug: 'case-6' };
+  respond = (path, value) => {
+    if (path === experience) return { ...snapshot(old), pendingUploads: [ref], replaceableDrafts: ['case-6'] };
+    if (path === operations) return Response.json({ error: 'files missing' }, { status: 409 });
+    return value;
+  };
+  await open();
+  expect(find('guided-draft-all')).toBeUndefined();
+  await click('recover-upload-case-6', true);
+  expect(posts[0].body).toMatchObject({
+    resumeFrom: old.operationId,
+    command: { kind: 'prepare', taskSlugs: ['case-6'], reuse: [ref] },
+  });
+  expect(dom.container.textContent).toContain('I couldn’t verify the whole upload');
+  await advance(60000);
+  expect(writes()).toEqual([operations]);
+});
+
+it('reviews saved tests after a new lock, attaches only the selected files and drafts just the missing case', async () => {
+  const first = prepared[0];
+  const pause = { ...saved, status: 'paused', version: 1, tasks: [first], remainingTaskSlugs: ['south'] };
+  const last = { ...saved, operationId: 'd'.repeat(64), status: 'ready', version: 5, tasks: [prepared[1]] };
+  const listing = {
+    study,
+    operations: [],
+    pendingRuns: [],
+    draftDiscovery: 'complete',
+    savedDrafts: [{ taskSlug: first.taskSlug, stagingId: first.stagingId }],
+  };
+  const readUrl = operations + '/' + last.operationId + '/tasks/south';
+  const original = globalThis.fetch;
+  vi.stubGlobal('fetch', (url: string, init?: RequestInit) =>
+    url === readUrl ? Promise.resolve(Response.json(drafts[1])) : original(url, init)
+  );
+  respond = (path, value) => {
+    if (path === experience)
+      return posts.length === 0
+        ? listing
+        : {
+            study,
+            pendingRuns: [],
+            operations: posts.length === 1 ? [pause] : [last, pause],
+            ...(posts.length === 1 && { unstartedDrafts: ['south'] }),
+          };
+    if (path === operations)
+      return { operation: posts.length === 1 ? pause : posts.length === 2 ? last : submitted, replayed: false };
+    return value;
+  };
+  await prepareMissingTests(study);
+  expect(writes()).toEqual([]);
+  await act(async () => {
+    app.rerender(
+      <MemoryRouter>
+        <AgentSetup study={study} disabled={false} onSeal={vi.fn()} />
+      </MemoryRouter>
+    );
+    await Promise.resolve();
+  });
+  expect(find('reuse-saved-tests')?.textContent, dom.container.textContent).toContain('Reuse 1 saved test and draft 1');
+  expect(dom.container.textContent).toContain('Write the account total.');
+  expect(writes()).toEqual([]);
+  await click('reuse-saved-tests', true);
+  expect(writes()).toEqual([operations, operations]);
+  expect(posts[0].body).toEqual({
+    checkpoint: 1,
+    revision: study.revision_num,
+    command: { kind: 'prepare', taskSlugs: slugs, reuse: [first] },
+  });
+  expect(posts[1].body).toEqual({
+    checkpoint: 1,
+    revision: study.revision_num,
+    command: { kind: 'prepare', taskSlugs: ['south'] },
+    resumeFrom: pause.operationId,
+  });
+  expect(find('suite-prepare'), dom.container.textContent).toBeDefined();
+  expect(dom.container.textContent).toContain('Independent checks');
+  await act(async () => {
+    button('suite-prepare').onClick();
+    await vi.waitFor(() => expect(writes()).toEqual([operations, operations, operations, preview]));
+  });
+  expect(posts[2].body).toEqual({ revision: study.revision_num, command: { kind: 'prove', tasks: prepared } });
+  expect(find('suite-confirm')).toBeDefined();
+  expect(writes().includes(confirm)).toBe(false);
+});
+
+it.each(['missing', 'wrong-study', 'old-version', 'wrong-checksum', 'unreadable', 'ambiguous'] as const)(
+  'never spends or attaches automatically when earlier files are %s',
+  async (mode) => {
+    const hints = prepared.slice(0, 1).map(({ taskSlug, stagingId }) => ({ taskSlug, stagingId }));
+    if (mode === 'ambiguous') hints.push({ ...hints[0], stagingId: 'stg-' + 'f'.repeat(24) });
+    respond = (path, value) => {
+      if (path === experience)
+        return {
+          study,
+          operations: [],
+          pendingRuns: [],
+          ...(mode === 'missing' ? { savedDraftsUnavailable: true } : { savedDrafts: hints }),
+        };
+      if (path.startsWith(studyApi + '/saved-tests/')) {
+        if (mode === 'unreadable') return new Response('', { status: 409 });
+        if (mode === 'wrong-study') return { ...value, studyId: 'another-study' };
+        if (mode === 'old-version') return { ...value, revision: 6 };
+        if (mode === 'wrong-checksum') return { ...value, taskChecksum: 'pending' };
+        return { ...value, ...prepared[0], stagingId: path.split('/').at(-1) };
+      }
+      return value;
+    };
+    await prepareMissingTests(study);
+    await act(async () => {
+      app.rerender(
+        <MemoryRouter>
+          <AgentSetup study={study} disabled={false} onSeal={vi.fn()} />
+        </MemoryRouter>
+      );
+      await Promise.resolve();
+    });
+    expect(find('studio-recover-drafts')).toBeDefined();
+    expect(find('reuse-saved-tests')).toBeUndefined();
+    expect(find('guided-draft-all')).toBeUndefined();
+    expect(writes()).toEqual([]);
+  }
+);
 
 it('polls an accepted 12-case resume until the sixth case is interrupted, without automatically retrying', async () => {
   const { names, previous, accepted, interrupted, snapshot, open } = pausedCases();
@@ -680,6 +826,31 @@ it('resumes the six untouched cases from the newest successful single-case retry
     resumeFrom: latest.operationId,
   });
   expect(writes()).toEqual([operations, operations]);
+});
+
+it('offers a separate fresh draft only for the server-confirmed expired checkpoint', async () => {
+  const { previous, accepted, snapshot, open } = pausedCases(6);
+  const old = { ...previous, failures: [{ taskSlug: 'case-6', category: 'uncertain' as const }] };
+  const latest = { ...accepted, operationId: 'd'.repeat(64), status: 'ready' as const, tasks: [] };
+  respond = (path, v) => {
+    if (path === experience)
+      return posts.length
+        ? snapshot(accepted, latest, old)
+        : { ...snapshot(latest, old), replaceableDrafts: ['case-6'] };
+    if (path === operations) return { operation: accepted, replayed: false };
+    return v;
+  };
+  await open();
+  expect(find('guided-draft-all')).toBeUndefined();
+  expect(dom.container.textContent).toContain('The connection ended');
+  await advance(60000);
+  expect(writes()).toEqual([]);
+  await click('retry-draft-case-6', true);
+  expect(posts[0].body).toMatchObject({
+    resumeFrom: latest.operationId,
+    command: { kind: 'prepare', taskSlugs: ['case-6'], replaceUnconfirmed: true },
+  });
+  expect(writes()).toEqual([operations]);
 });
 
 it('never offers a retry when an older staging outcome is uncertain', async () => {
@@ -1006,7 +1177,8 @@ it.each([true, false])(
     });
     expect(writes()).toEqual([]);
     expect(dom.container.textContent).toContain('new checksums');
-    expect(find('guided-draft-all')?.textContent).toBe(complete ? 'Update test names' : 'Update names and resume');
+    expect(find('guided-draft-all')?.textContent).toBe('Update test names');
+    expect(dom.container.textContent).toContain('Renaming uses no model credits');
     await click('guided-draft-all');
     expect(posts[0].body).toMatchObject({
       command: { kind: 'prepare', taskSlugs: ['north', 'south'], refreshTaskNames: true },
@@ -1151,6 +1323,36 @@ it('uses the saved AgentSetup files and scoped runs after reopening, then plans 
   expect(posts.at(-1)?.headers.get('X-CC-Action')).toBe('plan');
   expect(find('adopt')?.textContent).toBe(changeId);
   expect(applied).not.toHaveBeenCalled();
+});
+
+it('watches a long confirmation without resubmitting proof on a stale read', async () => {
+  vi.useFakeTimers();
+  let reads = 0;
+  const progress = vi.fn<(count: number) => void>();
+  respond = (path, v) => {
+    if (path === operations)
+      return Response.json(
+        { operation: { ...submitted, status: 'running', version: 1, tasks: [] }, replayed: false },
+        { status: 202 }
+      );
+    if (path === experience) {
+      ++reads;
+      if (reads === 3)
+        return {
+          study,
+          operations: [{ ...submitted, version: 3, status: 'running', tasks: recovered.slice(0, 1) }, saved],
+        };
+      if (reads === 4) return { study, operations: [{ ...submitted, version: 6 }, saved] };
+    }
+    return v;
+  };
+  const result = proveBatch(study, prepared, new AbortController().signal, progress);
+  await advance(1);
+  expect(posts[0].headers.get('Prefer')).toBe('respond-async');
+  await advance(3 * 3500);
+  expect(await result).toEqual(recovered);
+  expect(progress.mock.calls.map((c) => c[0])).toEqual([0, 0, 1]);
+  expect(writes()).toEqual([operations]);
 });
 
 it('submits only the remaining saved case through the coordinator after interruption', async () => {

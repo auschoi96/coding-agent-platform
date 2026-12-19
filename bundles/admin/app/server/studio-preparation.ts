@@ -3,16 +3,20 @@ import type { StudyTaskFilesProposal } from '../shared/assistant-types';
 import type { StudioFailureCategory, StudioTaskReference } from '../shared/studio-operations';
 import { legacyStudioTaskRepo, studioTaskRepo } from '../shared/studio-task-repo';
 import type { DraftStudioTask } from './assistant/routes';
-import { taskPlanContext } from './assistant/study-task-files';
+import { taskPlanContext, validateReusableDraft } from './assistant/study-task-files';
+import { STUDY_CONFIG_VOLUME_SUBPATH } from '../shared/study-types';
+import { createDefaultReadDenylistObo, type ReadDenylistObo } from './studies';
 import { makeDefaultOboVolumeReader, type TaskVolumeReader } from './benchmarks';
+import { mapWithConcurrency } from './changes';
 import { sha256Hex } from './input-edits';
 import type { AsUser } from './install-record';
 import type { KitEnv } from './kit';
 import { stagingUserHashOf } from './skills-staging';
 import type { StudioOperationContext, StudioOperationsDeps } from './studio-operations';
-import type { ProveForStudio } from './studio-proof';
+import { ProofNotStarted, type ProveForStudio } from './studio-proof';
 import {
   generateTaskStagingId,
+  listStagedTasksFromVolume,
   makeDefaultTaskVolumePutter,
   normalizeUploadedTaskFiles,
   rehydrateStagedTaskFromVolume,
@@ -66,6 +70,7 @@ export function isLegacyStudioTask(proposal: StudyTaskFilesProposal, studyId: st
 }
 
 interface Dependencies {
+  readDenylist?: ReadDenylistObo;
   draftStudioTask: DraftStudioTask;
   proveForStudio: ProveForStudio;
   findStudioProof?: StudioOperationsDeps['findStudioProof'];
@@ -140,8 +145,10 @@ async function draftWhenAvailable(
 }
 
 export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencies): StudioOperationsDeps {
-  const reader = deps.reader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
+  const reader =
+    deps.reader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog, undefined, { requireComplete: true });
   const put = deps.put ?? makeDefaultTaskVolumePutter(env.workspaceUrl, env.catalog);
+  const readDenylist = deps.readDenylist ?? createDefaultReadDenylistObo(asUser);
   const review: NonNullable<StudioOperationsDeps['review']> = async ({
     req,
     study,
@@ -169,6 +176,7 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
         callerUserId: actor,
         stagingId,
         reader,
+        strictStudio: true,
         onValidatedFiles: (entries) => {
           for (const { relPath, bytes } of entries) files.push({ path: relPath, content: bytes.toString('utf8') });
         },
@@ -187,6 +195,81 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
     return proposal;
   };
   return {
+    async discover({ req, actor, study }) {
+      const repo = studioTaskRepo(study.study_id, sha256Hex(study.study_id));
+      const eligible = new Set<string>();
+      for (const { task_slug } of study.claims_matrix?.rows ?? []) {
+        try {
+          taskPlanContext(study, task_slug);
+          eligible.add(task_slug);
+        } catch {
+          // Other environments and already proven tasks cannot be attached.
+        }
+      }
+      if (!eligible.size) return { candidates: [], incomplete: false };
+      let incomplete = false;
+      const listing = await asUser(req, () =>
+        listStagedTasksFromVolume({
+          catalog: env.catalog,
+          target: env.target,
+          callerUserId: actor,
+          reader,
+          onIncomplete: () => {
+            incomplete = true;
+          },
+        })
+      );
+      if (listing.problem) throw new Error('Saved drafts unavailable.');
+      const candidates = listing.tasks
+        .filter(
+          (t) =>
+            eligible.has(t.suggestedSlug) && t.suggestedRepo === repo && t.taskName === repo + '/' + t.suggestedSlug
+        )
+        .map((t) => ({ taskSlug: t.suggestedSlug, stagingId: t.stagingId }));
+      return { candidates, incomplete };
+    },
+    async preview({ req, actor, study }, taskSlug, stagingId) {
+      taskPlanContext(study, taskSlug);
+      const files: StudyTaskFilesProposal['files'] = [];
+      const rec = await asUser(req, () =>
+        rehydrateStagedTaskFromVolume({
+          catalog: env.catalog,
+          target: env.target,
+          callerUserId: actor,
+          stagingId,
+          reader,
+          strictStudio: true,
+          onValidatedFiles: (entries) => {
+            for (const f of entries) files.push({ path: f.relPath, content: f.bytes.toString('utf8') });
+          },
+        })
+      );
+      const repo = studioTaskRepo(study.study_id, sha256Hex(study.study_id));
+      if (
+        !rec ||
+        rec.suggestedRepo !== repo ||
+        rec.suggestedSlug !== taskSlug ||
+        rec.taskName !== repo + '/' + taskSlug
+      )
+        throw new Error('Saved draft mismatch.');
+      const denylist = await readDenylist(req, `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`);
+      validateReusableDraft(
+        study,
+        { studyId: study.study_id, expectedRevision: study.revision_num, taskSlug, files },
+        denylist
+      );
+      const instruction = files.find((f) => f.path === 'instruction.md')?.content;
+      if (!instruction) throw new Error('Missing instruction.');
+      return {
+        taskSlug,
+        stagingId,
+        taskChecksum: rec.taskChecksum,
+        studyId: study.study_id,
+        revision: study.revision_num,
+        instruction,
+        files,
+      };
+    },
     review,
     findStudioProof: deps.findStudioProof,
     async execute(context) {
@@ -194,21 +277,28 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
       if (command.kind === 'prove') {
         // Verify the entire reviewed set before starting any work. The proof
         // service independently re-reads each input immediately before submission.
-        for (const reference of command.tasks) {
+        const checked = await mapWithConcurrency(command.tasks, 4, async (reference) => {
+          signal.throwIfAborted();
           const known = previousTasks.find((t) => t.taskSlug === reference.taskSlug);
           if (!known || known.stagingId !== reference.stagingId || known.taskChecksum !== reference.taskChecksum)
-            return { status: 'failed' };
+            return false;
           const proposal = await review({ ...context, reference });
-          if (isLegacyStudioTask(proposal, study.study_id, reference.taskSlug) !== !!context.resumeLegacyProof)
-            return { status: 'failed' };
-        }
+          return isLegacyStudioTask(proposal, study.study_id, reference.taskSlug) === !!context.resumeLegacyProof;
+        });
+        if (!checked.every(Boolean)) return { status: 'failed' };
         for (const reference of command.tasks) {
           signal.throwIfAborted();
           await emit({ phase: 'proving', taskSlug: reference.taskSlug });
           signal.throwIfAborted();
-          const { run, proofId, taskSlug } = await deps.proveForStudio(req, { ...reference, operationId });
-          if (taskSlug !== reference.taskSlug) return { status: 'reconcile' };
-          await emit({ phase: 'submitted', ...reference, run, proofId });
+          try {
+            const { run, proofId, taskSlug } = await deps.proveForStudio(req, { ...reference, operationId });
+            if (taskSlug !== reference.taskSlug) return { status: 'reconcile' };
+            await emit({ phase: 'submitted', ...reference, run, proofId });
+          } catch (error) {
+            if (!(error instanceof ProofNotStarted)) throw error;
+            await emit({ phase: 'failed', taskSlug: reference.taskSlug });
+            return { status: 'failed' };
+          }
         }
         return { status: 'submitted' };
       }
@@ -219,6 +309,9 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
       for (const taskSlug of command.taskSlugs ?? []) {
         signal.throwIfAborted();
         const saved = previousTasks.find((t) => t.taskSlug === taskSlug);
+        // Renaming is a file operation. Missing cases require a fresh, scoped
+        // preparation request under current caller authorization.
+        if (command.refreshTaskNames && !saved) continue;
         let replacement: StudyTaskFilesProposal | undefined;
         if (saved) {
           const original = await review({ ...context, reference: saved });
@@ -268,6 +361,11 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
           category = 'staging';
           const stagingId = generateTaskStagingId();
           const owner = stagingUserHashOf(actor);
+          // Establish the write boundary before uploading any bytes. A lost
+          // draft checkpoint can be retried explicitly. A lost upload needs
+          // reconciliation against this exact ID and checksum.
+          if (context.checkpoint)
+            await emit({ phase: 'staging', taskSlug, stagingId, taskChecksum: normalized.taskChecksum });
           await asUser(req, async () => {
             for (const file of normalized.files) {
               signal.throwIfAborted();

@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { StudyTaskFilesProposal } from '../shared/assistant-types';
 import { offlineBlocker } from '../shared/studio-readiness';
 import type {
+  StudioDraftPreview,
   StudioExperienceResponse,
   StudioFailureCategory,
   StudioOperationCommand,
@@ -26,6 +27,7 @@ import { computeValueCardDigest } from './studies';
 import { digest, eventsOf, JournalError, operationRequest, slugsOf, StudioJournal } from './studio-journal';
 import { isLegacyStudioTask } from './studio-preparation';
 import { makeDefaultTaskVolumePutter, MAX_STAGED_TASKS_PER_USER } from './tasks-staging';
+import { STAGING_ID_RE } from './input-edits';
 
 interface AuthorizedStudy {
   req: Request;
@@ -36,6 +38,7 @@ interface AuthorizedStudy {
 export interface StudioOperationContext extends AuthorizedStudy {
   operationId: string;
   command: StudioOperationCommand;
+  checkpoint?: boolean;
   signal: AbortSignal;
   /** References only. Re-read and compare with current caller-owned files before reuse. */
   previousTasks: StudioTaskReference[];
@@ -51,6 +54,11 @@ export interface StudioOperationContext extends AuthorizedStudy {
 }
 
 export interface StudioOperationsDeps {
+  discover?: (context: AuthorizedStudy) => Promise<{
+    candidates: NonNullable<StudioExperienceResponse['savedDrafts']>;
+    incomplete: boolean;
+  }>;
+  preview?: (context: AuthorizedStudy, taskSlug: string, stagingId: string) => Promise<StudioDraftPreview>;
   findStudioProof?: import('./studio-proof').FindStudioProof;
   execute: (context: StudioOperationContext) => Promise<StudioOperationResult>;
   review?: (
@@ -89,6 +97,8 @@ function normalize(study: StudySpecRevision, input: StudioOperationCommand): Stu
       : {
           kind: 'prepare',
           ...(input.refreshTaskNames && { refreshTaskNames: true }),
+          ...(input.reuse && { reuse: [...input.reuse].sort((a, b) => a.taskSlug.localeCompare(b.taskSlug)) }),
+          ...(input.replaceUnconfirmed && { replaceUnconfirmed: true }),
           taskSlugs: [
             ...(input.taskSlugs ??
               study.claims_matrix.rows
@@ -99,6 +109,17 @@ function normalize(study: StudySpecRevision, input: StudioOperationCommand): Stu
   const names = slugsOf(command);
   if (!names.length || names.length > MAX_STAGED_TASKS_PER_USER || new Set(names).size !== names.length)
     throw new JournalError(400, 'Choose distinct tasks from this study.');
+  if (command.kind === 'prepare' && command.reuse) {
+    const refs = command.reuse;
+    if (
+      command.refreshTaskNames ||
+      study.subject.byo_runtime ||
+      refs.some((r) => !names.includes(r.taskSlug)) ||
+      new Set(refs.map((r) => r.taskSlug)).size !== refs.length ||
+      new Set(refs.map((r) => r.stagingId)).size !== refs.length
+    )
+      throw conflict();
+  }
   try {
     for (const name of names) taskPlanContext(study, name);
   } catch {
@@ -118,7 +139,9 @@ export function registerStudioOperations(
   env: KitEnv & { warehouse: string },
   deps: StudioOperationsDeps
 ) {
-  const reader = deps.taskVolumeReader ?? makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog);
+  const reader =
+    deps.taskVolumeReader ??
+    makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog, undefined, { requireComplete: true });
   const put = deps.putVolumeFile ?? makeDefaultTaskVolumePutter(env.workspaceUrl, env.catalog);
   const mkdir =
     deps.createDirectory ??
@@ -266,16 +289,61 @@ export function registerStudioOperations(
       }
       const refreshTaskNames =
         study.status === 'card_locked' &&
-        !operations.some((op) => op.command === 'prove') &&
+        !operations.some((op) => op.command === 'prove' || op.status === 'running') &&
         (await legacyTasks(context, true)).size > 0;
       const unstartedDrafts = journal.unstartedDrafts();
+      const replaceableDrafts = journal.replaceableDrafts();
+      const pendingUploads = journal.pendingUploads();
+      // Only look for unattached drafts before preparation starts. Polling
+      // a running batch must not enumerate the user's staging folders.
+      let recovery: Pick<StudioExperienceResponse, 'savedDrafts' | 'savedDraftsUnavailable' | 'draftDiscovery'> = {};
+      if (!operations.length && study.status === 'card_locked' && !study.subject.byo_runtime && deps.discover) {
+        try {
+          const { candidates, incomplete } = await deps.discover(context);
+          recovery = {
+            draftDiscovery: incomplete ? 'partial' : 'complete',
+            ...(candidates.length && { savedDrafts: candidates }),
+          };
+        } catch {
+          recovery = { savedDraftsUnavailable: true, draftDiscovery: 'unavailable' };
+        }
+      }
       return {
         study,
         operations,
+        ...(replaceableDrafts.length && { replaceableDrafts }),
+        ...(pendingUploads.length && { pendingUploads }),
+        ...recovery,
         ...(unstartedDrafts.length && { unstartedDrafts }),
         pendingRuns: [...new Set(operations.flatMap((op) => op.pendingRuns))],
         ...(refreshTaskNames && { refreshTaskNames: true }),
       };
+    })
+  );
+
+  app.get('/api/cc/studies/:id/saved-tests/:taskSlug/:stagingId', (req, res) =>
+    respond(res, async () => {
+      const context = await authorize(req);
+      const taskSlug = String(req.params.taskSlug);
+      const stagingId = String(req.params.stagingId);
+      if (
+        !deps.preview ||
+        !STAGING_ID_RE.test(stagingId) ||
+        !STUDY_TASK_SLUG_RE.test(taskSlug) ||
+        context.journal.operations().length
+      )
+        throw conflict();
+      normalize(context.study, { kind: 'prepare', taskSlugs: [taskSlug] });
+      if ((await context.journal.priorProofUploads()).has(stagingId))
+        throw new JournalError(
+          409,
+          'This upload was selected for verification in an earlier version. Check that run before continuing.'
+        );
+      try {
+        return await deps.preview(context, taskSlug, stagingId);
+      } catch {
+        throw new JournalError(409, 'These files could not be verified against this study. Check the saved case.');
+      }
     })
   );
 
@@ -341,15 +409,40 @@ export function registerStudioOperations(
       const { actor, study, journal, checkCurrent } = context;
       const command = normalize(study, input.data.command);
       const { resumeFrom } = input.data;
+      const checkpoint = command.kind === 'prepare' && !command.refreshTaskNames;
       const operationId = journal.key(command, resumeFrom);
       const previousTasks = journal.previousTasks();
       let legacy = new Set<string>();
       const checkNames = async () => {
+        if (command.kind === 'prepare' && req.header('X-CAP-Checkpoint') !== '1')
+          throw new JournalError(409, 'Reload Studio to use the current preparation protocol.');
+        if (command.kind === 'prepare' && command.reuse) {
+          const preview = deps.preview;
+          if (!preview || !checkpoint) throw conflict();
+          const previouslyRequested = await journal.priorProofUploads();
+          if (command.reuse.some((ref) => previouslyRequested.has(ref.stagingId))) throw conflict();
+          // Re-read all files as the caller. An earlier preview, a directory
+          // listing or a journal record never authorizes an attachment.
+          await mapWithConcurrency(command.reuse, 4, async (ref) => {
+            const current = await preview(context, ref.taskSlug, ref.stagingId).catch(() => null);
+            if (
+              !current ||
+              current.studyId !== study.study_id ||
+              current.revision !== study.revision_num ||
+              current.taskSlug !== ref.taskSlug ||
+              current.stagingId !== ref.stagingId ||
+              current.taskChecksum !== ref.taskChecksum
+            )
+              throw conflict();
+          });
+          await checkCurrent();
+          return;
+        }
         // A stale tab must not consume the proof slot for a newer receipt.
         if (command.kind === 'prove') {
           for (const task of command.tasks) {
             const latest = previousTasks.find((t) => t.taskSlug === task.taskSlug);
-            if (latest && (latest.stagingId !== task.stagingId || latest.taskChecksum !== task.taskChecksum))
+            if (!latest || latest.stagingId !== task.stagingId || latest.taskChecksum !== task.taskChecksum)
               throw conflict();
           }
         }
@@ -368,25 +461,37 @@ export function registerStudioOperations(
         const needsRefresh = legacy.size > 0;
         if (refresh !== needsRefresh) throw new JournalError(409, 'Review the current task names before continuing.');
       };
-      if (!(await journal.claim(command, resumeFrom, checkNames))) {
+      if (!(await journal.claim(command, resumeFrom, checkNames, checkpoint))) {
         const operation = journal.operations().find((o) => o.operationId === operationId);
         if (!operation) throw conflict();
         return { operation, replayed: true };
       }
+      if (command.kind === 'prepare' && command.reuse)
+        return { operation: journal.operation(operationId), replayed: false };
+      // A fresh browser request supplies current caller authorization for
+      // each case. Keep the original selection in the create-only claim.
+      const chunk = checkpoint && command.kind === 'prepare' && (command.taskSlugs?.length ?? 0) > 1;
+      const dispatch =
+        command.kind !== 'prepare'
+          ? command
+          : command.refreshTaskNames
+            ? { ...command, taskSlugs: slugsOf(command).filter((slug) => legacy.has(slug)) }
+            : { ...command, taskSlugs: slugsOf(command).slice(0, 1) };
       // Acknowledge only after the create-only claim has succeeded. Never persist a
       // caller credential. An expired caller or an interrupted process leaves the
       // last verified task available for explicit continuation on a fresh request.
       const executeClaim = async (): Promise<StudioOperationResponse> => {
         const controller = new AbortController();
         active.set(operationId, controller);
-        let outcome: 'ready' | 'submitted' | 'failed' | 'reconcile' = 'reconcile';
+        let outcome: 'ready' | 'paused' | 'submitted' | 'failed' | 'reconcile' = 'reconcile';
         try {
           const result = await deps.execute({
             req,
             actor,
             study,
             operationId,
-            command,
+            command: dispatch,
+            checkpoint,
             previousTasks,
             resumeLegacyProof: command.kind === 'prove' && legacy.size > 0,
             blockedDrafts: journal.blockedDrafts(),
@@ -406,6 +511,22 @@ export function registerStudioOperations(
                 controller.signal.throwIfAborted();
               }
               await journal.progress(operationId, progress);
+              // Once the proof intent is visible, a newer revision will refuse
+              // to attach the same package. Fence the handoff in both orders.
+              if (progress.phase === 'proving') {
+                try {
+                  await checkCurrent();
+                } catch (error) {
+                  // No Jobs request has begun. Record that distinction while
+                  // the current caller can still write the journal.
+                  await journal.progress(operationId, {
+                    phase: 'failed',
+                    taskSlug: progress.taskSlug,
+                    category: 'authorization',
+                  });
+                  throw error;
+                }
+              }
             },
           });
           const completed = new Set(journal.operation(operationId).tasks.map((t) => t.taskSlug));
@@ -414,9 +535,9 @@ export function registerStudioOperations(
           if (result.status === 'failed' || result.status === 'reconcile') outcome = result.status;
           else if (
             result.status === (command.kind === 'prepare' ? 'ready' : 'submitted') &&
-            slugsOf(command).every((s) => completed.has(s))
+            slugsOf(dispatch).every((s) => completed.has(s))
           )
-            outcome = result.status;
+            outcome = chunk ? 'paused' : result.status;
         } catch {
           // The outcome of a dispatched action is unknown, even on disconnect.
           // Never copy an upstream response, caller input or credentials to the journal.
@@ -426,11 +547,12 @@ export function registerStudioOperations(
         const last = journal.operation(operationId);
         if (last.status === 'running') {
           if (last.latestEvent.phase === 'proving') outcome = 'reconcile';
+          if (command.kind === 'prove' && last.latestEvent.phase === 'failed') outcome = 'failed';
           await journal.append(operationId, { phase: outcome });
         }
         return { operation: journal.operation(operationId), replayed: false };
       };
-      if (command.kind === 'prepare' && req.header('Prefer') === 'respond-async') {
+      if (req.header('Prefer') === 'respond-async') {
         const accepted = journal.operation(operationId);
         void executeClaim().catch(() => {
           // No upstream exception text or user content in operational logs.

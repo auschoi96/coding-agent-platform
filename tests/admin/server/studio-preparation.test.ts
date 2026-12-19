@@ -9,28 +9,31 @@ import type { DraftStudioTask } from '@app/server/assistant/routes';
 import type { ProveForStudio } from '@app/server/studio-proof';
 import type {
   StudioExperienceResponse,
+  StudioOperation,
   StudioOperationEventsResponse,
+  StudioOperationProgress,
   StudioTaskReference,
 } from '@app/shared/studio-operations';
 import type { StudyTaskFilesProposal } from '@app/shared/assistant-types';
-import { env, fixture, id, latch, prepare, proofId, user } from './studio-operation-fixture';
+import { env, fixture, id, latch, prepare, proofId, resumePreparation, user } from './studio-operation-fixture';
 
 const submit = 'operations';
 const review = 'operations/:op/tasks/:taskSlug';
-const prove = (tasks: StudioTaskReference[]) => ({ revision: 4, command: { kind: 'prove', tasks } });
+const prove = (tasks: StudioTaskReference[]) => ({ revision: 4, command: { kind: 'prove', tasks } }) as const;
 const marker = 'Synthetic signed charges for account 47';
 const hidden = 'Private expected result for account 47';
 
 const currentRepo = studioTaskRepo(id, sha256Hex(id));
 const oldRepo = 'study-' + sha256Hex(id).slice(0, 32);
-const refresh = (resumeFrom: string, taskSlugs = ['one', 'two']) => ({
-  revision: 4,
-  command: { kind: 'prepare', refreshTaskNames: true, taskSlugs },
-  resumeFrom,
-});
+const refresh = (resumeFrom: string, taskSlugs = ['one', 'two']) =>
+  ({
+    revision: 4,
+    command: { kind: 'prepare', refreshTaskNames: true, taskSlugs },
+    resumeFrom,
+  }) as const;
 
 async function setup(slugs = ['one', 'two']) {
-  const f = fixture();
+  const f = fixture(true);
   f.state.slugs = slugs;
   const { study } = (await f.dispatch<StudioExperienceResponse>('experience')).body;
   const staged = new Map<string, Buffer>();
@@ -89,31 +92,64 @@ async function setup(slugs = ['one', 'two']) {
     return f.register();
   }
   const dispatch = boot();
-  // Simulate a pre-upgrade worker. Keep the real journal, checksums, caller
-  // paths and readback so the new worker has only the old receipts to go on.
-  async function legacy(saved = slugs, edit = (toml: string) => toml, resumeFrom?: string) {
-    f.execute.mockImplementationOnce(async ({ emit }) => {
-      for (const taskSlug of slugs) {
-        await emit({ phase: 'preparing', taskSlug });
-        if (!saved.includes(taskSlug)) {
-          await emit({ phase: 'failed', category: 'validation', taskSlug });
-          continue;
-        }
-        const stagingId = generateTaskStagingId();
-        const { files, taskChecksum } = normalizeUploadedTaskFiles(
-          draft(taskSlug).files.map(({ path, content }) => ({
-            path,
-            bytes: Buffer.from(path === 'task.toml' ? edit(content.replace(currentRepo, oldRepo)) : content),
-          }))
-        );
-        for (const { relPath, bytes } of files) staged.set(root + stagingId + '/' + relPath, bytes);
-        await emit({ phase: 'ready', taskSlug, stagingId, taskChecksum });
-      }
-      return { status: saved.length === slugs.length ? 'ready' : 'failed' };
-    });
-    return (await dispatch(submit, { ...prepare, resumeFrom })).body.operation;
+  // Each paused response requires a fresh POST. A failure always returns to the test.
+  async function prepareCases(request = prepare) {
+    const steps: StudioOperation[] = [];
+    for (;;) {
+      const { code, body } = await boot()(submit, request);
+      expect(code).toBe(200);
+      expect(body.replayed).toBe(false);
+      const last = body.operation;
+      steps.push(last);
+      if (last.status !== 'paused') return { steps, last, tasks: steps.flatMap((op) => op.tasks) };
+      expect(last.tasks).toHaveLength(1);
+      request = resumePreparation(last);
+    }
   }
-  return { ...f, dispatch, legacy, boot, root, staged, reads, draft, draftStudioTask, proveForStudio };
+  async function resumeOnlyUntouched(operation: StudioOperation) {
+    const read = boot();
+    for (const selection of [['one'], ['one', 'two']])
+      expect((await read(submit, resumePreparation(operation, selection))).code).toBe(409);
+    const next = await read(submit, resumePreparation(operation, ['two']));
+    expect(next.body.operation).toMatchObject({ status: 'ready', tasks: [{ taskSlug: 'two' }] });
+  }
+  // Pre-upgrade receipts use real caller paths, package bytes and checksums.
+  function stage(taskSlug: string, edit = (toml: string) => toml) {
+    const stagingId = generateTaskStagingId();
+    const { files, taskChecksum } = normalizeUploadedTaskFiles(
+      draft(taskSlug).files.map(({ path, content }) => ({
+        path,
+        bytes: Buffer.from(path === 'task.toml' ? edit(content) : content),
+      }))
+    );
+    for (const { relPath, bytes } of files) staged.set(root + stagingId + '/' + relPath, bytes);
+    return { taskSlug, stagingId, taskChecksum };
+  }
+  function legacy(saved = slugs, edit = (toml: string) => toml, resumeFrom?: string) {
+    const progress: StudioOperationProgress[] = [];
+    for (const taskSlug of slugs) {
+      progress.push({ phase: 'preparing', taskSlug });
+      if (saved.includes(taskSlug))
+        progress.push({ phase: 'ready', ...stage(taskSlug, (toml) => edit(toml.replace(currentRepo, oldRepo))) });
+      else progress.push({ phase: 'failed', category: 'validation', taskSlug });
+    }
+    return f.seedOperation(progress, saved.length === slugs.length ? 'ready' : 'failed', { resumeFrom });
+  }
+  return {
+    ...f,
+    dispatch,
+    prepareCases,
+    resumeOnlyUntouched,
+    stage,
+    legacy,
+    boot,
+    root,
+    staged,
+    reads,
+    draft,
+    draftStudioTask,
+    proveForStudio,
+  };
 }
 
 it('renames a ready suite once, preserves the old bytes and proves only the newest receipts', async () => {
@@ -126,6 +162,7 @@ it('renames a ready suite once, preserves the old bytes and proves only the newe
   expect(reads.filter((path) => path.endsWith('/instruction.md'))).toHaveLength(1);
   expect((await dispatch(submit, prove(first.tasks))).code).toBe(409);
   expect((await dispatch(submit, refresh(first.operationId, ['one']))).code).toBe(409);
+  expect((await dispatch(submit, refresh(first.operationId), { checkpoint: false })).code).toBe(409);
   expect(files.size).toBe(count);
   expect(staged).toEqual(original);
   const request = refresh(first.operationId);
@@ -135,7 +172,16 @@ it('renames a ready suite once, preserves the old bytes and proves only the newe
   ]);
   expect(pair.map((r) => r.body.replayed).sort()).toEqual([false, true]);
   const next = pair.find((r) => !r.body.replayed)!.body.operation;
-  expect(next.status).toBe('ready');
+  expect(next).toMatchObject({ status: 'ready', version: 6 });
+  const page = await other<StudioOperationEventsResponse>('operations/:op/events', undefined, { op: next.operationId });
+  expect(page.body.events.map((e) => e.phase)).toEqual([
+    'accepted',
+    'preparing',
+    'ready',
+    'preparing',
+    'ready',
+    'ready',
+  ]);
   expect(next.tasks).toHaveLength(2);
   expect(staged.size).toBe(original.size * 2);
   for (const [i, old] of first.tasks.entries()) {
@@ -155,7 +201,7 @@ it('renames a ready suite once, preserves the old bytes and proves only the newe
   reads.length = 0;
   expect((await read<StudioExperienceResponse>('experience')).body.refreshTaskNames).toBeUndefined();
   expect(reads).toEqual(next.tasks.map((t) => root + t.stagingId + '/task.toml'));
-  expect((await read(submit, request)).body.replayed).toBe(true);
+  expect((await read(submit, request, { checkpoint: false })).body.replayed).toBe(true);
   expect((await read(submit, refresh(next.operationId))).code).toBe(409);
   expect(draftStudioTask).not.toHaveBeenCalled();
   expect((await read(submit, prove(first.tasks))).code).toBe(409);
@@ -164,43 +210,55 @@ it('renames a ready suite once, preserves the old bytes and proves only the newe
   expect(proveForStudio.mock.calls.map(([, input]) => input.stagingId)).toEqual(next.tasks.map((t) => t.stagingId));
 });
 
-it('refreshes five saved tasks and drafts only the three rejected tasks after an interrupted attempt', async () => {
+it('renames five saved tasks for free and requires separate preparation of the three rejected tasks', async () => {
   const slugs = Array.from({ length: 8 }, (_, i) => 'task-' + i);
-  const { dispatch, legacy, boot, draftStudioTask, proveForStudio } = await setup(slugs);
-  draftStudioTask.mockRejectedValueOnce(Object.assign(new Error(hidden), { timedOut: true }));
-  const interrupted = (await dispatch(submit, prepare)).body.operation;
+  const { seedOperation, legacy, boot, prepareCases, draftStudioTask, proveForStudio } = await setup(slugs);
+  const interrupted = await seedOperation(
+    [
+      { phase: 'preparing', taskSlug: slugs[0] },
+      { phase: 'failed', taskSlug: slugs[0], category: 'uncertain' },
+    ],
+    'reconcile'
+  );
   expect(interrupted).toMatchObject({ version: 4, status: 'reconcile', tasks: [] });
-  const first = await legacy([slugs[1], slugs[3], ...slugs.slice(5)], undefined, interrupted.operationId);
+  const saved = [slugs[1], slugs[3], ...slugs.slice(5)];
+  const missing = [slugs[0], slugs[2], slugs[4]];
+  const first = await legacy(saved, undefined, interrupted.operationId);
   expect(first).toMatchObject({ version: 18, status: 'failed' });
   expect(first.tasks).toHaveLength(5);
   expect(first.failures?.map((f) => f.category)).toEqual(['draft_invalid', 'draft_invalid', 'draft_invalid']);
-  draftStudioTask.mockClear();
   const read = boot();
   expect((await read(submit, { ...prepare, resumeFrom: first.operationId })).code).toBe(409);
   expect((await read(submit, refresh(interrupted.operationId, slugs))).code).toBe(409);
+  expect((await read(submit, refresh(first.operationId, saved))).code).toBe(409);
   const result = await read(submit, refresh(first.operationId, slugs));
-  expect(result.body.operation.status).toBe('ready');
-  expect(result.body.operation.tasks.map((t) => t.taskSlug)).toEqual(slugs);
-  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual([slugs[0], slugs[2], slugs[4]]);
+  expect(result.body.operation).toMatchObject({ status: 'ready', version: 12 });
+  expect(result.body.operation.tasks.map((t) => t.taskSlug)).toEqual(saved);
+  expect(draftStudioTask).not.toHaveBeenCalled();
+  expect((await read(submit, resumePreparation(result.body.operation, slugs))).code).toBe(409);
+  const { steps, tasks } = await prepareCases(resumePreparation(result.body.operation, missing));
+  expect(steps.map((op) => op.status)).toEqual(['paused', 'paused', 'ready']);
+  expect(tasks.map((t) => t.taskSlug)).toEqual(missing);
+  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(missing);
   expect(proveForStudio).not.toHaveBeenCalled();
 });
 
 it('continues only the untouched remainder of an existing legacy proof without renaming anything', async () => {
   const slugs = ['a', 'b', 'c', 'd'];
-  const { legacy, inspect, execute, dispatch, boot, staged, draft, proveForStudio, draftStudioTask } =
-    await setup(slugs);
+  const { legacy, seedOperation, boot, staged, proveForStudio, draftStudioTask } = await setup(slugs);
   const first = await legacy();
   const [submitted, uncertain, untouched, outside] = first.tasks;
   const size = staged.size;
   // Seed the dispatch window of a worker that predates the namespace check.
-  for (const ref of first.tasks) inspect.mockResolvedValueOnce(draft(ref.taskSlug));
-  execute.mockImplementationOnce(async ({ emit }) => {
-    await emit({ phase: 'proving', taskSlug: submitted.taskSlug });
-    await emit({ phase: 'submitted', ...submitted, proofId, run: 101 });
-    await emit({ phase: 'proving', taskSlug: uncertain.taskSlug });
-    throw new Error('interrupted');
-  });
-  const batch = (await dispatch(submit, prove([submitted, uncertain, untouched]))).body.operation;
+  const batch = await seedOperation(
+    [
+      { phase: 'proving', taskSlug: submitted.taskSlug },
+      { phase: 'submitted', ...submitted, proofId, run: 101 },
+      { phase: 'proving', taskSlug: uncertain.taskSlug },
+    ],
+    'reconcile',
+    prove([submitted, uncertain, untouched])
+  );
   expect(batch.status).toBe('reconcile');
   const read = boot();
   expect((await read<StudioExperienceResponse>('experience')).body.refreshTaskNames).toBeUndefined();
@@ -245,18 +303,30 @@ it.each(['changed bytes', 'wrong namespace', 'extra metadata', 'duplicate name']
 
 it('resumes a partial refresh without copying the already upgraded package again', async () => {
   const names = ['a', 'b', 'c'];
-  const { dispatch, legacy, boot, draftStudioTask, staged, draft } = await setup(names);
+  const { seedOperation, stage, legacy, boot, draftStudioTask, staged, draft } = await setup(names);
   const first = await legacy(['a', 'c']);
-  draftStudioTask.mockRejectedValueOnce(Object.assign(new Error(hidden), { status: 429 }));
-  const partial = (await dispatch(submit, refresh(first.operationId, names))).body.operation;
+  // Old refreshes could also try to draft missing cases.
+  const partial = await seedOperation(
+    [
+      { phase: 'preparing', taskSlug: 'a' },
+      { phase: 'ready', ...stage('a') },
+      { phase: 'preparing', taskSlug: 'b' },
+      { phase: 'failed', taskSlug: 'b', category: 'rate_limit' },
+    ],
+    'failed',
+    refresh(first.operationId, names)
+  );
   expect(partial).toMatchObject({ status: 'failed', tasks: [{ taskSlug: 'a' }] });
   const read = boot();
   expect((await read<StudioExperienceResponse>('experience')).body.refreshTaskNames).toBe(true);
   expect((await read(submit, prove(partial.tasks))).code).toBe(409);
   const next = (await read(submit, refresh(partial.operationId, names))).body.operation;
   expect(next.status).toBe('ready');
-  expect(next.tasks.map((t) => t.taskSlug)).toEqual(['b', 'c']);
-  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['b', 'b']);
+  expect(next.tasks.map((t) => t.taskSlug)).toEqual(['c']);
+  expect(draftStudioTask).not.toHaveBeenCalled();
+  const missing = (await read(submit, resumePreparation(next, ['b']))).body.operation;
+  expect(missing).toMatchObject({ status: 'ready', tasks: [{ taskSlug: 'b' }] });
+  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['b']);
   expect(staged.size).toBe(draft('a').files.length * 5);
 });
 
@@ -289,16 +359,28 @@ it('does not publish or restage a replacement whose upload failed readback', asy
 });
 
 it('stages verified outputs and recovers from a new app process without embedding drafts in activity', async () => {
-  const { dispatch, boot, files, staged, draft, draftStudioTask, proveForStudio } = await setup();
-  const { operation } = (await dispatch(submit, prepare)).body;
-  expect(operation.status).toBe('ready');
+  const { prepareCases, boot, files, staged, draft, draftStudioTask, proveForStudio } = await setup();
+  const { steps, tasks } = await prepareCases();
+  expect(steps.map((op) => op.status)).toEqual(['paused', 'ready']);
   expect(draftStudioTask.mock.calls.map((args) => args.slice(1, 4))).toEqual([
     [id, 4, 'one'],
     [id, 4, 'two'],
   ]);
   expect(staged.size).toBe(draft('one').files.length * 2);
   const read = boot();
-  for (const taskSlug of ['one', 'two']) {
+  for (const operation of steps) {
+    const [task] = operation.tasks;
+    const { taskSlug } = task;
+    const page = await read<StudioOperationEventsResponse>('operations/:op/events', undefined, {
+      op: operation.operationId,
+    });
+    expect(page.body.events).toMatchObject([
+      { phase: 'accepted' },
+      { phase: 'preparing', taskSlug },
+      { phase: 'staging', ...task },
+      { phase: 'ready', ...task },
+      { phase: operation.status },
+    ]);
     const { body } = await read<StudyTaskFilesProposal>(review, undefined, { op: operation.operationId, taskSlug });
     expect(body.files).toHaveLength(draft(taskSlug).files.length);
     expect(body.files).toEqual(expect.arrayContaining(draft(taskSlug).files));
@@ -306,12 +388,12 @@ it('stages verified outputs and recovers from a new app process without embeddin
   expect(proveForStudio).not.toHaveBeenCalled();
   expect((await read(submit, prepare)).body.replayed).toBe(true);
   expect(draftStudioTask).toHaveBeenCalledTimes(2);
-  const proof = await read(submit, prove(operation.tasks));
+  const proof = await read(submit, prove(tasks), { checkpoint: false });
   expect(proof.body.operation).toMatchObject({ status: 'submitted', pendingRuns: [101, 102] });
   expect(proveForStudio.mock.calls.map((c) => c[1])).toEqual(
-    operation.tasks.map((task) => ({ ...task, operationId: proof.body.operation.operationId }))
+    tasks.map((task) => ({ ...task, operationId: proof.body.operation.operationId }))
   );
-  expect((await boot()(submit, prove(operation.tasks))).body.replayed).toBe(true);
+  expect((await boot()(submit, prove(tasks))).body.replayed).toBe(true);
   expect(proveForStudio).toHaveBeenCalledTimes(2);
   for (const bytes of files.values()) {
     expect(bytes.toString()).not.toContain(marker);
@@ -321,36 +403,84 @@ it('stages verified outputs and recovers from a new app process without embeddin
 });
 
 it('keeps successful tasks across a partial draft failure and resumes only the missing work', async () => {
-  const { dispatch, boot, draft, draftStudioTask, files } = await setup();
+  const { prepareCases, boot, draft, draftStudioTask, files } = await setup();
   draftStudioTask.mockResolvedValueOnce(draft('one')).mockRejectedValueOnce(new Error(hidden));
-  const partial = (await dispatch(submit, prepare)).body.operation;
-  expect(partial.status).toBe('failed');
-  expect(partial.tasks.map((t) => t.taskSlug)).toEqual(['one']);
-  const resumed = (await boot()(submit, { ...prepare, resumeFrom: partial.operationId })).body.operation;
+  const { last, tasks } = await prepareCases();
+  expect(last).toMatchObject({ status: 'failed', tasks: [], failures: [{ taskSlug: 'two', category: 'generation' }] });
+  expect(tasks.map((t) => t.taskSlug)).toEqual(['one']);
+  expect((await boot()(submit, resumePreparation(last, ['one', 'two']))).code).toBe(409);
+  const resumed = (await boot()(submit, resumePreparation(last, ['two']))).body.operation;
   expect(resumed.status).toBe('ready');
   expect(resumed.tasks.map((t) => t.taskSlug)).toEqual(['two']);
   expect(draftStudioTask.mock.calls.map((c) => c[3])).toEqual(['one', 'two', 'two']);
   for (const bytes of files.values()) expect(bytes.toString()).not.toContain(hidden);
 });
 
+it('allows explicit proof retry when authorization expires after proving is recorded but before dispatch', async () => {
+  const { dispatch, boot, state, files, proveForStudio } = await setup(['one']);
+  const request = prove((await dispatch(submit, prepare)).body.operation.tasks);
+  const put = files.set.bind(files);
+  const write = vi.spyOn(files, 'set').mockImplementation((path, bytes) => {
+    const saved = put(path, bytes);
+    if (bytes.includes('"phase":"proving"')) state.user = '';
+    return saved;
+  });
+  const { operation } = (await dispatch(submit, request)).body;
+  write.mockRestore();
+  state.user = user;
+  const read = boot();
+  const page = await read<StudioOperationEventsResponse>('operations/:op/events', undefined, {
+    op: operation.operationId,
+  });
+  expect(page.body.events.slice(1, 3)).toMatchObject([
+    { phase: 'proving', taskSlug: 'one' },
+    { phase: 'failed', taskSlug: 'one', category: 'authorization' },
+  ]);
+  expect((await read(submit, request)).body.replayed).toBe(true);
+  expect(proveForStudio).not.toHaveBeenCalled();
+  const retry = { ...request, resumeFrom: operation.operationId };
+  expect((await read(submit, retry)).body.operation).toMatchObject({ status: 'submitted', pendingRuns: [101] });
+  expect((await read(submit, retry)).body.replayed).toBe(true);
+  expect(proveForStudio).toHaveBeenCalledTimes(1);
+});
+
+it('blocks explicit proof retry when the dispatch response was lost', async () => {
+  const { dispatch, boot, proveForStudio } = await setup(['one']);
+  const request = prove((await dispatch(submit, prepare)).body.operation.tasks);
+  proveForStudio.mockRejectedValueOnce(new TypeError('Lost dispatch response'));
+  const { operation } = (await dispatch(submit, request)).body;
+  expect(operation.status).toBe('reconcile');
+  const read = boot();
+  expect((await read(submit, request)).body.replayed).toBe(true);
+  expect((await read(submit, { ...request, resumeFrom: operation.operationId })).code).toBe(409);
+  expect(proveForStudio).toHaveBeenCalledTimes(1);
+});
+
 it('rechecks every staged file before submitting even the first proof', async () => {
-  const { dispatch, staged, root, proveForStudio } = await setup();
-  const { tasks, operationId } = (await dispatch(submit, prepare)).body.operation;
+  const { dispatch, prepareCases, staged, root, proveForStudio } = await setup();
+  const { tasks, last } = await prepareCases();
   staged.set(root + tasks[1].stagingId + '/instruction.md', Buffer.from('Changed after review.'));
-  expect((await dispatch(review, undefined, { op: operationId, taskSlug: 'two' })).code).toBe(503);
+  expect((await dispatch(review, undefined, { op: last.operationId, taskSlug: 'two' })).code).toBe(503);
   const reply = await dispatch(submit, prove(tasks));
   expect(reply.code).toBe(409);
   expect(proveForStudio).not.toHaveBeenCalled();
 });
 
-it('refuses unreviewed checksums and does not trust stale or cross-study draft identities', async () => {
-  const { dispatch, proveForStudio, draftStudioTask, draft, staged } = await setup();
+it('rejects a cross-study draft and allows only untouched cases on resume', async () => {
+  const { dispatch, resumeOnlyUntouched, draftStudioTask, draft, staged } = await setup();
   draftStudioTask.mockResolvedValueOnce({ ...draft('one'), studyId: 'another-study' });
   const failed = (await dispatch(submit, prepare)).body.operation;
-  expect(failed.status).toBe('failed');
+  expect(failed).toMatchObject({ status: 'failed', failures: [{ taskSlug: 'one', category: 'identity' }] });
   expect(staged.size).toBe(0);
-  const completed = (await dispatch(submit, { ...prepare, resumeFrom: failed.operationId })).body.operation;
-  const reply = await dispatch(submit, prove(completed.tasks.map((t) => ({ ...t, taskChecksum: '0'.repeat(64) }))));
+  await resumeOnlyUntouched(failed);
+  expect(draftStudioTask.mock.calls.map((c) => c[3])).toEqual(['one', 'two']);
+});
+
+it('refuses unreviewed checksums before starting proof', async () => {
+  const { dispatch, prepareCases, proveForStudio } = await setup();
+  const { tasks } = await prepareCases();
+  expect(tasks).toHaveLength(2);
+  const reply = await dispatch(submit, prove(tasks.map((t) => ({ ...t, taskChecksum: '0'.repeat(64) }))));
   expect(reply.code).toBe(409);
   expect(proveForStudio).not.toHaveBeenCalled();
 });
@@ -393,45 +523,116 @@ it('waits for a locally refused slot, but never retries an upstream rate error o
     .mockRejectedValueOnce(Object.assign(new Error('local'), refusal, { beforeStudioTurn: true }))
     .mockResolvedValueOnce(draft('one'))
     .mockRejectedValueOnce(Object.assign(new Error('upstream'), refusal));
-  const result = await dispatch(submit, prepare);
-  expect(result.body.operation.status).toBe('failed');
-  expect(result.body.operation.tasks.map((t) => t.taskSlug)).toEqual(['one']);
+  const first = (await dispatch(submit, prepare)).body.operation;
+  expect(first).toMatchObject({ status: 'paused', tasks: [{ taskSlug: 'one' }] });
+  const result = await dispatch(submit, resumePreparation(first));
+  expect(result.body.operation).toMatchObject({
+    status: 'failed',
+    tasks: [],
+    failures: [{ taskSlug: 'two', category: 'rate_limit' }],
+  });
   expect(draftStudioTask.mock.calls.map((c) => c[3])).toEqual(['one', 'one', 'two']);
 });
 
 const invalidDraft = () => Object.assign(new Error(hidden), { repairableDraft: true });
 
+it('recovers an old lost checkpoint after the untouched subset finished, without overwriting any files', async () => {
+  const { seedOperation, stage, prepareCases, boot, draftStudioTask, staged, proveForStudio } = await setup([
+    'one',
+    'two',
+    'three',
+    'z',
+  ]);
+  // Old worker lost all further user-scoped writes during the second draft.
+  const first = await seedOperation(
+    [
+      { phase: 'preparing', taskSlug: 'one' },
+      { phase: 'ready', ...stage('one') },
+      { phase: 'preparing', taskSlug: 'three' },
+    ],
+    'expired'
+  );
+  expect(first.status).toBe('reconcile');
+  expect(first.failures).toEqual([{ taskSlug: 'three', category: 'uncertain' }]);
+  const { last: latest } = await prepareCases(resumePreparation(first, ['two', 'z']));
+  const snapshot = (await boot()<StudioExperienceResponse>('experience')).body;
+  expect(snapshot.replaceableDrafts).toEqual(['three']);
+  expect(snapshot.operations[0].status).toBe('ready');
+  const before = new Map(staged);
+  const request = {
+    revision: 4,
+    command: { kind: 'prepare', taskSlugs: ['three'], replaceUnconfirmed: true },
+    resumeFrom: latest.operationId,
+  };
+  for (const wrong of [
+    resumePreparation(latest, ['three']),
+    { ...request, resumeFrom: first.operationId },
+    { ...request, command: { ...request.command, taskSlugs: ['two'] } },
+    { ...request, command: { ...request.command, taskSlugs: ['three', 'z'] } },
+    { ...request, command: { ...request.command, refreshTaskNames: true } },
+    { ...request, resumeFrom: undefined },
+  ])
+    expect((await boot()(submit, wrong)).code).toBe(409);
+  expect((await boot()(submit, request, { checkpoint: false })).code).toBe(409);
+  expect(staged).toEqual(before);
+  const pair = await Promise.all([boot()(submit, request), boot()(submit, request)]);
+  expect(pair.filter((x) => x.body.replayed === false)).toHaveLength(1);
+  expect((await boot()(submit, request)).body.replayed).toBe(true);
+  expect(draftStudioTask.mock.calls.map((c) => c[3])).toEqual(['two', 'z', 'three']);
+  const result = (await boot()<StudioExperienceResponse>('experience')).body;
+  expect(result.replaceableDrafts).toBeUndefined();
+  expect(result.operations[0]).toMatchObject({ replacedDraft: 'three', status: 'ready' });
+  expect(
+    result.operations
+      .flatMap((o) => o.tasks)
+      .map((t) => t.taskSlug)
+      .sort()
+  ).toEqual(['one', 'three', 'two', 'z']);
+  expect(proveForStudio).not.toHaveBeenCalled();
+  for (const [p, b] of before) expect(staged.get(p)).toEqual(b);
+});
+
 it('repairs only a confirmed validation failure and checkpoints the repair before dispatch', async () => {
-  const { dispatch, draftStudioTask, staged, files, draft, proveForStudio } = await setup();
+  const { dispatch, prepareCases, draftStudioTask, staged, files, draft, proveForStudio } = await setup();
   draftStudioTask.mockRejectedValueOnce(invalidDraft()).mockImplementationOnce(() => {
     expect(staged.size).toBe(0);
     expect([...files.values()][files.size - 1].toString()).toContain('"phase":"repairing"');
     return Promise.resolve(draft('one'));
   });
-  const { operation } = (await dispatch(submit, prepare)).body;
-  expect(operation.status).toBe('ready');
+  const { steps, tasks } = await prepareCases();
+  const page = await dispatch<StudioOperationEventsResponse>('operations/:op/events', undefined, {
+    op: steps[0].operationId,
+  });
+  expect(page.body.events).toMatchObject([
+    { phase: 'accepted' },
+    { phase: 'preparing', taskSlug: 'one' },
+    { phase: 'repairing', taskSlug: 'one' },
+    { phase: 'staging', ...tasks[0] },
+    { phase: 'ready', ...tasks[0] },
+    { phase: 'paused' },
+  ]);
   expect(draftStudioTask.mock.calls.map((args) => [args[3], args[5]])).toEqual([
     ['one', false],
     ['one', true],
     ['two', false],
   ]);
-  expect(operation.tasks).toHaveLength(2);
+  expect(tasks).toHaveLength(2);
   expect(proveForStudio).not.toHaveBeenCalled();
 });
 
 it('retains independent tasks, redacts validation failures and never resets the repair budget on resume', async () => {
-  const { dispatch, boot, draftStudioTask, files, staged, draft } = await setup();
+  const { dispatch, boot, resumeOnlyUntouched, draftStudioTask, files, staged, draft } = await setup();
   draftStudioTask.mockRejectedValueOnce(invalidDraft()).mockRejectedValueOnce(invalidDraft());
   const { operation } = (await dispatch(submit, prepare)).body;
   const failures = [{ taskSlug: 'one', category: 'validation' }];
-  expect(operation).toMatchObject({ status: 'failed', tasks: [{ taskSlug: 'two' }], failures });
+  expect(operation).toMatchObject({ status: 'failed', tasks: [], failures });
   const read = boot();
   const page = await read<StudioOperationEventsResponse>('operations/:op/events', undefined, {
     op: operation.operationId,
   });
   expect(page.body.events.filter((e) => e.category)).toMatchObject(failures);
-  const next = (await read(submit, { ...prepare, resumeFrom: operation.operationId })).body;
-  expect(next.operation).toMatchObject({ status: 'failed', failures, tasks: [] });
+  await resumeOnlyUntouched(operation);
+  expect((await read<StudioExperienceResponse>('experience')).body.operations[1].failures).toEqual(failures);
   expect(draftStudioTask).toHaveBeenCalledTimes(3);
   expect(staged.size).toBe(draft('two').files.length);
   for (const bytes of files.values()) expect(bytes.toString()).not.toContain(hidden);
@@ -444,8 +645,10 @@ it('continues after a rejected draft without treating error text as permission t
   expect(operation).toMatchObject({
     status: 'failed',
     failures: [{ taskSlug: 'one', category: 'generation' }],
-    tasks: [{ taskSlug: 'two' }],
+    tasks: [],
   });
+  expect(draftStudioTask).toHaveBeenCalledTimes(1);
+  expect((await dispatch(submit, resumePreparation(operation, ['two']))).body.operation.status).toBe('ready');
   expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two']);
 });
 
@@ -457,13 +660,15 @@ it('continues independent work after a confirmed file validation refusal and res
   const { operation } = (await dispatch(submit, prepare)).body;
   expect(operation).toMatchObject({
     status: 'failed',
-    tasks: [{ taskSlug: 'two' }],
+    tasks: [],
     failures: [{ taskSlug: 'one', category: 'draft_invalid' }],
   });
-  expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two']);
+  expect(draftStudioTask).toHaveBeenCalledTimes(1);
   const read = boot();
   expect((await read(submit, prepare)).body.replayed).toBe(true);
-  const resume = { ...prepare, resumeFrom: operation.operationId };
+  const second = (await read(submit, resumePreparation(operation, ['two']))).body.operation;
+  expect(second.tasks).toMatchObject([{ taskSlug: 'two' }]);
+  const resume = resumePreparation(second, ['one']);
   expect((await read(submit, resume)).body.operation.status).toBe('ready');
   expect((await read(submit, resume)).body.replayed).toBe(true);
   expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two', 'one']);
@@ -474,42 +679,38 @@ it('can resume an earlier invalid draft after a different subset finished, witho
   const invalid = () => Object.assign(new Error('No validated task proposal.'), { validationRejected: true });
   draftStudioTask.mockRejectedValueOnce(invalid()).mockRejectedValueOnce(invalid());
   const first = (await dispatch(submit, prepare)).body.operation;
-  const oneCase = (name: string, resumeFrom: string) => ({
-    ...prepare,
-    command: { kind: 'prepare', taskSlugs: [name] },
-    resumeFrom,
-  });
-  const second = (await boot()(submit, oneCase('two', first.operationId))).body.operation;
+  const failed = (await boot()(submit, resumePreparation(first, ['two']))).body.operation;
+  expect(failed.failures).toEqual([{ taskSlug: 'two', category: 'draft_invalid' }]);
+  const second = (await boot()(submit, resumePreparation(failed, ['two']))).body.operation;
   expect(second.status).toBe('ready');
   const read = boot();
-  expect((await read(submit, oneCase('one', first.operationId))).code).toBe(409);
-  expect((await read(submit, oneCase('two', second.operationId))).code).toBe(409);
-  const finish = oneCase('one', second.operationId);
+  expect((await read(submit, resumePreparation(first, ['one']))).code).toBe(409);
+  expect((await read(submit, resumePreparation(second, ['two']))).code).toBe(409);
+  const finish = resumePreparation(second, ['one']);
   expect((await read(submit, finish)).body.operation.status).toBe('ready');
   expect((await read(submit, finish)).body.replayed).toBe(true);
   expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two', 'two', 'one']);
 });
 
 it('never reuses a screened draft on resume', async () => {
-  const { dispatch, boot, draftStudioTask } = await setup();
+  const { dispatch, resumeOnlyUntouched, draftStudioTask } = await setup();
   draftStudioTask.mockRejectedValueOnce(
     Object.assign(new Error(hidden), { validationRejected: true, refusalKind: 'screening' })
   );
   const { operation } = (await dispatch(submit, prepare)).body;
   expect(operation.failures).toEqual([{ taskSlug: 'one', category: 'screening' }]);
-  await boot()(submit, { ...prepare, resumeFrom: operation.operationId });
+  await resumeOnlyUntouched(operation);
   expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two']);
 });
 
 it('does not dispatch on an ambiguous repair write, even after restart', async () => {
-  const { dispatch, boot, state, draftStudioTask } = await setup();
+  const { dispatch, resumeOnlyUntouched, state, draftStudioTask } = await setup();
   state.lose = 3;
   draftStudioTask.mockRejectedValueOnce(invalidDraft());
   const { operation } = (await dispatch(submit, prepare)).body;
   expect(operation).toMatchObject({ status: 'reconcile', failures: [{ taskSlug: 'one', category: 'uncertain' }] });
   expect(draftStudioTask).toHaveBeenCalledTimes(1);
-  const next = await boot()(submit, { ...prepare, resumeFrom: operation.operationId });
-  expect(next.body.operation).toMatchObject({ status: 'failed', tasks: [{ taskSlug: 'two' }] });
+  await resumeOnlyUntouched(operation);
   expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'two']);
 });
 
@@ -527,8 +728,30 @@ it.each([
   expect(staged.size).toBe(0);
 });
 
+it('requires explicit resume when the staging intent write fails before any upload', async () => {
+  const { dispatch, boot, files, staged, draftStudioTask } = await setup(['one']);
+  const put = files.set.bind(files);
+  const write = vi.spyOn(files, 'set').mockImplementation((path, bytes) => {
+    if (bytes.includes('"phase":"staging"')) throw new Error(hidden);
+    return put(path, bytes);
+  });
+  const { operation } = (await dispatch(submit, prepare)).body;
+  expect(write.mock.calls.some(([, bytes]) => bytes.includes('"phase":"staging"'))).toBe(true);
+  write.mockRestore();
+  expect(operation.failures).toEqual([{ taskSlug: 'one', category: 'draft_interrupted' }]);
+  const read = boot();
+  expect((await read(submit, prepare)).body.replayed).toBe(true);
+  expect((await read<StudioExperienceResponse>('experience')).body.pendingUploads).toBeUndefined();
+  expect(staged.size).toBe(0);
+  expect(draftStudioTask).toHaveBeenCalledTimes(1);
+  const retry = resumePreparation(operation, ['one']);
+  expect((await read(submit, retry)).body.operation).toMatchObject({ status: 'ready', tasks: [{ taskSlug: 'one' }] });
+  expect((await read(submit, retry)).body.replayed).toBe(true);
+  expect(draftStudioTask).toHaveBeenCalledTimes(2);
+});
+
 it('resumes the interrupted pre-staging task only on explicit continuation', async () => {
-  const { dispatch, boot, draftStudioTask, staged } = await setup();
+  const { dispatch, boot, prepareCases, draftStudioTask, staged } = await setup();
   draftStudioTask.mockRejectedValueOnce(Object.assign(new Error('No validated task proposal.'), { timedOut: true }));
   const { operation } = (await dispatch(submit, prepare)).body;
   expect(operation).toMatchObject({
@@ -540,26 +763,31 @@ it('resumes the interrupted pre-staging task only on explicit continuation', asy
   const read = boot();
   expect((await read(submit, prepare)).body.replayed).toBe(true);
   expect(draftStudioTask).toHaveBeenCalledTimes(1);
-  const resume = { ...prepare, resumeFrom: operation.operationId };
-  expect((await read(submit, resume)).body.operation.status).toBe('ready');
+  const resume = resumePreparation(operation, ['one', 'two']);
+  expect((await prepareCases(resume)).last.status).toBe('ready');
   expect((await read(submit, resume)).body.replayed).toBe(true);
   expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'one', 'two']);
 });
 
 it('preserves saved cases and finishes untouched cases after an incomplete read-only draft', async () => {
   const slugs = Array.from({ length: 12 }, (_, i) => `case-${String(i + 1).padStart(2, '0')}`);
-  const { dispatch, boot, draft, draftStudioTask, proveForStudio } = await setup(slugs);
+  const { prepareCases, boot, draft, draftStudioTask, proveForStudio } = await setup(slugs);
   draftStudioTask.mockImplementation((_req, _id, _rev, slug) =>
     slug !== slugs[5]
       ? Promise.resolve(draft(slug))
       : Promise.reject(Object.assign(new Error('A draft was not proposed.'), { noTaskProposal: true }))
   );
-  const { operation } = (await dispatch(submit, prepare)).body;
-  expect(operation).toMatchObject({
+  const { last, tasks } = await prepareCases();
+  expect(last).toMatchObject({
     status: 'failed',
+    tasks: [],
     failures: [{ taskSlug: slugs[5], category: 'generation' }],
   });
-  expect(operation.tasks.map((t: StudioTaskReference) => t.taskSlug)).toEqual(slugs.filter((s) => s !== slugs[5]));
+  expect(draftStudioTask).toHaveBeenCalledTimes(6);
+  const snapshot = (await boot()<StudioExperienceResponse>('experience')).body;
+  expect(snapshot.unstartedDrafts).toEqual(slugs.slice(6));
+  const rest = await prepareCases(resumePreparation(last, snapshot.unstartedDrafts));
+  expect([...tasks, ...rest.tasks].map((t) => t.taskSlug)).toEqual(slugs.filter((s) => s !== slugs[5]));
   expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(slugs);
   expect((await boot()(submit, prepare)).body.replayed).toBe(true);
   expect(draftStudioTask).toHaveBeenCalledTimes(12);
@@ -567,19 +795,19 @@ it('preserves saved cases and finishes untouched cases after an incomplete read-
 });
 
 it.each([401, 403, 429])('allows explicit continuation after a confirmed %i refusal', async (status) => {
-  const { dispatch, boot, draftStudioTask } = await setup();
+  const { dispatch, boot, prepareCases, draftStudioTask } = await setup();
   draftStudioTask.mockRejectedValueOnce(Object.assign(new Error(hidden), { status }));
   const { operation } = (await dispatch(submit, prepare)).body;
   const read = boot();
   expect((await read(submit, prepare)).body.replayed).toBe(true);
   expect(draftStudioTask).toHaveBeenCalledTimes(1);
-  const next = await read(submit, { ...prepare, resumeFrom: operation.operationId });
-  expect(next.body.operation.status).toBe('ready');
+  const next = await prepareCases(resumePreparation(operation, ['one', 'two']));
+  expect(next.last.status).toBe('ready');
   expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'one', 'two']);
 });
 
 it.each([401, 403, 429, undefined])('keeps a failed repair blocked after restart (%s)', async (status) => {
-  const { dispatch, boot, draftStudioTask } = await setup();
+  const { dispatch, boot, resumeOnlyUntouched, draftStudioTask } = await setup();
   draftStudioTask
     .mockRejectedValueOnce(invalidDraft())
     .mockRejectedValueOnce(Object.assign(new Error(hidden), { status }));
@@ -588,8 +816,8 @@ it.each([401, 403, 429, undefined])('keeps a failed repair blocked after restart
   expect(operation.failures).toEqual(failures);
   const read = boot();
   expect((await read<StudioExperienceResponse>('experience')).body.operations[0].failures).toEqual(failures);
-  const next = await read(submit, { ...prepare, resumeFrom: operation.operationId });
-  expect(next.body.operation.failures).toEqual(failures);
+  await resumeOnlyUntouched(operation);
+  expect((await read<StudioExperienceResponse>('experience')).body.operations[1].failures).toEqual(failures);
   expect(draftStudioTask.mock.calls.map((args) => [args[3], args[5]])).toEqual([
     ['one', false],
     ['one', true],
@@ -623,7 +851,7 @@ it('shares the local wait budget across the first draft and repair without falli
 });
 
 it('honors cancellation during repair and resumes only untouched tasks on another process', async () => {
-  const { dispatch, boot, draftStudioTask, draft, staged } = await setup();
+  const { dispatch, boot, resumeOnlyUntouched, draftStudioTask, draft, staged } = await setup();
   const start = latch();
   const resume = latch();
   draftStudioTask.mockRejectedValueOnce(invalidDraft()).mockImplementationOnce(async () => {
@@ -638,13 +866,9 @@ it('honors cancellation during repair and resumes only untouched tasks on anothe
   expect(op.latestEvent.phase).toBe('repairing');
   await other('operations/:op/cancel', { revision: 4, version: op.version }, { op: op.operationId });
   resume.release();
-  expect((await pending).body.operation.status).toBe('cancelled');
+  const activity = (await pending).body.operation;
+  expect(activity).toMatchObject({ status: 'cancelled', failures: [{ taskSlug: 'one', category: 'uncertain' }] });
   expect(staged.size).toBe(0);
-  const next = await other(submit, { ...prepare, resumeFrom: op.operationId });
-  expect(next.body.operation).toMatchObject({
-    status: 'failed',
-    failures: [{ taskSlug: 'one', category: 'uncertain' }],
-    tasks: [{ taskSlug: 'two' }],
-  });
+  await resumeOnlyUntouched(activity);
   expect(draftStudioTask.mock.calls.map((args) => args[3])).toEqual(['one', 'one', 'two']);
 });

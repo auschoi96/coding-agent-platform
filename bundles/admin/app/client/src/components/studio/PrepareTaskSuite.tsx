@@ -4,7 +4,7 @@ import { Button } from '@databricks/appkit-ui/react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { escapeInvisibleChars, safeRelativeChangeUrl } from '@/lib/assistant';
 import { AUTH_FAILURE_EVENT, useKit } from '@/lib/kit';
-import { proveBatch, studioApi, taskReceipts, suiteChangeId } from '@/lib/studio-operations';
+import { proveBatch, studioApi, taskReceipts, suiteChangeId, waitForRun } from '@/lib/studio-operations';
 import { studioText } from '@/lib/studio-language';
 import { buildQuickConfirmPayload } from '@/lib/quick-edit-payloads';
 import { ACTIVE_PROOF_STATES } from '@/lib/staged-tasks';
@@ -199,21 +199,6 @@ async function verifyFiles(draft: StudyTaskFilesProposal, staged: StagedBenchmar
   }
 }
 
-function waitForRun(signal: AbortSignal) {
-  signal.throwIfAborted();
-  return new Promise<void>((resolve) => {
-    const abort = () => {
-      clearTimeout(timer);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', abort);
-      resolve();
-    }, 3500);
-    signal.addEventListener('abort', abort, { once: true });
-  });
-}
-
 class FailedProof extends Error {}
 
 async function watchProof(signal: AbortSignal, proof: Proof, stagingId: string, taskChecksum?: string) {
@@ -370,6 +355,28 @@ function fileLabel(path: string) {
   if (path === 'tests/hidden/checks/test_task.py') return 'Independent checks';
   if (path === 'tests/metrics.json') return 'Metric definitions';
   return '';
+}
+
+export function TaskFilePreview({
+  path,
+  content,
+  label = fileLabel(path),
+}: {
+  path: string;
+  content: string;
+  label?: string;
+}) {
+  return (
+    <details className="mt-2">
+      <summary className="cursor-pointer break-all">
+        {label && <span>{label} </span>}
+        {escapeInvisibleChars(path)}
+      </summary>
+      <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all bg-muted p-2 text-xs">
+        {content.split('\n').map(escapeInvisibleChars).join('\n')}
+      </pre>
+    </details>
+  );
 }
 
 export function PrepareTaskSuite(props: Props) {
@@ -553,11 +560,15 @@ function Suite({
                 if (proof) receipts.push(proof);
               }
               const previous = data.operations.find((op) => op.command === 'prove');
-              if (previous && ['failed', 'cancelled'].includes(previous.status)) setChecking(false);
+              if (!previous || ['failed', 'cancelled'].includes(previous.status)) setChecking(false);
             } else {
               setBusy('Requesting verification…');
               setChecking(true);
-              receipts = receipts.concat(await proveBatch(study, remaining, signal));
+              receipts = receipts.concat(
+                await proveBatch(study, remaining, signal, (n) =>
+                  setBusy('Requesting verification · ' + n + ' of ' + remaining.length + ' submitted')
+                )
+              );
             }
           }
           const proofs = checkProofs(prepared, receipts);
@@ -825,14 +836,7 @@ function Suite({
               </p>
             )}
             {files.map(({ path, content }) => (
-              <details key={path} className="mt-2">
-                <summary className="cursor-pointer break-all">
-                  {fileLabel(path)} {escapeInvisibleChars(path)}
-                </summary>
-                <pre className="max-h-72 overflow-auto whitespace-pre-wrap break-all bg-muted p-2 text-xs">
-                  {content.split('\n').map(escapeInvisibleChars).join('\n')}
-                </pre>
-              </details>
+              <TaskFilePreview key={path} path={path} content={content} />
             ))}
           </details>
         );
@@ -882,7 +886,7 @@ function Suite({
           <details open={!prepared}>
             <summary className="cursor-pointer">Inspect changes</summary>
             <h4 className="font-semibold">{preview.summary}</h4>
-            <p>
+            <p className="[overflow-wrap:anywhere]">
               {preview.changeId} · Review the proposed additions. Existing suite settings and kit defaults apply. Plan,
               approval and apply are separate steps.
             </p>

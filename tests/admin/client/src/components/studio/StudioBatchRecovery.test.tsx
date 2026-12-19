@@ -1,0 +1,481 @@
+import { act } from 'react';
+import { MemoryRouter } from 'react-router';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { AgentSetup } from '@/components/studio/AgentSetup';
+import type { StudioExperienceResponse, StudioOperation, StudioOperationRequest } from '@app/shared/studio-operations';
+import type { StudySpecRevision } from '@app/shared/study-types';
+import { installTestDom, mountReact } from '../../lib/test-dom';
+
+const kit = { user: 'author@example.invalid', target: 'prod', catalog: 'kit' };
+vi.mock('@/lib/kit', async (load) => ({
+  ...(await load<typeof import('@/lib/kit')>()),
+  useKit: () => kit,
+}));
+vi.mock('@databricks/appkit-ui/react', () => ({ Button: 'button' }));
+
+const pollMs = 3500;
+const start = Date.parse('2026-12-17T01:00:00Z');
+const at = (ms: number) => new Date(start + ms).toISOString();
+const slugs = Array.from({ length: 14 }, (_, i) => 'case-' + String(i + 1).padStart(2, '0'));
+const study: StudySpecRevision = {
+  study_id: 'batch-study',
+  revision_num: 7,
+  status: 'card_locked',
+  current_step: 5,
+  owner_user: kit.user,
+  subject: { example_ids: [] },
+  purpose_brief: null,
+  assistant_session_id: null,
+  value_card: null,
+  value_card_digest: 'a'.repeat(64),
+  card_locked_at: at(0),
+  card_locked_by: kit.user,
+  study_lock_digest: null,
+  study_locked_at: null,
+  study_locked_by: null,
+  environment: { mode: 'default_ubuntu' },
+  arms_plan: null,
+  created_at: at(0),
+  metrics: [
+    {
+      schema_version: 1,
+      template_id: 'tests',
+      name: 'passes',
+      description: 'Correct total',
+      kind: 'gating',
+      direction: 'higher_is_better',
+      range: [0, 1],
+      unit: null,
+      source: 'tests',
+    },
+  ],
+  claims_matrix: {
+    suite_name: 'envs/prod/suites/totals.yaml',
+    rows: slugs.map((task_slug) => ({
+      task_slug,
+      claim_id: task_slug,
+      origin: 'uploaded',
+      work_type: 'Sum entries',
+      claims_covered: [],
+      prompt_goal: 'Calculate the total for ' + task_slug,
+      gating_reward_rule: 'Exact sum',
+      report_only_metrics: [],
+    })),
+  },
+};
+
+const api = '/api/cc/studies/' + study.study_id;
+const operationsUrl = api + '/operations';
+const refs = slugs.map((taskSlug, i) => ({
+  taskSlug,
+  stagingId: 'stg-' + (i + 1).toString(16).padStart(24, '0'),
+  taskChecksum: (i + 1).toString(16).padStart(64, 'b'),
+}));
+const running = slugs.map((_, i): StudioOperation => {
+  const operationId = (i + 1).toString(16).padStart(64, 'c');
+  const time = at(i * pollMs);
+  return {
+    studyId: study.study_id,
+    revision: study.revision_num,
+    operationId,
+    command: 'prepare',
+    status: 'running',
+    version: 1,
+    startedAt: time,
+    updatedAt: time,
+    leaseExpiresAt: at(i * pollMs + 15 * 60_000),
+    latestEvent: { operationId, version: 1, at: time, phase: 'accepted' },
+    tasks: [],
+    pendingRuns: [],
+  };
+});
+const saved = running.map((op, i): StudioOperation => {
+  const rest = slugs.slice(i + 1);
+  const status = rest.length ? 'paused' : 'ready';
+  const updatedAt = at((i + 1) * pollMs);
+  return {
+    ...op,
+    status,
+    version: 5,
+    updatedAt,
+    leaseExpiresAt: null,
+    latestEvent: { operationId: op.operationId, version: 5, at: updatedAt, phase: status },
+    tasks: [refs[i]],
+    ...(rest.length && { remainingTaskSlugs: rest }),
+  };
+});
+const reviewUrls = saved.map((op, i) => operationsUrl + '/' + op.operationId + '/tasks/' + slugs[i]);
+
+let dom: ReturnType<typeof installTestDom>;
+let app: ReturnType<typeof mountReact>;
+let activity: StudioExperienceResponse;
+const posts: { headers: Headers; body: StudioOperationRequest }[] = [];
+const reviewed: string[] = [];
+const unexpected: string[] = [];
+const read = vi.fn(() => Promise.resolve(Response.json(activity)));
+const accept = vi.fn((operation: StudioOperation) =>
+  Promise.resolve(Response.json({ operation, replayed: false }, { status: 202 }))
+);
+
+function publish(...operations: StudioOperation[]) {
+  activity = {
+    study,
+    operations,
+    pendingRuns: operations.flatMap((op) => op.pendingRuns),
+    unstartedDrafts: operations[0]?.remainingTaskSlugs,
+  };
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  vi.setSystemTime(start);
+  dom = installTestDom();
+  Object.assign(dom.document, { visibilityState: 'visible', hasFocus: () => true });
+  posts.length = reviewed.length = unexpected.length = 0;
+  read.mockReset();
+  accept.mockReset();
+  publish();
+  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => {
+    const method = init?.method ?? 'GET';
+    if (method === 'GET') {
+      if (path === '/api/cc/benchmarks/suites') return Promise.resolve(Response.json({ suites: [], customTasks: [] }));
+      if (path === api + '/experience') return read();
+      const i = reviewUrls.indexOf(path);
+      if (i >= 0) {
+        reviewed.push(path);
+        return Promise.resolve(
+          Response.json({
+            studyId: study.study_id,
+            expectedRevision: study.revision_num,
+            taskSlug: slugs[i],
+            files: [{ path: 'instruction.md', content: 'Sum the signed entries for ' + slugs[i] }],
+          })
+        );
+      }
+    }
+    if (method === 'POST' && path === operationsUrl && typeof init?.body === 'string') {
+      const body = JSON.parse(init.body) as StudioOperationRequest;
+      const op = running[posts.length];
+      posts.push({ headers: new Headers(init?.headers), body });
+      if (op && body.command.kind === 'prepare') {
+        publish(op, ...activity.operations);
+        return accept(op);
+      }
+    }
+    unexpected.push(method + ' ' + path);
+    return Promise.reject(new Error('Unexpected Studio request'));
+  });
+});
+
+afterEach(() => {
+  app.unmount();
+  dom.cleanup();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+  // A production error handler may catch an unexpected proof or other write.
+  expect(unexpected).toEqual([]);
+});
+
+function view(disabled = false, canPrepare = true) {
+  return (
+    <MemoryRouter>
+      <AgentSetup study={study} disabled={disabled} canPrepare={canPrepare} onSeal={vi.fn()} />
+    </MemoryRouter>
+  );
+}
+
+type Node = typeof dom.container;
+function find(id: string, root = dom.container): Node | undefined {
+  if (root.getAttribute('data-testid') === id) return root;
+  for (const child of root.childNodes) {
+    if (child.nodeType !== 1) continue;
+    const hit = find(id, child as Node);
+    if (hit) return hit;
+  }
+  return undefined;
+}
+
+async function open() {
+  await act(async () => {
+    app = mountReact(view(), dom.container);
+    await Promise.resolve();
+  });
+}
+
+async function click(label: string, twice = false) {
+  const el = find('guided-draft-all')!;
+  expect(el?.textContent, dom.container.textContent).toBe(label);
+  const key = Object.keys(el).find((k) => k.startsWith('__reactProps$'))!;
+  const button = Object.getOwnPropertyDescriptor(el, key)!.value as { disabled?: boolean; onClick: () => void };
+  expect(button.disabled).toBeFalsy();
+  await act(async () => {
+    button.onClick();
+    if (twice) button.onClick();
+    await Promise.resolve();
+  });
+}
+
+async function advance(ms = pollMs) {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(ms);
+  });
+}
+
+function expectPost(i: number) {
+  expect(posts).toHaveLength(i + 1);
+  const { headers, body } = posts[i];
+  expect(headers.get('X-CAP-Request')).toBe('1');
+  expect(headers.get('X-CAP-Checkpoint')).toBe('1');
+  expect(headers.get('Prefer')).toBe('respond-async');
+  expect(body).toEqual({
+    checkpoint: 1,
+    revision: study.revision_num,
+    command: { kind: 'prepare', taskSlugs: slugs.slice(i) },
+    ...(i > 0 && { resumeFrom: saved[i - 1].operationId }),
+  });
+}
+
+function expectProgress(count: number, label = 'Preparing tests') {
+  const summary = find('guided-draft-summary')?.textContent;
+  expect(summary, dom.container.textContent).toContain(label);
+  expect(summary).toContain(' · ' + count + ' of 14 cases saved');
+  expect(find('suite-prepare')).toBeUndefined();
+}
+
+async function prepare() {
+  await open();
+  expectProgress(0, 'Success criteria locked');
+  expect(posts).toEqual([]);
+  await click('Prepare tests');
+  expectPost(0);
+}
+
+async function expectIdle(count: number) {
+  await act(async () => {
+    dom.windowTarget.dispatchEvent(new Event('focus'));
+    dom.document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(60_000);
+  });
+  expect(posts).toHaveLength(count);
+  expect(find('suite-confirm')).toBeUndefined();
+}
+
+it('saves 14 cases from one click, renewing only the untouched selection and leaving verification to the user', async () => {
+  await prepare();
+  for (let i = 0; i < slugs.length; i++) {
+    expectPost(i);
+    expectProgress(i);
+    expect(find('guided-draft-all')).toBeUndefined();
+    expect(reviewed).toEqual([]);
+    const reads = read.mock.calls.length;
+    publish(...saved.slice(0, i + 1).reverse());
+    await advance(pollMs - 1);
+    expect(read).toHaveBeenCalledTimes(reads);
+    expect(posts).toHaveLength(i + 1);
+    await advance(1);
+    expect(read.mock.calls.length).toBeGreaterThan(reads);
+  }
+  expect(reviewed).toEqual(reviewUrls);
+  const review = find('prepare-task-suite')?.textContent;
+  for (const slug of slugs) expect(review).toContain(slug + ' · Sum entries · Ready for review');
+  expect(find('suite-prepare')?.textContent).toBe('Verify tests');
+  await expectIdle(14);
+
+  app.unmount();
+  await open();
+  expect(find('suite-prepare')?.textContent).toBe('Verify tests');
+  await expectIdle(14);
+});
+
+it('observes running and paused work after remount and renews only on explicit Resume', async () => {
+  await prepare();
+  app.unmount();
+  await open();
+  expectProgress(0);
+  publish(saved[0]);
+  await advance();
+  expectProgress(1, 'Preparation paused');
+  await expectIdle(1);
+
+  app.unmount();
+  await open();
+  expectProgress(1, 'Preparation paused');
+  await expectIdle(1);
+  await click('Resume preparation', true);
+  expectPost(1);
+  publish(saved[1], saved[0]);
+  await advance();
+  expectPost(2);
+  expectProgress(2);
+});
+
+it('does not repeat a continuation when polls return the preceding checkpoint', async () => {
+  await prepare();
+  publish(saved[0]);
+  await advance();
+  expectPost(1);
+  publish(saved[0]);
+  for (let i = 0; i < 2; i++) {
+    await advance();
+    expectPost(1);
+    expectProgress(1);
+    expect(find('guided-draft-all')).toBeUndefined();
+  }
+  publish(saved[1], saved[0]);
+  await advance();
+  expectPost(2);
+});
+
+it('does not continue from a paused receipt replayed by the first click', async () => {
+  accept.mockImplementationOnce(() => {
+    publish(saved[0]);
+    return Promise.resolve(Response.json({ operation: saved[0], replayed: true }));
+  });
+  await prepare();
+  expectProgress(1, 'Preparation paused');
+  await expectIdle(1);
+});
+
+it.each(['lost response', 'replayed', 'missing replay flag', 'conflict'])(
+  'requires another click after an unconfirmed continuation (%s), even if its saved case appears later',
+  async (outcome) => {
+    await prepare();
+    if (outcome === 'lost response') accept.mockRejectedValueOnce(new TypeError('Disconnected'));
+    else if (outcome === 'conflict') accept.mockResolvedValueOnce(Response.json({}, { status: 409 }));
+    else
+      accept.mockResolvedValueOnce(
+        Response.json({ operation: running[1], replayed: outcome === 'replayed' ? true : undefined })
+      );
+    publish(saved[0]);
+    await advance();
+    expectPost(1);
+    publish(saved[1], saved[0]);
+    await advance();
+    expectProgress(2, 'Preparation paused');
+    expect(find('guided-draft-all')?.textContent).toBe('Resume preparation');
+    await expectIdle(2);
+  }
+);
+
+it.each(['disabled', 'read-only'])('stops at the next saved case when the page becomes %s', async (mode) => {
+  await prepare();
+  app.rerender(view(mode === 'disabled', mode !== 'read-only'));
+  publish(saved[0]);
+  await advance();
+  expectProgress(1, 'Preparation paused');
+  await expectIdle(1);
+});
+
+it('keeps polling a renewed lease in a focused tab without retrying a model call when it expires', async () => {
+  await prepare();
+  const op = running[0];
+  const renewed: StudioOperation = {
+    ...op,
+    version: 2,
+    updatedAt: at(pollMs),
+    leaseExpiresAt: at(pollMs + 15 * 60_000),
+    latestEvent: { ...op.latestEvent, version: 2, at: at(pollMs), phase: 'preparing', taskSlug: slugs[0] },
+  };
+  publish(renewed);
+  await advance();
+  const reads = read.mock.calls.length;
+  vi.setSystemTime(Date.parse(op.leaseExpiresAt!) - pollMs);
+  await advance();
+  expect(read).toHaveBeenCalledTimes(reads + 1);
+  expectProgress(0);
+  expectPost(0);
+
+  publish({
+    ...renewed,
+    status: 'reconcile',
+    leaseExpiresAt: null,
+    failures: [{ taskSlug: slugs[0], category: 'draft_interrupted' }],
+  });
+  activity.unstartedDrafts = slugs.slice(1);
+  await advance();
+  expectProgress(0, 'Preparation paused');
+  expect(dom.container.textContent).toContain('Drafting stopped before any files were saved');
+  expect(find('guided-draft-all')?.textContent).toBe('Resume preparation');
+  await expectIdle(1);
+});
+
+it.each<[string, Partial<StudioOperation>]>([
+  ['a different operation', { operationId: running[1].operationId }],
+  ['a stale revision', { revision: study.revision_num - 1 }],
+  ['an omitted task list', { tasks: undefined }],
+  ['no saved case', { tasks: [] }],
+  ['a missing staging ID', { tasks: [{ ...refs[0], stagingId: '' }] }],
+  ['an invalid checksum', { tasks: [{ ...refs[0], taskChecksum: 'invalid' }] }],
+  ['duplicate receipts', { tasks: [refs[0], refs[0]] }],
+  ['a different case', { tasks: [refs[1]], remainingTaskSlugs: [slugs[0], ...slugs.slice(2)] }],
+  ['two saved cases', { tasks: refs.slice(0, 2), remainingTaskSlugs: slugs.slice(2) }],
+  ['no remaining selection', { remainingTaskSlugs: undefined }],
+  ['an omitted case', { remainingTaskSlugs: slugs.slice(2) }],
+  ['an unapproved case', { remainingTaskSlugs: [...slugs.slice(1), 'other'] }],
+  ['a repeated case', { remainingTaskSlugs: [slugs[2], ...slugs.slice(2)] }],
+  ['the saved case in the remainder', { remainingTaskSlugs: slugs }],
+  ['a retryable error', { failures: [{ taskSlug: slugs[1], category: 'generation' }] }],
+])('does not continue a checkpoint with %s', async (_, patch) => {
+  await prepare();
+  publish({ ...saved[0], ...patch });
+  // The study-wide list alone cannot replace the operation's exact selection or receipt.
+  activity.unstartedDrafts = slugs.slice(1);
+  const reads = read.mock.calls.length;
+  await advance();
+  expect(read.mock.calls.length).toBeGreaterThan(reads);
+  await expectIdle(1);
+});
+
+it.each(['proof', 'unconfirmed upload', 'already saved'])(
+  'does not continue when earlier activity conflicts with the selection (%s)',
+  async (kind) => {
+    await prepare();
+    const status = kind === 'proof' ? 'submitted' : kind === 'unconfirmed upload' ? 'reconcile' : 'ready';
+    const prior: StudioOperation = {
+      ...saved[1],
+      remainingTaskSlugs: undefined,
+      status,
+      latestEvent: { ...saved[1].latestEvent, phase: status },
+    };
+    if (kind === 'proof') {
+      prior.command = 'prove';
+      prior.tasks = [{ ...refs[0], proofId: 'proof-' + 'a'.repeat(20) + '-' + 'd'.repeat(32), run: 17 }];
+      prior.pendingRuns = [17];
+    } else if (kind === 'unconfirmed upload') {
+      prior.tasks = [];
+      prior.failures = [{ taskSlug: slugs[1], category: 'uncertain' }];
+    }
+    publish(saved[0], prior);
+    await advance();
+    expectProgress(kind === 'already saved' ? 2 : 1, 'Preparation paused');
+    await expectIdle(1);
+  }
+);
+
+it('does not turn a failed activity read into another model request', async () => {
+  await prepare();
+  read.mockRejectedValue(new TypeError('Offline'));
+  await advance();
+  expect(dom.container.textContent).toContain('I couldn’t check saved activity');
+  expectPost(0);
+  await expectIdle(1);
+  app.unmount();
+  read.mockReset();
+  publish(saved[0]);
+  await open();
+  expectProgress(1, 'Preparation paused');
+  await expectIdle(1);
+});
+
+it('stops automatic continuation after even one failed poll followed by a successful read', async () => {
+  await prepare();
+  read.mockRejectedValueOnce(new TypeError('Disconnected'));
+  await advance();
+  expect(dom.container.textContent).toContain('I couldn’t check saved activity');
+  publish(saved[0]);
+  await advance();
+  expectProgress(1, 'Preparation paused');
+  await expectIdle(1);
+  await click('Resume preparation');
+  expectPost(1);
+});

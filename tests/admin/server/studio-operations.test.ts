@@ -1,16 +1,38 @@
 import { expect, it, vi } from 'vitest';
 import type { StudioExperienceResponse, StudioOperationEventsResponse } from '@app/shared/studio-operations';
-import { fixture, finish, latch, user, secret, ref, prepare, proofId } from './studio-operation-fixture';
+import {
+  fixture,
+  finish,
+  latch,
+  user,
+  secret,
+  ref,
+  prepare,
+  proofId,
+  resumePreparation,
+} from './studio-operation-fixture';
 const prove = { revision: 4, command: { kind: 'prove', tasks: [ref('one'), ref('two')] } };
 const submit = 'operations';
 const events = 'operations/:op/events';
 const cancel = 'operations/:op/cancel';
 const review = 'operations/:op/tasks/:taskSlug';
 
+async function proofFixture() {
+  const f = fixture(true);
+  await f.seedOperation(
+    prove.command.tasks.flatMap((t) => [
+      { phase: 'preparing' as const, taskSlug: t.taskSlug },
+      { phase: 'ready' as const, ...t },
+    ]),
+    'ready'
+  );
+  return f;
+}
+
 it.each(['Test a clean install.', 'Connect to a live workspace.'])(
   'blocks unsupported offline generation before a claim or dispatch for %s',
   async (goal) => {
-    const { dispatch, state, files, calls } = fixture();
+    const { dispatch, state, files, calls } = fixture(true);
     state.goal = goal;
     expect((await dispatch(submit, prepare)).code).toBe(409);
     expect(files.size).toBe(0);
@@ -18,8 +40,22 @@ it.each(['Test a clean install.', 'Connect to a live workspace.'])(
   }
 );
 
+it('requires a checkpoint header for new preparations and continuations, but allows replay without it', async () => {
+  const { dispatch, calls, files } = fixture(true);
+  const oldClient = { checkpoint: false };
+  expect((await dispatch(submit, prepare, oldClient)).code).toBe(409);
+  expect(files.size).toBe(0);
+  const first = (await dispatch(submit, prepare)).body.operation;
+  expect((await dispatch(submit, prepare, oldClient)).body).toEqual({ replayed: true, operation: first });
+  const next = resumePreparation(first);
+  expect((await dispatch(submit, next, oldClient)).code).toBe(409);
+  expect(files.size).toBe(first.version);
+  expect(calls).toEqual([first.operationId]);
+  expect((await dispatch(submit, next)).body.operation.status).toBe('ready');
+});
+
 it('survives disconnect and restart, returns ordered progress, and never writes on a read', async () => {
-  const { register, dispatch, files, calls, inspect, directories } = fixture();
+  const { register, dispatch, files, calls, inspect, directories } = fixture(true);
   expect((await dispatch<StudioExperienceResponse>('experience')).body.operations).toEqual([]);
   expect(directories.size).toBe(0);
   await dispatch(submit, prepare, { disconnected: true });
@@ -27,19 +63,22 @@ it('survives disconnect and restart, returns ordered progress, and never writes 
   const size = files.size;
   expect(directories.size).toBe(1);
   const view = await resume<StudioExperienceResponse>('experience');
-  expect(view.body.operations).toMatchObject([{ status: 'ready', tasks: [ref('one'), ref('two')], version: 6 }]);
-  expect(view.body.refreshTaskNames).toBeUndefined();
-  expect(inspect.mock.calls.map(([arg]) => [arg.reference.taskSlug, arg.metadataOnly])).toEqual([
-    ['one', true],
-    ['two', true],
+  expect(view.body.operations).toMatchObject([
+    { status: 'paused', tasks: [ref('one')], remainingTaskSlugs: ['two'], version: 5 },
   ]);
+  expect(view.body.refreshTaskNames).toBeUndefined();
+  expect(inspect.mock.calls.map(([arg]) => [arg.reference.taskSlug, arg.metadataOnly])).toEqual([['one', true]]);
   inspect.mockClear();
   const op = view.body.operations[0].operationId;
   const page = await resume<StudioOperationEventsResponse>(events, undefined, { op, after: '2' });
-  expect(page.body.events.map((e) => e.phase)).toEqual(['ready', 'preparing', 'ready', 'ready']);
-  expect(page.body).toMatchObject({ nextCursor: 6, hasMore: false });
+  expect(page.body.events).toMatchObject([
+    { phase: 'staging', ...ref('one') },
+    { phase: 'ready', ...ref('one') },
+    { phase: 'paused' },
+  ]);
+  expect(page.body).toMatchObject({ nextCursor: 5, hasMore: false });
   expect((await resume(events, undefined, { op, after: '-1' })).code).toBe(400);
-  expect((await resume(events, undefined, { op, after: '7' })).code).toBe(409);
+  expect((await resume(events, undefined, { op, after: '6' })).code).toBe(409);
   expect((await resume(review, undefined, { op, taskSlug: 'other' })).code).toBe(404);
   expect((await resume(review, undefined, { op, taskSlug: 'one' })).body).toMatchObject({
     taskSlug: 'one',
@@ -50,6 +89,18 @@ it('survives disconnect and restart, returns ordered progress, and never writes 
     (await resume(submit, { revision: 4, command: { kind: 'prepare', taskSlugs: ['two', 'one'] } })).body
   ).toMatchObject({ replayed: true, operation: { operationId: op } });
   expect(files.size).toBe(size);
+  expect(calls).toEqual([op]);
+  const next = (await resume(submit, resumePreparation(view.body.operations[0]))).body.operation;
+  expect(next).toMatchObject({ status: 'ready', tasks: [ref('two')], version: 5 });
+  inspect.mockClear();
+  expect((await register()<StudioExperienceResponse>('experience')).body.operations).toEqual([
+    next,
+    view.body.operations[0],
+  ]);
+  expect(inspect.mock.calls.map(([arg]) => [arg.reference.taskSlug, arg.metadataOnly])).toEqual([
+    ['two', true],
+    ['one', true],
+  ]);
   for (const [key, body] of files) {
     expect(key).toMatch(
       /^\/Volumes\/test_cat\/cap_evals\/upload_inbox\/_studio_operations\/[a-f0-9]{64}\/[a-f0-9]{64}\/4\/\d{4}\.json$/
@@ -58,12 +109,12 @@ it('survives disconnect and restart, returns ordered progress, and never writes 
     expect(body.toString()).not.toContain(secret);
     expect(body.toString()).not.toContain('instruction.md');
   }
-  expect(calls).toEqual([op]);
+  expect(calls).toEqual([op, next.operationId]);
   expect((await register('456')<StudioExperienceResponse>('experience')).body.operations).toEqual([]);
 });
 
 it('admits just one concurrent claimant across app processes and rejects overlapping subsets', async () => {
-  const { dispatch, register, execute, calls } = fixture();
+  const { dispatch, register, execute, calls } = await proofFixture();
   const started = latch(),
     resume = latch();
   execute.mockImplementationOnce(async (context) => {
@@ -78,7 +129,9 @@ it('admits just one concurrent claimant across app processes and rejects overlap
   ]);
   await started.wait;
   expect((await second(submit, { revision: 4, command: { kind: 'prove', tasks: [ref('two')] } })).code).toBe(409);
-  expect((await second(submit, prepare)).code).toBe(409);
+  // The original preparation is a read-only replay. A new overlapping selection is refused.
+  expect((await second(submit, prepare)).body.replayed).toBe(true);
+  expect((await second(submit, { revision: 4, command: { kind: 'prepare', taskSlugs: ['two'] } })).code).toBe(409);
   resume.release();
   const responses = await requests;
   expect(responses.map((r) => r.body.replayed).sort()).toEqual([false, true]);
@@ -91,7 +144,7 @@ it('admits just one concurrent claimant across app processes and rejects overlap
 });
 
 it('prevents cross-user access, CSRF, stale approvals, malformed input and ambiguous revisions before writing', async () => {
-  const { dispatch, state, calls, files } = fixture();
+  const { dispatch, state, calls, files } = fixture(true);
   expect((await dispatch(submit, prepare, { csrf: '0' })).code).toBe(400);
   for (const command of [
     { kind: 'apply' },
@@ -123,7 +176,7 @@ it('prevents cross-user access, CSRF, stale approvals, malformed input and ambig
 });
 
 it('requires a distinct, explicit continuation for a name refresh and refuses it on current tasks', async () => {
-  const { dispatch, files, calls } = fixture();
+  const { dispatch, files, calls } = fixture(true);
   const command = { kind: 'prepare', taskSlugs: ['one', 'two'], refreshTaskNames: true };
   const first = (await dispatch(submit, prepare)).body.operation;
   const size = files.size;
@@ -135,25 +188,16 @@ it('requires a distinct, explicit continuation for a name refresh and refuses it
 });
 
 it('stops on a changed revision between tasks', async () => {
-  const { dispatch, state, execute } = fixture();
-  const sent: string[] = [];
-  execute.mockImplementationOnce(async ({ emit }) => {
-    for (const taskSlug of ['one', 'two']) {
-      await emit({ phase: 'preparing', taskSlug });
-      sent.push(taskSlug);
-      await emit({ phase: 'ready', ...ref(taskSlug) });
-      state.revision++;
-    }
-    return { status: 'ready' };
-  });
-  const reply = await dispatch(submit, prepare);
-  expect(reply.body.operation.status).toBe('reconcile');
-  expect(sent).toEqual(['one']);
+  const { dispatch, state, execute } = fixture(true);
+  const first = (await dispatch(submit, prepare)).body.operation;
+  state.revision++;
+  expect((await dispatch(submit, resumePreparation(first))).code).toBe(409);
+  expect(execute.mock.calls.map(([context]) => context.command)).toEqual([{ kind: 'prepare', taskSlugs: ['one'] }]);
   expect((await dispatch<StudioExperienceResponse>('experience')).body.operations).toEqual([]);
 });
 
 it('treats an uncertain claim as lost and exposes an expired lease without silently restarting', async () => {
-  const { dispatch, state, calls, register, files } = fixture();
+  const { dispatch, state, calls, register, files } = fixture(true);
   state.lose = 1;
   const first = await dispatch(submit, prepare);
   expect(first.body).toMatchObject({ replayed: true, operation: { status: 'running' } });
@@ -163,49 +207,79 @@ it('treats an uncertain claim as lost and exposes an expired lease without silen
   expect(files.size).toBe(1);
   expect(calls).toHaveLength(0);
   const resumeFrom = first.body.operation.operationId;
-  expect((await dispatch(submit, { ...prepare, resumeFrom })).body.operation.status).toBe('ready');
+  expect((await dispatch(submit, { ...prepare, resumeFrom })).body.operation).toMatchObject({
+    status: 'paused',
+    tasks: [ref('one')],
+    remainingTaskSlugs: ['two'],
+  });
   expect((await dispatch(submit, { ...prepare, resumeFrom })).body.replayed).toBe(true);
   expect(calls).toHaveLength(1);
 });
 
+it('resumes an expired replacement claim explicitly when no draft started', async () => {
+  const { state, seedOperation, files, dispatch, register, execute } = fixture(true);
+  state.slugs = ['one'];
+  const old = await seedOperation([{ phase: 'preparing', taskSlug: 'one' }], 'expired');
+  const replace = {
+    revision: 4,
+    command: { kind: 'prepare', taskSlugs: ['one'], replaceUnconfirmed: true },
+    resumeFrom: old.operationId,
+  };
+  state.lose = files.size + 1; // The accepted claim persisted but its acknowledgement was lost.
+  const claim = (await dispatch(submit, replace)).body.operation;
+  expect(claim).toMatchObject({
+    status: 'running',
+    version: 1,
+    latestEvent: { phase: 'accepted' },
+    replacedDraft: 'one',
+  });
+  state.now += 16 * 60_000;
+  const read = register();
+  const replay = (await read(submit, replace)).body;
+  expect(replay).toMatchObject({ replayed: true, operation: { operationId: claim.operationId, status: 'reconcile' } });
+  const { unstartedDrafts } = (await read<StudioExperienceResponse>('experience')).body;
+  expect(unstartedDrafts).toEqual(['one']);
+  expect(execute).not.toHaveBeenCalled();
+  const resume = resumePreparation(replay.operation, unstartedDrafts);
+  expect((await read(submit, resume)).body.operation).toMatchObject({ status: 'ready', tasks: [ref('one')] });
+  expect((await read(submit, resume)).body.replayed).toBe(true);
+  expect(execute).toHaveBeenCalledTimes(1);
+});
+
 it('resumes only selected missing tasks and preserves previous ready references', async () => {
-  const { dispatch, execute, register } = fixture();
+  const { dispatch, execute, register } = fixture(true);
+  const first = (await dispatch(submit, prepare)).body.operation;
+  expect(first).toMatchObject({ status: 'paused', tasks: [ref('one')] });
+  expect((await dispatch(submit, resumePreparation(first, ['one', 'two']))).code).toBe(409);
   execute.mockImplementationOnce(async ({ emit }) => {
-    await emit({ phase: 'preparing', taskSlug: 'one' });
-    await emit({ phase: 'ready', ...ref('one') });
     await emit({ phase: 'preparing', taskSlug: 'two' });
     throw new Error(secret);
   });
-  const first = await dispatch(submit, prepare);
-  expect(first.body.operation).toMatchObject({ status: 'reconcile', tasks: [ref('one')] });
-  expect(JSON.stringify(first.body)).not.toContain(secret);
-  const resumeFrom = first.body.operation.operationId;
-  const retry = await register()(submit, { revision: 4, command: { kind: 'prepare', taskSlugs: ['two'] }, resumeFrom });
+  const failed = await dispatch(submit, resumePreparation(first));
+  expect(failed.body.operation).toMatchObject({
+    status: 'reconcile',
+    tasks: [],
+    failures: [{ taskSlug: 'two', category: 'draft_interrupted' }],
+  });
+  expect(JSON.stringify(failed.body)).not.toContain(secret);
+  const retry = await register()(submit, resumePreparation(failed.body.operation, ['two']));
   expect(retry.body.operation).toMatchObject({ status: 'ready', tasks: [ref('two')] });
-  expect(execute.mock.calls[1][0].previousTasks).toEqual([ref('one')]);
+  expect(execute.mock.calls.map(([context]) => context.previousTasks)).toEqual([[], [ref('one')], [ref('one')]]);
 });
 
 it('keeps untouched cases eligible when a reviewed retry succeeds before the rest of the batch', async () => {
-  const { dispatch, execute, register } = fixture();
+  const { dispatch, execute, register } = fixture(true);
   execute.mockImplementationOnce(async ({ emit }) => {
     await emit({ phase: 'preparing', taskSlug: 'one' });
     await emit({ phase: 'failed', taskSlug: 'one', category: 'generation' });
     return { status: 'failed' };
   });
   const original = await dispatch(submit, prepare);
-  const retry = await dispatch(submit, {
-    revision: 4,
-    command: { kind: 'prepare', taskSlugs: ['one'] },
-    resumeFrom: original.body.operation.operationId,
-  });
+  const retry = await dispatch(submit, resumePreparation(original.body.operation, ['one']));
   expect(retry.body.operation.tasks).toEqual([ref('one')]);
   const fresh = register();
   expect((await fresh<StudioExperienceResponse>('experience')).body.unstartedDrafts).toEqual(['two']);
-  const request = {
-    revision: 4,
-    command: { kind: 'prepare', taskSlugs: ['two'] },
-    resumeFrom: retry.body.operation.operationId,
-  };
+  const request = resumePreparation(retry.body.operation, ['two']);
   expect((await fresh(submit, { ...request, resumeFrom: original.body.operation.operationId })).code).toBe(409);
   expect((await fresh(submit, request)).body.operation.tasks).toEqual([ref('two')]);
   expect((await fresh(submit, request)).body.replayed).toBe(true);
@@ -214,7 +288,7 @@ it('keeps untouched cases eligible when a reviewed retry succeeds before the res
 });
 
 it('never resubmits an uncertain proof, but permits an explicitly unsubmitted remainder', async () => {
-  const { dispatch, execute } = fixture();
+  const { dispatch, execute } = await proofFixture();
   execute.mockImplementationOnce(async ({ emit }) => {
     await emit({ phase: 'proving', taskSlug: 'one' });
     throw new Error(secret);
@@ -234,7 +308,7 @@ it('never resubmits an uncertain proof, but permits an explicitly unsubmitted re
 });
 
 it('cancels in another process while preserving a late proof receipt and preventing future dispatch', async () => {
-  const { dispatch, execute, register } = fixture();
+  const { dispatch, execute, register } = await proofFixture();
   const dispatched = latch(),
     finishRun = latch();
   const sent: string[] = [];
@@ -263,7 +337,7 @@ it('cancels in another process while preserving a late proof receipt and prevent
 });
 
 it('rejects corrupt, unscoped, or discontinuous journal data instead of creating another operation', async () => {
-  const { dispatch, calls, files } = fixture();
+  const { dispatch, calls, files } = fixture(true);
   await dispatch(submit, prepare);
   const [first, ...rest] = Array.from(files.keys());
   const key = rest[rest.length - 1];
@@ -281,10 +355,16 @@ it('rejects corrupt, unscoped, or discontinuous journal data instead of creating
   expect(calls).toHaveLength(1);
 });
 
-it('paginates bounded, ordered events when a batch spans more than one page', async () => {
-  const { dispatch, state } = fixture();
-  state.slugs = Array.from({ length: 18 }, (_, i) => 'test-' + i);
-  const op = (await dispatch(submit, prepare)).body.operation.operationId;
+it('paginates bounded, ordered events when a historical batch spans more than one page', async () => {
+  const { dispatch, state, seedOperation } = fixture(true);
+  state.slugs = Array.from({ length: 18 }, (_, i) => 'test-' + i).sort();
+  const { operationId: op } = await seedOperation(
+    state.slugs.flatMap((taskSlug) => [
+      { phase: 'preparing' as const, taskSlug },
+      { phase: 'ready' as const, ...ref(taskSlug) },
+    ]),
+    'ready'
+  );
   const page = await dispatch<StudioOperationEventsResponse>(events, undefined, { op });
   expect(page.body).toMatchObject({ nextCursor: 32, hasMore: true });
   const end = await dispatch<StudioOperationEventsResponse>(events, undefined, { op, after: '32' });
@@ -293,7 +373,7 @@ it('paginates bounded, ordered events when a batch spans more than one page', as
 });
 
 it('acknowledges a durable preparation before the first model response and reattaches without a second draft', async () => {
-  const { dispatch, register, execute } = fixture();
+  const { dispatch, register, execute } = fixture(true);
   const gate = latch();
   execute.mockImplementationOnce(async (context) => {
     await gate.wait;
@@ -313,7 +393,9 @@ it('acknowledges a durable preparation before the first model response and reatt
     gate.release();
     await vi.waitFor(async () => {
       const view = await other<StudioExperienceResponse>('experience');
-      expect(view.body.operations).toMatchObject([{ status: 'ready', tasks: [ref('one'), ref('two')] }]);
+      expect(view.body.operations).toMatchObject([
+        { status: 'paused', tasks: [ref('one')], remainingTaskSlugs: ['two'] },
+      ]);
     });
   } finally {
     gate.release();
@@ -321,7 +403,7 @@ it('acknowledges a durable preparation before the first model response and reatt
 });
 
 it('reattaches a lost proof receipt from Jobs on a read and only dispatches the untouched remainder', async () => {
-  const { dispatch, execute, register, findStudioProof, files } = fixture();
+  const { dispatch, execute, register, findStudioProof, files } = await proofFixture();
   execute.mockImplementationOnce(async ({ emit }) => {
     await emit({ phase: 'proving', taskSlug: 'one' });
     throw new Error('lost');

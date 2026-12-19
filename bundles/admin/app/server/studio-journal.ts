@@ -31,16 +31,20 @@ const commands = z.discriminatedUnion('kind', [
     kind: z.literal('prepare'),
     taskSlugs: selection.optional(),
     refreshTaskNames: z.literal(true).optional(),
+    reuse: z.array(task).min(1).max(MAX_STAGED_TASKS_PER_USER).optional(),
+    replaceUnconfirmed: z.literal(true).optional(),
   }),
   z.strictObject({ kind: z.literal('prove'), tasks: z.array(task).min(1).max(MAX_STAGED_TASKS_PER_USER) }),
 ]);
 export const operationRequest = z.strictObject({
   revision: z.int().positive(),
   command: commands,
+  checkpoint: z.literal(1).optional(),
   resumeFrom: id.optional(),
 });
 const progress = z.union([
   z.strictObject({ phase: z.enum(['preparing', 'repairing', 'proving']), taskSlug: slug }),
+  task.extend({ phase: z.literal('staging') }),
   z.strictObject({ phase: z.literal('failed'), taskSlug: slug, category: z.enum(studioFailureCategories).optional() }),
   task.extend({ phase: z.literal('ready') }),
   task.extend({
@@ -51,11 +55,12 @@ const progress = z.union([
 ]);
 const transition = z.union([
   progress,
-  z.strictObject({ phase: z.enum(['accepted', 'ready', 'submitted', 'failed', 'cancelled', 'reconcile']) }),
+  z.strictObject({ phase: z.enum(['accepted', 'paused', 'ready', 'submitted', 'failed', 'cancelled', 'reconcile']) }),
 ]);
 const record = z.strictObject({
   operationId: id,
   command: commands,
+  checkpoint: z.literal(true).optional(),
   resumeFrom: id.optional(),
   log: z
     .array(z.strictObject({ at: z.iso.datetime(), change: transition }))
@@ -102,7 +107,10 @@ export function eventsOf(entry: Entry): StudioOperationEvent[] {
 function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioOperation {
   const { log } = entry;
   const latest = log[log.length - 1];
-  const tasks: StudioOperation['tasks'] = [];
+  // Reuse is an explicit, prevalidated, create-only attachment. The claim itself
+  // records all references together. No model or proof runs during attachment.
+  const reuse = entry.command.kind === 'prepare' ? entry.command.reuse : undefined;
+  const tasks: StudioOperation['tasks'] = [...(reuse ?? [])];
   const failures: NonNullable<StudioOperation['failures']> = [];
   const repaired = new Set<string>();
   let pendingDraft: string | undefined;
@@ -134,7 +142,13 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
       // resume, including older workers' fixed "validation" failure codes.
       // Never replay rejected content, a repair, or an uncertain upload.
       let failure = category;
-      if (interrupted) failure = 'draft_interrupted';
+      if (
+        entry.checkpoint &&
+        category === 'staging' &&
+        !log.some((e) => e.change.phase === 'staging' && e.change.taskSlug === taskSlug)
+      )
+        failure = repaired.has(taskSlug) ? 'repair_exhausted' : 'draft_interrupted';
+      else if (interrupted) failure = 'draft_interrupted';
       else if (repaired.has(taskSlug) && canResumeStudioDraft(category)) failure = 'repair_exhausted';
       else if (category === 'validation' && pendingDraft === taskSlug && !repaired.has(taskSlug))
         failure = 'draft_invalid';
@@ -148,8 +162,20 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
       pendingRuns.push(change.run);
     }
   }
+  const remaining = () => slugsOf(entry.command).filter((slug) => !tasks.some((t) => t.taskSlug === slug));
+  if (reuse) status = remaining().length ? 'paused' : 'ready';
   if (status === 'running' && expired(entry, now)) status = 'reconcile';
-  if (pendingDraft && status !== 'running') failures.push({ taskSlug: pendingDraft, category: 'uncertain' });
+  if (pendingDraft && status !== 'running') {
+    // Only the checkpoint protocol guarantees that a separate create-only
+    // staging transition MUST win before the first upload. Old workers did
+    // not make that guarantee. Never replay a repair or a possible dispatch.
+    const beforeUpload =
+      entry.checkpoint &&
+      (status === 'reconcile' || status === 'cancelled') &&
+      !repaired.has(pendingDraft) &&
+      [...log].reverse().find(({ change }) => 'taskSlug' in change)?.change.phase === 'preparing';
+    failures.push({ taskSlug: pendingDraft, category: beforeUpload ? 'draft_interrupted' : 'uncertain' });
+  }
   return {
     operationId: entry.operationId,
     studyId: study.study_id,
@@ -163,6 +189,9 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
     tasks,
     ...(failures.length ? { failures } : {}),
     pendingRuns,
+    ...(status === 'paused' && { remainingTaskSlugs: remaining() }),
+    ...(entry.command.kind === 'prepare' &&
+      entry.command.replaceUnconfirmed && { replacedDraft: slugsOf(entry.command)[0] }),
     latestEvent: { operationId: entry.operationId, version: log.length, at: latest.at, ...latest.change },
   };
 }
@@ -193,25 +222,61 @@ export class StudioJournal {
     return digest({ scope: this.scope, command, resumeFrom });
   }
 
-  async load() {
-    const entries = (await this.files.listDir(this.root)) ?? [];
+  private async readSnapshot(root: string) {
+    const entries = (await this.files.listDir(root)) ?? [];
     const n = entries.length;
-    if (!n) {
-      this.records = [];
-      return;
-    }
+    if (!n) return null;
     if (n > MAX_EVENTS) throw unavailable();
     const names = new Set(entries.map((e) => e.name));
     if (
       entries.some(
-        (e, i) => e.isDirectory || e.isSymlink || e.path !== this.root + '/' + e.name || !names.has(filename(i + 1))
+        (e, i) => e.isDirectory || e.isSymlink || e.path !== root + '/' + e.name || !names.has(filename(i + 1))
       )
     )
       throw unavailable();
-    const bytes = await this.files.getFile(this.root + '/' + filename(n), { maxBytes: MAX_BYTES });
+    const bytes = await this.files.getFile(root + '/' + filename(n), { maxBytes: MAX_BYTES });
     if (!bytes || bytes.byteLength > MAX_BYTES) throw unavailable();
     const saved = snapshot.parse(JSON.parse(bytes.toString('utf8')));
-    if (saved.scope !== this.scope || count(saved.records) !== n) throw unavailable();
+    if (count(saved.records) !== n) throw unavailable();
+    return saved;
+  }
+
+  // Reuse must not turn an old, possibly submitted proof into a new Job
+  // under a new operation ID. Prior journals can only exclude a package.
+  // No old receipt, authorization or score is imported.
+  async priorProofUploads() {
+    const blocked = new Set<string>();
+    if (this.study.revision_num < 2) return blocked;
+    const parent = this.root.slice(0, this.root.lastIndexOf('/'));
+    const dirs = (await this.files.listDir(parent)) ?? [];
+    if (dirs.length > MAX_EVENTS) throw unavailable();
+    for (const dir of dirs) {
+      const path = parent + '/' + dir.name;
+      if (
+        dir.isSymlink ||
+        !dir.isDirectory ||
+        !/^[1-9][0-9]{0,9}$/.test(dir.name) ||
+        (dir.path !== path && dir.path !== path + '/')
+      )
+        throw unavailable();
+      if (Number(dir.name) >= this.study.revision_num) continue;
+      const previous = await this.readSnapshot(path);
+      if (!previous) throw unavailable();
+      for (const entry of previous.records) {
+        if (entry.command.kind !== 'prove') continue;
+        for (const task of entry.command.tasks) blocked.add(task.stagingId);
+      }
+    }
+    return blocked;
+  }
+
+  async load() {
+    const saved = await this.readSnapshot(this.root);
+    if (!saved) {
+      this.records = [];
+      return;
+    }
+    if (saved.scope !== this.scope) throw unavailable();
     const seen = new Set<string>();
     const repaired = new Set<string>();
     for (const entry of saved.records) {
@@ -223,6 +288,20 @@ export class StudioJournal {
         throw unavailable();
       seen.add(entry.operationId);
       const names = slugsOf(entry.command);
+      if (entry.command.kind === 'prepare' && entry.command.reuse) {
+        const refs = entry.command.reuse;
+        if (
+          entry.log.length !== 1 ||
+          !entry.checkpoint ||
+          entry.command.replaceUnconfirmed ||
+          entry.command.refreshTaskNames ||
+          (entry.resumeFrom ? refs.length !== 1 || names.length !== 1 : saved.records[0] !== entry) ||
+          refs.some((r) => !names.includes(r.taskSlug)) ||
+          new Set(refs.map((r) => r.taskSlug)).size !== refs.length ||
+          new Set(refs.map((r) => r.stagingId)).size !== refs.length
+        )
+          throw unavailable();
+      }
       if (
         !names.length ||
         new Set(names).size !== names.length ||
@@ -294,6 +373,10 @@ export class StudioJournal {
     for (const entry of this.records) {
       if (entry.command.kind === 'prepare' && !entry.command.refreshTaskNames) {
         for (const slug of slugsOf(entry.command)) requested.add(slug);
+        for (const ref of entry.command.reuse ?? []) touched.add(ref.taskSlug);
+        // A replacement claim supersedes the old interrupted attempt. If
+        // drafting never began, it remains eligible for explicit continuation.
+        if (entry.command.replaceUnconfirmed) touched.delete(slugsOf(entry.command)[0]);
       }
       for (const { change } of entry.log) {
         if ('taskSlug' in change) touched.add(change.taskSlug);
@@ -306,13 +389,11 @@ export class StudioJournal {
     const blocked = new Map<string, StudioFailureCategory>();
     for (const entry of this.records) {
       if (entry.command.kind !== 'prepare') continue;
+      if (entry.command.replaceUnconfirmed) blocked.delete(slugsOf(entry.command)[0]);
+      for (const task of entry.command.reuse ?? []) blocked.delete(task.taskSlug);
       for (const { taskSlug, category } of summarize(entry, this.study, this.now()).failures ?? []) {
         if (
-          category === 'uncertain' ||
-          category === 'staging' ||
-          category === 'screening' ||
-          category === 'validation' ||
-          category === 'repair_exhausted' ||
+          !canResumeStudioDraft(category) ||
           entry.log.some(({ change }) => change.phase === 'repairing' && change.taskSlug === taskSlug)
         )
           blocked.set(taskSlug, category);
@@ -321,14 +402,104 @@ export class StudioJournal {
     return blocked;
   }
 
-  async claim(command: StudioOperationCommand, resumeFrom: string | undefined, checkNames: () => Promise<void>) {
+  // A lost ready receipt is different from a missing draft. The recorded
+  // destination is the only candidate, even if another file has the same name.
+  pendingUploads() {
+    const operations = this.operations();
+    if (operations.some((op) => op.command === 'prove' || op.status === 'running')) return [];
+    const pending = new Map<string, StudioTaskReference>();
+    for (const entry of this.records) {
+      if (entry.command.kind !== 'prepare') continue;
+      if (entry.command.replaceUnconfirmed) pending.delete(slugsOf(entry.command)[0]);
+      for (const { change } of entry.log) {
+        if (change.phase === 'preparing') pending.delete(change.taskSlug);
+        if (entry.checkpoint && change.phase === 'staging') pending.set(change.taskSlug, taskRef(change));
+        if (change.phase === 'failed' && 'taskSlug' in change && change.category !== 'staging')
+          pending.delete(change.taskSlug);
+      }
+    }
+    for (const t of this.previousTasks()) pending.delete(t.taskSlug);
+    return [...pending.values()];
+  }
+
+  // Old versions could lose the connection after the final "preparing"
+  // event. No proof, cancellation, exhausted repair or rejected content
+  // can be reset here. A new draft writes to a different staging ID.
+  replaceableDrafts() {
+    const ops = this.operations();
+    if (ops.some((o) => o.status === 'running' || o.command === 'prove')) return [];
+    const candidates = new Set<string>();
+    const excluded = new Set(this.previousTasks().map((t) => t.taskSlug));
+    const pending = new Set(this.pendingUploads().map((t) => t.taskSlug));
+    for (const entry of this.records) {
+      const activity = summarize(entry, this.study, this.now());
+      for (const { change } of entry.log) {
+        if (!('taskSlug' in change)) continue;
+        if (
+          change.phase === 'repairing' ||
+          (change.phase === 'failed' &&
+            change.category !== 'staging' &&
+            !activity.failures?.some((f) => f.taskSlug === change.taskSlug && canResumeStudioDraft(f.category))) ||
+          (activity.status === 'cancelled' && change.phase === 'staging')
+        )
+          excluded.add(change.taskSlug);
+        candidates.delete(change.taskSlug);
+      }
+      const last = entry.log[entry.log.length - 1]?.change;
+      if (activity.status === 'failed' || activity.status === 'reconcile')
+        for (const { taskSlug, category } of activity.failures ?? [])
+          if (category === 'staging' && pending.has(taskSlug)) candidates.add(taskSlug);
+      if (
+        activity.status === 'reconcile' &&
+        expired(entry, this.now()) &&
+        (last?.phase === 'preparing' || last?.phase === 'staging') &&
+        activity.failures?.some((f) => f.taskSlug === last.taskSlug && f.category === 'uncertain')
+      )
+        candidates.add(last.taskSlug);
+    }
+    return [...candidates].filter((slug) => !excluded.has(slug));
+  }
+
+  async claim(
+    command: StudioOperationCommand,
+    resumeFrom: string | undefined,
+    checkNames: () => Promise<void>,
+    checkpoint = false
+  ) {
     const operationId = this.key(command, resumeFrom);
     if (this.records.some((r) => r.operationId === operationId)) return false;
     const operations = this.operations();
+    const reconcile = command.kind === 'prepare' && !!command.reuse && !!resumeFrom;
+    if (command.kind === 'prepare' && command.reuse) {
+      if (reconcile) {
+        const [ref] = command.reuse;
+        if (
+          !checkpoint ||
+          command.reuse.length !== 1 ||
+          slugsOf(command).length !== 1 ||
+          !this.pendingUploads().some(
+            (t) => t.taskSlug === ref.taskSlug && t.stagingId === ref.stagingId && t.taskChecksum === ref.taskChecksum
+          )
+        )
+          throw new JournalError(409, 'These files do not match the pending save.');
+      } else if (operations.length)
+        throw new JournalError(409, 'Preparation has already started. Check saved activity.');
+    }
     if (operations.some((op) => op.status === 'running'))
       throw new JournalError(409, 'This study is already busy. Check its activity.');
     const previous = operations.find((op) => op.command === command.kind);
     const requested = slugsOf(command);
+    const replace = command.kind === 'prepare' && command.replaceUnconfirmed;
+    if (
+      replace &&
+      (!checkpoint ||
+        !resumeFrom ||
+        requested.length !== 1 ||
+        command.refreshTaskNames ||
+        command.reuse ||
+        !this.replaceableDrafts().includes(requested[0]))
+    )
+      throw new JournalError(409, 'This case cannot be replaced. Review saved work.');
     const refresh = command.kind === 'prepare' && command.refreshTaskNames;
     if (refresh && (!resumeFrom || operations.some((op) => op.command === 'prove')))
       throw new JournalError(409, 'Only unsubmitted tests can be renamed. Review the saved activity.');
@@ -336,10 +507,12 @@ export class StudioJournal {
       if (!previous || previous.operationId !== resumeFrom)
         throw new JournalError(409, 'The work changed. Refresh before continuing.');
       const interrupted = ['failed', 'cancelled', 'reconcile'].includes(previous.status);
-      if (!interrupted && !(command.kind === 'prepare' && previous.status === 'ready'))
+      const paused = command.kind === 'prepare' && previous.status === 'paused';
+      if (!interrupted && !paused && !(command.kind === 'prepare' && previous.status === 'ready'))
         throw new JournalError(409, 'The work changed. Refresh before continuing.');
       const prior = this.entry(resumeFrom).command;
-      const eligible = new Set(interrupted ? slugsOf(prior) : []);
+      const eligible = new Set(interrupted && command.kind === 'prove' ? slugsOf(prior) : []);
+      if (replace || reconcile) eligible.add(requested[0]);
       if (command.kind === 'prove' && prior.kind === 'prove') {
         for (const task of command.tasks) {
           const original = prior.tasks.find((t) => t.taskSlug === task.taskSlug);
@@ -359,6 +532,8 @@ export class StudioJournal {
         // check, not the complete list of failures on this revision.
         const saved = new Set(this.previousTasks().map((t) => t.taskSlug));
         const blocked = this.blockedDrafts();
+        if (checkpoint && !replace && !reconcile && requested.some((s) => blocked.has(s) || saved.has(s)))
+          throw new JournalError(409, 'Review the saved cases before requesting more work.');
         for (const slug of this.unstartedDrafts()) eligible.add(slug);
         for (const op of operations) {
           if (op.command !== 'prepare') continue;
@@ -378,13 +553,14 @@ export class StudioJournal {
         throw new JournalError(409, 'A verification may already be running. Check its result before continuing.');
     }
     // Reserve a repair checkpoint per draft as well as dispatch, receipt and outcome.
-    const perTask = command.kind === 'prepare' ? 3 : 2;
+    const perTask = command.kind === 'prepare' ? (checkpoint ? 4 : 3) : 2;
     if (count(this.records) + requested.length * perTask + 3 > MAX_EVENTS)
       throw new JournalError(409, 'Activity history is full for this version. Review the saved work.');
     await checkNames();
     const entry: Entry = {
       operationId,
       command,
+      ...(checkpoint && { checkpoint: true as const }),
       resumeFrom,
       log: [{ at: new Date(this.now()).toISOString(), change: { phase: 'accepted' } }],
     };
@@ -418,12 +594,20 @@ export class StudioJournal {
 
   async progress(operationId: string, raw: StudioOperationProgress) {
     const change = progress.parse(raw);
-    const { command, log } = this.entry(operationId);
+    const { command, log, checkpoint } = this.entry(operationId);
     if (!slugsOf(command).includes(change.taskSlug)) throw unavailable();
     const last = log[log.length - 1].change;
     const isDispatch = change.phase === 'preparing' || change.phase === 'repairing' || change.phase === 'proving';
     const start = command.kind === 'prepare' ? 'preparing' : 'proving';
-    if (change.phase === 'repairing') {
+    if (change.phase === 'staging') {
+      if (
+        !checkpoint ||
+        command.kind !== 'prepare' ||
+        (last.phase !== 'preparing' && last.phase !== 'repairing') ||
+        last.taskSlug !== change.taskSlug
+      )
+        throw unavailable();
+    } else if (change.phase === 'repairing') {
       if (
         command.kind !== 'prepare' ||
         last.phase !== 'preparing' ||
@@ -450,12 +634,18 @@ export class StudioJournal {
         throw unavailable();
     } else {
       if (
-        (last.phase !== start && last.phase !== 'repairing') ||
+        (last.phase !== start && last.phase !== 'repairing' && last.phase !== 'staging') ||
         !('taskSlug' in last) ||
         last.taskSlug !== change.taskSlug
       )
         throw unavailable();
       if (change.phase === 'ready' && command.kind !== 'prepare') throw unavailable();
+      if (
+        change.phase === 'ready' &&
+        checkpoint &&
+        (last.phase !== 'staging' || last.stagingId !== change.stagingId || last.taskChecksum !== change.taskChecksum)
+      )
+        throw unavailable();
       if (
         change.phase === 'submitted' &&
         (command.kind !== 'prove' ||
@@ -469,7 +659,7 @@ export class StudioJournal {
         throw unavailable();
     }
     if (
-      (isDispatch || (command.kind === 'prepare' && change.phase === 'failed')) &&
+      (isDispatch || change.phase === 'staging' || (command.kind === 'prepare' && change.phase === 'failed')) &&
       this.operation(operationId).status !== 'running'
     )
       throw unavailable();
