@@ -1,6 +1,7 @@
 import { AUTH_FAILURE_EVENT } from './kit';
 import type { StudyTaskFilesProposal } from '../../../shared/assistant-types';
 import type { BenchmarkSuitesResponse } from '../../../shared/benchmark-types';
+import { sameStudioProof, sameStudioTask } from '../../../shared/studio-operations';
 import { studyTaskDraftMetrics, type StudySpecRevision } from '../../../shared/study-types';
 import type {
   StudioDraftPreview,
@@ -15,6 +16,7 @@ import type {
 export const studioApi = (study: StudySpecRevision) => '/api/cc/studies/' + encodeURIComponent(study.study_id);
 const uncertain = 'I couldn’t confirm the request. Check saved activity before continuing.';
 export class IncompatibleTestError extends Error {}
+export class CorrectionInputError extends Error {}
 
 async function request<T>(
   url: string,
@@ -40,6 +42,10 @@ async function request<T>(
   });
   if (response.status === 401 || response.status === 403) window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
   if (!body && response.status === 422 && url.includes('/saved-tests/')) throw new IncompatibleTestError();
+  if (body && [400, 422].includes(response.status) && url.endsWith('/corrections'))
+    throw new CorrectionInputError(
+      'The copy was not saved. Check the example files for unsupported edits or sensitive data.'
+    );
   if (!response.ok)
     throw new Error(response.status === 409 ? 'This study or its activity changed. Refresh to continue.' : uncertain);
   const result = (await response.json()) as T;
@@ -242,7 +248,61 @@ export function taskReceipts(study: StudySpecRevision, data: StudioExperienceRes
       if (op.command === 'prove' && 'run' in ref && !submitted.has(ref.taskSlug)) submitted.set(ref.taskSlug, ref);
     }
   }
+  for (const [slug, { op, ref }] of prepared) {
+    if (!op.corrects) continue;
+    const prior = op.corrects;
+    const proof = submitted.get(slug);
+    if (
+      op.tasks.length !== 1 ||
+      prior.taskSlug !== slug ||
+      op.status !== 'ready' ||
+      ref.stagingId === prior.stagingId ||
+      ref.taskChecksum === prior.taskChecksum ||
+      !data.operations.some(
+        (o) => o.command === 'prove' && o.tasks.some((t) => 'run' in t && sameStudioProof(t, prior))
+      )
+    )
+      throw new Error(uncertain);
+    // Keep the historical run in Activity. Only this exact replacement can
+    // retire that receipt. An unrelated mismatch must never enable another Job.
+    if (proof && sameStudioProof(proof, prior)) submitted.delete(slug);
+    else if (!proof || !sameStudioTask(proof, ref)) throw new Error(uncertain);
+  }
   return { prepared, submitted };
+}
+
+export async function saveCaseCorrection(
+  study: StudySpecRevision,
+  proof: StudioProofReference,
+  edits: StudyTaskFilesProposal['files'],
+  signal: AbortSignal
+) {
+  const { operation } = await request<StudioOperationResponse>(
+    `/api/cc/studies/${encodeURIComponent(study.study_id)}/corrections`,
+    signal,
+    {
+      revision: study.revision_num,
+      proof,
+      edits,
+    }
+  );
+  const [copy] = operation.tasks;
+  if (
+    !matchesStudy(study, operation) ||
+    operation.command !== 'prepare' ||
+    operation.status !== 'ready' ||
+    !operation.corrects ||
+    !sameStudioProof(operation.corrects, proof) ||
+    operation.tasks.length !== 1 ||
+    'run' in copy ||
+    copy.taskSlug !== proof.taskSlug ||
+    copy.stagingId === proof.stagingId ||
+    copy.taskChecksum === proof.taskChecksum ||
+    !/^stg-[a-f0-9]{24}$/.test(copy.stagingId) ||
+    !/^[a-f0-9]{64}$/.test(copy.taskChecksum)
+  )
+    throw new Error(uncertain);
+  return operation;
 }
 
 export function waitForRun(signal: AbortSignal) {
@@ -272,7 +332,14 @@ export async function proveBatch(
     `/api/cc/studies/${encodeURIComponent(study.study_id)}/experience`,
     signal
   );
-  const { submitted } = taskReceipts(study, data);
+  const { submitted, prepared } = taskReceipts(study, data);
+  if (
+    tasks.some((t) => {
+      const current = prepared.get(t.taskSlug);
+      return current && !sameStudioTask(current.ref, t);
+    })
+  )
+    throw new Error(uncertain);
   const remaining = tasks.filter((t) => !submitted.has(t.taskSlug));
   const previous = data.operations.find((op) => op.command === 'prove');
   if (remaining.length) {

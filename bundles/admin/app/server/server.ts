@@ -145,7 +145,7 @@ createApp({
       const stagedTaskStore = new StagedTaskStore();
       registerChanges(app, asUser, { ...env, warehouse }); // M7: plan, approve, apply
       registerWorkspaceStatus(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Clean Room 4a: workspace-mode deploy visibility
-      const { proveForStudio, findStudioProof } = registerBenchmarks(
+      const { proveForStudio, findStudioProof, checkFailedStudioProof } = registerBenchmarks(
         app,
         asUser,
         { ...env, warehouse },
@@ -170,7 +170,7 @@ createApp({
         app,
         asUser,
         { ...env, warehouse },
-        studioPreparation(asUser, env, { draftStudioTask, proveForStudio, findStudioProof })
+        studioPreparation(asUser, env, { draftStudioTask, proveForStudio, findStudioProof, checkFailedStudioProof })
       );
       registerStudioLaunchHistory(app, asUser, { ...env, warehouse });
       registerStudioSuites(app, asUser, { ...env, warehouse });

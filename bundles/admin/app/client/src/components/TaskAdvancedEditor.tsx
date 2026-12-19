@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { type SyntheticEvent, useCallback, useEffect, useRef, useState } from 'react';
 import { Alert, AlertDescription, AlertTitle, Badge, Button } from '@databricks/appkit-ui/react';
 import { AlertTriangle, FileCode2, Save, Wrench } from 'lucide-react';
 import { Failed } from '@/components/ui';
@@ -89,6 +89,7 @@ export function TaskAdvancedEditor({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [files, setFiles] = useState<EditableStagedTaskFile[]>([]);
+  const [access, setAccess] = useState<{ stagingId: string; studioGenerated: boolean }>();
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [selectedPath, setSelectedPath] = useState<string>('instruction.md');
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -112,11 +113,18 @@ export function TaskAdvancedEditor({
       const r = await fetch(`/api/cc/benchmarks/staged-task/${encodeURIComponent(requestStagingId)}/files`);
       const raw = (await r.json().catch(() => null)) as (StagedTaskEditableFilesResponse & { error?: string }) | null;
       if (activeStagingIdRef.current !== requestStagingId || requestEpochRef.current !== epoch) return;
-      if (!r.ok || !raw || !Array.isArray(raw.files)) {
+      if (
+        !r.ok ||
+        raw?.stagingId !== requestStagingId ||
+        typeof raw.studioGenerated !== 'boolean' ||
+        !Array.isArray(raw.files)
+      ) {
         setError(raw?.error ?? `Could not load editable task files (HTTP ${r.status}).`);
         return;
       }
+      setAccess({ stagingId: requestStagingId, studioGenerated: raw.studioGenerated });
       setFiles(raw.files);
+      if (raw.studioGenerated) return;
       const nextDrafts: Record<string, string> = {};
       for (const f of raw.files) {
         nextDrafts[f.relPath] = f.content;
@@ -144,6 +152,7 @@ export function TaskAdvancedEditor({
     setSaving(false);
     setCompiling(false);
     setFiles([]);
+    setAccess(undefined);
     setDrafts({});
     setSelectedPath('instruction.md');
     setError(null);
@@ -287,7 +296,13 @@ export function TaskAdvancedEditor({
       try {
         const filesRes = await fetch(`/api/cc/benchmarks/staged-task/${encodeURIComponent(requestStagingId)}/files`);
         const filesRaw = (await filesRes.json().catch(() => null)) as StagedTaskEditableFilesResponse | null;
-        if (filesRes.ok && filesRaw && Array.isArray(filesRaw.files)) {
+        if (activeStagingIdRef.current !== requestStagingId || requestEpochRef.current !== epoch) return;
+        if (filesRes.ok && filesRaw?.stagingId === requestStagingId && Array.isArray(filesRaw.files)) {
+          if (filesRaw.studioGenerated) {
+            setAccess({ stagingId: requestStagingId, studioGenerated: true });
+            setFiles(filesRaw.files);
+            return;
+          }
           reloadedFiles = filesRaw.files;
         }
       } catch {
@@ -396,19 +411,51 @@ export function TaskAdvancedEditor({
     }
   };
 
+  const disclosure = {
+    open,
+    onToggle: (e: SyntheticEvent<HTMLDetailsElement>) => {
+      const nextOpen = e.currentTarget.open;
+      setOpen(nextOpen);
+      if (nextOpen && files.length === 0 && !loading) void loadFiles();
+    },
+    'data-testid': 'task-advanced-editor',
+    className: 'rounded-md border border-border/80 bg-background px-3 py-2 text-xs',
+  };
+  // A volume listing may lack full metadata. Never offer writes until the
+  // server has checked this selection, including when switching uploads.
+  const studioGenerated = access?.stagingId === staged.stagingId ? access.studioGenerated : undefined;
+  if (studioGenerated !== false) {
+    return (
+      <details {...disclosure}>
+        <summary className="cursor-pointer font-medium">Advanced — View task files</summary>
+        {studioGenerated ? (
+          <div className="mt-2 space-y-3">
+            <p>
+              These Study Studio files are read-only. Return to the study conversation and choose <strong>Fix</strong>{' '}
+              to save a corrected copy.
+            </p>
+            {files.map((file) => (
+              <div key={file.relPath}>
+                <code className="break-all">{file.relPath}</code>
+                <pre className="max-h-60 overflow-auto whitespace-pre-wrap break-all">{file.content}</pre>
+              </div>
+            ))}
+          </div>
+        ) : error ? (
+          <div className="space-y-2">
+            <Failed error={error} />
+            <Button type="button" size="sm" variant="outline" onClick={() => void loadFiles()}>
+              Retry
+            </Button>
+          </div>
+        ) : (
+          open && <p role="status">Loading task files…</p>
+        )}
+      </details>
+    );
+  }
   return (
-    <details
-      open={open}
-      onToggle={(e) => {
-        const nextOpen = (e.currentTarget as HTMLDetailsElement).open;
-        setOpen(nextOpen);
-        if (nextOpen && files.length === 0 && !loading) {
-          void loadFiles();
-        }
-      }}
-      data-testid="task-advanced-editor"
-      className="rounded-md border border-border/80 bg-background px-3 py-2 text-xs"
-    >
+    <details {...disclosure}>
       <summary className="cursor-pointer font-medium text-foreground select-none flex items-center gap-1.5">
         <FileCode2 className="size-3.5 text-muted-foreground" aria-hidden="true" />
         <span>Advanced — Edit task files (instruction, metrics, hidden tests)</span>

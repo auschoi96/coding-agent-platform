@@ -53,8 +53,12 @@ function Events({ op, study }: { op: StudioOperation; study: StudySpecRevision }
   return (
     <details onToggle={(e) => setOpen(e.currentTarget.open)}>
       <summary className="cursor-pointer">
-        {op.command === 'prepare' ? 'Preparation' : 'Verification'} ·{' '}
-        {op.status === 'reconcile' ? 'Outcome uncertain' : op.status} · {op.tasks.length} saved
+        {op.corrects
+          ? 'Corrected copy of ' + op.corrects.taskSlug
+          : op.command === 'prepare'
+            ? 'Preparation'
+            : 'Verification'}{' '}
+        · {op.status === 'reconcile' ? 'Outcome uncertain' : op.status} · {op.tasks.length} saved
       </summary>
       {loading ? (
         <p role="status">Loading…</p>
@@ -63,6 +67,9 @@ function Events({ op, study }: { op: StudioOperation; study: StudySpecRevision }
       ) : (
         data?.operation.operationId === op.operationId && (
           <>
+            {op.corrects && (
+              <p>Original verification run {op.corrects.run}. The corrected copy has its own verification history.</p>
+            )}
             <ol>
               {data.events.map((e) => (
                 <li className="break-words py-1 text-xs" key={e.version}>

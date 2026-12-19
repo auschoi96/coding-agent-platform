@@ -2,13 +2,19 @@
 // authorization, task contents, proof results, or evidence that a Job finished.
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { canResumeStudioDraft, studioFailureCategories } from '../shared/studio-operations';
+import {
+  canResumeStudioDraft,
+  sameStudioProof,
+  sameStudioTask,
+  studioFailureCategories,
+} from '../shared/studio-operations';
 import type {
   StudioFailureCategory,
   StudioOperation,
   StudioOperationCommand,
   StudioOperationEvent,
   StudioOperationProgress,
+  StudioProofReference,
   StudioTaskReference,
 } from '../shared/studio-operations';
 import { canonicalJsonStringify, STUDY_TASK_SLUG_RE, type StudySpecRevision } from '../shared/study-types';
@@ -25,6 +31,10 @@ const LEASE_MS = 15 * 60 * 1000;
 const id = z.string().regex(SHA256_RE);
 const slug = z.string().regex(STUDY_TASK_SLUG_RE);
 const task = z.strictObject({ taskSlug: slug, stagingId: z.string().regex(STAGING_ID_RE), taskChecksum: id });
+export const proofReference = task.extend({
+  run: z.int().positive(),
+  proofId: z.string().regex(/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/),
+});
 const selection = z.array(slug).min(1).max(MAX_STAGED_TASKS_PER_USER);
 const commands = z.discriminatedUnion('kind', [
   z.strictObject({
@@ -47,19 +57,18 @@ const progress = z.union([
   task.extend({ phase: z.literal('staging') }),
   z.strictObject({ phase: z.literal('failed'), taskSlug: slug, category: z.enum(studioFailureCategories).optional() }),
   task.extend({ phase: z.literal('ready') }),
-  task.extend({
-    phase: z.literal('submitted'),
-    run: z.int().positive(),
-    proofId: z.string().regex(/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/),
-  }),
+  proofReference.extend({ phase: z.literal('submitted') }),
 ]);
 const transition = z.union([
   progress,
+  proofReference.extend({ phase: z.literal('submitted'), recovered: z.literal(true) }),
   z.strictObject({ phase: z.enum(['accepted', 'paused', 'ready', 'submitted', 'failed', 'cancelled', 'reconcile']) }),
 ]);
 const record = z.strictObject({
   operationId: id,
   command: commands,
+  // Internal only. The general operations request cannot assert a failed proof.
+  corrects: proofReference.optional(),
   checkpoint: z.literal(true).optional(),
   resumeFrom: id.optional(),
   log: z
@@ -164,6 +173,7 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
   }
   const remaining = () => slugsOf(entry.command).filter((slug) => !tasks.some((t) => t.taskSlug === slug));
   if (reuse) status = remaining().length ? 'paused' : 'ready';
+  if ('recovered' in latest.change && status !== 'cancelled') status = remaining().length ? 'failed' : 'submitted';
   if (status === 'running' && expired(entry, now)) status = 'reconcile';
   if (pendingDraft && status !== 'running') {
     // Only the checkpoint protocol guarantees that a separate create-only
@@ -187,6 +197,7 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
     startedAt: log[0].at,
     updatedAt: latest.at,
     tasks,
+    ...(entry.corrects && { corrects: entry.corrects }),
     ...(failures.length ? { failures } : {}),
     pendingRuns,
     ...(status === 'paused' && { remainingTaskSlugs: remaining() }),
@@ -218,8 +229,8 @@ export class StudioJournal {
     private readonly now: () => number
   ) {}
 
-  key(command: StudioOperationCommand, resumeFrom?: string) {
-    return digest({ scope: this.scope, command, resumeFrom });
+  key(command: StudioOperationCommand, resumeFrom?: string, corrects?: StudioProofReference) {
+    return digest({ scope: this.scope, command, resumeFrom, ...(corrects && { corrects }) });
   }
 
   private async readSnapshot(root: string) {
@@ -282,12 +293,24 @@ export class StudioJournal {
     for (const entry of saved.records) {
       if (
         seen.has(entry.operationId) ||
-        entry.operationId !== this.key(entry.command, entry.resumeFrom) ||
+        entry.operationId !== this.key(entry.command, entry.resumeFrom, entry.corrects) ||
         entry.log[0].change.phase !== 'accepted'
       )
         throw unavailable();
       seen.add(entry.operationId);
       const names = slugsOf(entry.command);
+      if (entry.corrects) {
+        const ref = entry.command.kind === 'prepare' && entry.command.reuse?.[0];
+        const before = saved.records.slice(0, seen.size - 1);
+        if (
+          !ref ||
+          !entry.resumeFrom ||
+          ref.taskSlug !== entry.corrects.taskSlug ||
+          this.correctionSource(entry.corrects, before) !== entry.resumeFrom ||
+          !this.freshCopy(ref, before)
+        )
+          throw unavailable();
+      }
       if (entry.command.kind === 'prepare' && entry.command.reuse) {
         const refs = entry.command.reuse;
         if (
@@ -363,6 +386,97 @@ export class StudioJournal {
         }
     }
     return Array.from(ready.values());
+  }
+
+  // Match both the most recent files and their latest dispatch. A historical
+  // failure cannot displace an in-flight, corrected or already successful case.
+  correctionSource(proof: StudioProofReference, records = this.records) {
+    const ops = records.map((r) => summarize(r, this.study, this.now())).reverse();
+    if (ops.some((o) => o.status === 'running')) return;
+    const current = ops
+      .flatMap((op) => (op.command === 'prepare' ? op.tasks : []))
+      .find((task) => task.taskSlug === proof.taskSlug);
+    if (!current || !sameStudioTask(current, proof)) return;
+    const submission = ops.find((o) => o.command === 'prove' && o.tasks.some((t) => t.taskSlug === proof.taskSlug));
+    const receipt = submission?.tasks.find((t) => t.taskSlug === proof.taskSlug);
+    return receipt && 'run' in receipt && sameStudioProof(receipt, proof) ? submission?.operationId : undefined;
+  }
+
+  correctionFor(task: StudioTaskReference) {
+    return this.operations().find((op) => op.command === 'prepare' && op.tasks.some((t) => sameStudioTask(t, task)))
+      ?.corrects;
+  }
+
+  missingDispatches(operationId: string) {
+    const entry = this.entry(operationId);
+    if (entry.command.kind !== 'prove') return [];
+    const attempted = attemptedProofs(entry);
+    const saved = this.operation(operationId).tasks;
+    return entry.command.tasks.filter(
+      (task) => attempted.has(task.taskSlug) && !saved.some((ref) => ref.taskSlug === task.taskSlug)
+    );
+  }
+
+  // A GET can discover a lost receipt in Jobs. Only the explicit correction
+  // POST may persist it, after confirming a terminal failure for these bytes.
+  lostDispatch(proof: StudioProofReference) {
+    if (!this.previousTasks().some((t) => sameStudioTask(t, proof))) return;
+    const ops = this.operations();
+    if (ops.some((o) => o.status === 'running')) return;
+    return ops.find((op) => {
+      if (
+        op.command !== 'prove' ||
+        !['reconcile', 'cancelled'].includes(op.status) ||
+        op.tasks.some((t) => t.taskSlug === proof.taskSlug)
+      )
+        return false;
+      const entry = this.entry(op.operationId);
+      return (
+        entry.command.kind === 'prove' &&
+        entry.command.tasks.some((t) => sameStudioTask(t, proof)) &&
+        attemptedProofs(entry).has(proof.taskSlug)
+      );
+    })?.operationId;
+  }
+
+  private freshCopy(ref: StudioTaskReference, records: Entry[]) {
+    return !records.some(
+      (r) =>
+        r.command.kind === 'prove' &&
+        r.command.tasks.some(
+          (t) => t.stagingId === ref.stagingId || (t.taskSlug === ref.taskSlug && t.taskChecksum === ref.taskChecksum)
+        )
+    );
+  }
+
+  // Publish one complete copy in a single create-only transition, after
+  // re-reading both packages. Never carry a verdict or launch permission over.
+  async attachCorrection(
+    proof: StudioProofReference,
+    ref: StudioTaskReference
+  ): Promise<{ operation: StudioOperation; replayed: boolean }> {
+    const conflict = () => new JournalError(409, 'This case changed. Check the latest saved files.');
+    const resumeFrom = this.correctionSource(proof);
+    if (!resumeFrom || ref.taskSlug !== proof.taskSlug || !this.freshCopy(ref, this.records)) throw conflict();
+    const command: StudioOperationCommand = { kind: 'prepare', taskSlugs: [ref.taskSlug], reuse: [taskRef(ref)] };
+    const operationId = this.key(command, resumeFrom, proof);
+    // One attachment plus the proof reservation (two per case and three for
+    // the operation) must fit, or the copy could never be verified.
+    if (count(this.records) + 6 > MAX_EVENTS) throw new JournalError(409, 'Activity history is full for this version.');
+    const added = await this.write([
+      ...this.records,
+      {
+        command,
+        operationId,
+        resumeFrom,
+        checkpoint: true,
+        corrects: proof,
+        log: [{ at: new Date(this.now()).toISOString(), change: { phase: 'accepted' } }],
+      },
+    ]);
+    const operation = this.operations().find((op) => op.operationId === operationId);
+    if (!operation || !this.previousTasks().some((t) => sameStudioTask(t, ref))) throw conflict();
+    return { operation, replayed: !added };
   }
 
   // A single-case retry can succeed before the rest of a previously requested
@@ -515,6 +629,12 @@ export class StudioJournal {
       if (replace || reconcile) eligible.add(requested[0]);
       if (command.kind === 'prove' && prior.kind === 'prove') {
         for (const task of command.tasks) {
+          // A confirmation can cover a corrected case and the untouched
+          // remainder. checkNames also rechecks the predecessor's failed Job.
+          if (this.correctionFor(task)) {
+            eligible.add(task.taskSlug);
+            continue;
+          }
           const original = prior.tasks.find((t) => t.taskSlug === task.taskSlug);
           if (!original || original.stagingId !== task.stagingId || original.taskChecksum !== task.taskChecksum)
             throw new JournalError(409, 'The proof inputs changed. Review the saved tests again.');
@@ -545,11 +665,23 @@ export class StudioJournal {
       if (requested.some((s) => !eligible.has(s)))
         throw new JournalError(409, 'The selection changed. Review it again.');
     }
+    const corrections = new Map(
+      command.kind === 'prove'
+        ? command.tasks.filter((t) => this.correctionFor(t)).map((t) => [t.taskSlug, t] as const)
+        : []
+    );
     for (const entry of this.records) {
       if (entry.command.kind !== command.kind) continue;
-      if (!resumeFrom && slugsOf(entry.command).some((s) => requested.includes(s)))
+      if (!resumeFrom && slugsOf(entry.command).some((s) => requested.includes(s) && !corrections.has(s)))
         throw new JournalError(409, 'Some selected work was already requested. Check its activity before continuing.');
-      if (command.kind === 'prove' && requested.some((s) => attemptedProofs(entry).has(s)))
+      if (
+        entry.command.kind === 'prove' &&
+        entry.command.tasks.some((task) => {
+          const next = corrections.get(task.taskSlug);
+          if (next && next.stagingId !== task.stagingId && next.taskChecksum !== task.taskChecksum) return false;
+          return requested.includes(task.taskSlug) && attemptedProofs(entry).has(task.taskSlug);
+        })
+      )
         throw new JournalError(409, 'A verification may already be running. Check its result before continuing.');
     }
     // Reserve a repair checkpoint per draft as well as dispatch, receipt and outcome.

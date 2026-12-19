@@ -2466,6 +2466,7 @@ describe('MeasureCandidateModal grouped suite picker & unproven advisory', () =>
             new Response(
               JSON.stringify({
                 stagingId: stagedId,
+                studioGenerated: false,
                 taskChecksum: '1'.repeat(64),
                 files: [{ relPath: 'instruction.md', content: '# Old\n', bytes: 6, sha256: '2'.repeat(64) }],
               }),

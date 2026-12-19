@@ -2,6 +2,7 @@ import { getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
 import { z } from 'zod';
 import type { StudyTaskFilesProposal } from '../shared/assistant-types';
+import { editableCaseFile, sameStudioProof, sameStudioTask } from '../shared/studio-operations';
 import { offlineBlocker } from '../shared/studio-readiness';
 import type {
   StudioDraftPreview,
@@ -12,6 +13,7 @@ import type {
   StudioOperationProgress,
   StudioOperationResponse,
   StudioOperationResult,
+  StudioProofReference,
   StudioTaskReference,
 } from '../shared/studio-operations';
 import { STUDY_ID_RE, STUDY_TASK_SLUG_RE, studyTaskDraftMetrics, type StudySpecRevision } from '../shared/study-types';
@@ -24,7 +26,15 @@ import { mapWithConcurrency } from './changes';
 import { PLAIN_CATALOG_RE, runSqlStatement, type AsUser, type SqlRunner } from './install-record';
 import type { KitEnv } from './kit';
 import { computeValueCardDigest } from './studies';
-import { digest, eventsOf, JournalError, operationRequest, slugsOf, StudioJournal } from './studio-journal';
+import {
+  digest,
+  eventsOf,
+  JournalError,
+  operationRequest,
+  proofReference,
+  slugsOf,
+  StudioJournal,
+} from './studio-journal';
 import { isLegacyStudioTask } from './studio-preparation';
 import { makeDefaultTaskVolumePutter, MAX_STAGED_TASKS_PER_USER } from './tasks-staging';
 import { STAGING_ID_RE, SHA256_RE } from './input-edits';
@@ -59,7 +69,17 @@ export interface StudioOperationsDeps {
     incomplete: boolean;
   }>;
   preview?: (context: AuthorizedStudy, taskSlug: string, stagingId: string) => Promise<StudioDraftPreview>;
-  saveCopy?: (context: AuthorizedStudy, preview: StudioDraftPreview) => Promise<StudioTaskReference>;
+  saveCopy?: (
+    context: AuthorizedStudy,
+    preview: StudioDraftPreview,
+    purpose?: 'correction'
+  ) => Promise<StudioTaskReference>;
+  prepareCorrection?: (
+    context: AuthorizedStudy,
+    original: StudioDraftPreview,
+    edits: StudioDraftPreview['files']
+  ) => Promise<StudioDraftPreview | null>;
+  checkFailedStudioProof?: import('./studio-proof').CheckFailedStudioProof;
   findStudioProof?: import('./studio-proof').FindStudioProof;
   execute: (context: StudioOperationContext) => Promise<StudioOperationResult>;
   review?: (
@@ -80,6 +100,14 @@ const copyRequest = z.strictObject({
   revision: z.int().positive(),
   taskChecksum: z.string().regex(SHA256_RE),
   proposedChecksum: z.string().regex(SHA256_RE),
+});
+const correctionRequest = z.strictObject({
+  revision: z.int().positive(),
+  proof: proofReference,
+  edits: z
+    .array(z.strictObject({ path: z.string().min(1).max(160), content: z.string().max(16000) }))
+    .min(1)
+    .max(14),
 });
 const stale = () => new JournalError(409, 'The study changed. Refresh and review the current version.');
 const conflict = () => new JournalError(409, 'The activity changed. Check its progress before continuing.');
@@ -257,42 +285,139 @@ export function registerStudioOperations(
     }
   }
 
+  // The journal is a restart hint, never the authority for a failed proof.
+  // Require an exact Job result and recompile the caller's original package.
+  async function failedSource(ctx: AuthorizedStudy, proof: StudioProofReference) {
+    if (!deps.preview || !(await deps.checkFailedStudioProof?.(ctx.req, proof)))
+      throw new JournalError(409, 'I couldn’t confirm a failed verification for these files. Check the original run.');
+    return currentPackage(ctx, proof);
+  }
+
+  async function currentPackage(ctx: AuthorizedStudy, ref: StudioTaskReference) {
+    const saved = await deps.preview?.(ctx, ref.taskSlug, ref.stagingId).catch(() => null);
+    if (
+      !saved ||
+      saved.replacement ||
+      !sameStudioTask(saved, ref) ||
+      saved.studyId !== ctx.study.study_id ||
+      saved.revision !== ctx.study.revision_num
+    )
+      throw conflict();
+    return saved;
+  }
+
+  async function checkCorrection(ctx: AuthorizedStudy, source: StudioDraftPreview, copy: StudioTaskReference) {
+    const saved = await currentPackage(ctx, copy);
+    const before = new Map(source.files.map((f) => [f.path, f.content]));
+    if (
+      source.taskSlug !== copy.taskSlug ||
+      source.taskChecksum === copy.taskChecksum ||
+      source.stagingId === copy.stagingId ||
+      before.size !== saved.files.length ||
+      saved.files.some((f) => !before.has(f.path) || (!editableCaseFile(f.path) && before.get(f.path) !== f.content))
+    )
+      throw conflict();
+  }
+
+  async function reconcileDispatches(context: AuthorizedJournal, persist: boolean) {
+    const { req, journal } = context;
+    const operations = journal.operations();
+    // An expired lease or a lost response is not permission to submit a
+    // second Job. Resolve only the original, caller-bound dispatch. The
+    // normal proof watcher will separately verify completion and scoring.
+    for (const op of operations) {
+      if (op.command !== 'prove' || !['reconcile', 'cancelled'].includes(op.status)) continue;
+      const entry = journal.entry(op.operationId);
+      if (entry.command.kind !== 'prove') continue;
+      const attempted = journal.missingDispatches(op.operationId);
+      if (attempted.length > 1) continue;
+      if (attempted.length) {
+        if (!deps.findStudioProof) continue;
+        const task = attempted[0];
+        const receipt = await deps.findStudioProof(req, { ...task, operationId: op.operationId }).catch(() => null);
+        if (
+          !receipt ||
+          receipt.taskSlug !== task.taskSlug ||
+          !Number.isSafeInteger(receipt.run) ||
+          receipt.run <= 0 ||
+          !/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/.test(receipt.proofId)
+        )
+          continue;
+        const recovered = { ...task, run: receipt.run, proofId: receipt.proofId };
+        if (persist) {
+          // On an explicit correction or proof request, preserve the receipt
+          // even after it leaves the bounded Jobs listing. This records a
+          // dispatch only. The scoped watcher must still check the outcome.
+          await context.checkCurrent();
+          if (!(await journal.append(op.operationId, { phase: 'submitted', ...recovered, recovered: true })))
+            throw conflict();
+        }
+        op.tasks.push(recovered);
+        op.pendingRuns.push(receipt.run);
+      }
+      // An explicitly resumed remainder must contain only untouched cases.
+      if (op.status === 'reconcile')
+        op.status = op.tasks.length === entry.command.tasks.length ? 'submitted' : 'failed';
+    }
+    return operations;
+  }
+
+  app.post('/api/cc/studies/:id/corrections', (req, res) =>
+    respond(res, async (): Promise<StudioOperationResponse> => {
+      checkCsrfAndJson(req);
+      const parsed = correctionRequest.safeParse(req.body);
+      if (!parsed.success) throw new JournalError(400, 'Choose the failed case and review its changed files.');
+      const { proof, revision, edits } = parsed.data;
+      const ctx = await authorize(req, revision);
+      const { journal, checkCurrent } = ctx;
+      normalize(ctx.study, { kind: 'prepare', taskSlugs: [proof.taskSlug] });
+      if (!deps.saveCopy || !deps.prepareCorrection) throw conflict();
+      const replay = () => journal.operations().find((op) => op.corrects && sameStudioProof(op.corrects, proof));
+      const lost = journal.lostDispatch(proof);
+      if (!journal.correctionSource(proof) && !lost && !replay()) throw conflict();
+      const original = await failedSource(ctx, proof);
+      const proposed = await deps.prepareCorrection(ctx, original, edits);
+      if (
+        !proposed?.replacement ||
+        !sameStudioTask(proposed, proof) ||
+        proposed.replacement.proposedChecksum === proof.taskChecksum
+      )
+        throw new JournalError(
+          422,
+          'Check the changed example files. Use synthetic data and keep the original checks and instructions.'
+        );
+      const checksum = proposed.replacement.proposedChecksum;
+      await checkCurrent();
+      await journal.load();
+      if (lost && journal.lostDispatch(proof) === lost) {
+        await journal.append(lost, { phase: 'submitted', ...proof, recovered: true });
+      }
+      const existing = replay();
+      if (existing) {
+        const [saved] = existing.tasks;
+        if (saved.taskChecksum !== checksum || !journal.previousTasks().some((t) => sameStudioTask(t, saved)))
+          throw conflict();
+        await checkCorrection(ctx, original, saved);
+        return { operation: existing, replayed: true };
+      }
+      if (!journal.correctionSource(proof)) throw conflict();
+      await reconcileDispatches(ctx, true);
+      const copy = await deps.saveCopy(ctx, proposed, 'correction');
+      if (copy.taskChecksum !== checksum || !STAGING_ID_RE.test(copy.stagingId) || !SHA256_RE.test(checksum))
+        throw conflict();
+      await Promise.all([currentPackage(ctx, proof), checkCorrection(ctx, original, copy)]);
+      await checkCurrent();
+      await journal.load();
+      if ((await journal.priorProofUploads()).has(copy.stagingId)) throw conflict();
+      return journal.attachCorrection(proof, copy);
+    })
+  );
+
   app.get('/api/cc/studies/:id/experience', (req, res) =>
     respond(res, async (): Promise<StudioExperienceResponse> => {
       const context = await authorize(req);
       const { study, journal } = context;
-      const operations = journal.operations();
-      // An expired lease or a lost response is not permission to submit a
-      // second Job. Resolve only the original, caller-bound dispatch. The
-      // normal proof watcher will separately verify completion and scoring.
-      for (const op of operations) {
-        if (op.command !== 'prove' || !['reconcile', 'cancelled'].includes(op.status) || !deps.findStudioProof)
-          continue;
-        const entry = journal.entry(op.operationId);
-        if (entry.command.kind !== 'prove') continue;
-        const missing = entry.command.tasks.filter((t) => !op.tasks.some((ref) => ref.taskSlug === t.taskSlug));
-        const attempted = missing.filter((t) =>
-          entry.log.some((e) => e.change.phase === 'proving' && e.change.taskSlug === t.taskSlug)
-        );
-        if (attempted.length > 1) continue;
-        if (attempted.length) {
-          const task = attempted[0];
-          const receipt = await deps.findStudioProof(req, { ...task, operationId: op.operationId }).catch(() => null);
-          if (
-            !receipt ||
-            receipt.taskSlug !== task.taskSlug ||
-            !Number.isSafeInteger(receipt.run) ||
-            receipt.run <= 0 ||
-            !/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/.test(receipt.proofId)
-          )
-            continue;
-          op.tasks.push({ ...task, ...receipt });
-          op.pendingRuns.push(receipt.run);
-        }
-        // An explicitly resumed remainder must contain only untouched cases.
-        if (op.status === 'reconcile')
-          op.status = op.tasks.length === entry.command.tasks.length ? 'submitted' : 'failed';
-      }
+      const operations = await reconcileDispatches(context, false);
       const refreshTaskNames =
         study.status === 'card_locked' &&
         !operations.some((op) => op.command === 'prove' || op.status === 'running') &&
@@ -516,22 +641,28 @@ export function registerStudioOperations(
             const latest = previousTasks.find((t) => t.taskSlug === task.taskSlug);
             if (!latest || latest.stagingId !== task.stagingId || latest.taskChecksum !== task.taskChecksum)
               throw conflict();
+            const source = journal.correctionFor(task);
+            if (source) {
+              const original = await failedSource(context, source);
+              await checkCorrection(context, original, task);
+              await checkCurrent();
+            }
           }
         }
         legacy = await legacyTasks(context);
         // claim() checks the exact prior proof inputs and excludes every
         // submitted or possibly dispatched task, even across older attempts.
-        if (
+        const resumingLegacy =
           command.kind === 'prove' &&
           resumeFrom &&
-          legacy.size &&
+          legacy.size > 0 &&
           legacy.size === previousTasks.length &&
-          command.tasks.every((t) => legacy.has(t.taskSlug))
-        )
-          return;
+          command.tasks.every((t) => legacy.has(t.taskSlug));
         const refresh = command.kind === 'prepare' && command.refreshTaskNames === true;
         const needsRefresh = legacy.size > 0;
-        if (refresh !== needsRefresh) throw new JournalError(409, 'Review the current task names before continuing.');
+        if (!resumingLegacy && refresh !== needsRefresh)
+          throw new JournalError(409, 'Review the current task names before continuing.');
+        if (command.kind === 'prove') await reconcileDispatches(context, true);
       };
       if (!(await journal.claim(command, resumeFrom, checkNames, checkpoint))) {
         const operation = journal.operations().find((o) => o.operationId === operationId);

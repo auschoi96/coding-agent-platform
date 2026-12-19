@@ -2,6 +2,7 @@ import type { Application, Request, Response } from 'express';
 import { it, expect, vi } from 'vitest';
 import { registerBenchmarks, type TaskVolumeReader } from '@app/server/benchmarks';
 import { normalizeUploadedTaskFiles, StagedTaskStore } from '@app/server/tasks-staging';
+import { studioDispatch } from '@app/server/studio-proof';
 import { stagingUserHashOf } from '@app/server/skills-staging';
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
@@ -30,8 +31,17 @@ const files = [
   })),
 ];
 const normalized = normalizeUploadedTaskFiles(files);
-const input = { stagingId, taskSlug, taskChecksum: normalized.taskChecksum, operationId: 'op-1' };
-type Dispatch = { job_id: number; job_parameters: Record<string, string>; idempotency_token: string };
+const input = {
+  stagingId,
+  taskSlug,
+  taskChecksum: normalized.taskChecksum,
+  operationId: 'op-1',
+};
+type Dispatch = {
+  job_id: number;
+  job_parameters: Record<string, string>;
+  idempotency_token: string;
+};
 function fixture(repo?: string) {
   let obo = false;
   const initial = repo
@@ -45,6 +55,9 @@ function fixture(repo?: string) {
     empty: false,
     wrong: false,
     reportFailure: false,
+    readable: true,
+    run: {} as Record<string, unknown>,
+    output: {} as Record<string, unknown>,
   };
   const sent: Dispatch[] = [];
   const runs = new Map<string, number>();
@@ -61,6 +74,7 @@ function fixture(repo?: string) {
     }) => {
       if (path === '/api/2.0/sql/statements') {
         expect(obo).toBe(true);
+        if (!state.readable && payload.statement.includes('IDENTIFIER(:tbl)')) throw new Error('PERMISSION_DENIED');
         return {
           status: { state: 'SUCCEEDED' },
           result: {
@@ -99,15 +113,17 @@ function fixture(repo?: string) {
           status: { state: 'TERMINATED', termination_details: { code: state.reportFailure ? 'FAILED' : 'SUCCESS' } },
           job_parameters: Object.entries(params).map(([name, value]) => ({ name, value })),
           tasks: [{ task_key: 'generate_and_prove', run_id: 101 }],
+          ...state.run,
         };
       }
       if (path.endsWith('/runs/get-output')) {
-        outputs();
+        outputs(query.run_id);
         return {
           logs:
             'proof_id=' +
             sent[0].job_parameters.proof_id +
             ' task_slug=example status=passed proof_passed=True advisories=0',
+          ...state.output,
         };
       }
       throw new Error(path);
@@ -353,3 +369,193 @@ it('finds an interrupted proof by exact caller files and dispatch identity witho
   expect(await lookup(req, input)).toBeNull();
   expect(sent).toHaveLength(1);
 });
+
+const jobStatus = (state: string, code: string | null) => ({
+  state,
+  termination_details: { code },
+});
+const failedTask = {
+  task_key: 'generate_and_prove',
+  run_id: 101,
+  status: jobStatus('TERMINATED', 'FAILED'),
+};
+
+async function failedFixture(repo = 'studio-sample') {
+  const f = fixture(repo);
+  const taskChecksum = normalizeUploadedTaskFiles(f.state.body).taskChecksum;
+  const task = { ...input, taskChecksum };
+  const proof = await f.register()(req, task);
+  const receipt = { stagingId, taskChecksum, ...proof };
+  const logs = `proof_id=${proof.proofId} task_slug=example status=failed_proof proof_passed=False advisories=0`;
+  f.state.run = {
+    status: jobStatus('INTERNAL_ERROR', 'FAILED'),
+    tasks: [failedTask],
+  };
+  f.state.output = { logs, error: 'proof failed for example' };
+  const { checkFailedStudioProof } = f.services();
+  return { ...f, receipt, logs, checkFailedStudioProof };
+}
+
+it('allows correction from the exact failed task even when the parent reports INTERNAL_ERROR', async () => {
+  const { receipt, logs, checkFailedStudioProof, state, outputs, sent, check } = await failedFixture();
+  expect(await check({ taskChecksum: receipt.taskChecksum })).toMatchObject({
+    code: 200,
+    body: {
+      state: 'INTERNAL_ERROR',
+      studioVerified: false,
+      studioCorrectable: true,
+      generateSummary: { status: 'failed_proof', proofPassed: false },
+    },
+  });
+  expect(outputs.mock.calls).toEqual([['101']]);
+  expect(await checkFailedStudioProof(req, receipt)).toBe(true);
+  state.run.status = jobStatus('TERMINATED', 'FAILED');
+  state.output.logs = logs.replace('failed_proof', 'failed_lint');
+  expect(await checkFailedStudioProof(req, receipt)).toBe(true);
+  expect(outputs.mock.calls).toEqual([['101'], ['101'], ['101']]);
+  expect(sent).toHaveLength(1);
+});
+
+it('recognizes the Jobs 2.2 execution error only with matching child failure and complete proof evidence', async () => {
+  const { receipt, check, checkFailedStudioProof, state } = await failedFixture();
+  const status = jobStatus('TERMINATED', 'RUN_EXECUTION_ERROR');
+  state.run = { status, tasks: [{ ...failedTask, status }] };
+  expect(await check({ taskChecksum: receipt.taskChecksum })).toMatchObject({
+    code: 200,
+    body: {
+      result: 'RUN_EXECUTION_ERROR',
+      generateSummary: { status: 'failed_proof', proofPassed: false },
+    },
+  });
+  expect(await checkFailedStudioProof(req, receipt)).toBe(true);
+  state.output.logs = '';
+  expect(await checkFailedStudioProof(req, receipt)).toBe(false);
+});
+
+it.each(['TERMINATED', 'INTERNAL_ERROR'])('exposes only structured Studio failure details for %s', async (phase) => {
+  const { receipt, check, state, logs } = await failedFixture();
+  state.run.status = jobStatus(phase, 'FAILED');
+  state.output = {
+    logs,
+    error:
+      'proof failed for example (' +
+      receipt.proofId +
+      '): good: studio_incomplete sensitive-content; weak: sensitive-content',
+  };
+  const { code, body } = await check({ taskChecksum: receipt.taskChecksum });
+  expect(code).toBe(200);
+  expect(body).toMatchObject({
+    studioCorrectable: true,
+    studioVerified: false,
+    generateSummary: {
+      proofErrors: ['studio_incomplete'],
+      proofPoints: { good: { status: 'fail' }, weak: { status: 'fail' } },
+    },
+  });
+  expect(JSON.stringify(body)).not.toContain('sensitive-content');
+});
+
+it('refuses mismatched, incomplete or ambiguous run and task evidence before reading stdout', async () => {
+  const { receipt, checkFailedStudioProof, state, outputs, sent } = await failedFixture('studyref-12345');
+  const original = state.run;
+  for (const change of [
+    { run_id: 102 },
+    { job_id: 8 },
+    { job_id: 9 },
+    { status: jobStatus('RUNNING', 'FAILED') },
+    { status: jobStatus('TERMINATED', 'SUCCESS') },
+    { status: jobStatus('INTERNAL_ERROR', null) },
+    { status: jobStatus('TERMINATED', 'RUN_EXECUTION_ERROR') },
+    { next_page_token: 'more' },
+    { tasks: [] },
+    { tasks: [failedTask, failedTask] },
+    { tasks: [{ ...failedTask, task_key: 'other' }] },
+    { tasks: [{ ...failedTask, run_id: -1 }] },
+    { tasks: [{ ...failedTask, status: undefined }] },
+    { tasks: [{ ...failedTask, status: jobStatus('TERMINATED', 'SUCCESS') }] },
+    { tasks: [{ ...failedTask, status: jobStatus('RUNNING', 'FAILED') }] },
+  ]) {
+    state.run = { ...original, ...change };
+    expect(await checkFailedStudioProof(req, receipt), JSON.stringify(change)).toBe(false);
+  }
+  state.run = original;
+  state.run.job_parameters = [
+    { name: 'proof_id', value: 'other' },
+    ...Object.entries(sent[0].job_parameters).map(([name, value]) => ({
+      name,
+      value,
+    })),
+  ];
+  expect(await checkFailedStudioProof(req, receipt)).toBe(false);
+  for (const key of ['mode', 'proof_id', 'task_slug', 'task_dir']) {
+    const params = { ...sent[0].job_parameters, [key]: 'other' };
+    state.run.job_parameters = Object.entries(params).map(([name, value]) => ({
+      name,
+      value,
+    }));
+    expect(await checkFailedStudioProof(req, receipt), key).toBe(false);
+  }
+  expect(outputs).not.toHaveBeenCalled();
+});
+
+it('requires a single complete failed proof or lint marker on stdout', async () => {
+  const { receipt, logs, checkFailedStudioProof, state } = await failedFixture();
+  const pass = logs.replace('failed_proof proof_passed=False', 'passed proof_passed=True');
+  for (const output of [
+    { logs: pass },
+    { logs: logs.replace('False', 'True') },
+    { logs: logs.replace('failed_proof', 'failed_generation') },
+    { logs: logs.replace(receipt.proofId, 'proof-other') },
+    { logs: logs.replace('example', 'other') },
+    { logs: logs.replace('proof_id=', 'gen_id=') },
+    { logs: logs.slice(0, -1) },
+    { logs: logs + '\n' + logs },
+    { logs: pass + '\n' + logs },
+    { logs: 'quoted ' + logs },
+    { logs: 'quoted ' + pass + '\n' + logs },
+    { logs, logs_truncated: true },
+    { logs: '', error: logs },
+  ]) {
+    state.output = output;
+    expect(await checkFailedStudioProof(req, receipt)).toBe(false);
+  }
+});
+
+it('rechecks authorization, identity, receipt and staged bytes before permitting a correction', async () => {
+  const { state, receipt, checkFailedStudioProof, outputs } = await failedFixture();
+  state.allowed = false;
+  expect(await checkFailedStudioProof(req, receipt)).toBe(false);
+  state.allowed = true;
+  state.readable = false;
+  expect(await checkFailedStudioProof(req, receipt)).toBe(false);
+  state.readable = true;
+  state.user = 'other@example.invalid';
+  expect(await checkFailedStudioProof(req, receipt)).toBe(false);
+  state.user = who;
+  for (const change of [
+    { run: 0 },
+    { run: 102 },
+    { taskChecksum: 'f'.repeat(64) },
+    { taskSlug: 'other' },
+    { stagingId: 'stg-' + 'b'.repeat(24) },
+    { proofId: 'invalid' },
+  ]) {
+    expect(await checkFailedStudioProof(req, { ...receipt, ...change })).toBe(false);
+  }
+  state.body = state.body.map((f) => (f.path === 'instruction.md' ? { ...f, bytes: Buffer.from('new') } : f));
+  expect(await checkFailedStudioProof(req, receipt)).toBe(false);
+  expect(outputs).not.toHaveBeenCalled();
+});
+
+it.each(['study-' + 'a'.repeat(32), 'studio-sample'])(
+  'rejects a valid legacy operation proof for %s even with matching files and failed stdout',
+  async (repo) => {
+    const { receipt, logs, state, sent, checkFailedStudioProof, outputs, check } = await failedFixture(repo);
+    const { proofId } = studioDispatch({ ...input, ...receipt }, root, env.target);
+    sent[0].job_parameters.proof_id = proofId;
+    state.output.logs = logs.replace(receipt.proofId, proofId);
+    expect(await checkFailedStudioProof(req, { ...receipt, proofId })).toBe(false);
+    expect(outputs).not.toHaveBeenCalled();
+    expect((await check({ taskChecksum: receipt.taskChecksum, proofId })).code).toBe(200);
+  }
+);

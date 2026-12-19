@@ -220,7 +220,11 @@ export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; 
   const { suites, published, runtime } = inventory;
   const plan = study.arms_plan ?? readiness.suggestedPlan;
   const description = setupDescription(plan);
-  const heading = canPrepare ? 'Eligible for test preparation' : blockers[0] || 'Preparation is blocked.';
+  const heading = canPrepare
+    ? 'status' in study && study.status === 'card_locked'
+      ? 'Success criteria locked'
+      : 'Eligible for test preparation'
+    : blockers[0] || 'Preparation is blocked.';
   const action = heading === nextAction ? 'Ask the agent how to adapt these cases or edit the design.' : nextAction;
   return (
     <section

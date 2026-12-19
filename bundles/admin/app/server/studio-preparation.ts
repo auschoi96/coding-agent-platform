@@ -1,5 +1,6 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { StudyTaskFilesProposal } from '../shared/assistant-types';
+import { editableCaseFile } from '../shared/studio-operations';
 import type { StudioFailureCategory, StudioTaskReference } from '../shared/studio-operations';
 import { legacyStudioTaskRepo, studioTaskRepo } from '../shared/studio-task-repo';
 import type { DraftStudioTask } from './assistant/routes';
@@ -75,6 +76,7 @@ interface Dependencies {
   draftStudioTask: DraftStudioTask;
   proveForStudio: ProveForStudio;
   findStudioProof?: StudioOperationsDeps['findStudioProof'];
+  checkFailedStudioProof?: StudioOperationsDeps['checkFailedStudioProof'];
   reader?: TaskVolumeReader;
   put?: ReturnType<typeof makeDefaultTaskVolumePutter>;
 }
@@ -282,7 +284,38 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
         ...prepared,
       };
     },
-    async saveCopy({ actor, study, req }, preview) {
+    async prepareCorrection({ req, study }, original, edits) {
+      const changes = new Map(edits.map((f) => [f.path, f.content]));
+      if (!edits.length || changes.size !== edits.length || edits.some((f) => !editableCaseFile(f.path))) return null;
+      const files = original.files.map((file) => {
+        const content = changes.get(file.path);
+        if (content === undefined || content === file.content) return file;
+        changes.delete(file.path);
+        return { path: file.path, content };
+      });
+      // Never add paths, touch checks/metrics or accept an unchanged edit.
+      if (changes.size) return null;
+      const denylist = await readDenylist(req, `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`);
+      try {
+        validateReusableDraft(
+          study,
+          {
+            studyId: study.study_id,
+            expectedRevision: study.revision_num,
+            taskSlug: original.taskSlug,
+            files,
+          },
+          denylist
+        );
+        const { taskChecksum } = normalizeUploadedTaskFiles(
+          files.map(({ path, content }) => ({ path, bytes: Buffer.from(content) }))
+        );
+        return { ...original, files, replacement: { proposedChecksum: taskChecksum, changes: [] } };
+      } catch {
+        return null;
+      }
+    },
+    async saveCopy({ actor, study, req }, preview, purpose) {
       const { taskSlug, stagingId: source, taskChecksum: original, replacement } = preview;
       if (!replacement) throw new Error('Review a proposed copy first.');
       const folder = stagingUserHashOf(actor);
@@ -294,7 +327,7 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
         'stg-' +
         sha256Hex(
           JSON.stringify([
-            'studio-observation-v1',
+            purpose === 'correction' ? 'studio-correction-v1' : 'studio-observation-v1',
             env.catalog,
             env.target,
             folder,
@@ -326,6 +359,7 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
     },
     review,
     findStudioProof: deps.findStudioProof,
+    checkFailedStudioProof: deps.checkFailedStudioProof,
     async execute(context) {
       const { command, signal, emit, study, actor, req, previousTasks, operationId } = context;
       if (command.kind === 'prove') {

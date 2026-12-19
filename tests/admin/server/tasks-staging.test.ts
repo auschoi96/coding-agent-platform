@@ -164,11 +164,11 @@ function makeMockApp() {
   return { app, invoke };
 }
 
-function makeExistingFolderVolumeReader(): TaskVolumeReader {
+function makeExistingFolderVolumeReader(taskToml?: string): TaskVolumeReader {
   return {
     listDir: (dirPath) =>
       Promise.resolve([{ path: `${dirPath}/task.toml`, name: 'task.toml', isDirectory: false, fileSize: 20 }]),
-    getFile: () => Promise.resolve(null),
+    getFile: (path) => Promise.resolve(taskToml && path.endsWith('/task.toml') ? Buffer.from(taskToml) : null),
   };
 }
 
@@ -1985,6 +1985,132 @@ describe('Volume-backed staged task rehydration, listing, caps, and batch cleanu
       return tree;
     }
 
+    function editorRoutes(repo: string, metadata: string) {
+      const { app, invoke } = makeMockApp();
+      const tree = taskTree();
+      const toml = `${root}/task.toml`;
+      tree[toml] = Buffer.from(`[task]\nname = "${repo}/example"\n\n[metadata]\n${metadata}\n`);
+      const store = new StagedTaskStore();
+      const put = vi.fn(() => Promise.resolve());
+      const reader = makeInMemoryVolumeReader(tree);
+      const sql = vi.fn<() => Promise<string[][]>>(() => Promise.resolve([]));
+      registerTaskStagingRoutes(
+        app,
+        async (_req, fn) => fn(),
+        {
+          catalog: options.catalog,
+          target: options.target,
+          kitFolder: '/Workspace/cap/prod',
+          workspaceUrl: 'https://ws.example',
+          probeAppId: '',
+          warehouse: 'wh1',
+        },
+        {
+          stagedTaskStore: store,
+          taskVolumeReader: reader,
+          putVolumeFile: put,
+          oboRunSql: sql,
+          getCurrentUser: () => Promise.resolve(callerUserId),
+        }
+      );
+      const base = `/api/cc/benchmarks/staged-task/${stagingId}`;
+      const headers = { 'content-type': 'application/json', 'x-cap-request': '1' };
+      const compile = {
+        metrics: [
+          {
+            schema_version: 1,
+            template_id: 'unit_pass',
+            name: 'unit_pass_ratio',
+            description: 'Hidden check fraction',
+            kind: 'gating',
+            direction: 'higher_is_better',
+            range: [0, 1],
+            unit: null,
+            source: 'tests',
+          },
+        ],
+        test_ids_by_metric: { unit_pass_ratio: ['tests/hidden/test_ok.py::test_a'] },
+      };
+      return {
+        store,
+        put,
+        sql,
+        tree,
+        toml,
+        read: () => invoke('GET', base + '/files'),
+        edit: () =>
+          invoke('POST', base + '/edit', { edits: [{ relPath: 'instruction.md', content: 'Change' }] }, headers),
+        compile: () => invoke('POST', base + '/compile-metrics', compile, headers),
+        fromStudy: () =>
+          invoke(
+            'POST',
+            base + '/compile-metrics',
+            { study_id: 'demo', test_ids_by_metric: compile.test_ids_by_metric },
+            headers
+          ),
+        metrics: compile.metrics,
+      };
+    }
+
+    it.each(['studio-demo', 'studyref-123456789', 'study-' + 'a'.repeat(32)])(
+      'keeps %s compiler files readable and refuses both mutations with and without a cached record',
+      async (repo) => {
+        const api = editorRoutes(repo, 'source_kind = "study-plan"');
+        const read = await api.read();
+        expect(read).toMatchObject({ status: 200, body: { studioGenerated: true } });
+        expect(read.body).toHaveProperty(
+          'files',
+          expect.arrayContaining([expect.objectContaining({ relPath: 'instruction.md' })])
+        );
+        for (const write of [api.edit, api.compile, api.fromStudy]) {
+          for (const cold of [false, true]) {
+            if (cold) api.store.deleteForUser(stagingId, callerUserId);
+            const response = await write();
+            expect(response.status).toBe(409);
+            expect(response.body).toHaveProperty('nextAction', expect.stringContaining('Fix'));
+          }
+        }
+        expect(api.sql).not.toHaveBeenCalled();
+        expect(api.put).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each([
+      ['studio-demo', 'source_kind = "manual"'],
+      ['studio-demo', '# source_kind = "study-plan"\n[other]\nsource_kind = "study-plan"'],
+      ['custom', 'source_kind = "study-plan"'],
+    ])('preserves manual edits and compilation for %s without both compiler signals (%s)', async (repo, metadata) => {
+      const api = editorRoutes(repo, metadata);
+      expect(await api.read()).toMatchObject({ status: 200, body: { studioGenerated: false } });
+      expect((await api.edit()).status).toBe(200);
+      expect((await api.compile()).status).toBe(200);
+      expect(api.put).toHaveBeenCalled();
+    });
+
+    it('checks the current task.toml even when the cache describes a manual upload', async () => {
+      const api = editorRoutes('custom', '');
+      expect((await api.read()).status).toBe(200);
+      api.tree[api.toml] = Buffer.from(
+        '[task]\nname = "studio-demo/example"\n[metadata]\nsource_kind = "study-plan"\n'
+      );
+      for (const write of [api.edit, api.compile]) expect((await write()).status).toBe(409);
+      delete api.tree[api.toml];
+      for (const write of [api.edit, api.compile]) expect((await write()).status).toBe(409);
+      expect(api.put).not.toHaveBeenCalled();
+    });
+
+    it('rechecks metadata after the study query before writing compiled files', async () => {
+      const api = editorRoutes('studio-demo', '');
+      api.sql.mockImplementation(() => {
+        api.tree[api.toml] = Buffer.concat([api.tree[api.toml], Buffer.from('source_kind = "study-plan"\n')]);
+        return Promise.resolve([['1', JSON.stringify(api.metrics), '{}']]);
+      });
+      const result = await api.fromStudy();
+      expect(result.status).toBe(409);
+      expect(result.body).toHaveProperty('error', expect.stringContaining('metadata'));
+      expect(api.put).not.toHaveBeenCalled();
+    });
+
     it('returns the same checksum and exact bytes for an unchanged package, including empty files', async () => {
       const tree = taskTree();
       const opts = { ...options, stagingId, reader: makeInMemoryVolumeReader(tree) };
@@ -2899,7 +3025,7 @@ describe('Advanced in-place staged task editing (GET /files + POST /edit)', () =
       },
       {
         stagedTaskStore: store,
-        taskVolumeReader: makeExistingFolderVolumeReader(),
+        taskVolumeReader: makeExistingFolderVolumeReader('[task]\nname = "custom/edit-target"\n'),
         getCurrentUser: () => Promise.resolve(currentCaller),
         putVolumeFile: (volumePath, bytes, opts) => {
           putCalls.push({ path: volumePath, text: bytes.toString('utf8'), overwrite: opts?.overwrite });
@@ -3176,6 +3302,7 @@ describe('Advanced in-place staged task editing (GET /files + POST /edit)', () =
   });
 
   it('S2 + S3: POST /edit catches Refused (403/400) from putVolumeFile cleanly and refuses missing CSRF header with 400', async () => {
+    const taskToml = '[task]\nname = "custom/s2-task"\n';
     const sid = 'stg-0123456789abcdef01234567';
     const userHash = stagingUserHashOf('alice@example.com');
     const makePopulatedStore = () => {
@@ -3191,7 +3318,7 @@ describe('Advanced in-place staged task editing (GET /files + POST /edit)', () =
         taskName: 'custom/s2-task',
         taskChecksum: 'a'.repeat(64),
         files: [{ relPath: 'instruction.md', bytes: 10, sha256: sha256Hex('# Initial\n') }],
-        filesManifest: { 'instruction.md': sha256Hex('# Initial\n') },
+        filesManifest: { 'instruction.md': sha256Hex('# Initial\n'), 'task.toml': sha256Hex(taskToml) },
         editableContents: { 'instruction.md': '# Initial\n' },
         totalBytes: 10,
         hasMetricsJson: false,
@@ -3219,7 +3346,7 @@ describe('Advanced in-place staged task editing (GET /files + POST /edit)', () =
             fileSize: 10,
           },
         ]),
-      getFile: () => Promise.resolve(Buffer.from('# Initial\n', 'utf8')),
+      getFile: (path) => Promise.resolve(Buffer.from(path.endsWith('/task.toml') ? taskToml : '# Initial\n', 'utf8')),
     };
 
     // S3: missing CSRF header -> 400 before touching store/volume
@@ -3736,7 +3863,7 @@ describe('BUG-3 governed proof receipts (checksum-bound in tasks-staging.ts)', (
       },
       {
         stagedTaskStore: store,
-        taskVolumeReader: makeExistingFolderVolumeReader(),
+        taskVolumeReader: makeExistingFolderVolumeReader('[task]\nname = "custom/mc-target"\n'),
         getCurrentUser: () => Promise.resolve(currentCaller),
         oboRunSql: (stmt, params = {}) => {
           sqlQueries.push({ stmt, params });

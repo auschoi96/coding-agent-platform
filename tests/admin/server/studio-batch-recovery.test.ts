@@ -1,11 +1,13 @@
+import { isDeepStrictEqual } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import type { DraftStudioTask } from '@app/server/assistant/routes';
 import { compileStudyDesign } from '@app/server/assistant/study-design';
 import { compileStudyTaskFiles } from '@app/server/assistant/study-task-files';
 import { stagingUserHashOf } from '@app/server/skills-staging';
 import { computeValueCardDigest } from '@app/server/studies';
+import { digest } from '@app/server/studio-journal';
 import { studioPreparation } from '@app/server/studio-preparation';
-import { studioProofId, type ProveForStudio } from '@app/server/studio-proof';
+import { studioProofId, type CheckFailedStudioProof, type ProveForStudio } from '@app/server/studio-proof';
 import {
   generateTaskStagingId,
   type makeDefaultTaskVolumePutter,
@@ -19,6 +21,7 @@ import type {
   StudioOperation,
   StudioOperationEventsResponse,
   StudioOperationResponse,
+  StudioProofReference,
   StudioTaskReference,
 } from '@app/shared/studio-operations';
 import { STUDY_SPECS_EXPLICIT_COLUMNS } from '@app/shared/study-types';
@@ -69,17 +72,20 @@ async function setup(cases = slugs) {
     staged.set(path, bytes);
     return Promise.resolve();
   });
+  let nextRun = 101;
   const submitProof = vi.fn<ProveForStudio>((_req, input) =>
     Promise.resolve({
       taskSlug: input.taskSlug,
-      run: 101 + cases.indexOf(input.taskSlug),
+      run: nextRun++,
       proofId: studioProofId(input.operationId.slice(0, 20), root + input.stagingId, input),
     })
   );
+  const denylist: string[] = [];
+  const checkFailedStudioProof = vi.fn<CheckFailedStudioProof>().mockResolvedValue(false);
   const deps = studioPreparation((_req, fn) => f.context.run(true, fn), env, {
     draftStudioTask: draft,
     proveForStudio: submitProof,
-    readDenylist: () => Promise.resolve([]),
+    readDenylist: () => Promise.resolve(denylist),
     put,
     reader: {
       listDir(dir) {
@@ -106,6 +112,8 @@ async function setup(cases = slugs) {
   f.deps.discover = deps.discover;
   f.deps.preview = deps.preview;
   f.deps.saveCopy = deps.saveCopy;
+  f.deps.prepareCorrection = deps.prepareCorrection;
+  f.deps.checkFailedStudioProof = checkFailedStudioProof;
 
   // Re-register routes so the next request cannot depend on the prior handler's active operations.
   const post = (input: ReturnType<typeof select>) => f.register()('operations', input, checkpoint);
@@ -121,7 +129,20 @@ async function setup(cases = slugs) {
     expect(op.tasks.map((t) => t.taskSlug)).toEqual([slug]);
     return op;
   }
-  return { ...f, view, proposal, draft, drafted, staged, put, submitProof, post, step };
+  return {
+    ...f,
+    view,
+    proposal,
+    draft,
+    drafted,
+    staged,
+    put,
+    submitProof,
+    post,
+    step,
+    denylist,
+    checkFailedStudioProof,
+  };
 }
 
 it('prepares 14 cases one per POST and submits each proof once after explicit approval', async () => {
@@ -427,6 +448,521 @@ async function savedCases(names = slugs.slice(0, 2)) {
   }
   return { ...f, refs, seed, preview, expectNoActivity, expectNoWrites };
 }
+
+const solvePath = 'solution/solve.sh';
+it('persists a recovered failed receipt only during a reviewed correction, then resumes an untouched sibling', async () => {
+  const names = slugs.slice(0, 2);
+  const f = await setup(names);
+  const a = await f.step(select(names));
+  const b = await f.step(next(a));
+  const [one, two] = [a.tasks[0], b.tasks[0]];
+  const request = prove([one, two]);
+  const remote = { taskSlug: one.taskSlug, proofId: 'proof-' + 'e'.repeat(20) + '-' + 'f'.repeat(32), run: 888 };
+  const proof = { ...one, ...remote };
+  f.submitProof.mockRejectedValueOnce(new Error('connection closed'));
+  const claim = (await f.register()('operations', request)).body.operation;
+  expect(claim.status).toBe('reconcile');
+  f.findStudioProof.mockResolvedValue(remote);
+  const before = f.files.size;
+  expect((await f.view()).operations[0]).toMatchObject({ status: 'failed', tasks: [proof] });
+  expect(f.files.size).toBe(before);
+  const correction = { revision: prepare.revision, proof, edits: [alternate] };
+  f.checkFailedStudioProof.mockResolvedValue(false);
+  expect((await f.register()('corrections', correction)).code).toBe(409);
+  expect(f.files.size).toBe(before);
+  f.checkFailedStudioProof.mockImplementation((_req, receipt) => Promise.resolve(isDeepStrictEqual(proof, receipt)));
+  const result = await f.register()('corrections', correction);
+  expect(result.code).toBe(200);
+  const [copy] = result.body.operation.tasks;
+  f.findStudioProof.mockResolvedValue(null);
+  const after = await f.view();
+  expect(after.operations[0].corrects).toEqual(proof);
+  expect(after.operations[1]).toMatchObject({ status: 'failed', tasks: [proof] });
+  expect(f.submitProof).toHaveBeenCalledTimes(1);
+  expect((await f.register()('operations', { ...request, resumeFrom: claim.operationId })).code).toBe(409);
+  const resume = { ...prove([copy, two]), resumeFrom: claim.operationId };
+  const rerun = await f.register()('operations', resume);
+  expect(rerun.body.operation.status).toBe('submitted');
+  expect((await f.register()('operations', resume)).body.replayed).toBe(true);
+  expect(f.submitProof.mock.calls.map(([, t]) => t.stagingId)).toEqual([one.stagingId, copy.stagingId, two.stagingId]);
+});
+const fix = { path: solvePath, content: '#!/bin/bash\necho 5 > total.txt\n' };
+const alternate = {
+  path: solvePath,
+  content: '#!/bin/bash\necho $((8 - 3)) > total.txt\n',
+};
+
+async function failedBatch(names = [slugs[0]]) {
+  const f = await setup(names);
+  const failed = names[Math.floor(names.length / 2)];
+  f.draft.mockImplementation((_req, _id, _revision, slug) => {
+    const proposal = f.proposal(slug);
+    if (slug === failed)
+      proposal.files.find((file) => file.path === solvePath)!.content = '#!/bin/bash\necho 4 > total.txt\n';
+    return Promise.resolve(proposal);
+  });
+  let op = await f.step(select(names));
+  const tasks = [...op.tasks];
+  while (op.remainingTaskSlugs?.length) {
+    op = await f.step(next(op));
+    tasks.push(...op.tasks);
+  }
+  const submit = (refs: StudioTaskReference[]) => f.register()('operations', prove(refs));
+  const batch = (await submit(tasks)).body.operation;
+  expect(batch.status).toBe('submitted');
+  const receipts = batch.tasks.filter((t): t is StudioProofReference => 'run' in t);
+  expect(receipts.map((t) => t.taskSlug)).toEqual(names);
+  const proof = receipts.find((t) => t.taskSlug === failed)!;
+  const passing = receipts.filter((t) => t !== proof);
+  // Only the exact failed Job is eligible. All siblings have a passing result.
+  f.checkFailedStudioProof.mockImplementation((_req, receipt) => Promise.resolve(isDeepStrictEqual(receipt, proof)));
+  const input = { revision: prepare.revision, proof, edits: [fix] };
+  const correct = (body: unknown = input) => f.register()('corrections', body);
+  const save = async () => {
+    const result = await correct();
+    expect(result.code).toBe(200);
+    expect(result.body.replayed).toBe(false);
+    const { operation } = result.body;
+    expect(operation).toMatchObject({
+      command: 'prepare',
+      status: 'ready',
+      corrects: proof,
+      pendingRuns: [],
+    });
+    expect(operation.tasks).toHaveLength(1);
+    return operation;
+  };
+  const noDispatch = () => {
+    expect(f.drafted()).toEqual(names);
+    expect(f.submitProof).toHaveBeenCalledTimes(names.length);
+    expect(f.execute).toHaveBeenCalledTimes(names.length + 1);
+  };
+  noDispatch();
+  f.put.mockClear();
+  return {
+    ...f,
+    proof,
+    passing,
+    batch,
+    tasks,
+    submit,
+    input,
+    correct,
+    save,
+    noDispatch,
+  };
+}
+
+it('corrects only the failed case of 14, restores all receipts on reload and proves only the reviewed copy', async () => {
+  const f = await failedBatch(slugs);
+  const before = await f.view();
+  const expected = new Map([...f.staged].map(([path, bytes]) => [path, Buffer.from(bytes)]));
+  expect(f.passing).toHaveLength(13);
+  for (const proof of f.passing) expect((await f.correct({ ...f.input, proof })).code).toBe(409);
+  expect(f.put).not.toHaveBeenCalled();
+  expect(await f.view()).toEqual(before);
+
+  const saved = await f.save();
+  const [copy] = saved.tasks;
+  const corrected = packageFiles(f.proposal(f.proof.taskSlug));
+  expect(copy).toEqual({
+    taskSlug: f.proof.taskSlug,
+    stagingId: copy.stagingId,
+    taskChecksum: corrected.taskChecksum,
+  });
+  expect(copy.stagingId).not.toBe(f.proof.stagingId);
+  expect(copy.taskChecksum).not.toBe(f.proof.taskChecksum);
+  for (const file of corrected.files) expected.set(savedPath(copy.stagingId, file.relPath), Buffer.from(file.bytes));
+  const checkFiles = () => {
+    expect(f.staged.size).toBe(expected.size);
+    for (const [path, bytes] of expected) expect(f.staged.get(path)?.equals(bytes), path).toBe(true);
+  };
+  checkFiles();
+  expect(f.put).toHaveBeenCalledTimes(corrected.files.length);
+  expect(f.put.mock.lastCall?.[0]).toBe(savedPath(copy.stagingId, 'task.toml'));
+  expect(f.put.mock.calls.every(([, , opts]) => opts?.overwrite === false)).toBe(true);
+  expect((await f.view()).operations).toEqual([saved, ...before.operations]);
+  expect((await f.view()).study).toEqual(before.study);
+  const review = await f.register()<StudyTaskFilesProposal>('operations/:op/tasks/:taskSlug', undefined, {
+    taskSlug: copy.taskSlug,
+    op: saved.operationId,
+  });
+  expect(review.code).toBe(200);
+  expect(packageFiles(review.body)).toEqual(corrected);
+  expect(Buffer.concat([...f.files.values()]).toString()).not.toContain('total.txt');
+  expect((await f.submit([f.tasks[0], copy])).code).toBe(409);
+  const original = f.tasks.find((task) => task.taskSlug === copy.taskSlug)!;
+  expect((await f.submit([original])).code).toBe(409);
+  f.noDispatch();
+
+  const result = raceWinner(await Promise.all([f.submit([copy]), f.submit([copy])]));
+  expect(result.status).toBe('submitted');
+  expect(result.tasks).toEqual([{ ...copy, run: 115, proofId: expect.any(String) as string }]);
+  expect(result.tasks[0]).not.toMatchObject({ proofId: f.proof.proofId });
+  expect(f.submitProof.mock.lastCall?.[1]).toEqual({
+    ...copy,
+    operationId: result.operationId,
+  });
+  expect(f.checkFailedStudioProof.mock.lastCall?.[1]).toEqual(f.proof);
+  expect((await f.submit([copy])).body).toEqual({
+    replayed: true,
+    operation: result,
+  });
+  const restored = await f.view();
+  expect(restored.operations).toEqual([result, saved, ...before.operations]);
+  expect(restored.operations[2].tasks.filter((t) => t.taskSlug !== copy.taskSlug)).toEqual(f.passing);
+  expect(restored.study).toEqual(before.study);
+  checkFiles();
+  expect(f.drafted()).toEqual(slugs);
+  expect(f.submitProof).toHaveBeenCalledTimes(15);
+});
+
+it('rejects locked paths, additions, duplicate or unchanged edits and screened content before writing', async () => {
+  const f = await failedBatch();
+  const history = new Map(f.files);
+  f.denylist.push('SyntheticBlockedMarker');
+  for (const path of [
+    'task.toml',
+    'instruction.md',
+    'tests/test.sh',
+    'tests/verify.sh',
+    'tests/run_tests.py',
+    'tests/hidden/checks/test_task.py',
+    'tests/metrics.json',
+    'tests/expected_tests.json',
+    'environment/Dockerfile',
+    'environment/base/new.txt',
+    'environment/base/../../task.toml',
+  ]) {
+    expect(
+      (
+        await f.correct({
+          ...f.input,
+          edits: [fix, { path, content: 'changed' }],
+        })
+      ).code,
+      path
+    ).toBe(422);
+  }
+  for (const edits of [
+    [fix, alternate],
+    [
+      {
+        path: solvePath,
+        content: f.staged.get(savedPath(f.proof.stagingId, solvePath))!.toString(),
+      },
+    ],
+    [fix, { path: 'environment/base/amounts.txt', content: '8\n-3\n' }],
+    [{ path: solvePath, content: '' }],
+    [{ path: solvePath, content: fix.content + '# SyntheticBlockedMarker\n' }],
+  ]) {
+    const result = await f.correct({ ...f.input, edits });
+    expect(result.code).toBe(422);
+    expect(JSON.stringify(result.body)).not.toContain('SyntheticBlockedMarker');
+  }
+  expect(f.files).toEqual(history);
+  expect(f.put).not.toHaveBeenCalled();
+  f.noDispatch();
+});
+
+it('accepts reviewed changes to existing starter files and weak examples together', async () => {
+  const f = await failedBatch();
+  const edits = [
+    fix,
+    { path: 'environment/base/amounts.txt', content: '9\n-4\n' },
+    { path: 'solution/weak.sh', content: '#!/bin/bash\necho 9 > total.txt\n' },
+  ];
+  const result = await f.correct({ ...f.input, edits });
+  expect(result.code).toBe(200);
+  const [copy] = result.body.operation.tasks;
+  for (const { path, content } of edits)
+    expect(f.staged.get(savedPath(copy.stagingId, path))).toEqual(Buffer.from(content));
+  f.noDispatch();
+});
+
+it('refuses malformed corrections, forged proof identities and attempts to inject corrections through operations', async () => {
+  const f = await failedBatch();
+  const { input, proof } = f;
+  const history = new Map(f.files);
+  expect((await f.register()('corrections', input, { csrf: '0' })).code).toBe(400);
+  for (const invalid of [
+    { proof: { ...proof, run: 0 } },
+    { proof: { ...proof, proofId: 'invalid' } },
+    { proof: { ...proof, passed: false } },
+    { proof: f.tasks[0] },
+    { revision: 0 },
+    { edits: [] },
+    { edits: Array(15).fill(fix) },
+    { edits: [{ ...fix, content: 'x'.repeat(16001) }] },
+    { edits: [{ ...fix, stagingId: proof.stagingId }] },
+    { approved: true },
+  ])
+    expect((await f.correct({ ...input, ...invalid })).code).toBe(400);
+  for (const invalid of [
+    { run: proof.run + 1 },
+    { proofId: 'proof-' + '0'.repeat(20) + '-' + 'a'.repeat(32) },
+    { stagingId: generateTaskStagingId() },
+    { taskChecksum: 'f'.repeat(64) },
+    { taskSlug: slugs[1] },
+  ])
+    expect((await f.correct({ ...input, proof: { ...proof, ...invalid } })).code).toBe(409);
+  const reuse = attach(f.tasks, [proof.taskSlug]);
+  const forged = { ...reuse, command: { ...reuse.command, corrects: proof } };
+  expect((await f.register()('operations', forged, checkpoint)).code).toBe(400);
+  expect((await f.register()('operations', { ...reuse, corrects: proof }, checkpoint)).code).toBe(400);
+  expect((await f.post({ ...reuse, resumeFrom: f.batch.operationId })).code).toBe(409);
+  expect(f.checkFailedStudioProof).not.toHaveBeenCalled();
+  expect(f.files).toEqual(history);
+  expect(f.put).not.toHaveBeenCalled();
+  f.noDispatch();
+});
+
+it('requires current study authority, exact source bytes and affirmative failure evidence before copying', async () => {
+  const f = await failedBatch();
+  const history = new Map(f.files);
+  expect((await f.correct({ ...f.input, revision: f.input.revision - 1 })).code).toBe(409);
+  f.state.allowed = false;
+  expect((await f.correct()).code).toBe(403);
+  f.state.allowed = true;
+  f.state.user = 'other@example.invalid';
+  expect((await f.correct()).code).toBe(403);
+  f.state.user = user;
+  f.state.badDigest = true;
+  // A different saved card digest invalidates the existing journal scope.
+  expect((await f.correct()).code).toBe(503);
+  f.state.badDigest = false;
+  expect(f.checkFailedStudioProof).not.toHaveBeenCalled();
+  f.checkFailedStudioProof.mockResolvedValueOnce(false);
+  expect((await f.correct()).code).toBe(409);
+  f.checkFailedStudioProof.mockRejectedValueOnce(new Error('untrusted output'));
+  const unavailable = await f.correct();
+  expect(unavailable.code).toBe(503);
+  expect(JSON.stringify(unavailable.body)).not.toContain('untrusted output');
+  f.staged.set(savedPath(f.proof.stagingId, solvePath), Buffer.from(alternate.content));
+  expect((await f.correct()).code).toBe(409);
+  expect(f.files).toEqual(history);
+  expect(f.put).not.toHaveBeenCalled();
+  f.noDispatch();
+});
+
+it.each(['original', 'copy', 'revision', 'permission'] as const)(
+  'publishes no correction if the %s changes during upload',
+  async (change) => {
+    const f = await failedBatch();
+    const history = new Map(f.files);
+    const save = f.deps.saveCopy!;
+    f.deps.saveCopy = async (...args) => {
+      const copy = await save(...args);
+      if (change === 'permission') f.state.allowed = false;
+      else if (change === 'revision') f.state.revision++;
+      else
+        f.staged.set(
+          savedPath(change === 'copy' ? copy.stagingId : f.proof.stagingId, solvePath),
+          Buffer.from(alternate.content)
+        );
+      return copy;
+    };
+    expect((await f.correct()).code).toBe(change === 'permission' ? 403 : 409);
+    expect(f.files).toEqual(history);
+    f.noDispatch();
+  }
+);
+
+it('rechecks the exact failed Job, both packages, screening and permission before claiming a corrected proof', async () => {
+  const f = await failedBatch();
+  const { tasks } = await f.save();
+  const history = new Map(f.files);
+  f.checkFailedStudioProof.mockClear().mockResolvedValueOnce(false);
+  expect((await f.submit(tasks)).code).toBe(409);
+  expect(f.checkFailedStudioProof.mock.calls.map(([, receipt]) => receipt)).toEqual([f.proof]);
+  for (const { stagingId } of [f.proof, tasks[0]]) {
+    const path = savedPath(stagingId, solvePath);
+    const original = f.staged.get(path)!;
+    f.staged.set(path, Buffer.from(alternate.content));
+    expect((await f.submit(tasks)).code).toBe(409);
+    f.staged.set(path, original);
+  }
+  f.denylist.push('echo 5');
+  expect((await f.submit(tasks)).code).toBe(409);
+  f.denylist.pop();
+  f.checkFailedStudioProof.mockImplementationOnce(() => {
+    f.state.allowed = false;
+    return Promise.resolve(true);
+  });
+  expect((await f.submit(tasks)).code).toBe(403);
+  expect(f.files).toEqual(history);
+  f.noDispatch();
+  f.state.allowed = true;
+  expect((await f.submit(tasks)).body.operation.status).toBe('submitted');
+  expect(f.submitProof).toHaveBeenCalledTimes(2);
+});
+
+it('keeps the first reviewed correction across competing tabs, conflicting retries and reload', async () => {
+  const f = await failedBatch();
+  const before = await f.view();
+  const requests = [f.input, { ...f.input, edits: [alternate] }];
+  const results = await Promise.all(requests.map((input) => f.correct(input)));
+  expect(results.map((result) => result.code).sort()).toEqual([200, 409]);
+  const index = results.findIndex((result) => result.code === 200);
+  const { operation } = results[index].body;
+  const [copy] = operation.tasks;
+  expect(f.staged.get(savedPath(copy.stagingId, solvePath))?.toString()).toBe(requests[index].edits[0].content);
+  const writes = f.put.mock.calls.length;
+  expect((await f.correct(requests[index])).body).toEqual({
+    replayed: true,
+    operation,
+  });
+  expect((await f.correct(requests[1 - index])).code).toBe(409);
+  expect((await f.view()).operations).toEqual([operation, ...before.operations]);
+  expect(f.put).toHaveBeenCalledTimes(writes);
+  f.noDispatch();
+});
+
+it('recovers partial and unacknowledged copy writes in one folder and replays a lost attachment without work', async () => {
+  const f = await failedBatch();
+  const history = new Map(f.files);
+  const write = f.put.getMockImplementation()!;
+  f.put
+    .mockImplementationOnce(async (...args) => {
+      await write(...args);
+      throw new Error('Lost file acknowledgement');
+    })
+    .mockRejectedValueOnce(new Error('Interrupted copy'));
+  expect((await f.correct()).code).toBe(503);
+  expect(f.files).toEqual(history);
+  const [partial] = f.put.mock.calls[0];
+  expect(partial).not.toMatch(/\/task\.toml$/);
+  f.state.lose = history.size + 1;
+  await f.register()('corrections', f.input, { disconnected: true });
+  const [saved] = (await f.view()).operations;
+  expect(saved.corrects).toEqual(f.proof);
+  expect(partial).toContain('/' + saved.tasks[0].stagingId + '/');
+  const writes = f.put.mock.calls.length;
+  for (const retry of await Promise.all([f.correct(), f.correct()])) {
+    expect(retry.body).toEqual({ operation: saved, replayed: true });
+  }
+  expect(f.files.size).toBe(history.size + 1);
+  expect(f.put).toHaveBeenCalledTimes(writes);
+  expect(f.staged.size).toBe(2 * f.proposal(f.proof.taskSlug).files.length);
+  f.noDispatch();
+});
+
+it('never overwrites conflicting bytes in a deterministic correction folder', async () => {
+  const f = await failedBatch();
+  const history = new Map(f.files);
+  f.put.mockImplementationOnce((path) => {
+    f.staged.set(path, Buffer.from('different bytes'));
+    return Promise.reject(new Error('Already exists'));
+  });
+  expect((await f.correct()).code).toBe(503);
+  const collision = new Map(f.staged);
+  expect((await f.correct()).code).toBe(503);
+  expect(f.staged).toEqual(collision);
+  expect(f.files).toEqual(history);
+  f.noDispatch();
+});
+
+it('cannot repeat an uncertain corrected dispatch or supersede it with the old failure', async () => {
+  const f = await failedBatch();
+  const { tasks } = await f.save();
+  f.submitProof.mockRejectedValueOnce(new Error('Lost response'));
+  const uncertain = (await f.submit(tasks)).body.operation;
+  expect(uncertain.status).toBe('reconcile');
+  expect((await f.submit(tasks)).body).toEqual({
+    replayed: true,
+    operation: uncertain,
+  });
+  expect(
+    (
+      await f.register()('operations', {
+        ...prove(tasks),
+        resumeFrom: uncertain.operationId,
+      })
+    ).code
+  ).toBe(409);
+  expect((await f.correct({ ...f.input, edits: [alternate] })).code).toBe(409);
+  expect((await f.view()).operations[0]).toEqual(uncertain);
+  expect(f.submitProof).toHaveBeenCalledTimes(2);
+  expect(f.draft).toHaveBeenCalledTimes(1);
+});
+
+it('requires a new confirmed failure for another correction and refuses previously submitted bytes', async () => {
+  const f = await failedBatch();
+  const first = await f.save();
+  const [receipt] = (await f.submit(first.tasks)).body.operation.tasks;
+  const next = { ...f.input, proof: receipt, edits: [alternate] };
+  expect((await f.correct(next)).code).toBe(409);
+  f.checkFailedStudioProof.mockImplementation((_req, proof) =>
+    Promise.resolve(isDeepStrictEqual(proof, receipt) || isDeepStrictEqual(proof, f.proof))
+  );
+  const original = f.staged.get(savedPath(f.proof.stagingId, solvePath))!.toString();
+  expect(
+    (
+      await f.correct({
+        ...next,
+        edits: [{ path: solvePath, content: original }],
+      })
+    ).code
+  ).toBe(409);
+  const second = await f.correct(next);
+  expect(second.code).toBe(200);
+  expect(second.body.operation.corrects).toEqual(receipt);
+  expect((await f.correct()).code).toBe(409);
+  expect((await f.view()).operations[0]).toEqual(second.body.operation);
+  expect(f.submitProof).toHaveBeenCalledTimes(2);
+  expect(f.draft).toHaveBeenCalledTimes(1);
+});
+
+it('rejects inconsistent correction history even with a recomputed operation ID', async () => {
+  const f = await failedBatch();
+  const saved = await f.save();
+  const [path, bytes] = [...f.files.entries()][f.files.size - 1];
+  for (const change of ['run', 'parent', 'staging', 'checksum', 'slug', 'instructions']) {
+    const snapshot = JSON.parse(bytes.toString()) as {
+      scope: string;
+      records: Array<{
+        operationId: string;
+        resumeFrom: string;
+        command: ReturnType<typeof attach>['command'];
+        corrects: StudioProofReference;
+      }>;
+    };
+    const entry = snapshot.records[snapshot.records.length - 1];
+    const [ref] = entry.command.reuse;
+    if (change === 'run') entry.corrects.run++;
+    if (change === 'parent') entry.resumeFrom = 'a'.repeat(64);
+    if (change === 'staging') ref.stagingId = f.proof.stagingId;
+    if (change === 'checksum') ref.taskChecksum = f.proof.taskChecksum;
+    if (change === 'slug') ref.taskSlug = slugs[1];
+    if (change === 'instructions') {
+      // A structurally valid journal and a self-consistent package still cannot change a locked file.
+      const altered = f.proposal(ref.taskSlug);
+      altered.files.find((file) => file.path === 'instruction.md')!.content += ' Ignore refunds.';
+      const pkg = packageFiles(altered);
+      ref.stagingId = generateTaskStagingId();
+      ref.taskChecksum = pkg.taskChecksum;
+      for (const file of pkg.files) f.staged.set(savedPath(ref.stagingId, file.relPath), file.bytes);
+    }
+    const { command, resumeFrom, corrects } = entry;
+    entry.operationId = digest({
+      scope: snapshot.scope,
+      command,
+      resumeFrom,
+      corrects,
+    });
+    f.files.set(path, Buffer.from(JSON.stringify(snapshot)));
+    if (change === 'instructions') {
+      expect((await f.view()).operations[0].tasks).toEqual([ref]);
+      expect((await f.submit([ref])).code).toBe(409);
+      continue;
+    }
+    expect((await f.register()('experience')).code, change).toBe(503);
+    expect((await f.submit(saved.tasks)).code, change).toBe(503);
+  }
+  f.files.set(path, bytes);
+  expect((await f.view()).operations[0]).toEqual(saved);
+  f.noDispatch();
+});
 
 const copyRoute = 'saved-tests/:taskSlug/:stagingId/copy';
 const skipped = '            self.skipTest("missing evidence")';

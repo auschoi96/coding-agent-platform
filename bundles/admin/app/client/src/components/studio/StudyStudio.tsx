@@ -19,6 +19,7 @@ import {
 } from '@databricks/appkit-ui/react';
 import { useInRouterContext, useSearchParams } from 'react-router';
 import { Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
+import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
 import { AUTH_FAILURE_EVENT, KitContext } from '@/lib/kit';
 import { ChatSetup } from '@/lib/studio-setup';
 import { resolveEvalsHubView } from '@/lib/navigation';
@@ -1913,6 +1914,11 @@ function StudioContent({
   }
 
   const isStudyLocked = isStudyStatusSealed(activeStudy.status);
+  // Step 5 records proofs manually. A missing entry can still have a passing
+  // run, so let the user match the staged files before requesting any proof.
+  const recoverySlugs = activeStudy.claims_matrix?.rows
+    .filter(({ proof_status: proof }) => !proof?.good || !proof.nop || !proof.integrity)
+    .map((row) => row.task_slug);
   const step1Validation = validateStep1Client(activeStudy.study_id, draftSubject);
   const step2Validation = validateStep2Client(draftBrief);
   const step6Validation = validateStep6EnvironmentClient(draftEnvironment);
@@ -2919,6 +2925,36 @@ function StudioContent({
           </CardContent>
         </Card>
       )}
+
+      {activeStep === 7 && !inChat && canEdit && !isStudyLocked && kit?.target && recoverySlugs?.length ? (
+        <section
+          className="space-y-3 rounded-lg border border-border bg-card p-4 text-sm"
+          data-testid="step7-task-editor"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-semibold">Task editor</h2>
+            {conversational && (
+              <Button type="button" variant="outline" size="sm" disabled={busy} onClick={() => setMode('chat')}>
+                Review verification in chat
+              </Button>
+            )}
+          </div>
+          <p>
+            {conversational &&
+              'For tests prepared in chat, return there to fix a failed case and keep its passing results. '}
+            For manually uploaded tests, choose “Upload or recover files”, then “Find previous uploads”. Match the
+            staging ID and prove only the corrected copy.
+          </p>
+          <BenchmarkTaskUploadPanel
+            key={JSON.stringify([kit.user, activeCalKey])}
+            studio={{
+              target: kit.target,
+              suitePath: activeStudy.claims_matrix?.suite_name ?? '',
+              plannedSlugs: recoverySlugs,
+            }}
+          />
+        </section>
+      ) : null}
 
       {activeStep === 7 && (
         <Card data-testid="study-step-7">

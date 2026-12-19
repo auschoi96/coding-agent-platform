@@ -65,6 +65,27 @@ vi.mock('@databricks/appkit-ui/react', () => {
     CardDescription: passthrough('div'),
     CardHeader: passthrough('div'),
     CardTitle: passthrough('div'),
+    Dialog: ({
+      open,
+      children,
+      onOpenChange,
+    }: {
+      open: boolean;
+      children: ReactNode;
+      onOpenChange: (open: boolean) => void;
+    }) =>
+      open ? (
+        <div>
+          <button type="button" data-testid="close-dialog" onClick={() => onOpenChange(false)}>
+            Close
+          </button>
+          {children}
+        </div>
+      ) : null,
+    DialogContent: passthrough('div'),
+    DialogDescription: passthrough('div'),
+    DialogHeader: passthrough('div'),
+    DialogTitle: passthrough('div'),
     Empty: passthrough('div'),
     EmptyDescription: passthrough('div'),
     EmptyHeader: passthrough('div'),
@@ -891,7 +912,7 @@ describe('StudyStepRail & Step 7 Seal Study Lock — digest badges & two-stage l
   });
 });
 
-describe('StudyStudio next11 Step 1 / Step 2 / Step 6 interactive fixes', () => {
+describe('StudyStudio interactive editing and navigation', () => {
   type DomNode = {
     tagName?: string;
     textContent?: string | null;
@@ -958,6 +979,126 @@ describe('StudyStudio next11 Step 1 / Step 2 / Step 6 interactive fixes', () => 
   afterEach(() => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  const kit = {
+    catalog: 'demo_kit',
+    kitFolder: '/Workspace/Users/admin/kit',
+    target: 'prod',
+    probeAppId: 'probe-1',
+    workspaceUrl: 'https://ws.example.com',
+    user: 'approver@example.com',
+  };
+
+  it('opens a staged case directly from Manual Step 7 and returns to chat without writes or starting proof', async () => {
+    const matrix = makeValidMatrix();
+    const row = { ...matrix.rows[0], origin: 'uploaded' as const };
+    const passing = Array.from({ length: 13 }, (_, i) => ({
+      ...row,
+      task_slug: 'passed-' + i,
+    }));
+    matrix.rows = [...passing, { ...row, task_slug: 'needs-repair', proof_status: null }];
+    const study = makeStudy({
+      current_step: 7,
+      status: 'card_locked',
+      value_card_digest: '1'.repeat(64),
+      claims_matrix: matrix,
+      metrics: makeValidMetrics(),
+      arms_plan: makeValidArmsPlan(),
+    });
+    const json = (data: unknown) => Promise.resolve(Response.json(data));
+    const requests = vi.fn((url: string, _init?: RequestInit) => {
+      if (url.endsWith('/suites'))
+        return json({
+          activeEvalSuite: 'envs/prod/suites/default.yaml',
+          suites: [],
+          customTasks: [],
+        });
+      if (url.endsWith('/staged'))
+        return json({
+          tasks: [...matrix.rows.map((r) => r.task_slug), 'unrelated'].map((suggestedSlug) => ({
+            stagingId: 'id-' + suggestedSlug,
+            suggestedSlug,
+            suggestedRepo: 'study',
+            files: [],
+            stagedAt: '2026-12-19T00:00:00Z',
+          })),
+        });
+      return json({ runs: [], sessions: [] });
+    });
+    vi.stubGlobal('fetch', requests);
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <KitContext.Provider value={{ ...kit, studioConversation: true }}>
+        <StudyStudio
+          initialState={{
+            kind: 'ready',
+            studies: [study],
+            canEdit: true,
+            activeStudyId: study.study_id,
+            activeStep: 7,
+          }}
+        />
+      </KitContext.Provider>,
+      dom.container
+    );
+    const node = (id: string) => byTestId(dom.container, id);
+    try {
+      expect(node('step7-task-editor')).toBeUndefined();
+      await clickBtn(node('studio-manual-mode'));
+      expect(node('study-step-7')).toBeDefined();
+      expect(node('step7-task-editor')?.textContent).toContain(matrix.suite_name);
+      await clickBtn(node('open-upload-task-dialog'));
+      await clickBtn(node('studio-recover-uploads'));
+      for (const task of passing) expect(node('recover-staged-id-' + task.task_slug)).toBeUndefined();
+      expect(node('recover-staged-id-unrelated')).toBeUndefined();
+      await clickBtn(node('recover-staged-id-needs-repair'));
+      expect(node('task-advanced-editor')).toBeDefined();
+      await clickBtn(node('prove-staged-task-btn'));
+      expect(node('prove-confirm-dialog')?.textContent).toContain('Prove needs-repair');
+      await clickBtn(findAll(dom.container, (n) => n.getAttribute?.('data-testid') === 'close-dialog').at(-1));
+      await clickBtn(node('close-dialog'));
+      await clickBtn(
+        findAll(dom.container, (n) => n.tagName === 'BUTTON' && n.textContent === 'Review verification in chat')[0]
+      );
+      expect(node('studio-manual-mode')).toBeDefined();
+      expect(node('step7-task-editor')).toBeUndefined();
+      expect(requests.mock.calls.every(([, init]) => (init?.method ?? 'GET') === 'GET')).toBe(true);
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it('omits Step 7 recovery for read-only, sealed and fully recorded plans', () => {
+    function manual(canEdit: boolean, sealed: boolean, recorded: boolean) {
+      const matrix = makeValidMatrix();
+      if (!recorded) matrix.rows[0].proof_status = null;
+      const study = makeStudy({
+        current_step: 7,
+        status: sealed ? 'study_locked' : 'card_locked',
+        claims_matrix: matrix,
+        value_card_digest: '1'.repeat(64),
+        study_lock_digest: sealed ? '2'.repeat(64) : null,
+      });
+      return renderToStaticMarkup(
+        <KitContext.Provider value={kit}>
+          <StudyStudio
+            initialState={{
+              kind: 'ready',
+              studies: [study],
+              canEdit,
+              activeStudyId: study.study_id,
+              activeStep: 7,
+            }}
+          />
+        </KitContext.Provider>
+      );
+    }
+    expect(manual(true, false, false)).toContain('step7-task-editor');
+    expect(manual(false, false, false)).not.toContain('step7-task-editor');
+    expect(manual(true, true, false)).not.toContain('step7-task-editor');
+    expect(manual(true, false, true)).not.toContain('step7-task-editor');
   });
 
   it('header renders New Study button when studies exist for editors and toggles the intake card', async () => {
@@ -1062,7 +1203,10 @@ describe('StudyStudio next11 Step 1 / Step 2 / Step 6 interactive fixes', () => 
 
       expect(calls).toHaveLength(1);
       expect(calls[0].url).toBe('/api/cc/studies');
-      const submitted = calls[0].body as { study_id: string; subject: StudySpecRevision['subject'] };
+      const submitted = calls[0].body as {
+        study_id: string;
+        subject: StudySpecRevision['subject'];
+      };
       expect(submitted.subject.subject_kind).toBe('byo_agent_runtime');
       expect(submitted.subject.byo_runtime?.sdk_package).toBe('custom-agent-sdk==1.2.3');
       mounted.unmount();
@@ -1128,8 +1272,12 @@ describe('StudyStudio next11 Step 1 / Step 2 / Step 6 interactive fixes', () => 
       expect(calls).toHaveLength(2);
       expect(calls[0].url).toBe(`/api/cc/studies/${freshStudy.study_id}/revisions`);
       expect(calls[1].url).toBe(`/api/cc/studies/${freshStudy.study_id}`);
-      expect(calls[0].body).toMatchObject({ expected_revision: freshStudy.revision_num });
-      const submitted = calls[0].body as { purpose_brief: NonNullable<StudySpecRevision['purpose_brief']> };
+      expect(calls[0].body).toMatchObject({
+        expected_revision: freshStudy.revision_num,
+      });
+      const submitted = calls[0].body as {
+        purpose_brief: NonNullable<StudySpecRevision['purpose_brief']>;
+      };
       expect(submitted.purpose_brief.citations).toEqual([{ source: 'benchmark_examples', ref: 'ex-001' }]);
       expect(submitted.purpose_brief.pillars).toEqual([
         { id: 'P1', title: 'Correctness', description: 'Deterministic pytest verifier pass rate.' },
@@ -1479,7 +1627,9 @@ describe('StudyStudio next11 Step 1 / Step 2 / Step 6 interactive fixes', () => 
     const walk = (root: object, pred: (n: Record<string, unknown>) => boolean): Record<string, unknown>[] => {
       const out: Record<string, unknown>[] = [];
       const visit = (raw: object) => {
-        const n = raw as Record<string, unknown> & { childNodes?: readonly object[] };
+        const n = raw as Record<string, unknown> & {
+          childNodes?: readonly object[];
+        };
         if (pred(n)) out.push(n);
         for (const child of n.childNodes ?? []) visit(child);
       };
@@ -1495,7 +1645,12 @@ describe('StudyStudio next11 Step 1 / Step 2 / Step 6 interactive fixes', () => 
     const propsOf = (node: Record<string, unknown>) => {
       const k = Object.keys(node).find((x) => x.startsWith('__reactProps$'));
       return k
-        ? (node[k] as { onClick?: (e: unknown) => void; onChange?: (e: unknown) => void } | undefined)
+        ? (node[k] as
+            | {
+                onClick?: (e: unknown) => void;
+                onChange?: (e: unknown) => void;
+              }
+            | undefined)
         : undefined;
     };
 
