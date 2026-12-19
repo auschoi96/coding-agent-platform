@@ -74,6 +74,66 @@ afterEach(() => {
 });
 
 describe('TaskAdvancedEditor', () => {
+  it('keeps Studio files readable without edit or compile controls, including across task switches', async () => {
+    const manual: StagedBenchmarkTaskSummary = {
+      stagingId: 'stg-111111111111111111111111',
+      suggestedRepo: 'studio-demo',
+      suggestedSlug: 'example',
+      taskName: 'studio-demo/example',
+      taskChecksum: '',
+      files: [],
+      totalBytes: 0,
+      hasMetricsJson: false,
+      usesFromSessionTemplate: false,
+      stagedAt: '2026-12-19T10:00:00Z',
+      expiresAt: '',
+    };
+    const generated = { ...manual, stagingId: 'stg-222222222222222222222222' };
+    const requests = vi.fn((url: string) => {
+      const studioGenerated = url.includes(generated.stagingId);
+      return Promise.resolve(
+        Response.json({
+          stagingId: studioGenerated ? generated.stagingId : manual.stagingId,
+          studioGenerated,
+          files: [
+            { relPath: 'instruction.md', content: studioGenerated ? 'Generated instructions' : 'Manual instructions' },
+          ],
+        })
+      );
+    });
+    vi.stubGlobal('fetch', requests);
+    const dom = installTestDom();
+    const editor = (staged: StagedBenchmarkTaskSummary) => (
+      <TaskAdvancedEditor staged={staged} onTaskEdited={vi.fn()} />
+    );
+    const mounted = mountReact(editor(manual), dom.container);
+    const node = (id: string) => findNode(dom.container, (n) => n.getAttribute?.('data-testid') === id);
+    const open = () =>
+      act(async () => {
+        const toggle = getReactProps(node('task-advanced-editor'))?.onToggle as (event: unknown) => void;
+        toggle({ currentTarget: { open: true } });
+        await Promise.resolve();
+      });
+    try {
+      await open();
+      expect(node('save-task-edits-btn')).not.toBeNull();
+      expect(node('compile-metrics-submit-btn')).not.toBeNull();
+      mounted.rerender(editor(generated));
+      expect(node('task-compile-metrics-section')).toBeNull();
+      await open();
+      expect(dom.container.textContent).toContain('Generated instructions');
+      expect(dom.container.textContent).toContain('read-only');
+      expect(dom.container.textContent).toContain('Fix');
+      expect(findNode(dom.container, (n) => ['BUTTON', 'INPUT', 'TEXTAREA'].includes(n.tagName ?? ''))).toBeNull();
+      expect(requests.mock.calls.map(([url]) => url)).toEqual(
+        [manual, generated].map((s) => `/api/cc/benchmarks/staged-task/${s.stagingId}/files`)
+      );
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
   it('starts collapsed, loads files when opened, adds tests/metrics.json, and saves edits with proofInvalidated callback', async () => {
     const staged: StagedBenchmarkTaskSummary = {
       stagingId: 'stg-111111111111111111111111',
@@ -99,6 +159,7 @@ describe('TaskAdvancedEditor', () => {
             new Response(
               JSON.stringify({
                 stagingId: staged.stagingId,
+                studioGenerated: false,
                 taskChecksum: staged.taskChecksum,
                 files: [
                   {
@@ -253,6 +314,7 @@ describe('TaskAdvancedEditor', () => {
             new Response(
               JSON.stringify({
                 stagingId: staged.stagingId,
+                studioGenerated: false,
                 taskChecksum: staged.taskChecksum,
                 files: diskFiles,
               }),
@@ -518,6 +580,7 @@ describe('TaskAdvancedEditor', () => {
             new Response(
               JSON.stringify({
                 stagingId: staged.stagingId,
+                studioGenerated: false,
                 taskChecksum: compileCallCount === 0 ? staged.taskChecksum : 'f'.repeat(64),
                 files: currentDiskFiles,
               }),
@@ -671,6 +734,7 @@ describe('TaskAdvancedEditor', () => {
             new Response(
               JSON.stringify({
                 stagingId: taskA.stagingId,
+                studioGenerated: false,
                 taskChecksum: taskA.taskChecksum,
                 files: [
                   { relPath: 'instruction.md', content: '# Task A\n', bytes: 9, sha256: '1'.repeat(64) },
@@ -691,6 +755,7 @@ describe('TaskAdvancedEditor', () => {
             new Response(
               JSON.stringify({
                 stagingId: taskB.stagingId,
+                studioGenerated: false,
                 taskChecksum: taskB.taskChecksum,
                 files: [{ relPath: 'instruction.md', content: '# Task B\n', bytes: 9, sha256: '3'.repeat(64) }],
               }),

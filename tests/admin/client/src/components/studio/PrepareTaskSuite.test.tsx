@@ -109,6 +109,7 @@ const proofs = slugs.map((taskSlug, i) => ({
 }));
 const studyApi = '/api/cc/studies/' + study.study_id;
 const operations = studyApi + '/operations';
+const corrections = studyApi + '/corrections';
 const experience = studyApi + '/experience';
 const prepared = proofs.map(({ taskSlug, stagingId }) => ({ taskSlug, stagingId, taskChecksum: digest }));
 const recovered = prepared.map((task, i) => ({
@@ -132,7 +133,11 @@ let dom: ReturnType<typeof installTestDom>;
 let app: ReturnType<typeof mountReact>;
 let changeId: string;
 let respond: (path: string, value: Record<string, unknown>) => unknown;
-const posts: Array<{ path: string; body: Record<string, unknown>; headers: Headers }> = [];
+const posts: Array<{
+  path: string;
+  body: Record<string, unknown>;
+  headers: Headers;
+}> = [];
 const calls: string[] = [];
 const writes = () => posts.map((p) => p.path);
 
@@ -165,7 +170,10 @@ function button(id: string) {
   const el = find(id)!;
   expect(el, dom.container.textContent).toBeDefined();
   const k = Object.keys(el).find((k) => k.startsWith('__reactProps$'))!;
-  return Object.getOwnPropertyDescriptor(el, k)!.value as { disabled?: boolean; onClick: () => void };
+  return Object.getOwnPropertyDescriptor(el, k)!.value as {
+    disabled?: boolean;
+    onClick: () => void;
+  };
 }
 async function click(id = 'suite-prepare', twice = false) {
   const control = button(id);
@@ -230,7 +238,8 @@ beforeEach(async () => {
       });
     }
     if (path === operations) return reply({ operation: submitted });
-    if (path.startsWith(operations + '/' + digest + '/tasks/'))
+    if (path === corrections) return reply({});
+    if (path.startsWith(operations + '/') && path.includes('/tasks/'))
       return reply({ ...drafts.find((d) => path.endsWith('/' + d.taskSlug)) });
     if (path === '/api/cc/studies/' + study.study_id) return reply({ study, canEdit: true });
     if (path === api + 'suites')
@@ -251,6 +260,13 @@ beforeEach(async () => {
     if (path.startsWith(api + 'runs/')) {
       const [url, query] = path.split('?');
       const index = Number(url.split('/').pop()) - 1;
+      if (index === 2)
+        return reply({
+          run: 3,
+          job: 'generate',
+          state: 'RUNNING',
+          result: null,
+        });
       const p = proofs[index];
       const proofId = query ? recovered[index].proofId : p.proofId;
       return reply({
@@ -1306,7 +1322,8 @@ it('uses the saved AgentSetup files and scoped runs after reopening, then plans 
     await Promise.resolve();
   });
   expect(writes()).toEqual([]);
-  expect(find('suite-prepare')?.textContent, dom.container.textContent).toBe('Check verification');
+  expect(find('suite-prepare')?.textContent, dom.container.textContent).toBe('Review installation');
+  expect(dom.container.textContent).toContain('2 of 2 tests verified');
   await act(async () => {
     const control = button('suite-prepare');
     control.onClick();
@@ -1330,6 +1347,252 @@ it('uses the saved AgentSetup files and scoped runs after reopening, then plans 
   expect(posts.at(-1)?.headers.get('X-CC-Action')).toBe('plan');
   expect(find('adopt')?.textContent).toBe(changeId);
   expect(applied).not.toHaveBeenCalled();
+});
+
+async function settle(action: () => void) {
+  await act(async () => {
+    action();
+    await Promise.resolve();
+  });
+}
+
+function agentView(key: string) {
+  return (
+    <MemoryRouter key={key}>
+      <AgentSetup study={study} disabled={false} onSeal={vi.fn()} />
+    </MemoryRouter>
+  );
+}
+
+it('restores a running proof across navigation, keeps another pass visible, and never requests new work', async () => {
+  vi.useFakeTimers();
+  let complete = false;
+  respond = (path, value) => {
+    if (path === experience) return { study, operations: [submitted, saved] };
+    if (path.startsWith(api + 'runs/1?') && !complete)
+      return { run: 1, job: 'generate', state: 'RUNNING', result: null };
+    return value;
+  };
+  await settle(() => app.rerender(agentView('first')));
+  await advance(5);
+  expect(dom.container.textContent).toContain('1 of 2 tests verified');
+  expect(button('suite-prepare').disabled).toBe(true);
+  await settle(() => app.rerender(<div>Different page</div>));
+  const reads = calls.length;
+  await advance(60000);
+  expect(calls).toHaveLength(reads);
+  await settle(() => app.rerender(agentView('return')));
+  await advance(5);
+  expect(dom.container.textContent).toContain('Checking the saved runs');
+  complete = true;
+  await advance(3500);
+  expect(dom.container.textContent).toContain('2 of 2 tests verified');
+  expect(find('suite-prepare')?.textContent).toBe('Review installation');
+  expect(writes()).toEqual([]);
+});
+
+const updatedRef = {
+  ...prepared[0],
+  stagingId: 'stg-' + '9'.repeat(24),
+  taskChecksum: '9'.repeat(64),
+};
+const updatedOperation = {
+  ...saved,
+  operationId: 'e'.repeat(64),
+  corrects: recovered[0],
+  tasks: [updatedRef],
+  version: 1,
+};
+const updatedProof = {
+  ...recovered[0],
+  ...updatedRef,
+  proofId: 'proof-' + 'c'.repeat(20) + '-' + 'd'.repeat(32),
+  run: 3,
+};
+const sample = [
+  'source,kind,group,zone,count',
+  'a,TOTAL,west,north,4',
+  'b,TOTAL,east,north,3',
+  'c,UNITS,east,south,5',
+  'd,TOTAL,west,south,1',
+  'e,east,north,20',
+].join('\n');
+
+it('offers a reviewable CSV correction, survives a stale read and verifies only the saved copy', async () => {
+  vi.useFakeTimers();
+  let savedCopy = false;
+  let currentSnapshot = false;
+  const edited = sample.replace('e,east', 'e,TOTAL,east');
+  respond = (path, value) => {
+    if (path === experience)
+      return {
+        study,
+        operations: currentSnapshot ? [updatedOperation, submitted, saved] : [submitted, saved],
+      };
+    if (path.endsWith('/tasks/north'))
+      return {
+        ...value,
+        files: [
+          {
+            path: drafts[0].files[0].path,
+            content: currentSnapshot ? edited : sample,
+          },
+          ...drafts[0].files.slice(1),
+        ],
+      };
+    if (path.startsWith(api + 'runs/1?'))
+      return {
+        ...value,
+        result: 'RUN_EXECUTION_ERROR',
+        studioVerified: false,
+        studioCorrectable: true,
+        generateSummary: {
+          genId: recovered[0].proofId,
+          taskSlug: 'north',
+          status: 'failed_proof',
+          proofPassed: false,
+          proofErrors: ['good: studio_incomplete marker invalidates the proof', 'untrusted private text'],
+        },
+      };
+    if (path === corrections) {
+      savedCopy = true;
+      return { operation: updatedOperation, replayed: false };
+    }
+    return value;
+  };
+  await settle(() => app.rerender(agentView('first')));
+  await advance(1);
+  expect(dom.container.textContent).toContain('grader couldn’t complete');
+  expect(dom.container.textContent).not.toContain('untrusted private text');
+  expect(find('fix-case-south')).toBeUndefined();
+  await settle(() => button('fix-case-north').onClick());
+  expect(button('save-correction').disabled).toBe(true);
+  expect(dom.container.textContent).toContain('Line 6');
+  await settle(() => button('suggest-fields').onClick());
+  expect(dom.container.textContent).toContain('e,TOTAL,east');
+  expect(writes()).toEqual([]);
+  await settle(() => {
+    const save = button('save-correction');
+    save.onClick();
+    save.onClick();
+  });
+  await advance(1);
+  expect(savedCopy).toBe(true);
+  expect(writes()).toEqual([corrections]);
+  expect(posts[0].body).toEqual({
+    revision: 7,
+    proof: recovered[0],
+    edits: [{ path: drafts[0].files[0].path, content: edited }],
+  });
+  expect(dom.container.textContent).toContain('Checking saved work');
+  expect(find('suite-prepare')).toBeUndefined();
+  currentSnapshot = true;
+  await advance(3500);
+  expect(dom.container.textContent).toContain('1 of 2 tests verified');
+  expect(find('suite-prepare')?.textContent).toBe('Verify north');
+  await settle(() => app.rerender(agentView('fresh')));
+  await advance(1);
+  expect(find('suite-prepare')?.textContent).toBe('Verify north');
+  expect(writes()).toEqual([corrections]);
+  const issued = {
+    ...submitted,
+    operationId: 'f'.repeat(64),
+    tasks: [updatedProof],
+  };
+  const prior = respond;
+  respond = (path, value) => (path === operations ? { operation: issued, replayed: false } : prior(path, value));
+  // Only the explicit click may request the new run.
+  await settle(() => {
+    const verify = button('suite-prepare');
+    verify.onClick();
+    verify.onClick();
+  });
+  await advance(1);
+  expect(writes()).toEqual([corrections, operations]);
+  expect(posts[1].body).toEqual({
+    revision: 7,
+    command: { kind: 'prove', tasks: [updatedRef] },
+  });
+  expect(find('suite-confirm')).toBeUndefined();
+  respond = (path, value) => {
+    if (path === experience)
+      return {
+        study,
+        operations: [issued, updatedOperation, submitted, saved],
+      };
+    if (path.startsWith(api + 'runs/3?'))
+      return {
+        run: 3,
+        job: 'generate',
+        state: 'TERMINATED',
+        result: 'SUCCESS',
+        studioVerified: true,
+        generateSummary: {
+          genId: updatedProof.proofId,
+          taskSlug: 'north',
+          status: 'passed',
+          proofPassed: true,
+        },
+      };
+    if (path === api + 'staged-task/' + updatedRef.stagingId + '/files') return updatedRef;
+    return prior(path, value);
+  };
+  await settle(() => app.rerender(agentView('reconnect')));
+  await advance(1);
+  expect(find('suite-prepare')?.textContent).toBe('Review installation');
+  expect(writes()).toEqual([corrections, operations]);
+  vi.useRealTimers();
+  await act(async () => {
+    button('suite-prepare').onClick();
+    await vi.waitFor(() => expect(writes()).toEqual([corrections, operations, preview]), { interval: 5 });
+  });
+  expect(posts[2].body.tasks).toMatchObject(
+    [updatedProof, recovered[1]].map(({ stagingId, proofId }) => ({
+      stagingId,
+      proofId,
+    }))
+  );
+  expect(find('suite-confirm')).toBeDefined();
+});
+
+it('offers explicit verification again when a corrected request failed before any new claim', async () => {
+  respond = (path, value) => {
+    if (path === experience) return { study, operations: [updatedOperation, submitted, saved] };
+    if (path === operations) throw new Error('connection ended before submission');
+    return value;
+  };
+  await settle(() => app.rerender(agentView('corrected')));
+  expect(find('suite-prepare')?.textContent).toBe('Verify north');
+  await settle(() => button('suite-prepare').onClick());
+  await act(async () => {
+    await vi.waitFor(() => expect(writes()).toEqual([operations]), { interval: 5 });
+  });
+  expect(find('suite-prepare')?.textContent).toBe('Check verification');
+  await act(async () => {
+    button('suite-prepare').onClick();
+    await vi.waitFor(() => expect(calls.filter((c) => c === experience).length).toBe(3), { interval: 5 });
+  });
+  expect(writes()).toEqual([operations]);
+  expect(find('suite-prepare')?.textContent).toBe('Verify north');
+});
+
+it.each([false, undefined])('does not allow edits without affirmative failed proof evidence (%s)', async (allowed) => {
+  respond = (path, value) => {
+    if (path === experience) return { study, operations: [submitted, saved] };
+    if (path.startsWith(api + 'runs/1?'))
+      return {
+        ...value,
+        result: 'RUN_EXECUTION_ERROR',
+        studioVerified: false,
+        studioCorrectable: allowed,
+        generateSummary: { genId: recovered[0].proofId, taskSlug: 'north', status: 'failed_proof', proofPassed: false },
+      };
+    return value;
+  };
+  await settle(() => app.rerender(agentView('ambiguous')));
+  expect(find('fix-case-north')).toBeUndefined();
+  expect(dom.container.textContent).toContain('Result unconfirmed');
+  expect(writes()).toEqual([]);
 });
 
 it('watches a long confirmation without resubmitting proof on a stale read', async () => {
@@ -1369,7 +1632,9 @@ it('submits only the remaining saved case through the coordinator after interrup
     if (path === operations) return { operation: { ...submitted, tasks: recovered.slice(1) } };
     return value;
   };
-  app.rerender(view(drafts, study, false, previous.tasks));
+  await settle(() => app.rerender(view(drafts, study, false, previous.tasks)));
+  expect(writes()).toEqual([]);
+  expect(dom.container.textContent).toContain('1 of 2 tests verified');
   expect(find('suite-prepare')?.textContent).toBe('Verify remaining tests');
   await click('suite-prepare', true);
   expect(writes()).toEqual([operations, preview]);
@@ -1415,7 +1680,7 @@ it('preserves the submitted receipt while a second dispatch is uncertain', async
   expect(find('suite-confirm')).toBeUndefined();
 });
 
-it('retains a later pass when the first case failed and explains manual recovery without resubmitting', async () => {
+it('retains a later pass when the first case failed without directing the user to a separate upload', async () => {
   app.rerender(view(drafts, study, false, []));
   respond = (path, value) =>
     path.startsWith(api + 'runs/1?')
@@ -1423,6 +1688,7 @@ it('retains a later pass when the first case failed and explains manual recovery
           ...value,
           studioVerified: false,
           result: 'FAILED',
+          studioCorrectable: true,
           generateSummary: {
             ...(value.generateSummary as object),
             status: 'failed_proof',
@@ -1435,7 +1701,7 @@ it('retains a later pass when the first case failed and explains manual recovery
   expect(writes()).toEqual([operations]);
   expect(dom.container.textContent).toContain('1 of 2 tests verified');
   expect(dom.container.textContent).toContain('north · The weak answer failed');
-  expect(dom.container.textContent).toContain('Find previous uploads');
+  expect(dom.container.textContent).not.toContain('Find previous uploads');
   expect(dom.container.textContent).toContain('Proof passed');
   expect(find('suite-prepare')).toBeUndefined();
   expect(find('suite-confirm')).toBeUndefined();
@@ -1444,7 +1710,6 @@ it('retains a later pass when the first case failed and explains manual recovery
 it.each(['passed_summary_only', 'summary_mismatch', 'unverified'])(
   'rechecks only unresolved results for %s',
   async (issue) => {
-    app.rerender(view(drafts, study, false, recovered));
     respond = (path, value) =>
       path.startsWith(api + 'runs/1?')
         ? {
@@ -1453,7 +1718,7 @@ it.each(['passed_summary_only', 'summary_mismatch', 'unverified'])(
             proofIssue: issue === 'unverified' ? undefined : issue,
           }
         : value;
-    await click();
+    await settle(() => app.rerender(view(drafts, study, false, recovered)));
     expect(dom.container.textContent).toContain('Result unconfirmed');
     if (issue === 'passed_summary_only') expect(dom.container.textContent).toContain('reporting did not finish');
     expect(dom.container.textContent).not.toContain('Find previous uploads');
@@ -1471,7 +1736,8 @@ it.each([
   { proofId: recovered[1].proofId },
   { run: 2 },
 ])('rejects mismatched or duplicated saved proof %j', async (patch) => {
-  app.rerender(view(drafts, study, false, [{ ...recovered[0], ...patch }, recovered[1]]));
+  await settle(() => app.rerender(view(drafts, study, false, [{ ...recovered[0], ...patch }, recovered[1]])));
+  expect(dom.container.textContent).toContain('saved verification records do not match');
   await click();
   expect(writes()).toEqual([]);
   expect(calls.some((p) => p.startsWith(api + 'runs/'))).toBe(false);
@@ -1481,7 +1747,7 @@ it.each([
 it.each(['draft', 'changed files', 'lost plan'])(
   'stops the prepared handoff on %s without another write',
   async (mode) => {
-    app.rerender(view(drafts, study, false, recovered));
+    await settle(() => app.rerender(view(drafts, study, false, recovered)));
     await click();
     respond = (path, value) => {
       if (mode === 'draft' && path === '/api/cc/draft/runs/72') return { ...value, changeId: 'different' };

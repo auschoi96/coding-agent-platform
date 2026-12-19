@@ -458,6 +458,7 @@ describe('App production-mount — compile-metrics caller through real <App /> o
         return Promise.resolve(
           jsonResponse({
             stagingId,
+            studioGenerated: false,
             taskChecksum: compiledOnDisk ? compiledChecksum : initialChecksum,
             files: baseFiles,
           })
@@ -669,6 +670,7 @@ describe('App production-mount — compile-metrics caller through real <App /> o
         return Promise.resolve(
           jsonResponse({
             stagingId: stagingIdA,
+            studioGenerated: false,
             taskChecksum: checksumA,
             files: [{ relPath: 'instruction.md', content: '# Alpha\n', bytes: 8, sha256: '1'.repeat(64) }],
           })
@@ -678,6 +680,7 @@ describe('App production-mount — compile-metrics caller through real <App /> o
         return Promise.resolve(
           jsonResponse({
             stagingId: stagingIdB,
+            studioGenerated: false,
             taskChecksum: checksumB,
             files: [{ relPath: 'instruction.md', content: '# Beta\n', bytes: 7, sha256: '2'.repeat(64) }],
           })

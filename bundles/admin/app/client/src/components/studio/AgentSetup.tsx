@@ -576,12 +576,16 @@ function Preparation({
     const entries = names.map((n) => prepared.get(n)!);
     return (
       <ReviewedTests
-        key={entries.map((e) => e.ref.taskChecksum).join('-')}
+        key={JSON.stringify(entries.map((e) => [e.ref.stagingId, e.ref.taskChecksum]))}
         entries={entries}
         submitted={submitted}
         study={study}
         disabled={disabled || loading}
         onApplied={onApplied}
+        onCorrected={(op) => {
+          if (op) setAccepted(op);
+          reload();
+        }}
       />
     );
   }
@@ -597,8 +601,14 @@ function Preparation({
               : resume || repeatFailures.size || failures.size
                 ? 'Preparation paused'
                 : 'Success criteria locked'}{' '}
-        · {names.length - pending.length} of {names.length} cases saved
+        ·{' '}
+        {running?.command === 'prove'
+          ? submitted.size + ' of ' + names.length + ' requests recorded'
+          : names.length - pending.length + ' of ' + names.length + ' cases saved'}
       </p>
+      {running?.command === 'prove' && (
+        <p>Verification continues in the workspace. Reopening this study will check the same runs.</p>
+      )}
       {notice && <p role="alert">{notice}</p>}
       {canReviewSaved && startFresh && (
         <div className="space-y-2">
@@ -772,14 +782,17 @@ function ReviewedTests({
   study,
   disabled,
   onApplied,
+  onCorrected,
 }: {
   entries: Array<{ op: StudioOperation; ref: StudioOperation['tasks'][number] }>;
   submitted: Receipts['submitted'];
   study: StudySpecRevision;
   disabled: boolean;
   onApplied: () => void;
+  onCorrected: (op?: StudioOperation) => void;
 }) {
   const [drafts, setDrafts] = useState<StudyTaskFilesProposal[]>();
+  const [checked, setChecked] = useState(0);
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
   const { user, target } = useKit();
@@ -796,6 +809,7 @@ function ReviewedTests({
         results.push(
           ...(await Promise.all(group.map(({ op, ref }) => reviewTask(saved.study, op, ref, controller.signal))))
         );
+        if (!controller.signal.aborted) setChecked(results.length);
       }
       if (!controller.signal.aborted) setDrafts(results);
     }
@@ -849,6 +863,7 @@ function ReviewedTests({
           variant="outline"
           onClick={() => {
             setFailed(false);
+            setChecked(0);
             setRetry((n) => n + 1);
           }}
         >
@@ -856,13 +871,23 @@ function ReviewedTests({
         </Button>
       </div>
     );
-  if (!drafts) return <p role="status">Checking the saved tests against this design…</p>;
+  if (!drafts)
+    return (
+      <p role="status">
+        {submitted.size
+          ? 'Restoring verification for ' + submitted.size + ' saved ' + (submitted.size === 1 ? 'run' : 'runs') + '…'
+          : 'Checking the saved tests against this design…'}{' '}
+        {checked} of {entries.length} cases checked.
+      </p>
+    );
   return (
     <PrepareTaskSuite
       study={study}
       drafts={drafts}
       prepared={entries.map((e) => e.ref)}
       recovered={[...submitted.values()]}
+      corrected={entries.filter(({ op }) => op.corrects).map(({ ref }) => ref.taskSlug)}
+      onCorrected={onCorrected}
       disabled={disabled}
       onApplied={onApplied}
     />

@@ -155,6 +155,7 @@ export const STUDY_TASK_DRAFT_GUIDE = [
   'The instruction must specify the deliverable, how to run it and output format, without giving expected answers.',
   'When optionalBuildPackage is present, Studio adds the same optional package notice to both briefs. Keep the work achievable without that package. Do not add package directions or assume a specific setup.',
   'The tests must independently compute/check correct outputs from fixtures, not compare prose or trust the reference implementation. Use relative paths from /app. Do not fetch data or use network, credentials, pip or external libraries.',
+  'Check every fixture against its schema, including excluded rows used by privacy or integrity checks. Match CSV field counts and order to the header. If malformed rows are intentional, specify how to handle them and verify that the checks grade them without crashing.',
   `Use small local starters only (${starterFormats}). Bundle YAML must be plain, with no Compose files. Other formats can be outputs.`,
   'Use python3 and the standard library offline. Both bash scripts run from /app and must write all requested outputs themselves. The reference must be correct and weakSolution plausibly wrong. Hidden tests grade the existing outputs independently.',
   'Define unittest classes and test_ methods, with IDs checks.test_task.ClassName.test_method. Map every saved metric used by this task to one or more tests. Do not rename metrics or turn missing evidence into zero.',

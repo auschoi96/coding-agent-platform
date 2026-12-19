@@ -343,6 +343,7 @@ export interface EditableStagedTaskFile {
 export interface StagedTaskEditableFilesResponse {
   stagingId: string;
   taskChecksum: string;
+  studioGenerated: boolean;
   files: EditableStagedTaskFile[];
 }
 

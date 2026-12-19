@@ -12,6 +12,7 @@
 
 import { randomBytes } from 'node:crypto';
 import { isStudioTaskRepo } from '../shared/studio-task-repo';
+import { failedProofResult } from '../shared/studio-operations';
 import type { Readable } from 'node:stream';
 import { getCallerContext, getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
@@ -52,6 +53,7 @@ import {
   studioProofId,
   studioProofInput,
   studioProofQuery,
+  type CheckFailedStudioProof,
   type FindStudioProof,
   type ProveForStudio,
   type StudioProofInput,
@@ -78,6 +80,7 @@ import type {
   GeneratedTaskPreviewFile,
   GeneratedTaskPreviewResponse,
   ParsedGenerateSummary,
+  ProofPointResult,
   ProofRunIssue,
   UploadedProofRunSummary,
   UploadedProofRunsResponse,
@@ -959,6 +962,31 @@ function uploadedProofOutput(
   return { summary };
 }
 
+// The scoped Studio watcher needs verdicts, never stderr, assertion messages
+// or arbitrary text copied from the test's files.
+function studioVerdict(summary: ParsedGenerateSummary): ParsedGenerateSummary {
+  const { genId, taskSlug, status, proofPassed, advisories, proofPoints } = summary;
+  const point = ({ status, reward, integrity }: ProofPointResult) => ({ status, reward, integrity });
+  return {
+    genId,
+    taskSlug,
+    advisories,
+    proofPassed,
+    status: ['passed', 'failed_proof', 'failed_lint'].includes(status) ? status : 'unconfirmed',
+    ...(summary.proofErrors?.some((reason) => reason.includes('studio_incomplete')) && {
+      proofErrors: ['studio_incomplete'],
+    }),
+    ...(proofPoints && {
+      proofPoints: {
+        good: point(proofPoints.good),
+        weak: point(proofPoints.weak),
+        nop: point(proofPoints.nop),
+        integrity: proofPoints.integrity,
+      },
+    }),
+  };
+}
+
 export function registerBenchmarks(
   app: Application,
   asUser: AsUser,
@@ -968,7 +996,11 @@ export function registerBenchmarks(
     taskVolumeReader?: TaskVolumeReader;
     benchmarkSessionsVolumeReader?: TaskVolumeReader;
   }
-): { proveForStudio: ProveForStudio; findStudioProof: FindStudioProof } {
+): {
+  proveForStudio: ProveForStudio;
+  findStudioProof: FindStudioProof;
+  checkFailedStudioProof: CheckFailedStudioProof;
+} {
   const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.warehouse !== '';
   const examplesTable = `${env.catalog}.cap_evals.benchmark_examples`;
   const usageView = `${env.catalog}.cap_evals.harbor_trial_usage`;
@@ -1635,8 +1667,119 @@ export function registerBenchmarks(
     })
   );
 
-  // Scoped run watcher: requires OBO SELECT on benchmark_examples before calling Jobs API as SP,
-  // and refuses any run that does not belong to cap-benchmark-intake or cap-benchmark-generate.
+  // Check the caller's access before reading Jobs as the app service principal.
+  async function readBenchmarkRun(
+    req: Request,
+    runId: string,
+    scope?: { expected: ReturnType<typeof studioProofQuery.parse>; purpose: 'watch' | 'correct' }
+  ) {
+    const expected = scope?.expected;
+    const owner = await asUser(req, async () => {
+      await assertCanAccessBenchmarks(runSql, examplesTable);
+      if (!expected) return null;
+      if (scope?.purpose === 'correct') await assertBenchmarkApproverObo();
+      const user = await currentUser(req);
+      if (!user) throw new Refused('Sign in to check these tests.', 401);
+      return user;
+    });
+    const [intakeId, genId] = await Promise.all([findJobId(INTAKE_JOB_NAME), findJobId(GENERATE_JOB_NAME)]);
+    const run = (await call('GET', '/api/2.2/jobs/runs/get', { run_id: runId })) as Json;
+    const job: 'intake' | 'generate' | null =
+      run.job_id === intakeId ? 'intake' : run.job_id === genId ? 'generate' : null;
+    if (!job) {
+      throw new Refused(`run ${runId} does not belong to ${INTAKE_JOB_NAME} or ${GENERATE_JOB_NAME}`, 404);
+    }
+
+    const [state, result] = runState(run);
+    let modern = false;
+    // Use the exact run, even after it falls out of the recent-runs window.
+    // Never read another caller's output or accept a newer run for this slug.
+    if (expected && owner) {
+      const params = runParams(run);
+      const dir = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${stagingUserHashOf(owner)}/${expected.stagingId}`;
+      if (
+        job !== 'generate' ||
+        run.run_id !== Number(runId) ||
+        params.mode !== 'prove_uploaded' ||
+        params.task_dir !== dir ||
+        params.task_slug !== expected.taskSlug ||
+        params.proof_id !== expected.proofId ||
+        studioProofId(expected.proofId.split('-')[1], dir, expected) !== expected.proofId
+      )
+        throw new Refused('This run does not match the saved test.', 409);
+      if (!ACTIVE_STATES.includes(state)) {
+        const record = await asUser(req, () => freshTask(owner, expected));
+        modern =
+          !record.suggestedRepo.startsWith('study-') &&
+          stagedDispatch(expected, record.volumePrefix, env.target).proofId === expected.proofId;
+        if (scope?.purpose === 'correct' && !modern)
+          throw new Refused('This run does not match the saved package.', 409);
+      }
+    }
+    return { run, job, state, result, modern };
+  }
+
+  const readTaskOutput = async (taskRun: number) =>
+    (await call('GET', '/api/2.2/jobs/runs/get-output', { run_id: String(taskRun) })) as Json;
+
+  function failedTaskRunId(run: Json, state: string, result: string | null) {
+    if ((state !== 'TERMINATED' && state !== 'INTERNAL_ERROR') || !failedProofResult(result)) return null;
+    if (!Array.isArray(run.tasks) || run.tasks.length !== 1 || run.next_page_token) return null;
+    // runParams flattens repeated names. An ambiguous binding cannot authorize an edit.
+    const parameters = Array.isArray(run.job_parameters) ? run.job_parameters.filter(isObj) : [];
+    for (const name of ['mode', 'task_dir', 'task_slug', 'proof_id']) {
+      if (parameters.filter((p) => p.name === name).length !== 1) return null;
+    }
+    const task: unknown = run.tasks[0];
+    if (
+      !isObj(task) ||
+      task.task_key !== 'generate_and_prove' ||
+      typeof task.run_id !== 'number' ||
+      !Number.isSafeInteger(task.run_id) ||
+      task.run_id <= 0 ||
+      task.run_id === run.run_id
+    )
+      return null;
+    const [taskState, taskResult] = runState(task);
+    if (taskState !== 'TERMINATED' || taskResult !== result) return null;
+    return task.run_id;
+  }
+
+  function failedOutput(
+    output: Json,
+    expected: ReturnType<typeof studioProofQuery.parse>,
+    state: string,
+    result: string | null
+  ) {
+    const { logs, logs_truncated } = output;
+    // Even a quoted second verdict makes the output ambiguous for correction.
+    if (typeof logs !== 'string' || logs.indexOf('proof_passed=') !== logs.lastIndexOf('proof_passed=')) return false;
+    const { summary } = uploadedProofOutput(
+      { logs, logs_truncated },
+      expected.proofId,
+      expected.taskSlug,
+      state,
+      result
+    );
+    return summary?.proofPassed === false && (summary.status === 'failed_proof' || summary.status === 'failed_lint');
+  }
+
+  // A failed Job alone could mean infrastructure trouble. Only the current
+  // package's own failed prover or lint verdict permits a correction.
+  const checkFailedStudioProof: CheckFailedStudioProof = async (req, receipt) => {
+    const checked = studioProofQuery.safeParse(receipt);
+    if (!ready || !checked.success || !Number.isSafeInteger(receipt.run) || receipt.run <= 0) return false;
+    try {
+      const expected = checked.data;
+      const { run, state, result } = await readBenchmarkRun(req, String(receipt.run), { expected, purpose: 'correct' });
+      const id = failedTaskRunId(run, state, result);
+      return id !== null && failedOutput(await readTaskOutput(id), expected, state, result);
+    } catch {
+      // Missing permissions, stale staging or unavailable evidence cannot unlock a test.
+      return false;
+    }
+  };
+
   app.get('/api/cc/benchmarks/runs/:run', (req, res) =>
     send(res, async (): Promise<BenchmarkRunStatusResponse & { studioVerified?: boolean }> => {
       const runId = String(req.params.run ?? '');
@@ -1644,41 +1787,17 @@ export function registerBenchmarks(
       const scoped = req.query?.proofId !== undefined ? studioProofQuery.safeParse(req.query) : null;
       if (scoped && !scoped.success) throw new Refused('Invalid proof identity.', 400);
       const expected = scoped?.data;
-      const owner = await asUser(req, async () => {
-        await assertCanAccessBenchmarks(runSql, examplesTable);
-        if (!expected) return null;
-        const user = await currentUser(req);
-        if (!user) throw new Refused('Sign in to check these tests.', 401);
-        return user;
-      });
-      const [intakeId, genId] = await Promise.all([findJobId(INTAKE_JOB_NAME), findJobId(GENERATE_JOB_NAME)]);
-      const run = (await call('GET', '/api/2.2/jobs/runs/get', { run_id: runId })) as Json;
-      const job: 'intake' | 'generate' | null =
-        run.job_id === intakeId ? 'intake' : run.job_id === genId ? 'generate' : null;
-      if (!job) {
-        throw new Refused(`run ${runId} does not belong to ${INTAKE_JOB_NAME} or ${GENERATE_JOB_NAME}`, 404);
-      }
-
-      const [state, result] = runState(run);
+      const { run, job, state, result, modern } = await readBenchmarkRun(
+        req,
+        runId,
+        expected && { expected, purpose: 'watch' }
+      );
       const url = typeof run.run_page_url === 'string' ? run.run_page_url : null;
-      const taskRun = outputTaskRunId(run, state, result);
-      // Use the exact run, even after it falls out of the recent-runs window.
-      // Never read another caller's output or accept a newer run for this slug.
-      if (expected && owner) {
-        const params = runParams(run);
-        const dir = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${stagingUserHashOf(owner)}/${expected.stagingId}`;
-        if (
-          job !== 'generate' ||
-          run.run_id !== Number(runId) ||
-          params.mode !== 'prove_uploaded' ||
-          params.task_dir !== dir ||
-          params.task_slug !== expected.taskSlug ||
-          params.proof_id !== expected.proofId ||
-          studioProofId(expected.proofId.split('-')[1], dir, expected) !== expected.proofId
-        )
-          throw new Refused('This run does not match the saved test.', 409);
-        if (!ACTIVE_STATES.includes(state)) await asUser(req, () => freshTask(owner, expected));
-      }
+      // INTERNAL_ERROR can wrap a normal failed wheel task. Only a scoped
+      // current package and a matching terminal child can supply evidence.
+      const failedRun = expected && modern ? failedTaskRunId(run, state, result) : null;
+      let correctable = false;
+      const taskRun = failedRun ?? outputTaskRunId(run, state, result);
 
       let intakeSummary = null;
       let generateSummary = null;
@@ -1689,7 +1808,7 @@ export function registerBenchmarks(
         const uploaded = job === 'generate' && params.mode === 'prove_uploaded';
         let output: Json;
         try {
-          output = (await call('GET', '/api/2.2/jobs/runs/get-output', { run_id: String(taskRun) })) as Json;
+          output = await readTaskOutput(taskRun);
         } catch (e) {
           // A historical Job can outlive its output. Keep its actual status and no proof verdict.
           if (!uploaded || classifyDatabricksError(e) !== 'not_found') throw e;
@@ -1700,7 +1819,8 @@ export function registerBenchmarks(
         if (job === 'intake') intakeSummary = parseIntakeLogs(logs);
         else if (uploaded) {
           const proof = uploadedProofOutput(output, params.proof_id ?? '', params.task_slug ?? '', state, result);
-          generateSummary = proof.summary;
+          if (expected && failedRun !== null) correctable = failedOutput(output, expected, state, result);
+          generateSummary = expected && proof.summary ? studioVerdict(proof.summary) : proof.summary;
           proofIssue = proof.proofIssue;
         } else if (/proof_id=\S+\s+task_slug=/.test(logs) || /proof_id=\S+\s+task_slug=/.test(rawErr)) {
           proofIssue = 'summary_mismatch';
@@ -1709,7 +1829,9 @@ export function registerBenchmarks(
         }
         if (result !== 'SUCCESS') {
           const outErr = rawErr ? rawErr.split('\n')[0].slice(0, 260) : null;
-          error = outErr || `run ended with ${result ?? state}`;
+          error = expected
+            ? 'Verification did not complete successfully.'
+            : outErr || `run ended with ${result ?? state}`;
         }
       }
       return {
@@ -1721,7 +1843,12 @@ export function registerBenchmarks(
         intakeSummary,
         generateSummary,
         ...(proofIssue ? { proofIssue } : {}),
-        ...(expected && owner ? { studioVerified: generateSummary?.proofPassed === true && !proofIssue } : {}),
+        ...(expected
+          ? {
+              studioVerified: generateSummary?.proofPassed === true && !proofIssue,
+              ...(generateSummary?.proofPassed === false && { studioCorrectable: correctable }),
+            }
+          : {}),
         error,
       };
     })
@@ -1959,5 +2086,5 @@ export function registerBenchmarks(
       });
     })
   );
-  return { proveForStudio, findStudioProof };
+  return { proveForStudio, findStudioProof, checkFailedStudioProof };
 }

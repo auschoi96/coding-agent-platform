@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { Request } from 'express';
 import { z } from 'zod';
 import { BENCHMARK_SAFE_ID_RE } from '../shared/benchmark-types';
+import type { StudioProofReference } from '../shared/studio-operations';
 import { STAGING_ID_RE, SHA256_RE } from './input-edits';
 
 const staged = z.object({
@@ -13,6 +14,7 @@ export const studioProofInput = staged.extend({ operationId: z.string().trim().m
 export const studioProofQuery = staged.extend({ proofId: z.string().regex(/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/) });
 export type StudioProofInput = z.infer<typeof studioProofInput>;
 export type StudioProofReceipt = { run: number; proofId: string; taskSlug: string };
+export type CheckFailedStudioProof = (req: Request, receipt: StudioProofReference) => Promise<boolean>;
 export type FindStudioProof = (req: Request, task: StudioProofInput) => Promise<StudioProofReceipt | null>;
 export type ProveForStudio = (req: Request, task: StudioProofInput) => Promise<StudioProofReceipt>;
 

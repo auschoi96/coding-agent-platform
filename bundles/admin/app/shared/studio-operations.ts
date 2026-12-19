@@ -11,6 +11,26 @@ export interface StudioProofReference extends StudioTaskReference {
   proofId: string;
 }
 
+export function sameStudioTask(a: StudioTaskReference, b: StudioTaskReference) {
+  return a.taskSlug === b.taskSlug && a.stagingId === b.stagingId && a.taskChecksum === b.taskChecksum;
+}
+
+export function sameStudioProof(a: StudioProofReference, b: StudioProofReference) {
+  return sameStudioTask(a, b) && a.run === b.run && a.proofId === b.proofId;
+}
+
+// Jobs 2.2 status.termination_details.code for a failed Python wheel task.
+// A code alone is insufficient. The caller also checks the scoped output.
+export function failedProofResult(code: string | null | undefined) {
+  return code === 'FAILED' || code === 'RUN_EXECUTION_ERROR';
+}
+
+// Only an existing fixture or example can be corrected in place in the design.
+// The stored package is immutable. The server rebuilds and checks a new one.
+export function editableCaseFile(path: string) {
+  return path.startsWith('environment/base/') || path === 'solution/solve.sh' || path === 'solution/weak.sh';
+}
+
 export type StudioOperationCommand =
   | {
       kind: 'prepare';
@@ -102,6 +122,8 @@ export interface StudioOperation {
   /** Untouched portion of this exact request after a successful checkpoint. */
   remainingTaskSlugs?: string[];
   replacedDraft?: string;
+  /** The exact failed submission superseded by this single reviewed copy. */
+  corrects?: StudioProofReference;
   latestEvent: StudioOperationEvent;
 }
 

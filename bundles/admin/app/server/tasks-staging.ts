@@ -38,6 +38,7 @@ import {
   type LockedMetricDeclaration,
 } from '../shared/metric-lock';
 import { hasContinuousMetricInMetricsJson } from '../shared/pilot-shakedown';
+import { isStudioTaskRepo } from '../shared/studio-task-repo';
 import { ActionRefused } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
 import {
@@ -708,6 +709,38 @@ export function parseTaskNameFromToml(tomlText: string): string | null {
     }
   }
   return null;
+}
+
+// A cache hit only checks folder existence. Bind the editor decision to the
+// current task.toml on the same OBO path used for writes, even after reload.
+async function isStudioGenerated(rec: StagedTaskRecord, reader: TaskVolumeReader): Promise<boolean> {
+  const path = taskStagingVolumePath(rec.catalog, rec.stagingUserHash, rec.stagingId, 'task.toml');
+  const bytes = await reader.getFile(path, { maxBytes: MAX_TASK_FILE_BYTES });
+  if (!bytes || sha256Hex(bytes) !== rec.filesManifest['task.toml']) {
+    throw new TaskStagingRefused('The staged task metadata is missing or has changed.', 409, 'Reload the staged task.');
+  }
+  const toml = utf8StrictDecoder.decode(bytes);
+  const name = parseTaskNameFromToml(toml);
+  if (!name?.includes('/') || !isStudioTaskRepo(name.split('/')[0])) return false;
+  // Both compiler generations emit this marker in [metadata]. A user-uploaded
+  // task may share the repository name without belonging to Studio.
+  let metadata = false;
+  for (const raw of toml.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line.startsWith('[')) metadata = /^\[metadata\]\s*(#.*)?$/.test(line);
+    if (metadata && /^source_kind\s*=\s*(?:"study-plan"|'study-plan')\s*(#.*)?$/.test(line)) return true;
+  }
+  return false;
+}
+
+async function requireManualTask(rec: StagedTaskRecord, reader: TaskVolumeReader) {
+  if (await isStudioGenerated(rec, reader)) {
+    throw new TaskStagingRefused(
+      'Study Studio task files are read-only here.',
+      409,
+      'Return to the study conversation and choose Fix to save a corrected copy.'
+    );
+  }
 }
 
 function slugifySafeId(raw: string, fallback: string): string {
@@ -2213,6 +2246,7 @@ export function registerTaskStagingRoutes(
         return {
           stagingId: rec.stagingId,
           taskChecksum: rec.taskChecksum,
+          studioGenerated: await isStudioGenerated(rec, reader),
           files,
         };
       });
@@ -2426,6 +2460,7 @@ export function registerTaskStagingRoutes(
           throw new TaskStagingRefused(found.error, found.status);
         }
         const rec = found.record;
+        await requireManualTask(rec, reader);
         const previousChecksum = rec.taskChecksum;
 
         const nextFilesMap = new Map<string, StagedTaskFileEntry>();
@@ -2618,6 +2653,7 @@ export function registerTaskStagingRoutes(
             throw new TaskStagingRefused(found.error, found.status);
           }
           const rec = found.record;
+          await requireManualTask(rec, reader);
           const previousChecksum = rec.taskChecksum;
 
           let rawMetrics: unknown = body.metrics;
@@ -2760,6 +2796,8 @@ export function registerTaskStagingRoutes(
             );
           }
 
+          // Study lookup can take a warehouse round trip after the initial check.
+          if (rawStudyId) await requireManualTask(rec, reader);
           const putFile = deps.putVolumeFile ?? makeDefaultTaskVolumePutter(env.workspaceUrl, rec.catalog);
           for (const ch of changedWrites) {
             const volPath = taskStagingVolumePath(rec.catalog, rec.stagingUserHash, rec.stagingId, ch.relPath);

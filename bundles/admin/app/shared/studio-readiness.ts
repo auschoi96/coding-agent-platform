@@ -246,7 +246,10 @@ export function assessStudioReadiness(
     }
     if (needsRuntime)
       return 'Ask your team for the approved package location, version and how to start ' + target + '.';
-    return reasons[0] ?? 'Review the design before preparing tests. Running them requires separate approval.';
+    if (reasons.length) return reasons[0];
+    return 'status' in study && study.status === 'card_locked'
+      ? 'The evaluation needs separate approval.'
+      : 'Review the design before preparing tests. Running them requires separate approval.';
   }
   const nextAction = describeNextAction();
   const workTypes = new Set(rows.map((t) => t.work_type.toLowerCase().trim())).size;

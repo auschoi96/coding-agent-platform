@@ -430,4 +430,33 @@ it('reattaches a lost proof receipt from Jobs on a read and only dispatches the 
   });
   expect(remaining.body.operation.pendingRuns).toEqual([102]);
   expect(execute.mock.calls[1][0].command).toEqual({ kind: 'prove', tasks: [ref('two')] });
+  // Once the owner explicitly continues, the first receipt must survive
+  // falling out of the bounded Job lookup on a fresh server process.
+  findStudioProof.mockReset().mockResolvedValue(null);
+  const fresh = await register()<StudioExperienceResponse>('experience');
+  expect(fresh.body.operations[1].tasks).toEqual([{ ...ref('one'), run: 101, proofId }]);
+  expect(findStudioProof).not.toHaveBeenCalled();
+  expect(execute).toHaveBeenCalledTimes(2);
+});
+
+it('keeps a failed pre-dispatch checkpoint retryable if the final transition was lost', async () => {
+  const { seedOperation, register, findStudioProof, files, execute } = await proofFixture();
+  const interrupted = await seedOperation(
+    [
+      { phase: 'proving', taskSlug: 'one' },
+      { phase: 'failed', taskSlug: 'one', category: 'authorization' },
+    ],
+    'expired',
+    { command: { kind: 'prove', tasks: prove.command.tasks } }
+  );
+  const count = files.size;
+  const fresh = register();
+  const view = await fresh<StudioExperienceResponse>('experience');
+  expect(view.body.operations[0]).toMatchObject({ status: 'failed', tasks: [] });
+  expect(findStudioProof).not.toHaveBeenCalled();
+  expect(files.size).toBe(count);
+  expect(execute).not.toHaveBeenCalled();
+  const resumed = await fresh(submit, { ...prove, resumeFrom: interrupted.operationId });
+  expect(resumed.body.operation.pendingRuns).toEqual([101, 102]);
+  expect(execute).toHaveBeenCalledTimes(1);
 });

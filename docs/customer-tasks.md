@@ -90,6 +90,26 @@ open while the remaining cases are drafted. A copy uses no model credits. If a s
 the study and check for already saved copies. Verification is a separate action. Each changed task needs a
 fresh proof and checksum. Review its installation before using it for an evaluation.
 
+### Fix a failed verification
+
+Reopen the saved study in chat. Studio checks the run for each saved test and shows failures above the
+case list. A failed proof means the test has not demonstrated that it can distinguish the example answers.
+It is too early to draw a conclusion about your agent. If a request was interrupted, choose **Check
+verification** to look up the existing runs. A missing or ambiguous result needs investigation before a retry.
+
+1. Choose **Fix** next to the failed case. From Manual setup at Step 7, choose **Review verification in chat**.
+2. Correct the sample files or example answers. For simple unquoted CSVs, Studio can flag field counts
+   that differ from the header. Suggested values come from other rows. Verify their meaning, especially
+   if inconsistent data is part of the test. Review the changed lines and choose **Save corrected copy**.
+3. Choose **Verify** for the corrected case. This uses Sandbox compute without calling a model. A change
+   to the instructions, grader or metrics requires a separate design review. The previous files and
+   original verification history remain associated with their original checksums.
+4. Once every case passes, review the combined installation proposal. Approval and evaluation remain
+   separate decisions. Reopening the page never submits a new verification or installs a benchmark.
+
+Staged files are temporary. The daily cleanup can remove a package once its newest file is 24 hours old.
+Reopening a study or checking a run does not extend that window.
+
 ### Unavailable evidence
 
 Use assertions for required outputs and incorrect values. A report-only metric can have a dedicated test
