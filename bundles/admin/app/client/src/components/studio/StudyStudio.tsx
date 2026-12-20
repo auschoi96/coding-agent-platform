@@ -331,6 +331,7 @@ function StudioContent({
     initialState?.kind === 'ready' ? (initialState.serverError ?? null) : null
   );
   const [saving, setBusy] = useState(false);
+  const [lockingCreatedDraft, setLockingCreatedDraft] = useState<string | null>(null);
   const [trustLoadEntry, setTrustLoadEntry] = useState<{ key: string; state: TrustCheckLoadState }>({
     key: '',
     state: {
@@ -648,6 +649,7 @@ function StudioContent({
           setServerError({ error: 'The draft was saved. Review the saved criteria before locking.' });
           return;
         }
+        setLockingCreatedDraft(`${saved.study_id}@r${saved.revision_num}`);
         try {
           const locked = await lockStudyCard(saved.study_id, saved.value_card, saved.revision_num);
           replaceStudyInList(locked.study);
@@ -660,6 +662,8 @@ function StudioContent({
         } catch (err) {
           setServerError({ error: 'Draft saved. Could not confirm the criteria lock. ' + toServerError(err).error });
           return;
+        } finally {
+          setLockingCreatedDraft(null);
         }
       }
       if (proposal?.design && !conversational) setMode('manual');
@@ -870,14 +874,18 @@ function StudioContent({
     setServerError(null);
     try {
       const res = await saveStudyRevision(activeStudy.study_id, patch, expectedRevision);
-      let canonical = res.study;
-      try {
-        const detail = await getStudy(activeStudy.study_id);
-        if (detail?.study?.study_id === res.study.study_id && detail.study.revision_num === res.study.revision_num) {
-          canonical = detail.study;
-        }
-      } catch {
-        // The mutation response identifies exactly what this editor saved.
+      // The append returns this save's revision. A subsequent latest read can already belong to another editor.
+      const canonical = res?.study;
+      if (
+        canonical?.study_id !== activeStudy.study_id ||
+        !Number.isSafeInteger(canonical.revision_num) ||
+        canonical.revision_num !== expectedRevision + 1
+      ) {
+        setServerError({
+          error:
+            'Could not verify the saved revision. Your edits are still here. Check the latest study before saving again.',
+        });
+        return undefined;
       }
       replaceStudyPreservingOtherDrafts(canonical, patch);
       const next = proposalReview.handleSaveSuccess(canonical);
@@ -1340,6 +1348,8 @@ function StudioContent({
           <SelectedSuite selected={selectedSuite} onClear={() => setSelectedSuite(undefined)} />
         ) : guidedRun ? (
           runPanels
+        ) : checkScope && lockingCreatedDraft === activeCalKey ? (
+          <p role="status">Draft saved. Confirming the criteria lock…</p>
         ) : checkScope && (guidedSetup || draft) ? (
           <SavedReadiness key={readinessKey} study={checkScope}>
             {savedActions}

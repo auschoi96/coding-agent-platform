@@ -71,7 +71,7 @@ export interface UseTrustCheckLaunchResult {
   state: TrustCheckLaunchState;
   busy: boolean;
   onLaunchKnownAnswer?: () => void;
-  onLaunchCalibration?: () => void;
+  onLaunchCalibration?: (workers?: number) => void;
   prepareKnownAnswer: (options?: KnownAnswerLaunchOptions) => Promise<void>;
   prepareCalibration: (options?: CalibrationLaunchOptions) => Promise<void>;
   setAckUnknownCost: (ack: boolean) => void;
@@ -341,8 +341,8 @@ export function useTrustCheckLaunch({
     : undefined;
 
   const onLaunchCalibration = canCalibration
-    ? () => {
-        void prepareCalibration();
+    ? (workers?: number) => {
+        void prepareCalibration({ nConcurrent: workers });
       }
     : undefined;
 

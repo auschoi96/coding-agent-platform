@@ -2,6 +2,8 @@ import { act, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { KitContext } from '@/lib/kit';
+import { AssistantAvailabilityProvider } from '@/lib/assistant-availability';
+import { assessStudioReadiness } from '@app/shared/studio-readiness';
 import * as studies from '@/lib/studies';
 import { installTestDom, mountReact } from '../../lib/test-dom';
 import type {
@@ -922,6 +924,7 @@ describe('StudyStudio interactive editing and navigation', () => {
   };
   type ReactProps = {
     onClick?: (e: unknown) => void;
+    onSubmit?: (e: unknown) => void;
     onChange?: (e: unknown) => void;
     disabled?: boolean;
     value?: string;
@@ -1148,6 +1151,125 @@ describe('StudyStudio interactive editing and navigation', () => {
     expect(roHtml).not.toContain('data-testid="new-study-btn"');
   });
 
+  it.each(['locked', 'refused', 'draft only'])(
+    'checks readiness only for the saved revision after conversational creation (%s)',
+    async (outcome) => {
+      const matrix = makeValidMatrix();
+      matrix.rows[0] = { ...matrix.rows[0], origin: 'uploaded', proof_status: null, report_only_metrics: [] };
+      const draft = makeStudy({
+        subject: {
+          subject_kind: 'workflow',
+          subject_ref: 'Test SQL migrations',
+          example_ids: [],
+          redaction_checked: true,
+        },
+        assistant_session_id: 'sess-one',
+        claims_matrix: matrix,
+        metrics: [
+          {
+            schema_version: 1,
+            template_id: 'sql',
+            name: 'sql',
+            description: 'Correct results',
+            kind: 'gating',
+            direction: 'higher_is_better',
+            range: [0, 1],
+            unit: null,
+            source: 'tests',
+          },
+        ],
+      });
+      const locked = { ...draft, revision_num: 2, status: 'card_locked' as const, value_card_digest: 'a'.repeat(64) };
+      const { purpose_brief, value_card, metrics, claims_matrix, environment, arms_plan } = draft;
+      const design = { purpose_brief, value_card, metrics, claims_matrix, environment, arms_plan };
+      const proposal = { studyId: draft.study_id, subject: draft.subject, design, persisted: false };
+      const events = [
+        { type: 'study_intake_proposal', proposal },
+        {
+          type: 'done',
+          sessionId: draft.assistant_session_id,
+          message: { role: 'assistant', text: 'Draft ready.' },
+          usage: { priceStatus: 'unknown', inputTokens: 1, outputTokens: 1 },
+        },
+      ];
+      const base = '/api/cc/studies';
+      const path = base + '/' + draft.study_id;
+      let finish!: (response: Response) => void;
+      const lock = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      const writes: string[] = [];
+      const reads: number[] = [];
+      let saved = draft;
+      vi.stubGlobal('fetch', (url: string, init?: RequestInit) => {
+        if (url === '/api/cc/assistant/chat')
+          return Promise.resolve(new Response(events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('')));
+        if (init?.method === 'POST') writes.push(url);
+        if (url === base) return Promise.resolve(Response.json({ study: draft }));
+        if (url === path + '/lock-card') return lock;
+        if (url === path + '/readiness') {
+          reads.push(saved.revision_num);
+          return Promise.resolve(
+            Response.json({
+              studyId: saved.study_id,
+              revision: saved.revision_num,
+              readiness: assessStudioReadiness(saved),
+            })
+          );
+        }
+        if (url === path + '/experience') return Promise.resolve(Response.json({ study: saved, operations: [] }));
+        return Promise.resolve(Response.json({ suites: [], customTasks: [], problem: 'Unavailable' }));
+      });
+      const dom = installTestDom();
+      const mounted = mountReact(
+        <KitContext.Provider value={{ ...kit, studioConversation: true }}>
+          <AssistantAvailabilityProvider initialStatus="available">
+            <StudyStudio initialState={{ kind: 'ready', studies: [], canEdit: true, activeStudyId: null }} />
+          </AssistantAvailabilityProvider>
+        </KitContext.Provider>,
+        dom.container
+      );
+      const node = (id: string) => byTestId(dom.container, id);
+      try {
+        await changeVal(node('studio-message'), 'Evaluate SQL migrations.');
+        await act(async () => {
+          propsOf(node('studio-composer')!)!.onSubmit!({ preventDefault: vi.fn() });
+          await Promise.resolve();
+        });
+        act(() => propsOf(node('studio-intake-check')!)!.onChange!({ target: { checked: true } }));
+        const submit = node(outcome === 'draft only' ? 'studio-save-only' : 'studio-create-proposal');
+        expect(propsOf(submit!)?.disabled).toBe(false);
+        await clickBtn(submit);
+        if (outcome !== 'draft only') {
+          expect(writes).toEqual([base, path + '/lock-card']);
+          expect(reads).toEqual([]);
+          expect(dom.container.textContent).toContain('Draft saved');
+          await act(async () => {
+            if (outcome === 'locked') saved = locked;
+            finish(
+              outcome === 'locked'
+                ? Response.json({ study: locked })
+                : Response.json({ error: 'Revision changed' }, { status: 409 })
+            );
+            await lock;
+          });
+        }
+        expect(writes).toEqual(outcome === 'draft only' ? [base] : [base, path + '/lock-card']);
+        expect(reads).toEqual([saved.revision_num]);
+        expect(node('studio-readiness')).toBeDefined();
+        if (outcome === 'refused') expect(dom.container.textContent).toContain('Could not confirm the criteria lock');
+        if (outcome !== 'locked') expect(dom.container.textContent).toContain('Review the saved design');
+        await clickBtn(node('studio-saved'));
+        expect(dom.container.textContent).toContain(
+          'Revision ' + saved.revision_num + ' · ' + saved.status.replace('_', ' ')
+        );
+      } finally {
+        mounted.unmount();
+        dom.cleanup();
+      }
+    }
+  );
+
   it('Step 1 empty-state intake supports creating a byo_agent_runtime study end-to-end', async () => {
     const dom = installTestDom();
     const calls: Array<{ url: string; body: unknown }> = [];
@@ -1215,6 +1337,60 @@ describe('StudyStudio interactive editing and navigation', () => {
     }
   });
 
+  it.each(['wrong study', 'wrong revision', 'missing study', 'conflict'])(
+    'retains the open revision and unsaved edits on %s, reading the latest revision only for 409',
+    async (scenario) => {
+      const study = makeStudy({ revision_num: 4, current_step: 2 });
+      const latest = { ...study, revision_num: 5, current_step: 3 };
+      const url = '/api/cc/studies/' + study.study_id;
+      const requests = vi.fn((path: string) => {
+        if (path === url) return Promise.resolve(Response.json({ study: latest }));
+        if (scenario === 'conflict') return Promise.resolve(Response.json({ error: 'Study changed' }, { status: 409 }));
+        if (scenario === 'missing study') return Promise.resolve(Response.json({}));
+        const mismatch = scenario === 'wrong study' ? { study_id: 'different-study' } : { revision_num: 6 };
+        return Promise.resolve(Response.json({ study: { ...latest, ...mismatch } }));
+      });
+      vi.stubGlobal('fetch', requests);
+      const dom = installTestDom();
+      const mounted = mountReact(
+        <StudyStudio
+          initialState={{
+            kind: 'ready',
+            studies: [study],
+            canEdit: true,
+            activeStudyId: study.study_id,
+            activeStep: 2,
+          }}
+        />,
+        dom.container
+      );
+      try {
+        const local = 'Keep my local brief.';
+        await changeVal(byId(dom.container, 'step2-summary'), local);
+        const save = byTestId(dom.container, 'save-step2-btn');
+        expect(propsOf(save!)?.disabled).toBe(false);
+        await clickBtn(save);
+        expect(propsOf(byId(dom.container, 'step2-summary')!)?.value).toBe(local);
+        expect(byTestId(dom.container, 'study-guide-active-badge')?.textContent).toContain(study.study_id + ' · rev 4');
+        const paths = requests.mock.calls.map(([path]) => path);
+        if (scenario === 'conflict') {
+          expect(paths).toEqual([url + '/revisions', url]);
+          expect(byTestId(dom.container, 'studio-conflict-server-rev')?.textContent).toContain(
+            'latest server revision is rev 5'
+          );
+        } else {
+          expect(paths).toEqual([url + '/revisions']);
+          expect(byTestId(dom.container, 'study-server-error')?.textContent).toContain(
+            'Could not verify the saved revision'
+          );
+        }
+      } finally {
+        mounted.unmount();
+        dom.cleanup();
+      }
+    }
+  );
+
   it('Step 2 renders citations, pillars, and out_of_scope inputs so a new study can save Purpose Brief', async () => {
     const dom = installTestDom();
     const calls: Array<{ url: string; body: unknown }> = [];
@@ -1269,9 +1445,10 @@ describe('StudyStudio interactive editing and navigation', () => {
       expect(propsOf(saveBtn!)?.disabled).toBe(false);
       await clickBtn(saveBtn);
 
-      expect(calls).toHaveLength(2);
+      expect(calls).toHaveLength(1);
       expect(calls[0].url).toBe(`/api/cc/studies/${freshStudy.study_id}/revisions`);
-      expect(calls[1].url).toBe(`/api/cc/studies/${freshStudy.study_id}`);
+      expect(byTestId(container, 'study-guide-active-badge')?.textContent).toContain('rev 2');
+      expect(byTestId(container, 'value-card-editor')).toBeDefined();
       expect(calls[0].body).toMatchObject({
         expected_revision: freshStudy.revision_num,
       });
@@ -1409,9 +1586,10 @@ describe('StudyStudio interactive editing and navigation', () => {
       await changeVal(byId(container, 'step6-allowed-cli-executables'), 'pytest, ruff');
       await clickBtn(byTestId(container, 'save-step6-btn'));
 
-      expect(calls).toHaveLength(2);
+      expect(calls).toHaveLength(1);
       expect(calls[0].url).toBe(`/api/cc/studies/${study.study_id}/revisions`);
-      expect(calls[1].url).toBe(`/api/cc/studies/${study.study_id}`);
+      expect(byTestId(container, 'study-guide-active-badge')?.textContent).toContain('rev 2');
+      expect(byTestId(container, 'study-step-7')).toBeDefined();
       const submitted = calls[0].body as {
         expected_revision?: number;
         environment: NonNullable<StudySpecRevision['environment']>;

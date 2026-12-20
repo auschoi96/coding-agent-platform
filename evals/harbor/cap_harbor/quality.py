@@ -92,14 +92,31 @@ def _lines(path: Path) -> list[str] | None:
 
 
 def _run(args: list[str], cwd: Path) -> str:
-    return subprocess.run([sys.executable, "-m", *args], cwd=cwd, capture_output=True, text=True).stdout
+    result = subprocess.run([sys.executable, "-m", *args], cwd=cwd, capture_output=True, text=True)
+    # Ruff uses --exit-zero. Only Bandit signals findings with exit 1. Never
+    # put scanner output, which can contain submitted source, in an exception.
+    if result.returncode == 0 and result.stdout.strip():
+        return result.stdout
+    if args[0] == "bandit" and result.returncode == 1:
+        report = _scanner_json(result.stdout, "bandit")
+        if isinstance(report, dict) and isinstance(report.get("results"), list) and report["results"]:
+            return result.stdout
+    name = "secret scanner" if args[0] == "detect_secrets" else args[0]
+    raise RuntimeError(f"{name} unavailable: exit {result.returncode} or missing output")
+
+
+def _scanner_json(raw: str, name: str):
+    try:
+        return json.loads(raw)
+    except ValueError:
+        raise RuntimeError(f"{name} unavailable: invalid scanner output") from None
 
 
 def detect_secrets_findings(root: Path, *, require_installed: bool = False) -> list[dict]:
     """Run detect-secrets --no-verify under root (always --no-verify so secrets are never sent to vendor APIs).
 
-    When `require_installed=True` (task-gate callers in benchmark_gen.py), missing detect-secrets, a non-zero exit,
-    or invalid JSON raises RuntimeError so the task gate fails CLOSED with 'secret scanner unavailable'."""
+    A failed scanner process always raises. With `require_installed=True` the task gate and quality reports
+    also require the module and a valid report, even if there are no findings."""
     if not root.is_dir() or not any(root.rglob("*")):
         return []
     if importlib.util.find_spec("detect_secrets") is None:
@@ -112,11 +129,11 @@ def detect_secrets_findings(root: Path, *, require_installed: bool = False) -> l
         raise RuntimeError("secret scanner unavailable: detect-secrets produced no output")
     try:
         secrets = json.loads(raw or "{}")
-    except ValueError as exc:
+    except ValueError:
         if require_installed:
-            raise RuntimeError("secret scanner unavailable: invalid detect-secrets output") from exc
+            raise RuntimeError("secret scanner unavailable: invalid detect-secrets output") from None
         return []
-    if not isinstance(secrets, dict):
+    if not isinstance(secrets, dict) or not isinstance(secrets.get("results"), dict):
         if require_installed:
             raise RuntimeError("secret scanner unavailable: unexpected detect-secrets output")
         return []
@@ -134,15 +151,24 @@ def findings(root: Path) -> list[dict]:
     if not root.is_dir() or not any(root.rglob("*")):
         return []
     out = []
-    ruff = json.loads(_run(["ruff", "check", "--isolated", "--no-cache", "--exit-zero", "--output-format", "json", "."], root) or "[]")
+    ruff_args = ["ruff", "check", "--isolated", "--no-cache", "--exit-zero", "--output-format", "json", "."]
+    ruff = _scanner_json(_run(ruff_args, root), "ruff")
+    if not isinstance(ruff, list):
+        raise RuntimeError("ruff unavailable: unexpected scanner output")
     for f in ruff:
         out.append({"tool": "ruff", "rule": f.get("code") or "syntax", "file": str(Path(f["filename"]).resolve().relative_to(root.resolve())),
                     "line": (f.get("location") or {}).get("row"), "message": f.get("message", ""), "severity": None})
-    bandit = json.loads(_run(["bandit", "-r", ".", "-f", "json", "-q"], root) or "{}")
-    for f in bandit.get("results", []):
+    bandit = _scanner_json(_run(["bandit", "-r", ".", "-f", "json", "-q"], root), "bandit")
+    if not isinstance(bandit, dict) or not isinstance(bandit.get("results"), list):
+        raise RuntimeError("bandit unavailable: unexpected scanner output")
+    if bandit.get("errors"):
+        # Invalid submitted Python can be unparseable. Keep the available findings
+        # and disclose limited coverage without logging the source or diagnostics.
+        print("Bandit reported file errors. Findings cover only the files it could inspect.")
+    for f in bandit["results"]:
         out.append({"tool": "bandit", "rule": f["test_id"], "file": str(PurePosixPath(f["filename"]).relative_to(".")), "line": f.get("line_number"),
                     "message": f.get("issue_text", ""), "severity": f.get("issue_severity")})
-    out.extend(detect_secrets_findings(root))
+    out.extend(detect_secrets_findings(root, require_installed=True))
     return out
 
 
@@ -208,22 +234,26 @@ def score(export: Path, task_dir: Path | None) -> dict:
 
 
 def trial_rows(run_dir: Path, run_id: str, code_dir: Path) -> list[dict]:
+    from cap_harbor.results import read_trial_files
+
     scored_at, tools = datetime.now(timezone.utc), tools_version()
-    rows = []
-    # Same layout as results.py: <run>/<job>/<trial>/result.json, plus <run>/excluded/<trial>/.
-    for result in sorted(run_dir.glob("*/*/result.json")):
+
+    def scan(result: Path) -> dict | None:
         export = result.parent / "verifier" / "quality"
         if not (export / "changed.txt").is_file():
-            continue
+            return None
         r = json.loads(result.read_text())
         task = (r["config"]["task"] or {}).get("path")
         task_dir = (code_dir / task if not Path(task).is_absolute() else Path(task)) if task else None
-        rows.append({
+        return {
             "run_id": run_id, "trial_id": str(r["id"]), "trial_name": r["trial_name"], "task_name": r["task_name"],
             "harness": r["agent_info"]["name"], "scored_at": scored_at, "tools": tools,
             **score(export, task_dir if task_dir and task_dir.is_dir() else None),
-        })
-    return rows
+        }
+
+    # Same layout as results.py: <run>/<job>/<trial>/result.json, plus <run>/excluded/<trial>/.
+    paths = sorted(run_dir.glob("*/*/result.json"))
+    return [row for row in read_trial_files(paths, scan) if row is not None]
 
 
 def main() -> None:

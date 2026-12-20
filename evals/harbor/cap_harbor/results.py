@@ -11,10 +11,12 @@ import argparse
 import hashlib
 import json
 import re
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timezone
+from functools import lru_cache
 from importlib.metadata import version
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable, TypeVar
 import unicodedata
 
 if TYPE_CHECKING:
@@ -22,6 +24,32 @@ if TYPE_CHECKING:
 
 TRIAL_ATTRIBUTION_HEADER = "Databricks-Ai-Gateway-Request-Tags"
 DEFAULT_CLAUDE_CUSTOM_HEADERS = "x-databricks-use-coding-agent-mode: true"
+
+_Item = TypeVar("_Item")
+_Row = TypeVar("_Row")
+
+
+def read_trial_files(items: list[_Item], read: Callable[[_Item], _Row]) -> list[_Row]:
+    """Overlap at most three independent trial reads. Keep path order and finish all reads before any append."""
+    if len(items) < 2:
+        return [read(item) for item in items]
+    workers = 3
+    by_index: dict[int, _Row] = {}
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        pending = {}
+        for index, item in enumerate(items):
+            pending[pool.submit(read, item)] = index
+            if len(pending) == workers:
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                if any(future.exception() is not None for future in done):
+                    break
+                for future in done:
+                    by_index[pending.pop(future)] = future.result()
+        # Stop scheduling on failure. Propagate the first error in source order and
+        # let the executor drain any siblings before the caller can append or retry.
+        for future, index in pending.items():
+            by_index[index] = future.result()
+    return [by_index[i] for i in range(len(items))]
 
 
 def _validate_tag_value(value: str, label: str) -> str:
@@ -194,14 +222,14 @@ def _claude_subagent_jsonl_files(trial_dir: Path) -> list[Path]:
     return sorted(p for p in projects_root.rglob("subagents/*.jsonl") if p.is_file())
 
 
-def claude_transcript_tokens(trial_dir: Path) -> dict[str, int] | None:
+def claude_transcript_tokens(trial_dir: Path, *, subagents: list[Path] | None = None) -> dict[str, int] | None:
     """Sum token usage across Claude Code lead (`projects/*/*.jsonl`) and subagent (`subagents/*.jsonl`) transcripts.
 
     Deduplicates streaming assistant chunks by `(file, message.id or requestId)` taking the last event per unique
     message so neither lead nor subagent tokens are double-counted. Returns None when no assistant usage events exist.
     """
     lead_files = sorted(p for p in trial_dir.glob("agent/sessions/projects/*/*.jsonl") if p.is_file())
-    sub_files = _claude_subagent_jsonl_files(trial_dir)
+    sub_files = _claude_subagent_jsonl_files(trial_dir) if subagents is None else subagents
     all_files = lead_files + [p for p in sub_files if p not in lead_files]
     if not all_files:
         return None
@@ -249,11 +277,15 @@ def claude_transcript_tokens(trial_dir: Path) -> dict[str, int] | None:
     }
 
 
-def session_ids(trial_dir: Path) -> list[str]:
+def _trajectory(path: Path) -> dict:
+    return json.loads(path.read_text())
+
+
+def session_ids(trial_dir: Path, *, subagents: list[Path] | None = None, read_trajectory=_trajectory) -> list[str]:
     # Claude Code keeps <session id>.jsonl per project plus optional subagents/*.jsonl transcripts;
     # Codex keeps rollout-<time>-<session id>.jsonl; all IDs are the usage rows' client_session_id.
     claude_set = {f.stem for f in trial_dir.glob("agent/sessions/projects/*/*.jsonl")}
-    for sub in _claude_subagent_jsonl_files(trial_dir):
+    for sub in _claude_subagent_jsonl_files(trial_dir) if subagents is None else subagents:
         try:
             for line in sub.read_text(encoding="utf-8", errors="replace").splitlines():
                 if not line.startswith("{") or "sessionId" not in line:
@@ -269,7 +301,7 @@ def session_ids(trial_dir: Path) -> list[str]:
     # terminus-2 and command (BYO) agents keep their session ID in trajectory.json and send it in the gateway header.
     trajectory_sessions = []
     if not claude and not codex and (path := trial_dir / "agent" / "trajectory.json").is_file():
-        trajectory = json.loads(path.read_text())
+        trajectory = read_trajectory(path)
         if (trajectory.get("agent") or {}).get("name") in ("terminus-2", "command") and trajectory.get("session_id"):
             trajectory_sessions = [trajectory["session_id"]]
     return sorted(set(claude + codex + trajectory_sessions))
@@ -339,13 +371,13 @@ def format_tools_used(names, max_names: int = TOOLS_USED_MAX_NAMES, max_bytes: i
     return f"+{total} more".encode("utf-8")[:max_bytes].decode("utf-8", "ignore") or None
 
 
-def trajectory_tools(trial_dir: Path) -> list[str]:
+def trajectory_tools(trial_dir: Path, *, read_trajectory=_trajectory) -> list[str]:
     """Distinct tool function_name values called in the trial's ATIF trajectory, or [] when missing/unreadable."""
     path = trial_dir / "agent" / "trajectory.json"
     if not path.is_file():
         return []
     try:
-        steps = json.loads(path.read_text()).get("steps") or []
+        steps = read_trajectory(path).get("steps") or []
         if not isinstance(steps, list):
             return []
         return sorted({
@@ -357,7 +389,7 @@ def trajectory_tools(trial_dir: Path) -> list[str]:
         return []
 
 
-def trajectory_signals(trial_dir: Path) -> dict:
+def trajectory_signals(trial_dir: Path, *, read_trajectory=_trajectory) -> dict:
     """What the agent did, from its ATIF trajectory (<trial>/agent/trajectory.json): the first request's context, steps, tool calls, unknown
     tools and failed shell commands. All None without a trajectory (oracle, nop) or if it can't be read: the trial is still recorded.
 
@@ -371,7 +403,7 @@ def trajectory_signals(trial_dir: Path) -> dict:
     if not path.is_file():
         return empty
     try:
-        return _signals(json.loads(path.read_text()).get("steps") or [])
+        return _signals(read_trajectory(path).get("steps") or [])
     except Exception as e:  # noqa: BLE001 - a trajectory that doesn't parse as expected must not stop the run's trials being recorded
         print(trial_dir.name, f"trajectory not read ({type(e).__name__})")
         return empty
@@ -557,7 +589,10 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
 
     # <run>/<job>/<trial>/result.json; harbor_job.py keeps trials that a resume replaced under <run>/excluded/<trial>/, which this glob also finds.
     # Harbor's own model, so a field that changes in a Harbor upgrade fails here instead of landing as NULL.
-    found = [(p.parent, TrialResult.model_validate_json(p.read_text())) for p in sorted(run_dir.glob("*/*/result.json"))]
+    def read_result(p: Path) -> tuple[Path, TrialResult]:
+        return p.parent, TrialResult.model_validate_json(p.read_text())
+
+    found = read_trial_files(sorted(run_dir.glob("*/*/result.json")), read_result)
     resolved_canaries = resolve_canaries(code_dir, suite, [r.task_name for _, r in found], extra=canaries)
     non_canary = [r.task_checksum for _, r in found if r.task_name not in resolved_canaries]
     checksums = sorted(set(non_canary if non_canary else [r.task_checksum for _, r in found]))
@@ -577,14 +612,18 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
         else {}
     )
     base_labels = {**harbor_build(run_dir), **early_stop_labels, **(labels or {})}
-    rows = []
-    for trial_dir, r in found:
+    def build_row(item: tuple[Path, TrialResult]) -> dict:
+        trial_dir, r = item
+        # All metadata for this row comes from the same saved trial. Release the parsed
+        # trajectory with the row builder, never retain session data across trials.
+        read_trajectory = lru_cache(maxsize=1)(_trajectory)
+        subs = _claude_subagent_jsonl_files(trial_dir)
         usage = r.agent_result
         in_tok = usage.n_input_tokens if usage else None
         cache_tok = usage.n_cache_tokens if usage else None
         out_tok = usage.n_output_tokens if usage else None
-        if _claude_subagent_jsonl_files(trial_dir) or (in_tok is None and out_tok is None and cache_tok is None):
-            if summed := claude_transcript_tokens(trial_dir):
+        if subs or (in_tok is None and out_tok is None and cache_tok is None):
+            if summed := claude_transcript_tokens(trial_dir, subagents=subs):
                 in_tok = summed["input_tokens"] if in_tok is None else max(in_tok, summed["input_tokens"])
                 cache_tok = summed["cache_tokens"] if cache_tok is None else max(cache_tok, summed["cache_tokens"])
                 out_tok = summed["output_tokens"] if out_tok is None else max(out_tok, summed["output_tokens"])
@@ -605,9 +644,9 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
         control_error = r.agent_info.name in ("oracle", "nop") and not complete_studio_control(
             rewards, reference=r.agent_info.name == "oracle",
         )
-        tools_used = format_tools_used(trajectory_tools(trial_dir))
+        tools_used = format_tools_used(trajectory_tools(trial_dir, read_trajectory=read_trajectory))
         trial_labels = {**base_labels, **({"tools_used": tools_used} if tools_used else {})} or None
-        rows.append({
+        return {
             "run_id": run_id,
             "kit_commit": kit_commit,
             "suite": suite,
@@ -621,7 +660,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "trial_name": r.trial_name,
             "task_name": r.task_name,
             "task_checksum": r.task_checksum,
-            "session_ids": session_ids(trial_dir),
+            "session_ids": session_ids(trial_dir, subagents=subs, read_trajectory=read_trajectory),
             "reward": rewards.get("reward"),
             "rewards": rewards,
             "exception_type": exc.exception_type if exc else None,
@@ -648,9 +687,10 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
             "check_outcomes": check_outcomes(trial_dir),
             "round_id": round_id_from_dir(trial_dir.parent.name),
             "metric_provenance": metric_provenance(trial_dir),
-            **trajectory_signals(trial_dir),
-        })
-    return rows
+            **trajectory_signals(trial_dir, read_trajectory=read_trajectory),
+        }
+
+    return read_trial_files(found, build_row)
 
 
 def append(spark, table: str, rows: list[dict], same: tuple[str, ...] = (), fresh: bool = False) -> int:

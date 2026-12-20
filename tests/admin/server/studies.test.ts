@@ -1,4 +1,5 @@
 import { compileStudyDesign } from '@app/server/assistant/study-design';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import fs, { readFileSync } from 'node:fs';
@@ -464,6 +465,123 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     expect(() => validateArmsPlan({ ...plan, arms: [{ ...plan.arms[0], shipped_components: 'none' }] })).toThrow(
       /shipped_components/
     );
+  });
+
+  it('overlaps only the two caller checks and reads fresh receipts after a visible revision for each user', async () => {
+    const { app, dispatch } = createFakeApp();
+    const caller = new AsyncLocalStorage<string>();
+    const events: string[] = [];
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let receipt = 'old';
+    registerStudyRoutes(app, (req, fn) => caller.run(req.header('actor')!, fn), BASE_ENV, {
+      oboRunSql: async (statement, params = {}) => {
+        const actor = caller.getStore();
+        if (statement === 'SELECT current_user()') {
+          events.push(actor + ':identity');
+          if (actor === 'reader') await hold;
+          return [[actor + '@example.invalid']];
+        }
+        if (statement.includes('is_account_group_member')) {
+          events.push(actor + ':membership');
+          expect(params.group).toBe(`cap-approvers-${SYNTHETIC_WORKSPACE_ID}-prod`);
+          if (actor === 'editor') await hold;
+          return [[String(actor === 'editor')]];
+        }
+        events.push(actor + ':' + params.table);
+        expect(params.study_id).toBe('study-test');
+        if (params.table === 'test_cat.' + STUDY_CALIBRATION_TABLE) {
+          expect(statement).toContain('ORDER BY recorded_at DESC');
+          return [[receipt, 'study-test']];
+        }
+        expect(statement).toContain('ORDER BY revision_num DESC, created_at DESC LIMIT 2');
+        expect(params.table).toBe('test_cat.' + (actor === 'editor' ? STUDY_SPECS_TABLE : STUDY_SPECS_LOCKED_VIEW));
+        return [['study-test', '2', actor === 'editor' ? 'draft' : 'study_locked']];
+      },
+    });
+    const read = (actor: string) => dispatch('GET', '/api/cc/studies/study-test', { headers: { actor } });
+    const both = Promise.all([read('reader'), read('editor')]);
+    await new Promise<void>((done) => setImmediate(done));
+    expect(events.sort()).toEqual(['editor:identity', 'editor:membership', 'reader:identity', 'reader:membership']);
+    release();
+    const [reader, editor] = await both;
+    expect(reader).toMatchObject({
+      status: 200,
+      body: { canEdit: false, study: { status: 'study_locked' }, calibrations: [{ calibration_id: 'old' }] },
+    });
+    expect(editor).toMatchObject({ status: 200, body: { canEdit: true, study: { status: 'draft' } } });
+    receipt = 'fresh';
+    expect(await read('reader')).toMatchObject({ body: { calibrations: [{ calibration_id: 'fresh' }] } });
+  });
+
+  it.each([
+    ['', 'false', 401],
+    ['00000000-0000-0000-0000-000000000001', 'true', 403],
+    ['reader@example.invalid', 'invalid', 503],
+  ] as const)(
+    'never treats identity or membership errors as locked-view access (%s, %s)',
+    async (actor, member, status) => {
+      const { app, dispatch } = createFakeApp();
+      const sql = vi.fn<SqlRunner>((statement) =>
+        Promise.resolve([[statement === 'SELECT current_user()' ? actor : member]])
+      );
+      registerStudyRoutes(app, (_req, fn) => fn(), BASE_ENV, { oboRunSql: sql });
+      expect((await dispatch('GET', '/api/cc/studies/study-test')).status).toBe(status);
+      expect(sql).toHaveBeenCalledTimes(2);
+      expect(sql.mock.calls.some(([, params]) => params?.table)).toBe(false);
+    }
+  );
+
+  it.each(['', '/revisions', '/lock-card', '/lock-study', '/byo-config-stage'])(
+    'keeps protected reads and writes behind both caller checks on POST studies%s',
+    async (suffix) => {
+      const { app, dispatch } = createFakeApp();
+      const path = '/api/cc/studies' + (suffix ? '/study-test' + suffix : '');
+      let release!: () => void;
+      const membership = new Promise<string[][]>((resolve) => {
+        release = () => resolve([['false']]);
+      });
+      const sql = vi.fn<SqlRunner>(async (statement) => {
+        if (statement === 'SELECT current_user()') return [['editor@example.invalid']];
+        if (statement.includes('is_account_group_member')) return membership;
+        throw new Error('Protected SQL before authorization');
+      });
+      const readDenylistObo = vi.fn(() => Promise.resolve([]));
+      registerStudyRoutes(app, (_req, fn) => fn(), BASE_ENV, { oboRunSql: sql, readDenylistObo });
+      const post = dispatch('POST', path, {
+        headers: { 'content-type': 'application/json', 'x-cap-request': '1' },
+        body: { study_id: 'study-test', expected_revision: 1 },
+      });
+      await new Promise<void>((done) => setImmediate(done));
+      expect(sql).toHaveBeenCalledTimes(2);
+      expect(readDenylistObo).not.toHaveBeenCalled();
+      release();
+      expect((await post).status).toBe(403);
+      expect(sql).toHaveBeenCalledTimes(2);
+      expect(readDenylistObo).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([404, 409])('skips receipts for absent or ambiguous visible revisions (%s)', async (status) => {
+    const { app, dispatch } = createFakeApp();
+    const sql = vi.fn<SqlRunner>((statement, params) => {
+      if (statement === 'SELECT current_user()') return Promise.resolve([['reader@example.invalid']]);
+      if (statement.includes('is_account_group_member')) return Promise.resolve([['false']]);
+      expect(params?.table).toBe('test_cat.' + STUDY_SPECS_LOCKED_VIEW);
+      return Promise.resolve(
+        status === 404
+          ? []
+          : [
+              ['study-test', '2'],
+              ['study-test', '2'],
+            ]
+      );
+    });
+    registerStudyRoutes(app, (_req, fn) => fn(), BASE_ENV, { oboRunSql: sql });
+    expect((await dispatch('GET', '/api/cc/studies/study-test')).status).toBe(status);
+    expect(sql).toHaveBeenCalledTimes(3);
   });
 
   it('loads Step 10 strictly as the caller and distinguishes unreadable, unsealed and empty evidence', async () => {

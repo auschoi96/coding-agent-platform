@@ -82,6 +82,23 @@ describe('trust-check-actions', () => {
     vi.unstubAllGlobals();
   });
 
+  it.each([
+    [1, 1],
+    [2, 2],
+    [3, 2],
+    [4, 2],
+  ])('defaults to at most two workers when measurement is set to %i', (n, normal) => {
+    const study = makeSealedStudy();
+    study.arms_plan!.n_concurrent = n;
+    const options = { knownBadInstructionsFile: CONTROL_FILE };
+    const base = buildCalibrationPrepareRequest(study, options);
+    expect(base.params.n_concurrent).toBe(normal);
+    const fast = buildCalibrationPrepareRequest(study, { ...options, nConcurrent: 4 });
+    expect(fast.params).toEqual({ ...base.params, n_concurrent: 4 });
+    expect(fast.params.attempts).toBe(5);
+    expect(study.arms_plan!.n_concurrent).toBe(n);
+  });
+
   it('refuses unsealed/draft studies, missing digests, missing suite, and read-only viewers', () => {
     const draft = makeSealedStudy({ status: 'draft', study_lock_digest: null });
     expect(resolveStudyTrustLaunchContext(draft).ok).toBe(false);
@@ -230,7 +247,7 @@ describe('trust-check-actions', () => {
                 confirm_token: 'tok-1',
                 confirm_token_id: 'tid-1',
                 expires_at: '2026-12-12T01:00:00Z',
-                card: {},
+                card: { n_concurrent: 2 },
               }),
               { status: 200, headers: { 'Content-Type': 'application/json' } }
             )

@@ -390,7 +390,7 @@ resources:
           environment_key: quality
           max_retries: 0
           disable_auto_optimization: true
-          # Scans trials sequentially (scaling linearly with total trials across all arms); 5400 s (90 min) accommodates large multi-arm runs.
+          # Up to three trial exports scan concurrently. The 90-minute limit accommodates large multi-arm runs.
           timeout_seconds: 5400
           python_wheel_task:
             package_name: cap_kit_evals

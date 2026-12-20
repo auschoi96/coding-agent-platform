@@ -1,4 +1,5 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useEffectEvent,
@@ -132,7 +133,7 @@ function chatError(error: unknown) {
   return 'I couldn’t finish the reply. Check your connection and send your message again.';
 }
 
-function Message({ turn }: { turn: Turn }) {
+const Message = memo(function Message({ turn }: { turn: Turn }) {
   if (turn.role === 'user')
     return (
       <p className="ml-auto w-fit max-w-[90%] whitespace-pre-wrap [overflow-wrap:anywhere] rounded-xl bg-muted px-4 py-3">
@@ -140,6 +141,24 @@ function Message({ turn }: { turn: Turn }) {
       </p>
     );
   return <AssistantMarkdown text={agentText(turn.text)} />;
+});
+
+// Keep earlier turns available for question matching without parsing and laying
+// out every previous Markdown response while the conversation is collapsed.
+function EarlierMessages({ history }: { history: Turn[] }) {
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <details data-testid="studio-history" onToggle={(event) => setExpanded(event.currentTarget.open)}>
+      <summary className="cursor-pointer text-sm text-link">Earlier messages ({history.length})</summary>
+      {expanded && (
+        <div className="mt-3 space-y-4">
+          {history.map((turn) => (
+            <Message key={turn.id} turn={turn} />
+          ))}
+        </div>
+      )}
+    </details>
+  );
 }
 
 export function StudioInterview({
@@ -280,7 +299,7 @@ export function StudioInterview({
   useEffect(() => {
     if (!resuming || !linkedSession) return;
     const controller = new AbortController();
-    void getAssistantSession(linkedSession)
+    void getAssistantSession(linkedSession, controller.signal)
       .then((detail) => {
         if (controller.signal.aborted) return;
         if (
@@ -674,16 +693,7 @@ export function StudioInterview({
             </Button>
           </div>
         )}
-        {history.length > 0 && (
-          <details data-testid="studio-history">
-            <summary className="cursor-pointer text-sm text-link">Earlier messages ({history.length})</summary>
-            <div className="mt-3 space-y-4">
-              {history.map((turn) => (
-                <Message key={turn.id} turn={turn} />
-              ))}
-            </div>
-          </details>
-        )}
+        {history.length > 0 && <EarlierMessages history={history} />}
         {!currentTurn && !working && !resuming && study && session && (
           <p role="status" className="text-xs text-muted-foreground" data-testid="studio-revision-status">
             {savedQuestion ? `Saved revision ${study.revision_num}.` : `Using saved revision ${study.revision_num}.`}

@@ -364,8 +364,8 @@ export async function listAssistantSessions(): Promise<SessionsListResponse> {
   return raw as SessionsListResponse;
 }
 
-export async function getAssistantSession(sessionId: string): Promise<AssistantSessionDetail> {
-  const res = await fetch(`/api/cc/assistant/sessions/${encodeURIComponent(sessionId)}`);
+export async function getAssistantSession(sessionId: string, signal?: AbortSignal): Promise<AssistantSessionDetail> {
+  const res = await fetch(`/api/cc/assistant/sessions/${encodeURIComponent(sessionId)}`, { signal, cache: 'no-store' });
   const raw: unknown = await res.json().catch(() => null);
   if (!res.ok) {
     const parsed = parseErrorBody(raw, `HTTP ${res.status}`);

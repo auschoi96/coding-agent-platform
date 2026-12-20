@@ -158,6 +158,13 @@ export function TrustCheckLaunchCard({ launch, study, guided = false, busy = fal
           </div>
         )}
         <StudyLaunchPlan study={study} card={card} guided={guided} />
+        {state.launchKind === 'calibration' && (
+          <p data-testid="calibration-worker-review">
+            {card.n_concurrent} {card.n_concurrent === 1 ? 'worker' : 'workers'} per setup for this check · up to{' '}
+            {card.n_concurrent * (card.arms.length + 1)} Sandboxes at once.
+            {card.n_concurrent > 2 && ' Higher parallel use can hit model rate limits.'}
+          </p>
+        )}
 
         {card.requires_unknown_cost_ack && (
           <div className="flex items-start gap-2 rounded-md border border-border bg-muted/40 p-2.5">

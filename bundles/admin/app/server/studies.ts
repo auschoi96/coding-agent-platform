@@ -1265,6 +1265,26 @@ export async function readVerifiedStudyResults(
   });
 }
 
+// Both checks use the caller's OBO SQL runner and neither reads study data. Every write requires both checks.
+// Keep identity failures first even when membership fails faster. Only a verified human
+// who fails the membership check with 403 may fall back to the locked view.
+export async function verifyStudyAccess(
+  sql: SqlRunner,
+  env: Pick<KitEnv, 'workspaceId' | 'target'>,
+  policy: 'allow-locked-view' | 'require-approver'
+) {
+  const [identity, membership] = await Promise.allSettled([
+    resolveCurrentUserObo(sql),
+    verifyApproverObo(sql, env.workspaceId, env.target),
+  ]);
+  if (identity.status === 'rejected') throw identity.reason;
+  if (membership.status === 'rejected') {
+    const error: unknown = membership.reason;
+    if (policy !== 'allow-locked-view' || !(error instanceof ActionRefused) || error.status !== 403) throw error;
+  }
+  return { user: identity.value, isApprover: membership.status === 'fulfilled' };
+}
+
 export function registerStudyRoutes(
   app: Application,
   asUser: AsUser,
@@ -1314,19 +1334,6 @@ export function registerStudyRoutes(
       );
     }
   };
-
-  async function isCallerApprover(oboRunSql: SqlRunner): Promise<{ user: string; isApprover: boolean }> {
-    const user = await resolveCurrentUserObo(oboRunSql);
-    try {
-      await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
-      return { user, isApprover: true };
-    } catch (e) {
-      if (e instanceof ActionRefused && e.status === 403) {
-        return { user, isApprover: false };
-      }
-      throw e;
-    }
-  }
 
   async function fetchLatestRevision(
     oboRunSql: SqlRunner,
@@ -1411,7 +1418,7 @@ export function registerStudyRoutes(
     send(res, 200, async () => {
       requireReadyCatalog();
       const oboRunSql = oboSqlFor(req);
-      const { isApprover } = await isCallerApprover(oboRunSql);
+      const { isApprover } = await verifyStudyAccess(oboRunSql, env, 'allow-locked-view');
       const sourceTable = isApprover ? specsTable : lockedView;
       const rows = await oboRunSql(
         `SELECT ${EXPLICIT_COLS_SQL}
@@ -1432,7 +1439,7 @@ export function registerStudyRoutes(
       const studyId = validateStudyId(req.params.id);
       const oboRunSql = oboSqlFor(req);
       try {
-        const { isApprover } = await isCallerApprover(oboRunSql);
+        const { isApprover } = await verifyStudyAccess(oboRunSql, env, 'allow-locked-view');
         const latest = await fetchLatestRevision(oboRunSql, studyId, isApprover);
         if (!latest) {
           throw new StudyRefused(`Study '${studyId}' was not found.`, 404, 'Check the study ID or create a new study.');
@@ -1455,7 +1462,7 @@ export function registerStudyRoutes(
       requireReadyCatalog();
       const studyId = validateStudyId(req.params.id);
       const oboRunSql = oboSqlFor(req);
-      const { isApprover } = await isCallerApprover(oboRunSql);
+      const { isApprover } = await verifyStudyAccess(oboRunSql, env, 'allow-locked-view');
       const latest = await fetchLatestRevision(oboRunSql, studyId, isApprover);
       if (!latest) {
         throw new StudyRefused(`Study '${studyId}' was not found.`, 404, 'Check the study ID or create a new study.');
@@ -1492,8 +1499,7 @@ export function registerStudyRoutes(
       requireReadyCatalog();
       checkCsrfAndJson(req);
       const oboRunSql = oboSqlFor(req);
-      const user = await resolveCurrentUserObo(oboRunSql);
-      await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+      const { user } = await verifyStudyAccess(oboRunSql, env, 'require-approver');
 
       const body = isPlainObject(req.body) ? req.body : null;
       if (!body) throw new StudyRefused('Request body must be a JSON object.', 400);
@@ -1609,8 +1615,7 @@ export function registerStudyRoutes(
       checkCsrfAndJson(req);
       const studyId = validateStudyId(req.params.id);
       const oboRunSql = oboSqlFor(req);
-      const user = await resolveCurrentUserObo(oboRunSql);
-      await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+      const { user } = await verifyStudyAccess(oboRunSql, env, 'require-approver');
 
       const body = isPlainObject(req.body) ? req.body : null;
       if (!body) throw new StudyRefused('Request body must be a JSON object.', 400);
@@ -1760,8 +1765,7 @@ export function registerStudyRoutes(
       checkCsrfAndJson(req);
       const studyId = validateStudyId(req.params.id);
       const oboRunSql = oboSqlFor(req);
-      const user = await resolveCurrentUserObo(oboRunSql);
-      await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+      const { user } = await verifyStudyAccess(oboRunSql, env, 'require-approver');
 
       const body = isPlainObject(req.body) ? req.body : {};
       const expectedRevision = body.expected_revision;
@@ -1828,8 +1832,7 @@ export function registerStudyRoutes(
       checkCsrfAndJson(req);
       const studyId = validateStudyId(req.params.id);
       const oboRunSql = oboSqlFor(req);
-      const user = await resolveCurrentUserObo(oboRunSql);
-      await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+      const { user } = await verifyStudyAccess(oboRunSql, env, 'require-approver');
 
       return withStudyWriteLock(studyId, async () => {
         const latest = await fetchLatestRevision(oboRunSql, studyId, true);
@@ -1952,8 +1955,7 @@ export function registerStudyRoutes(
       checkCsrfAndJson(req);
       const studyId = validateStudyId(req.params.id);
       const oboRunSql = oboSqlFor(req);
-      await resolveCurrentUserObo(oboRunSql);
-      await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
+      await verifyStudyAccess(oboRunSql, env, 'require-approver');
 
       const body = isPlainObject(req.body) ? req.body : null;
       if (!body) throw new StudyRefused('Request body must be a JSON object.', 400);

@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import {
   Alert,
   AlertDescription,
@@ -43,21 +44,50 @@ export interface TrustCheckPanelProps {
   busy?: boolean;
   onRefresh?: () => void;
   onLaunchKnownAnswer?: () => void;
-  onLaunchCalibration?: () => void;
+  onLaunchCalibration?: (workers?: number) => void;
   onProceedStep9?: () => void;
 }
 
-function PlannedCalibration({ study }: { study: StudySpecRevision }) {
+function PlannedCalibration({
+  study,
+  workers,
+  onChange,
+  busy,
+}: {
+  study: StudySpecRevision;
+  workers?: number;
+  onChange?: (workers: number | undefined) => void;
+  busy: boolean;
+}) {
   const launch = resolveStudyTrustLaunchContext(study);
   if (!launch.ok || !launch.context.lockedJobKey) return null;
-  const { defaultAttempts: attempts, defaultConcurrency: workers } = launch.context;
+  const { defaultAttempts: attempts, defaultConcurrency } = launch.context;
   const cases = new Set(study.claims_matrix?.rows.map((row) => row.task_slug)).size;
   // The default calibration runs current, its identical repeat, and the control.
   const setups = 3;
   return (
     <div className="rounded-md border bg-muted/40 px-3 py-2 tabular-nums" data-testid="calibration-scope">
       <p className="font-medium">{cases ? `${cases * attempts * setups} planned trials` : 'Planned check'}</p>
-      <CalibrationScale cases={cases} attempts={attempts} setups={setups} concurrency={workers} />
+      <CalibrationScale cases={cases} attempts={attempts} setups={setups} concurrency={workers ?? defaultConcurrency} />
+      {onChange && (
+        <label className="mt-2 flex items-start gap-2">
+          <input
+            type="checkbox"
+            className="mt-1"
+            data-testid="calibration-fast"
+            checked={workers === 4}
+            disabled={busy}
+            onChange={(event) => onChange(event.target.checked ? 4 : undefined)}
+          />
+          <span>
+            <span className="font-medium">Use up to 4 workers per setup for this check</span>
+            <span className="block text-xs text-muted-foreground">
+              This can finish sooner but uses up to 12 Sandboxes at once and may hit model rate limits. Your trial count
+              and measurement settings stay the same.
+            </span>
+          </span>
+        </label>
+      )}
     </div>
   );
 }
@@ -74,8 +104,19 @@ export function TrustCheckPanel({
   onLaunchCalibration,
   onProceedStep9,
 }: TrustCheckPanelProps) {
+  // ScopedTrustCheck remounts for a different caller, study, revision or lock.
+  const [workers, setWorkers] = useState<number>();
   const isStudyLocked =
     isStudyStatusSealed(study.status) && Boolean(study.study_lock_digest) && Boolean(study.value_card_digest);
+  const reviewCalibration = onLaunchCalibration ? () => onLaunchCalibration(workers) : undefined;
+  const planned = (
+    <PlannedCalibration
+      study={study}
+      workers={workers}
+      onChange={reviewCalibration && canEdit && isStudyLocked ? setWorkers : undefined}
+      busy={busy}
+    />
+  );
 
   if (guided) {
     if (loadState.kind === 'loading') return <p role="status">Checking saved results…</p>;
@@ -94,7 +135,7 @@ export function TrustCheckPanel({
     const gate = evaluateStep9Gate(study, latest);
     const reuse = gate.allowed && Boolean(latest?.calibration_id?.trim());
     const control = calibrationControl(study);
-    const action = reuse ? onProceedStep9 : knownAnswerCompleted ? onLaunchCalibration : onLaunchKnownAnswer;
+    const action = reuse ? onProceedStep9 : knownAnswerCompleted ? reviewCalibration : onLaunchKnownAnswer;
     if (!canEdit) return <p>Only workspace approvers can start these checks.</p>;
     if (!isStudyLocked || gate.reason === 'study_not_locked')
       return <p>Confirm the benchmark and setups before running checks.</p>;
@@ -118,7 +159,7 @@ export function TrustCheckPanel({
                   The known answers check finished. I’ll compare repeated attempts by the current setup before
                   measuring. This can incur model costs.
                 </p>
-                <PlannedCalibration study={study} />
+                {planned}
                 {control === 'plan-only' ? (
                   <details>
                     <summary className="cursor-pointer">How I’ll test whether scoring detects weaker work</summary>
@@ -406,6 +447,7 @@ export function TrustCheckPanel({
               <span className="font-mono">known-bad</span> in one window with zero study arms.
             </p>
             {!guided && calibrationNotice}
+            {reviewCalibration && canEdit && isStudyLocked && planned}
             {(!guided || gate.allowed) && (
               <div className="pt-1">
                 <Button
@@ -414,7 +456,7 @@ export function TrustCheckPanel({
                   size="sm"
                   data-testid="launch-calibration-btn"
                   disabled={!onLaunchCalibration || !canEdit || !isStudyLocked || busy}
-                  onClick={onLaunchCalibration}
+                  onClick={reviewCalibration}
                 >
                   <Play className="mr-1.5 size-3.5" aria-hidden="true" />
                   {reviewLabel}

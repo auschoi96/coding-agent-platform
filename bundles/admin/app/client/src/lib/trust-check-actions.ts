@@ -124,7 +124,9 @@ export function resolveStudyTrustLaunchContext(study: StudySpecRevision): StudyT
   const rawJobKey = study.arms_plan?.job_key;
   const lockedJobKey = isAllowedEvalJobKey(rawJobKey) ? rawJobKey : null;
   const defaultAttempts = clampInt(study.arms_plan?.attempts, 3, 1, MAX_EVAL_ATTEMPTS);
-  const defaultConcurrency = clampInt(study.arms_plan?.n_concurrent, 2, 1, MAX_EVAL_CONCURRENT);
+  // A higher measurement setting is not consent to use more workers for the
+  // three calibration setups. Respect a deliberately lower single-worker plan.
+  const defaultConcurrency = study.arms_plan?.n_concurrent === 1 ? 1 : 2;
   const currentModel = study.arms_plan?.current_model?.trim() || null;
 
   return {
@@ -321,15 +323,20 @@ export function prepareKnownAnswerForStudy(
   });
 }
 
-export function prepareCalibrationForStudy(
+export async function prepareCalibrationForStudy(
   study: StudySpecRevision,
   options: CalibrationLaunchOptions = {},
   guided = false
 ): Promise<PrepareActionResponse> {
-  return prepareAppAction({
-    ...buildCalibrationPrepareRequest(study, options),
+  const request = buildCalibrationPrepareRequest(study, options);
+  const prepared = await prepareAppAction({
+    ...request,
     ...(guided ? { studio_once: true } : {}),
   });
+  if (prepared.card?.n_concurrent !== request.params.n_concurrent) {
+    throw new Error('The number of workers changed. Review the consistency check again.');
+  }
+  return prepared;
 }
 
 export function confirmStudyTrustAction(
