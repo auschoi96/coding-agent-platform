@@ -39,6 +39,19 @@ function fixture(id = 'first_measurement_v1'): StudySpecRevision {
   };
 }
 describe('Studio prepares isolated configurations', () => {
+  it.each([null, 13, 14])('distinguishes unavailable counts from unverified cases (%s proofs)', (proofCount) => {
+    const study = fixture();
+    study.claims_matrix!.suite_name = 'envs/prod/suites/inventory.yaml';
+    const inventory = unavailableStudioInventory();
+    inventory.suites = {
+      state: proofCount === null ? 'partial' : 'checked',
+      matches: [{ name: 'inventory', taskCount: 14, proofCount, examples: [] }],
+    };
+    const reasons = assessStudioReadiness(study, inventory).blockers.join(' ');
+    expect(reasons.includes('couldn’t confirm the installed verification records')).toBe(proofCount === null);
+    expect(reasons.includes('still needs verification')).toBe(proofCount === 13);
+  });
+
   const image = {
     name: 'kit.cap_images.local-mason-sdk-base',
     digest: 'sha256:' + 'a'.repeat(64),

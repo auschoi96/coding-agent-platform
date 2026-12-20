@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { MAX_BATCH_IMPORT_TASKS } from '../../shared/benchmark-types';
 import { unavailableStudioInventory, type StudioInventory } from '../../shared/studio-readiness';
 import { scanTextForSensitiveTerms } from '../../shared/study-types';
 import { isSecretKeyName, mapWithConcurrency } from '../changes';
@@ -169,7 +170,7 @@ const suiteSchema = z.strictObject({
 // Receipts describe the installed tree only. Never load trials, instructions, graders or solutions.
 async function proofCount({ index, read }: Snapshot, env: string, tasks: string[]) {
   const withReceipt = tasks.filter((t) => index.has(env + 'proofs/' + t + '.json'));
-  if (withReceipt.length > 12) return null;
+  if (withReceipt.length > MAX_BATCH_IMPORT_TASKS) return null;
   async function proofId(task: string) {
     const [taskRepo, taskSlug] = task.split('/');
     const prefix = 'evals/harbor/tasks/' + task + '/';

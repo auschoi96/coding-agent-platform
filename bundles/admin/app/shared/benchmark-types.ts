@@ -6,6 +6,9 @@ import type { SuiteMetricLockSummary } from './metric-lock';
 /** Mirrors `evals/harbor/cap_harbor/draft_change.py:SAFE_ID_RE`. */
 export const BENCHMARK_SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
+/** Studio must be able to check the receipts for one complete import. */
+export const MAX_BATCH_IMPORT_TASKS = 25;
+
 export type BenchmarkSourceKind = 'claude_code' | 'codex' | 'mlflow' | 'agent_turns' | 'session_review';
 export type UploadSourceKind = 'claude_code' | 'codex' | 'mlflow';
 export type WorkspaceSourceKind = 'agent_turns' | 'session_review';

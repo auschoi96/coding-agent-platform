@@ -16,7 +16,7 @@ from databricks.sdk.service.catalog import Skill
 from databricks.sdk.service.files import DirectoryEntry, DownloadResponse, FilesAPI
 
 from conftest import HARBOR_FIXTURES
-from test_deploy import CI, HOST, JOB, KIT_FOLDER, RECORD_AT, RUN, Client, Jobs, Reading, Workspace, bundle_plan_json, deploy_run, record, values
+from test_deploy import CI, HOST, JOB, KIT_FOLDER, RECORD_AT, RUN, Client, InputFiles, Jobs, Reading, Workspace, bundle_plan_json, deploy_run, record, values
 
 ENV = "prod"
 PLAN_RUN, PLAN_TASK, GROUP = 9001, 9002, "555"
@@ -262,8 +262,15 @@ class FakeSkillRegistry:
             finalize_skill=self.finalize_skill,
             delete_skill=self.delete_skill,
         )
+        inputs = InputFiles()
+
+        def upload(file_path, contents, *, overwrite):
+            writer = self.upload if file_path.startswith("/Skills/") else inputs.upload
+            writer(file_path, contents, overwrite=overwrite)
+
         client.files = SimpleNamespace(
-            upload=self.upload,
+            get_metadata=inputs.get_metadata,
+            upload=upload,
             list_directory_contents=self.list_directory_contents,
             download=self.download,
         )

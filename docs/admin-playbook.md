@@ -723,6 +723,17 @@ Mint it just before you push images (the quickstart's step 1 block, into `CAP_IM
 push: nothing else reads it. If it's expired, only the next image push fails.
 
 ## 8. When things go wrong
+**An apply stopped while publishing the approved inputs.** Check the failed run, the current install record and the
+approval for the original plan. A deployment can have updated its Jobs before the record moves. If the record is
+still on the plan's base and the approval is current, use the recovery notebook from the same release. Choose
+`apply`, enter the original change ID and `plan_run`, then verify the completed record and the installed suite.
+An older release that failed with “Argument list too long” during a directory rename needs operator recovery
+before retrying. Preserve the existing files and the approval for inspection.
+
+The deployer uploads individual files without overwriting existing objects. It checks the entire snapshot before
+publishing its `INPUTS` manifest. A retry can finish a matching incomplete upload. Conflicting bytes, links or
+unlisted files require investigation. Never edit an existing snapshot or the install record by hand.
+
 **All kit service principals were deleted** (an automated account-wide sweep did this once, on 2026-11-01; recovery took about an hour).
 The order that worked then, with a human admin doing the first steps. Since 2026-11-04 Terraform no longer creates the principals: step 1
 is now the admin re-creating them as in `docs/quickstart.md` step 1, and the rest follows with the new IDs.

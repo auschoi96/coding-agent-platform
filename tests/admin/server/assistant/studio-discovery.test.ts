@@ -340,6 +340,50 @@ describe('current Studio inventory', () => {
     expect(changed.installedSkills).toEqual({ state: 'unavailable', paths: [] });
   });
 
+  it.each([14, 25, 26])('checks every receipt in a supported batch and bounds discovery for %i tasks', async (size) => {
+    const entries: Record<string, string> = {};
+    const names = Array.from({ length: size }, (_, i) => 'item-' + i);
+    entries[suiteRoot + 'inventory.yaml'] =
+      'tasks:\n' + names.map((name) => '- path: tasks/examples/' + name + '\n').join('');
+    for (const name of names) {
+      const files = new Map<string, string>();
+      for (const path of [
+        'task.toml',
+        'instruction.md',
+        'environment/Dockerfile',
+        'tests/test.sh',
+        'solution/solve.sh',
+      ]) {
+        const content =
+          path === 'task.toml'
+            ? `[task]\nname = "examples/${name}"\n[metadata]\nproof_status = "proven"\n`
+            : 'private body';
+        entries[taskRoot + name + '/' + path] = content;
+        files.set(path, hash(content));
+      }
+      entries['evals/harbor/envs/prod/proofs/examples/' + name + '.json'] = JSON.stringify({
+        schema_version: 1,
+        task_repo: 'examples',
+        task_slug: name,
+        task_checksum: computeHarborTaskChecksum(files),
+        proof_id: 'proof-' + name,
+        oracle_passed: true,
+        nop_failed: true,
+        proven_at: '2025-01-01T00:00:00Z',
+      });
+    }
+    const { deps } = fixture(entries);
+    deps.query = 'inventory';
+    const result = await discoverStudioAssets(deps);
+    expect(result.suites.matches).toMatchObject([
+      { name: 'inventory', taskCount: size, proofCount: size <= 25 ? size : null },
+    ]);
+    expect(result.suites.state).toBe(size <= 25 ? 'checked' : 'partial');
+    const reads = deps.readVolumeFileBytesObo.mock.calls.map(([path]) => path);
+    expect(reads.filter((p) => p.includes('/proofs/'))).toHaveLength(size <= 25 ? size : 0);
+    expect(reads.filter((p) => p.includes('/tasks/') && !p.endsWith('/task.toml'))).toEqual([]);
+  });
+
   it('never counts a stale or unreadable proof and drops a corrupt suite', async () => {
     const stale = fixture({ [taskRoot + example + '/tests/test.sh']: 'changed' });
     expect((await discoverStudioAssets(stale.deps)).suites.matches[0].proofCount).toBe(0);
