@@ -50,7 +50,7 @@ Job) it applies an approved change set. On a finished install whose record pins 
 - the approval of that envelope's hash is read as cap-ci (approvals.check);
 - each stage is planned and applied as bootstrap does, but held to the envelope instead of to creates (envelope.outside, before the
   stage writes);
-- then the inputs are written to cap_ops/inputs/<env>/<digest>/ (a partial folder, read back, renamed), and the record moves last.
+- then the inputs are written to cap_ops/inputs/<env>/<digest>/ (create only, manifest last), and the record moves last.
 approvals-table mode is Terraform alone with `-target` on the approvals table and its two grants, for an install from before them,
 then the pin; bootstrap pins the table after its Terraform stage.
 
@@ -412,10 +412,43 @@ def applied_inputs(record: dict, env: str, catalog: str, config: Path) -> dict:
     return inputs_folder(VOLUMES / catalog / OPS_SCHEMA / INPUTS_VOLUME / env / digest, digest, env)
 
 
+def _input_files(folder: Path, tree: dict) -> set[str]:
+    """Inventory an input snapshot, including an interrupted one. Never follow a link or accept extra files."""
+    import os
+    import stat
+
+    where, listing = f"the applied inputs {folder}", build_wheel.INPUTS_FILE
+    if folder.is_symlink() or not folder.is_dir():
+        refuse(f"{where} isn't a regular folder")
+
+    def unreadable(error: OSError):  # verify_release's rule: a folder the walk can't list would be skipped, unchecked
+        if isinstance(error, FileNotFoundError):
+            raise error
+        refuse(f"{where}: {error.filename} can't be listed ({error.strerror or error}): every folder of the applied inputs must be "
+               "readable")
+
+    parents = {"/".join(p.split("/")[:i]) for p in [*tree, listing] for i in range(1, p.count("/") + 1)}
+    present = set()
+    for top, dirs, files in os.walk(folder, onerror=unreadable):  # a link to a folder is listed in dirs and never followed
+        for name in dirs + files:
+            item, rel = Path(top) / name, (Path(top) / name).relative_to(folder).as_posix()
+            mode = item.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                refuse(f"{where}: {rel} is a link")
+            if name in dirs and (rel not in parents or not stat.S_ISDIR(mode)):
+                refuse(f"{where} holds a folder its {listing} lists nothing in: {rel!r}")
+            if name in files:
+                if not stat.S_ISREG(mode):
+                    refuse(f"{where}: {rel} isn't a regular file")
+                present.add(rel)
+    if extra := sorted(present - set(tree) - {listing}):
+        refuse(f"{where} holds what its {listing} doesn't list: {', '.join(map(repr, extra[:5]))}")
+    return present
+
+
 def inputs_folder(folder: Path, digest: str, env: str) -> dict:
     """An inputs folder read as --verify-release reads a release (applied_inputs' rules; apply mode's write reads its own back the
     same way): its tree, or a refusal naming what's wrong."""
-    import os
 
     where, listing = f"the applied inputs {folder}", build_wheel.INPUTS_FILE
     try:
@@ -435,24 +468,7 @@ def inputs_folder(folder: Path, digest: str, env: str) -> dict:
         if changes.digest(tree) != digest:  # the tree as read gives the record's digest, end to end (the verifier, #252)
             refuse(f"{where}: what it holds doesn't give the record's {INPUTS_DIGEST} {digest[:12]}")
 
-        def unreadable(error: OSError):  # verify_release's rule: a folder the walk can't list would be skipped, unchecked
-            refuse(f"{where}: {error.filename} can't be listed ({error.strerror or error}): every folder of the applied inputs must be "
-                   "readable")
-        parents = {"/".join(p.split("/")[:i]) for p in [*tree, listing] for i in range(1, p.count("/") + 1)}
-        present = set()
-        for top, dirs, files in os.walk(folder, onerror=unreadable):  # a link to a folder is listed in dirs and never followed
-            for name in dirs + files:
-                item, rel = Path(top) / name, (Path(top) / name).relative_to(folder).as_posix()
-                if item.is_symlink():
-                    refuse(f"{where}: {rel} is a link")
-                if name in dirs and rel not in parents:
-                    refuse(f"{where} holds a folder its {listing} lists nothing in: {rel!r}")
-                if name in files:
-                    if not item.is_file():
-                        refuse(f"{where}: {rel} isn't a regular file")
-                    present.add(rel)
-        if extra := sorted(present - set(tree) - {listing}):
-            refuse(f"{where} holds what its {listing} doesn't list: {', '.join(map(repr, extra[:5]))}")
+        _input_files(folder, tree)
         if missing := [name for name in INPUTS if f"config/{env}/{name}" not in tree]:
             refuse(f"{where} lacks config/{env}/{', '.join(missing)}: an environment's inputs hold all four")
     except OSError as error:
@@ -1966,35 +1982,112 @@ def pin_table(client, path: str, release: str, catalog: str, warehouse: str | No
     return True
 
 
-def write_inputs(catalog: str, env: str, tree: dict, run: str) -> str:
-    """apply mode's inputs, before the record: to inputs/<env>/<digest>.partial-<run>/, read back by applied_inputs' own rules, then
-    renamed to <digest>/, so a failed write never half-replaces a folder a record names. A <digest>/ that already reads back as this
-    tree is reused (a re-run). Returns the digest."""
-    import os
+def _unpublished_inputs(folder: Path, tree: dict) -> set[str]:
+    """Before publication, only a byte-identical subset of this tree can be resumed."""
+    present = _input_files(folder, tree)
+    if build_wheel.INPUTS_FILE in present:
+        refuse(f"the applied inputs {folder} were published concurrently: verify the existing snapshot on retry")
+    root = folder.resolve()
+    for path in sorted(present):
+        item = folder / path
+        if not item.resolve(strict=True).is_relative_to(root) or item.is_symlink():
+            refuse(f"{folder}: {path} isn't a regular file inside the snapshot")
+        data = tree[path][1]
+        if item.stat().st_size != len(data) or item.read_bytes() != data:
+            refuse(f"{folder}: {path} differs from the approved inputs. No existing file will be replaced.")
+    return present
+
+
+def _wait_for_inputs(folder: Path, tree: dict) -> None:
+    """Allow bounded mount visibility lag after upload. Never retry a conflict, bad data or an unreadable file."""
+    expected = set(tree)
+    for delay in (0, 1, 2, 4, 8):
+        if delay:
+            time.sleep(delay)
+        try:
+            if folder.is_dir() and _unpublished_inputs(folder, tree) == expected:
+                return
+        except FileNotFoundError:
+            continue
+    refuse(f"the applied inputs {folder} are incomplete. Retry apply in the recovery notebook with this change "
+           "and plan_run while its approval is current.")
+
+
+def write_inputs(catalog: str, env: str, tree: dict, run: str, *, client) -> str:
+    """Create immutable files directly at their digest. Volumes can refuse a large directory rename with E2BIG.
+
+    The INPUTS manifest is published only after all files read back correctly. A missing manifest never qualifies
+    as installed. The install record moves only after inputs_folder verifies the complete snapshot as a reader.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    from databricks.sdk.errors import NotFound
 
     digest = changes.digest(tree)
-    base = VOLUMES / catalog / OPS_SCHEMA / INPUTS_VOLUME / env
-    final, partial = base / digest, base / f"{digest}.partial-{run}"
+    final = VOLUMES / catalog / OPS_SCHEMA / INPUTS_VOLUME / env / digest
+    listing = build_wheel.INPUTS_FILE
+
+    def require_unpublished() -> None:
+        # A cached negative result from the mount cannot authorize adding objects to a sealed snapshot.
+        try:
+            client.files.get_metadata(str(final / listing))
+        except NotFound:
+            return
+        except Exception as error:
+            why = f"could not establish whether the manifest exists ({type(error).__name__})"
+        else:
+            why = "the manifest already exists"
+        refuse(f"the applied inputs {final}: {why}. Verify the existing snapshot on retry.")
+
+    def publish(path: str, data: bytes) -> str | None:
+        try:
+            # The Files API creates parent directories and refuses overwrites, including after a concurrent write.
+            client.files.upload(str(final / path), io.BytesIO(data), overwrite=False)
+        except Exception as error:
+            # A lost response may have committed the object. Return only the exception class so the calling
+            # thread can refuse the batch without exposing an SDK response body in a traceback.
+            return (f"the applied inputs {final}: could not create {path} ({type(error).__name__}). "
+                    "Retry apply in the recovery notebook with this change and plan_run while its approval is current.")
+        return None
+
     try:
-        if final.exists() or final.is_symlink():
+        if final.is_symlink():
+            refuse(f"the applied inputs {final} is a link")
+        if (final / listing).exists() or (final / listing).is_symlink():
             if inputs_folder(final, digest, env) != tree:
                 refuse(f"{final} exists and doesn't hold this change's inputs")
             say("inputs", ok=True, digest=digest, written=False, reused=True)
             return digest
-        if partial.exists() or partial.is_symlink():
-            refuse(f"{partial} exists already: another attempt of this run wrote it; delete it, then run again")
-        for path, (_, data) in sorted(tree.items()):
-            (partial / path).parent.mkdir(parents=True, exist_ok=True)
-            (partial / path).write_bytes(data)
-        (partial / build_wheel.INPUTS_FILE).write_bytes(changes.manifest(tree))
-        if inputs_folder(partial, digest, env) != tree:
-            refuse(f"{partial} doesn't read back as written")
-        os.rename(partial, final)
+        # Check paths again here because this writer no longer has an isolated staging folder.
+        for path, (mode, _) in tree.items():
+            kind = changes.root_of(path, env)
+            if not kind or mode not in ("100644", "100755") or (mode == "100755" and kind != "tasks"):
+                refuse("the approved inputs contain an invalid path or file mode")
+        if not all(f"config/{env}/{name}" in tree for name in INPUTS):
+            refuse("the approved inputs lack required configuration files")
+        present = _unpublished_inputs(final, tree) if final.exists() else set()
+        missing = sorted(set(tree) - present)
+        workers = 5
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            # Bound outstanding work even when an upload fails midway.
+            for i in range(0, len(missing), workers):
+                require_unpublished()
+                batch = missing[i:i + workers]
+                results = list(pool.map(publish, batch, (tree[path][1] for path in batch)))
+                if problem := next((message for message in results if message), None):
+                    refuse(problem)
+        _wait_for_inputs(final, tree)
+        require_unpublished()
+        if problem := publish(listing, changes.manifest(tree)):
+            refuse(problem)
+        for delay in (1, 2, 4, 8):
+            if (final / listing).is_file():
+                break
+            time.sleep(delay)
     except OSError as error:
-        refuse(f"the applied inputs can't be written to {base} ({type(error).__name__}: {error.strerror or error})")
+        refuse(f"the applied inputs {final} could not be checked ({type(error).__name__})")
     if inputs_folder(final, digest, env) != tree:
         refuse(f"{final} doesn't read back as written")
-    say("inputs", ok=True, digest=digest, written=True, files=len(tree))
+    say("inputs", ok=True, digest=digest, written=True, files=len(tree), resumed=len(present), run=run)
     return digest
 
 
@@ -2512,7 +2605,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             return 1
         if a.mode == "apply":  # the writes after the stages, in the design's order: the inputs, then the record, last
             apply_at = f"{kit_folder.rstrip('/')}/{RECORD}"
-            digest = write_inputs(catalog, a.env, new_tree, a.job_run)
+            digest = write_inputs(catalog, a.env, new_tree, a.job_run, client=client)
             if digest != change.tree[1]:
                 refuse(f"the inputs written give digest {digest[:12]}, and the change's tree is {change.tree[1][:12]}")
             # an upgrade owes the command center's code, and so does an apply after one whose step failed (still null)

@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Application, Request, Response } from 'express';
 import { AGENT_NATIVE_OWNERSHIP_SPEC } from '../shared/agent-native-ownership';
+import { MAX_BATCH_IMPORT_TASKS } from '../shared/benchmark-types';
 import { loadPricesAsUser } from './benchmarks';
 import { isValidChangeId, runParams, runState, stepsOf, type Step } from './change-binding';
 import {
@@ -2549,7 +2550,7 @@ export async function prepareSetEnabledSkillsDraft(opts: {
 // ---- Governed "Bring Your Own Benchmark" (`draft_benchmark_task`: import_task | remove_task) ----
 
 const MAX_TASK_EDITS_BYTES = 64 * 1024;
-export const MAX_BATCH_IMPORT_TASKS = 25;
+export { MAX_BATCH_IMPORT_TASKS };
 export const MAX_MARGIN_RATIONALE_CHARS = 300;
 const TASK_STAGING_USER_HASH_RE = /^[0-9a-f]{16,64}$/;
 const TASK_SHA256_RE = /^[0-9a-f]{64}$/;

@@ -57,6 +57,7 @@ import {
 import type { PendingDraftProposal, StudyTaskFilesProposal } from '../../../shared/assistant-types';
 import {
   BENCHMARK_SAFE_ID_RE,
+  MAX_BATCH_IMPORT_TASKS,
   type BenchmarkRunStatusResponse,
   type BenchmarkSuiteSummary,
   type BenchmarkSuitesResponse,
@@ -69,7 +70,6 @@ import {
   type UploadedProofRunsResponse,
 } from '../../../shared/benchmark-types';
 
-const MAX_BATCH_IMPORT_TASKS = 25;
 const MAX_MARGIN_RATIONALE_CHARS = 300;
 
 const PROVE_PLAIN_DESCRIPTION = "Runs the task's reference and empty solutions in a Sandbox; no model calls";

@@ -5,9 +5,11 @@ holds."""
 import base64
 import hashlib
 import inspect
+import io
 import json
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -79,6 +81,34 @@ class Workspace:
         self.writes.append((path, overwrite, self.seen() if self.seen else None))
 
 
+class InputFiles:
+    """Files API metadata and writes backed by the local volume paths the real reader uses."""
+
+    def __init__(self):
+        self.calls = []
+        self.checks = []
+
+    def get_metadata(self, file_path: str):
+        from databricks.sdk.errors import NotFound
+
+        self.checks.append((file_path, len(self.calls)))
+        try:
+            info = Path(file_path).stat()
+        except FileNotFoundError:
+            raise NotFound(file_path) from None
+        assert stat.S_ISREG(info.st_mode)
+        return SimpleNamespace(content_length=info.st_size)
+
+    def upload(self, file_path, contents, *, overwrite):
+        assert overwrite is False and isinstance(file_path, str) and isinstance(contents, io.BytesIO)
+        path = Path(file_path)
+        assert "/cap_ops/inputs/" in file_path and not file_path.startswith("/Volumes/")
+        self.calls.append(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("xb") as f:
+            f.write(contents.read())
+
+
 class Client:
     """The Job's workspace client: who it is, where, a new token at every authenticate(), and the Workspace API."""
 
@@ -87,6 +117,7 @@ class Client:
         self.current_user = SimpleNamespace(me=lambda: SimpleNamespace(user_name=user, id=CI_ID))
         self.config = SimpleNamespace(host=host, authenticate=self.authenticate)
         self.workspace = workspace if workspace is not None else Workspace()
+        self.files = InputFiles()
         self.postgres = Postgres()
         self.api_client = Permissions()
 

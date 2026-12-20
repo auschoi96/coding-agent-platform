@@ -1,15 +1,19 @@
 """PR-2b-3a: cap-deploy's apply mode (an approved change applied stage by stage, inside its envelope, then the inputs and the record,
 last) and approvals-table mode (an older install's approvals table and its grants alone, then its pin). The workspace, the CLI and
 Terraform are faked; approvals.check is approvals.py's own (test_approvals.py), replaced here by a recorder of what apply asks it."""
+import errno
 import hashlib
 import json
+import os
+import traceback
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
 import yaml
 
-from test_deploy import JOB, KIT_FOLDER, RECORD_AT, RUN, TABLE_ID, Client, Jobs, Workspace, bundle_plan_json, deploy_run, record
+from test_deploy import JOB, KIT_FOLDER, RECORD_AT, RUN, TABLE_ID, Client, InputFiles, Jobs, Workspace, bundle_plan_json, deploy_run, record
 from test_deploy_change import ENV, KIT_YAML, Changing, applied, applied_folder, change_set, draft, prod_values, steps
 
 ID, PLAN_RUN, PLAN_TASK, GROUP = "chg-1", 9001, 9002, "555"
@@ -78,6 +82,7 @@ class Apply:
     def __init__(self, kit, tmp_path, monkeypatch, *, pairs=PAIRS, record_over=None, approval=True, edits=None, installed=False,
                  base_release=None, kit_yaml=KIT_YAML):
         self.kit, self.tmp_path = kit, tmp_path
+        self.files = InputFiles()
         self.config = applied(tmp_path, kit_yaml=kit_yaml)
         drafted_on = self.config
         if installed:
@@ -122,6 +127,7 @@ class Apply:
 
     def run(self, runner=None, extra=(), api=None):
         client = Client(workspace=self.workspace)
+        client.files = self.files
         client.api_client.jobs = self.jobs
         if api:  # the permissions API's answers, set by a test
             api(client.api_client)
@@ -314,6 +320,185 @@ def test_a_stage_that_applied_already_plans_less_and_goes_on(world):
 
 
 # ---- the inputs and the record ----
+
+def test_large_inputs_are_created_in_place_with_the_manifest_last(kit_changes, volumes, monkeypatch):
+    deploy, changes = kit_changes["deploy"], kit_changes["changes"]
+    tree = {f"config/{ENV}/{name}": ("100644", b"{}\n") for name in changes.REQUIRED}
+    tree.update({f"evals/harbor/tasks/task-{i % 348}/file-{i}": ("100755", str(i).encode()) for i in range(729)})
+    digest = changes.digest(tree)
+    folder = volumes / "c" / "cap_ops" / "inputs" / ENV / digest
+    files = InputFiles()
+    upload = files.upload
+    first_batch = {folder / p for p in sorted(tree)[:5]}
+    workers = Barrier(5, timeout=5)
+
+    def concurrent_upload(file_path, contents, *, overwrite):
+        if Path(file_path) in first_batch:
+            workers.wait()
+        upload(file_path, contents, overwrite=overwrite)
+
+    def no_rename(*args, **kwargs):
+        pytest.fail("recursive volume rename fails with E2BIG")
+
+    files.upload = concurrent_upload
+    monkeypatch.setattr(os, "rename", no_rename)
+    monkeypatch.setattr(os, "replace", no_rename)
+    assert deploy.write_inputs("c", ENV, tree, str(RUN), client=SimpleNamespace(files=files)) == digest
+    assert len(tree) == 733 and len(files.calls) == 734 and sum(p.is_dir() for p in folder.rglob("*")) >= 353
+    checked = {count for path, count in files.checks if path == str(folder / "INPUTS")}
+    assert checked >= {*range(0, len(tree), 5), len(tree)}  # before each batch and publication
+    assert set(files.calls[:-1]) == {folder / path for path in tree}
+    assert files.calls[-1] == folder / "INPUTS" and files.calls[-1].read_bytes() == changes.manifest(tree)
+    assert deploy.inputs_folder(folder, digest, ENV) == tree
+
+
+@pytest.mark.parametrize("partial", [False, True], ids=["empty", "incomplete"])
+@pytest.mark.parametrize("metadata", ["published", "unreadable"])
+def test_mount_missing_manifest_does_not_authorize_writes(kit_changes, volumes, partial, metadata):
+    from databricks.sdk.errors import PermissionDenied
+
+    deploy, changes = kit_changes["deploy"], kit_changes["changes"]
+    tree = {f"config/{ENV}/{name}": ("100644", b"{}\n") for name in changes.REQUIRED}
+    folder = volumes / "c" / "cap_ops" / "inputs" / ENV / changes.digest(tree)
+    folder.mkdir(parents=True)
+    existing = folder / "config" / ENV / "client.json"
+    if partial:
+        existing.parent.mkdir(parents=True)
+        existing.write_bytes(b"{}\n")
+    files = InputFiles()
+    checked = []
+
+    def get_metadata(file_path: str):
+        checked.append(file_path)
+        if metadata == "unreadable":
+            raise PermissionDenied("metadata unavailable")
+        return SimpleNamespace(content_length=len(changes.manifest(tree)))
+
+    files.get_metadata = get_metadata
+    with pytest.raises(SystemExit):
+        deploy.write_inputs("c", ENV, tree, str(RUN), client=SimpleNamespace(files=files))
+    assert str(folder / "INPUTS") in checked and not files.calls
+    assert {p for p in folder.rglob("*") if p.is_file()} == ({existing} if partial else set())
+    if partial:
+        assert existing.read_bytes() == b"{}\n"
+
+
+@pytest.mark.parametrize("operation", ["stat", "read_bytes"])
+def test_listed_payload_temporarily_missing_on_mount_is_rechecked(kit_changes, volumes, monkeypatch, operation):
+    deploy, changes = kit_changes["deploy"], kit_changes["changes"]
+    tree = {f"config/{ENV}/{name}": ("100644", b"{}\n") for name in changes.REQUIRED}
+    digest = changes.digest(tree)
+    folder = volumes / "c" / "cap_ops" / "inputs" / ENV / digest
+    target = folder / "config" / ENV / "client.json"
+    files = InputFiles()
+    original = getattr(Path, operation)
+    missed = False
+
+    def lagging(path, *args, **kwargs):
+        nonlocal missed
+        if path == target and target in files.calls and not missed and kwargs.get("follow_symlinks", True):
+            missed = True
+            raise FileNotFoundError(errno.ENOENT, "temporarily missing", str(target))
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, operation, lagging)
+    assert deploy.write_inputs("c", ENV, tree, str(RUN), client=SimpleNamespace(files=files)) == digest
+    assert missed and files.calls.count(target) == 1 and files.calls[-1] == folder / "INPUTS"
+    assert deploy.inputs_folder(folder, digest, ENV) == tree
+
+
+@pytest.mark.parametrize("fault, created", [("before", 3), ("after", 4), ("lost_manifest_ack", 5)])
+def test_retry_after_interrupted_apply_only_creates_missing_inputs(world, capsys, fault, created):
+    w = world(installed=True)
+    before = w.workspace.files[RECORD_AT]
+    old = w.inputs().with_name(w.installed)
+    read = w.kit["deploy"].inputs_folder
+    installed = read(old, w.installed, ENV)
+    manifest = w.inputs() / "INPUTS"
+    target = manifest if fault == "lost_manifest_ack" else w.inputs() / "config" / ENV / "client.json"
+    upload = w.files.upload
+
+    def interrupt(file_path, contents, *, overwrite):
+        if Path(file_path) != target or fault != "before":
+            upload(file_path, contents, overwrite=overwrite)
+        if Path(file_path) == target:
+            raise RuntimeError("private upload response body")
+
+    w.files.upload = interrupt
+    with pytest.raises(SystemExit) as refused:
+        w.run()
+    out, err = capsys.readouterr()
+    assert "RuntimeError" in str(refused.value) and "Retry" in str(refused.value)
+    assert "private upload response body" not in "".join(traceback.format_exception(refused.value)) + out + err
+    assert w.workspace.files[RECORD_AT] == before and not w.workspace.writes
+    assert len(w.files.calls) == created
+    assert manifest.exists() == (fault == "lost_manifest_ack")
+    assert read(old, w.installed, ENV) == installed
+
+    w.files.upload = upload
+    rc, _, _ = w.run(w.runner(core=[bundle_plan_json({k: "skip" for k in CORE})], show={**SHOW, "resource_changes": []},
+                             tf_plans=(0, 0)))
+    assert rc == 0 and len(w.asked) == 2 and w.asked[0] == w.asked[1]
+    tree = read(w.inputs(), w.tree[1], ENV)
+    assert w.files.calls[-1] == manifest and len(w.files.calls) == len(tree) + 1
+    assert set(w.files.calls[:-1]) == {w.inputs() / path for path in tree}
+    [result] = steps(capsys.readouterr().out, "inputs")
+    if fault == "lost_manifest_ack":
+        assert result["reused"] is True and result["written"] is False
+    else:
+        assert result["resumed"] == created
+    assert w.record()["inputs_digest"] == w.tree[1] and w.record()["applied_change"] == ID
+    assert read(old, w.installed, ENV) == installed
+
+
+@pytest.mark.parametrize("corrupt", ["client.json", "INPUTS"])
+def test_bad_upload_readback_stops_before_publication(world, corrupt):
+    w = world(installed=True)
+    before = w.workspace.files[RECORD_AT]
+    upload = w.files.upload
+
+    def corrupt_upload(file_path, contents, *, overwrite):
+        upload(file_path, contents, overwrite=overwrite)
+        path = Path(file_path)
+        if path.name == corrupt:
+            path.write_bytes(b"!" + path.read_bytes()[1:])
+
+    w.files.upload = corrupt_upload
+    with pytest.raises(SystemExit):
+        w.run()
+    assert any(p.name == corrupt for p in w.files.calls)
+    if corrupt != "INPUTS":
+        assert w.inputs() / "INPUTS" not in w.files.calls
+    assert w.workspace.files[RECORD_AT] == before and not w.workspace.writes
+
+
+@pytest.mark.parametrize("obstacle", ["conflict", "extra", "empty_dir", "file_link", "dir_link", "manifest_link", "sealed"])
+def test_unsafe_incomplete_inputs_are_refused_before_upload(kit_changes, volumes, tmp_path, obstacle):
+    deploy, changes = kit_changes["deploy"], kit_changes["changes"]
+    tree = {f"config/{ENV}/{name}": ("100644", b"{}\n") for name in changes.REQUIRED}
+    folder = volumes / "c" / "cap_ops" / "inputs" / ENV / changes.digest(tree)
+    config = folder / "config" / ENV
+    config.mkdir(parents=True)
+    if obstacle == "dir_link":
+        config.rmdir()
+        config.symlink_to(applied(tmp_path), target_is_directory=True)
+    elif obstacle == "conflict":
+        (config / "kit.yaml").write_bytes(b"[]\n")
+    elif obstacle == "extra":
+        (config / "extra").write_bytes(b"")
+    elif obstacle == "empty_dir":
+        (config / "extra").mkdir()
+    elif obstacle == "file_link":
+        (config / "client.json").symlink_to(applied(tmp_path) / "client.json")
+    elif obstacle == "manifest_link":
+        (folder / "INPUTS").symlink_to(tmp_path / "missing")
+    else:
+        (folder / "INPUTS").write_bytes(changes.manifest(tree))  # never repair a published tree
+    files = InputFiles()
+    with pytest.raises(SystemExit):
+        deploy.write_inputs("c", ENV, tree, str(RUN), client=SimpleNamespace(files=files))
+    assert files.calls == []
+
 
 def test_inputs_already_written_are_reused(world, capsys):
     w = world()

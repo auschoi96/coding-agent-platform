@@ -223,7 +223,10 @@ export function assessStudioReadiness(
   )
     reasons.push('I couldn’t find the proposed agent in the published settings.');
   const suite = inventory.suites.matches.find((s) => study.claims_matrix?.suite_name?.endsWith('/' + s.name + '.yaml'));
-  if (suite && suite.proofCount !== suite.taskCount) reasons.push('The installed benchmark still needs verification.');
+  if (suite?.proofCount === null)
+    reasons.push('I couldn’t confirm the installed verification records. Check the suite before continuing.');
+  else if (suite && suite.proofCount !== suite.taskCount)
+    reasons.push('The installed benchmark still needs verification.');
   function describeNextAction() {
     if (blocker) {
       if (suggestedPlan?.arms[0]?.runtime_image && execution.verification === 'clean_install')
