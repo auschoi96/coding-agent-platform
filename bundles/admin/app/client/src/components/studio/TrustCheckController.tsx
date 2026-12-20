@@ -99,7 +99,7 @@ function ScopedTrustCheck({
     state.kind !== 'preparing' &&
     state.kind !== 'confirming'
   ) {
-    return <ActivityNotice message={activity.problem} refresh={activity.refresh} />;
+    return <ActivityNotice message={activity.problem} refresh={activity.refresh} progress={activity.progress} />;
   }
   const expectedRun = guided ? (stopped ? runId : undefined) : recovered;
   if (expectedRun && loadState.kind === 'ready') {

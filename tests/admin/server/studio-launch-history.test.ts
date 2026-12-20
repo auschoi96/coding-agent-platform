@@ -103,6 +103,8 @@ function request(
     runId?: string;
     limit?: number;
     study?: string;
+    tasks?: unknown;
+    output?: () => Promise<unknown>;
   } = {}
 ) {
   let handler!: (req: Request, res: Response) => Promise<void>;
@@ -142,11 +144,13 @@ function request(
         },
       });
     }
+    if (path === '/api/2.2/jobs/runs/get-output' && options.output) return options.output();
     expect(path).toBe('/api/2.2/jobs/runs/get');
     expect(args).toEqual({ run_id: item.run });
     return Promise.resolve({
       job_id: 42,
       run_id: options.runId ?? item.run,
+      tasks: options.tasks,
       job_parameters: Object.entries(item.params).map(([name, value]) => ({ name, value })),
       state: { life_cycle_state: options.life ?? 'TERMINATED', result_state: options.result ?? 'SUCCESS' },
     });
@@ -184,6 +188,105 @@ function request(
 }
 
 describe('Recover Studio launches from the signed-in user’s action history', () => {
+  const live = {
+    life: 'RUNNING',
+    result: '',
+    tasks: [{ task_key: 'known_answer_check', run_id: 101 }],
+  };
+  const line = (done: number, total = 42, parent = 99) =>
+    'CAP_KNOWN_ANSWER_PROGRESS_V1 ' + parent + ' ' + done + ' ' + total + '\n';
+  const valid = {
+    metadata: { job_id: 42, job_run_id: 99, run_id: 101 },
+    logs_truncated: false,
+    logs: 'private output\n' + line(0) + line(1) + 'other output\n' + line(2),
+  };
+  const inFlight = { kind: 'known_answer', status: 'running', runId: '99' };
+  it('reads only a bound active grader task and exposes counts without logs, even at the final marker', async () => {
+    for (const completed of [0, 2, 42]) {
+      const logs = completed === 2 ? valid.logs : Array.from({ length: completed + 1 }, (_, i) => line(i)).join('');
+      const result = await request(launch('known_answer'), {
+        ...live,
+        output: () => Promise.resolve({ ...valid, logs }),
+      });
+      expect(result.status).toBe(200);
+      expect(result.spApiCall).toHaveBeenCalledTimes(3);
+      expect(result.spApiCall).toHaveBeenLastCalledWith('GET', '/api/2.2/jobs/runs/get-output', { run_id: '101' });
+      expect(result.body).toEqual({
+        studyId: id,
+        revision: 2,
+        valueCardDigest: identity.value_card_digest,
+        studyLockDigest: lock,
+        launches: [{ ...inFlight, progress: { completed, total: 42 } }],
+      });
+    }
+  });
+
+  it('keeps the Job running without guessed counts on incomplete or unrelated output', async () => {
+    for (const response of [
+      { logs: '' },
+      { logs: 'harbor exit 0 after 3s' },
+      { logs: 'quoted ' + line(0) },
+      { logs: line(0).trim() },
+      { logs: line(0, 0) },
+      { logs: line(0, 1201) },
+      { logs: line(0, 1) + line(1, 1) + line(2, 1) },
+      { logs: line(0, 42, 66) },
+      { logs: line(1) },
+      { logs: line(0) + line(2) },
+      { logs: line(0) + line(0) },
+      { logs: line(0) + line(1, 99) },
+      { logs: valid.logs + 'CAP_KNOWN_ANSWER_PROGRESS_V1 missing\n' },
+      { logs: valid.logs + 'X'.repeat(1024 * 1024) },
+      { logs_truncated: true },
+      { metadata: { ...valid.metadata, job_id: 23 } },
+      { metadata: { ...valid.metadata, job_run_id: 123 } },
+      { metadata: { ...valid.metadata, run_id: 77 } },
+    ]) {
+      const result = await request(launch('known_answer'), {
+        ...live,
+        output: () => Promise.resolve({ ...valid, ...response }),
+      });
+      expect(result.status).toBe(200);
+      expect(result.body).toHaveProperty('launches', [inFlight]);
+    }
+    const denied = await request(launch('known_answer'), {
+      ...live,
+      output: () => Promise.reject(new Error('Private failure')),
+    });
+    expect(denied.body).toHaveProperty('launches', [inFlight]);
+    expect(JSON.stringify(denied.body)).not.toContain('Private');
+  });
+
+  it('does not wait indefinitely for optional progress', async () => {
+    vi.useFakeTimers();
+    try {
+      const read = request(launch('known_answer'), { ...live, output: () => new Promise(() => {}) });
+      await vi.advanceTimersByTimeAsync(3100);
+      expect((await read).body).toHaveProperty('launches', [inFlight]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not read output before validating the exact known answer Job, parent run, task and parameters', async () => {
+    const wrong = launch('known_answer');
+    wrong.params.suite = 'suites/other.yaml';
+    for (const result of [
+      await request(wrong, live),
+      await request(launch('known_answer'), { ...live, member: false }),
+      await request(launch('known_answer'), { ...live, runId: '123' }),
+      await request(launch('known_answer'), { ...live, runAs: 'other' }),
+      await request(launch('known_answer'), { ...live, life: 'TERMINATED', result: 'SUCCESS' }),
+      await request(launch('known_answer'), { ...live, tasks: [...live.tasks, ...live.tasks] }),
+      await request(launch('known_answer'), { ...live, tasks: [{ task_key: 'other', run_id: 101 }] }),
+      await request(launch('known_answer'), { ...live, tasks: [{ task_key: 'known_answer_check', run_id: 99 }] }),
+      await request(launch('calibration'), live),
+      await request(launch('measurement'), live),
+    ]) {
+      expect(result.spApiCall.mock.calls.some(([, url]) => url.endsWith('/get-output'))).toBe(false);
+    }
+  });
+
   it.each(['known_answer', 'calibration', 'measurement'] as const)(
     'checks the actual %s run before reporting completion',
     async (kind) => {

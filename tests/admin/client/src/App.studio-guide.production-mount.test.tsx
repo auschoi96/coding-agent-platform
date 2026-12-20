@@ -671,7 +671,8 @@ function installGuideMockServer(
       return Promise.resolve(jsonResponse({ available: true, reason: null }));
     if (url === '/api/cc/assistant/sessions') return Promise.resolve(jsonResponse({ sessions: [] }));
 
-    if (url === '/api/cc/benchmarks/suites') return Promise.resolve(jsonResponse(suiteData));
+    if (/^\/api\/cc\/benchmarks\/suites(?:\?studySuite=[a-z0-9_-]+)?$/.test(url))
+      return Promise.resolve(jsonResponse(suiteData));
     const stateRead = url.match(/^\/api\/cc\/studies\/([^/]+)\/(launch-history|experience|readiness|readout)$/);
     if (stateRead && method === 'GET') {
       const study = studies.find((s) => s.study_id === decodeURIComponent(stateRead[1]));
@@ -1607,7 +1608,13 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         await pending;
         return response;
       }
-      if (input === '/api/cc/benchmarks/suites' && !init && scenario === 'before handoff') await pending;
+      if (
+        typeof input === 'string' &&
+        input.startsWith('/api/cc/benchmarks/suites?studySuite=') &&
+        !init &&
+        scenario === 'before handoff'
+      )
+        await pending;
       if (input === api + '/experience' && !init && scenario.endsWith('after handoff')) await pending;
       if (input === api + '/experience' && init?.signal && scenario === 'checking drafts') {
         signal = init.signal;

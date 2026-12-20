@@ -242,7 +242,7 @@ beforeEach(async () => {
     if (path.startsWith(operations + '/') && path.includes('/tasks/'))
       return reply({ ...drafts.find((d) => path.endsWith('/' + d.taskSlug)) });
     if (path === '/api/cc/studies/' + study.study_id) return reply({ study, canEdit: true });
-    if (path === api + 'suites')
+    if (path === api + 'suites' || path === api + 'suites?studySuite=forecast')
       return reply({
         suites: [],
         activeEvalSuite: 'suites/calibrated.yaml',

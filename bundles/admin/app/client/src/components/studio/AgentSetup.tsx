@@ -5,7 +5,7 @@ import type { ConfigView } from '../../../../shared/cc-types';
 import { proposedSdkComparison, publishedToolComparison, studioSetupError } from '../../../../shared/studio-readiness';
 import { setupAlternatives, setupDescription } from '../../../../shared/studio-provision';
 import type { StudioInventory } from '../../../../shared/studio-readiness';
-import { ChatSetup, unchangedSetup } from '@/lib/studio-setup';
+import { ChatSetup, setupSuiteUrl, unchangedSetup } from '@/lib/studio-setup';
 import { interviewQuestion } from '@/lib/interview-question';
 import { studioText } from '@/lib/studio-language';
 import {
@@ -52,7 +52,8 @@ interface Props {
 
 export function AgentSetup(props: Props) {
   const { study, disabled } = props;
-  const listing = useJson<BenchmarkSuitesResponse>('/api/cc/benchmarks/suites');
+  const { target } = useKit();
+  const listing = useJson<BenchmarkSuitesResponse>(setupSuiteUrl(study, target));
   const state = taskReadiness(study, listing.data);
   const matrix = study.claims_matrix!;
   if (listing.loading && !listing.data) return <p role="status">Checking the saved benchmark…</p>;

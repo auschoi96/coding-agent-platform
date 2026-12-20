@@ -35,6 +35,7 @@ describe('Installed value manifest membership', () => {
         oboRunSql: (sql, p) => {
           if (sql.includes('/INPUTS'))
             return Promise.resolve([[`100644 ${'b'.repeat(64)} evals/harbor/envs/prod/suites/example.yaml`]]);
+          if (sql.includes('/example.yaml')) return Promise.resolve([['tasks:\n  - path: tasks/custom/example\n']]);
           if (sql.includes('example.profile.yaml')) return Promise.resolve([[manifest]]);
           if (p?.adopted) {
             counts++;
@@ -55,6 +56,7 @@ describe('Installed value manifest membership', () => {
       return response?.suites.find((s) => s.suiteName === 'example');
     }
     const normal = await load({});
+    expect(normal?.tasks).toEqual(['tasks/custom/example']);
     expect(normal?.profile?.suite_role).toBe('value');
     expect(normal).not.toHaveProperty('sampleCoverage');
     expect(counts).toBe(0);

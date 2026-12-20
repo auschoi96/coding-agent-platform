@@ -416,6 +416,44 @@ describe('TrustCheckController', () => {
     }
   });
 
+  it('recovers live progress without unlocking calibration at the last check or redispatching', async () => {
+    const running = { ...complete, status: 'running' as const };
+    const check = await guidedCheck([{ ...running, progress: { completed: 17, total: 42 } }], true);
+    try {
+      const bar = () => check.get('known-answer-progress');
+      expect(check.get('study-activity')?.textContent).toContain('17 of 42 checks finished');
+      expect(check.get('study-activity')?.textContent).toContain('leave this page');
+      expect(bar()?.getAttribute?.('value')).toBe('17');
+      expect(bar()?.getAttribute?.('max')).toBe('42');
+      expect(check.get('launch-known-answer-btn')).toBeUndefined();
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      check.launches[0] = running;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20000);
+      });
+      expect(check.get('study-activity')?.textContent).toContain('Checking known answers');
+      expect(bar()).toBeUndefined();
+      check.launches[0] = { ...running, progress: { completed: 42, total: 42 } };
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30000);
+      });
+      expect(bar()?.getAttribute?.('value')).toBe('42');
+      expect(check.get('study-activity')?.textContent).toContain('Finishing the report');
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      expect(check.container.textContent).not.toMatch(/check passed/i);
+      check.launches[0] = complete;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60000);
+      });
+      expect(bar()).toBeUndefined();
+      expect(check.get('launch-calibration-btn')).toBeTruthy();
+      expect(check.broker).not.toHaveBeenCalled();
+      expect(check.stage).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
   it.each([true, false])('keeps an ambiguous calibration blocked across modes (guided=%s)', async (guided) => {
     const check = await guidedCheck([complete], true);
     const show = (mode: boolean) => check.rerender(check.view({ kind: 'ready', calibrations: [] }, { guided: mode }));

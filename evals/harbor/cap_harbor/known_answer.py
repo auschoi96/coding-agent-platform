@@ -36,6 +36,7 @@ import subprocess
 import sys
 import tempfile
 from collections import Counter
+from concurrent.futures import FIRST_COMPLETED, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1044,6 +1045,9 @@ def run_known_answer_check(
         if not re.fullmatch(r"[1-9][0-9]*", raw_jid):
             raise ValueError(f"invalid job_run_id {job_run_id!r}")
         parsed_job_run_id = int(raw_jid)
+    # Only a Job-supplied parent ID can identify a live progress stream. An ID inferred from a
+    # local check name remains useful for report provenance, but never for progress.
+    progress_run_id = parsed_job_run_id
     eff_check_id = check_id.strip() or (f"job-{parsed_job_run_id}" if parsed_job_run_id is not None else "")
     if not _SAFE_ID_RE.fullmatch(eff_check_id):
         raise ValueError(f"invalid check_id {eff_check_id!r}")
@@ -1086,11 +1090,18 @@ def run_known_answer_check(
     runs_root = vol / "_known_answer" / "_runs" / check_id
     runs_root.mkdir(parents=True, exist_ok=False)
 
-    results: list[dict[str, Any]] = []
+    def progress(completed: int) -> None:
+        # Only counts go to Studio. A finished check can also be a scoring error.
+        if progress_run_id is not None:
+            print(f"CAP_KNOWN_ANSWER_PROGRESS_V1 {progress_run_id} {completed} {len(all_cases)}\n", end="", flush=True)
+
+    by_index: dict[int, dict[str, Any]] = {}
     harbor_checksums: set[str] = set()
     with tempfile.TemporaryDirectory(prefix="cap-known-answer-") as tmp:
         tmp_path = Path(tmp)
-        for idx, case in enumerate(all_cases):
+
+        def run_case(idx: int) -> tuple[dict[str, Any], str | None]:
+            case = all_cases[idx]
             observations = bg._uses_studio_observation_pair(case.task_dir, code_dir)
             case_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", f"{case.task_name}-{case.kind}")[:48]
             case_run_id = f"{check_id}-{idx:03d}-{case_slug}"
@@ -1113,8 +1124,7 @@ def run_known_answer_check(
                 trial_client_id=trial_client_id,
                 image_schema=image_schema,
             )
-            with bg._scoped_trial_secret_env(trial_secret):
-                proc = run_cmd(cmd, code_dir)
+            proc = run_cmd(cmd, code_dir)
             case_dir = runs_root / case_run_id
             err: str | None = None
             stderr_tail: str | None = None
@@ -1138,9 +1148,7 @@ def run_known_answer_check(
                     ):
                         reward = None
                         err = "incomplete Studio verifier evidence"
-            if case.kind == "reference":
-                if cs := _read_harbor_checksum_from_run(case_dir):
-                    harbor_checksums.add(cs)
+            checksum = _read_harbor_checksum_from_run(case_dir) if case.kind == "reference" else None
             case_entry: dict[str, Any] = {
                 **({"studio_observations": True} if observations else {}),
                 "task": case.task_name,
@@ -1154,7 +1162,26 @@ def run_known_answer_check(
             }
             if stderr_tail:
                 case_entry["stderr_tail"] = stderr_tail
-            results.append(case_entry)
+            return case_entry, checksum
+
+        # Match the existing three-way task proof. Keep at most three controls in flight so
+        # a fatal runner error drains only its siblings. Report ordering remains canonical.
+        workers = 3
+        progress(0)
+        with bg._proof_case_pool(trial_secret, workers) as pool:
+            remaining = iter(range(len(all_cases)))
+            pending = {}
+            while len(by_index) < len(all_cases):
+                while len(pending) < workers and (idx := next(remaining, None)) is not None:
+                    pending[pool.submit(run_case, idx)] = idx
+                done, _ = wait(pending, return_when=FIRST_COMPLETED)
+                for future in done:
+                    entry, checksum = future.result()
+                    by_index[pending.pop(future)] = entry
+                    if checksum:
+                        harbor_checksums.add(checksum)
+                    progress(len(by_index))
+    results = [by_index[i] for i in range(len(all_cases))]
 
     # Prefer Harbor's own suite_digest when reference runs produced Harbor task_checksums (byte-identical to results.py).
     final_digest = (

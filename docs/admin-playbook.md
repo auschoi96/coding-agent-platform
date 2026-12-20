@@ -723,6 +723,16 @@ Mint it just before you push images (the quickstart's step 1 block, into `CAP_IM
 push: nothing else reads it. If it's expired, only the next image push fails.
 
 ## 8. When things go wrong
+**Studio is checking known answers.** The grader tries a reference answer, an empty submission, and any
+applicable weak or deliberately flawed answers for each case. Up to three checks run at once in separate
+Sandboxes. They consume compute and make no model calls.
+
+Studio shows the number of finished checks when it can verify the running Job's progress. A finished
+check can include a scoring error. Wait for the Job to finish before interpreting its report. If a count
+is unavailable, **Check again** refreshes the status. You can close the page and reopen the same study.
+The next review covers calibration, which can use paid model calls. Check its trial count and cost before
+confirming. The study comparison requires its own confirmation.
+
 **An apply stopped while publishing the approved inputs.** Check the failed run, the current install record and the
 approval for the original plan. A deployment can have updated its Jobs before the record moves. If the record is
 still on the plan's base and the approval is current, use the recovery notebook from the same release. Choose

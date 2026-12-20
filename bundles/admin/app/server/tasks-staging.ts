@@ -48,11 +48,13 @@ import {
   type TaskVolumeReader,
   type VolumeDirectoryEntry,
 } from './benchmarks';
+import { mapWithConcurrency } from './changes';
 import {
   ENV_NAME_RE,
   SHA256_RE,
   STAGING_ID_RE,
   STAGING_USER_HASH_RE,
+  SUITE_NAME_RE,
   parsePlainKitYaml,
   sha256Hex,
 } from './input-edits';
@@ -76,6 +78,7 @@ import {
   type CompiledMetricsV2Doc,
 } from './metric-template';
 import { normalizeStagingUserId, stagingUserHashOf } from './skills-staging';
+import { readVolumeStreamBounded, VolumeReadError } from './volume-stream';
 
 export const MAX_TASK_FILES = 128;
 export const MAX_TASK_FILE_BYTES = 1024 * 1024; // 1 MB (matches draft_change.py FILE_MAX)
@@ -1496,14 +1499,136 @@ function suiteMatchesGateLabel(suitePath: string, suiteName: string, gateSuiteRa
   return false;
 }
 
+type InputReader = (path: string, limit: number) => Promise<Uint8Array>;
+const SUITE_READ_CONCURRENCY = 8;
+
+function unverifiableInputs(): never {
+  throw new TaskStagingRefused(
+    'Could not verify installed benchmark inputs.',
+    502,
+    'Check access to the installed inputs volume and retry.'
+  );
+}
+
+// A setup can only be verified against unambiguous local membership. A library entry
+// can also have remote members, which have no installed task metadata to look up.
+function installedSuiteTasks(text: string, setup: boolean): string[] {
+  let doc: Record<string, unknown>;
+  try {
+    doc = parsePlainKitYaml(text);
+  } catch {
+    return unverifiableInputs();
+  }
+  const tasks = doc.tasks ?? [];
+  const datasets = doc.datasets ?? [];
+  if (!Array.isArray(tasks) || !Array.isArray(datasets) || (setup && datasets.length)) unverifiableInputs();
+  const paths = new Set<string>();
+  for (const item of tasks) {
+    if (!isObj(item) || Object.keys(item).length !== 1) unverifiableInputs();
+    if (!setup && typeof item.name === 'string') continue;
+    if (typeof item.path !== 'string' || !item.path || paths.has(item.path)) unverifiableInputs();
+    paths.add(item.path);
+  }
+  if (setup && !consistentSuiteCount(text, paths.size))
+    throw new TaskStagingRefused(
+      'The installed suite and cost preview disagree on the number of cases.',
+      409,
+      'List each task path on its own line and review the suite before running it.'
+    );
+  return [...paths];
+}
+
+// The existing cost preview recognizes line-based paths. Zero means the separate
+// unknown-price review applies. A positive partial count must never enable a new launch.
+function consistentSuiteCount(text: string, count: number) {
+  const priced = parseSimpleSuiteTaskPaths(text).length;
+  return priced === 0 || priced === count;
+}
+
+// GET uses the signed-in user's Files API. The same user's SQL reader can recover a transport
+// failure, but must satisfy the same byte limit and digest. Never retry a content mismatch.
+async function readSuiteInput(
+  path: string,
+  runSql: SqlRunner,
+  readBytes: InputReader | undefined,
+  expected: string | undefined,
+  limit: number
+): Promise<string | null> {
+  if (readBytes && !expected) return null; // optional file absent from the installed manifest
+  let bytes: Uint8Array | undefined;
+  if (readBytes) {
+    try {
+      bytes = await readBytes(path, limit);
+    } catch (e) {
+      if (e instanceof VolumeReadError && e.kind === 'oversize') unverifiableInputs();
+    }
+  }
+  if (!bytes) {
+    try {
+      const bound = readBytes ? ` WHERE octet_length(value) <= ${limit}` : '';
+      const rows = await runSql(
+        `SELECT value FROM read_files('${path}', format => 'text', wholeText => true)${bound} LIMIT 1`
+      );
+      const text = rows[0]?.[0];
+      if (typeof text === 'string') {
+        if (!readBytes) return text; // existing SQL-only callers
+        bytes = Buffer.from(text, 'utf8');
+      }
+    } catch {
+      // Do not expose SDK or statement diagnostics.
+    }
+    if (!readBytes) return null;
+  }
+  if (!bytes || bytes.byteLength > limit || sha256Hex(bytes) !== expected) unverifiableInputs();
+  try {
+    return utf8StrictDecoder.decode(bytes);
+  } catch {
+    unverifiableInputs();
+  }
+}
+
+function verifiedSuiteIndex(raw: string, entries: ReturnType<typeof parseInputsManifestEntries>) {
+  // Require the canonical changes.py manifest before deriving any paths or task checksums.
+  if (
+    !entries.length ||
+    entries.length > 32000 ||
+    entries.map((e) => `${e.mode} ${e.sha256} ${e.path}\n`).join('') !== raw
+  )
+    unverifiableInputs();
+  const index = new Map<string, string>();
+  let previous = '';
+  for (const { mode, path, sha256 } of entries) {
+    if (
+      (mode !== '100644' && mode !== '100755') ||
+      path <= previous ||
+      path
+        .split('/')
+        .some(
+          (p) =>
+            !/^[A-Za-z0-9._@+-]+$/.test(p) || p === '.' || p === '..' || p.startsWith('-') || p.toLowerCase() === '.git'
+        )
+    )
+      unverifiableInputs();
+    previous = path;
+    index.set(path, sha256);
+  }
+  return index;
+}
+
 export async function listBenchmarkSuitesAndTasks(opts: {
   includeSampleCoverage?: boolean;
+  /** Only the selected installed suite and its members are needed for Studio setup. */
+  studySuite?: string;
+  readInputBytes?: InputReader;
   catalog: string;
   target: string;
   kitFolder: string;
   apiCall: ApiCall;
   runSql: SqlRunner;
 }): Promise<BenchmarkSuitesResponse> {
+  if (opts.studySuite !== undefined && !SUITE_NAME_RE.test(opts.studySuite))
+    throw new TaskStagingRefused('Invalid study suite name.');
+  const selection = opts.studySuite ? `envs/${opts.target}/suites/${opts.studySuite}.yaml` : undefined;
   if (!PLAIN_CATALOG_RE.test(opts.catalog) || !ENV_NAME_RE.test(opts.target)) {
     return {
       activeEvalSuite: 'suites/calibrated.yaml',
@@ -1564,24 +1689,15 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   }
 
   const inputsRoot = `/Volumes/${opts.catalog}/cap_ops/inputs/${opts.target}/${installedDigest}`;
-  const readVolText = async (volPath: string): Promise<string | null> => {
-    try {
-      const rows = await opts.runSql(
-        `SELECT value FROM read_files('${volPath}', format => 'text', wholeText => true) LIMIT 1`
-      );
-      return typeof rows[0]?.[0] === 'string' ? rows[0][0] : null;
-    } catch {
-      return null;
-    }
-  };
-
-  const [kitYamlText, manifestText] = await Promise.all([
-    readVolText(`${inputsRoot}/config/${opts.target}/kit.yaml`),
-    readVolText(`${inputsRoot}/INPUTS`),
-  ]);
-
-  const activeEvalSuite = kitYamlText ? parseActiveEvalSuiteFromKitYaml(kitYamlText) : 'suites/calibrated.yaml';
+  const manifestText = await readSuiteInput(
+    `${inputsRoot}/INPUTS`,
+    opts.runSql,
+    opts.readInputBytes,
+    installedDigest,
+    4 * 1024 * 1024
+  );
   const manifestEntries = manifestText ? parseInputsManifestEntries(manifestText) : [];
+  const index = opts.readInputBytes ? verifiedSuiteIndex(manifestText ?? '', manifestEntries) : null;
 
   // Group installed custom tasks by `<repo>/<slug>` and collect their file SHA-256 maps directly from INPUTS.
   const taskFilesByKey = new Map<string, { taskRepo: string; taskSlug: string; files: Map<string, string> }>();
@@ -1609,9 +1725,10 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     } else if (
       entry.path.startsWith(suitePrefix) &&
       entry.path.endsWith('.yaml') &&
-      !entry.path.endsWith('.profile.yaml')
+      /^[a-z0-9][a-z0-9_-]*\.yaml$/.test(entry.path.slice(suitePrefix.length))
     ) {
       const relSuite = entry.path.slice('evals/harbor/'.length);
+      if (selection && relSuite !== selection) continue;
       if (!customSuitePaths.includes(relSuite)) {
         customSuitePaths.push(relSuite);
       }
@@ -1629,65 +1746,69 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   }
   customSuitePaths.sort();
 
-  // Parallel reads: custom suite YAMLs + optional .profile.yaml, shipped .profile.yaml, custom task.tomls, and harbor_trials proof status.
-  const suiteReadPromise = Promise.all(
-    customSuitePaths.map(async (relSuite) => {
-      const profileRel = relSuite.replace(/\.yaml$/, '.profile.yaml');
-      const [txt, profileTxt] = await Promise.all([
-        readVolText(`${inputsRoot}/evals/harbor/${relSuite}`),
-        readVolText(`${inputsRoot}/evals/harbor/${profileRel}`),
-      ]);
-      const profile = profileTxt ? parseSuiteProfileYaml(profileTxt) : null;
-      return {
-        relSuite,
-        tasks: txt ? parseSimpleSuiteTaskPaths(txt) : [],
-        profile,
-        ...(opts.includeSampleCoverage && profileTxt && profile?.suite_role === 'value'
-          ? { sampleCoverage: await sampleCoverage(profileTxt, opts.catalog, opts.runSql) }
-          : {}),
-      };
-    })
-  );
-
-  const shippedProfilePromise = Promise.all(
-    SHIPPED_DEFAULT_SUITES.map(async (shipped) => {
-      const profileRel = shipped.suitePath.replace(/\.yaml$/, '.profile.yaml');
-      const profileTxt = await readVolText(`${inputsRoot}/evals/harbor/${profileRel}`);
-      return [shipped.suitePath, profileTxt ? parseSuiteProfileYaml(profileTxt) : null] as const;
-    })
-  );
-
-  const taskKeys = Array.from(taskFilesByKey.keys()).sort();
-  const tomlReadPromise = Promise.all(
-    taskKeys.map(async (key) => {
-      const bucket = taskFilesByKey.get(key)!;
-      const [txt, metricsTxt] = await Promise.all([
-        readVolText(`${inputsRoot}/evals/harbor/tasks/${key}/task.toml`),
-        bucket.files.has('tests/metrics.json')
-          ? readVolText(`${inputsRoot}/evals/harbor/tasks/${key}/tests/metrics.json`)
-          : Promise.resolve(null),
-      ]);
-      return {
-        key,
-        taskName: txt ? parseTaskNameFromToml(txt) : null,
-        metrics: metricsTxt ? parseMetricsJsonDeclarations(metricsTxt) : [],
-      };
-    })
-  );
-
+  // Use the selected suite only to filter the manifest index. Never form file paths from suite YAML.
+  const texts = new Map<string, string>();
+  let remaining = 16 * 1024 * 1024;
+  let members: Set<string> | undefined;
+  if (selection) {
+    members = new Set();
+    if (customSuitePaths.includes(selection)) {
+      const path = 'evals/harbor/' + selection;
+      const text = await readSuiteInput(
+        `${inputsRoot}/${path}`,
+        opts.runSql,
+        opts.readInputBytes,
+        index?.get(path),
+        MAX_TASK_FILE_BYTES
+      );
+      if (text === null) unverifiableInputs();
+      texts.set(path, text);
+      remaining -= Buffer.byteLength(text);
+      members = new Set(installedSuiteTasks(text, true));
+    }
+  }
+  const taskKeys = Array.from(taskFilesByKey.keys())
+    .filter((key) => !members || members.has('tasks/' + key))
+    .sort();
+  const shippedSuites = selection ? [] : SHIPPED_DEFAULT_SUITES;
+  const kitRel = `config/${opts.target}/kit.yaml`;
   const acceptedYamlRel = `evals/harbor/envs/${opts.target}/accepted.yaml`;
-  const acceptedYamlPromise = readVolText(`${inputsRoot}/${acceptedYamlRel}`);
-
-  const metricsReadPromise = Promise.all(
-    taskKeys.map(async (key) => {
-      const bucket = taskFilesByKey.get(key);
-      if (!bucket || !bucket.files.has('tests/metrics.json')) {
-        return { key, hasContinuousMetrics: false };
-      }
-      const txt = await readVolText(`${inputsRoot}/evals/harbor/tasks/${key}/tests/metrics.json`);
-      return { key, hasContinuousMetrics: hasContinuousMetricInMetricsJson(txt) };
-    })
-  );
+  const profilePath = (suite: string) => 'evals/harbor/' + suite.replace(/\.yaml$/, '.profile.yaml');
+  const requested = new Map<string, number>([
+    [kitRel, MAX_TASK_FILE_BYTES],
+    [acceptedYamlRel, MAX_TASK_FILE_BYTES],
+  ]);
+  for (const suite of customSuitePaths) {
+    if (!selection) requested.set('evals/harbor/' + suite, MAX_TASK_FILE_BYTES);
+    requested.set(profilePath(suite), MAX_TASK_FILE_BYTES);
+  }
+  for (const { suitePath } of shippedSuites) requested.set(profilePath(suitePath), MAX_TASK_FILE_BYTES);
+  for (const key of taskKeys) {
+    requested.set(`evals/harbor/tasks/${key}/task.toml`, MAX_TASK_FILE_BYTES);
+    if (taskFilesByKey.get(key)!.files.has('tests/metrics.json'))
+      requested.set(`evals/harbor/tasks/${key}/tests/metrics.json`, MAX_TASK_FILE_BYTES);
+    if (proofReceiptKeys.has(key)) requested.set(`${proofPrefix}${key}.json`, PROOF_RECEIPT_MAX_BYTES);
+  }
+  let failed = false;
+  const metadataPromise = mapWithConcurrency([...requested], SUITE_READ_CONCURRENCY, async ([path, limit]) => {
+    if (failed) return;
+    try {
+      const text = await readSuiteInput(
+        `${inputsRoot}/${path}`,
+        opts.runSql,
+        opts.readInputBytes,
+        index?.get(path),
+        limit
+      );
+      if (text === null) return;
+      if (index) remaining -= Buffer.byteLength(text);
+      if (remaining < 0) failed = true;
+      else texts.set(path, text);
+    } catch {
+      // Stop scheduling work and drain in-flight reads before leaving the caller's OBO context.
+      failed = true;
+    }
+  });
 
   const gateLockRows: Array<{ runId: string; suite: string }> = [];
   let gateLockQueryFailed = false;
@@ -1724,19 +1845,6 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     }
   })();
 
-  const receiptReadPromise = Promise.all(
-    taskKeys
-      .filter((key) => proofReceiptKeys.has(key))
-      .map(async (key) => {
-        const bucket = taskFilesByKey.get(key)!;
-        const txt = await readVolText(`${inputsRoot}/${proofPrefix}${key}.json`);
-        return [
-          key,
-          txt ? parseProofReceiptJson(txt, { taskRepo: bucket.taskRepo, taskSlug: bucket.taskSlug }) : null,
-        ] as const;
-      })
-  );
-
   let proofQueryError: string | null = null;
   const proofMap = new Map<string, ProofStatusRow>();
   const proofPromise = (async () => {
@@ -1766,24 +1874,27 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     }
   })();
 
-  const [suiteContents, shippedProfileEntries, tomlContents, acceptedYamlText, metricsContents, receiptEntries] =
-    await Promise.all([
-      suiteReadPromise,
-      shippedProfilePromise,
-      tomlReadPromise,
-      acceptedYamlPromise,
-      metricsReadPromise,
-      receiptReadPromise,
-      proofPromise,
-      gateLockPromise,
-      approvalsLockPromise,
-    ]);
-  const shippedProfileByPath = new Map(shippedProfileEntries);
-  const taskNameByKey = new Map(tomlContents.map((x) => [x.key, x.taskName]));
-  const taskMetricsByRel = new Map<string, LockedMetricDeclaration[]>(
-    tomlContents.map((x) => [`tasks/${x.key}`, x.metrics])
-  );
-  const taskHasContinuousByRel = new Map(metricsContents.map((x) => [`tasks/${x.key}`, x.hasContinuousMetrics]));
+  await Promise.all([metadataPromise, proofPromise, gateLockPromise, approvalsLockPromise]);
+  if (failed) unverifiableInputs();
+  const activeEvalSuite = parseActiveEvalSuiteFromKitYaml(texts.get(kitRel) ?? '');
+  const suiteContents = await mapWithConcurrency(customSuitePaths, SUITE_READ_CONCURRENCY, async (relSuite) => {
+    const profileTxt = texts.get(profilePath(relSuite));
+    const profile = profileTxt ? parseSuiteProfileYaml(profileTxt) : null;
+    const yaml = texts.get('evals/harbor/' + relSuite) ?? '';
+    const tasks = members ? [...members] : installedSuiteTasks(yaml, false);
+    return {
+      relSuite,
+      tasks,
+      consistentCount: members !== undefined || consistentSuiteCount(yaml, tasks.length),
+      profile,
+      ...(opts.includeSampleCoverage && profileTxt && profile?.suite_role === 'value'
+        ? { sampleCoverage: await sampleCoverage(profileTxt, opts.catalog, opts.runSql) }
+        : {}),
+    };
+  });
+  const taskMetricsByRel = new Map<string, LockedMetricDeclaration[]>();
+  const taskHasContinuousByRel = new Map<string, boolean>();
+  const acceptedYamlText = texts.get(acceptedYamlRel);
   const acceptedRunIdSet = new Set(
     acceptedYamlText ? parseAcceptedYamlEntries(acceptedYamlText).map((e) => e.run_id) : []
   );
@@ -1824,11 +1935,6 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     }
     return lock;
   };
-  const receiptByKey = new Map<string, ProofReceiptRecord>();
-  for (const [k, rec] of receiptEntries) {
-    if (rec) receiptByKey.set(k, rec);
-  }
-
   // Map taskRelPath -> suites containing it
   const suitesByTaskRel = new Map<string, string[]>();
   for (const sc of suiteContents) {
@@ -1844,11 +1950,15 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   for (const key of taskKeys) {
     const bucket = taskFilesByKey.get(key)!;
     const taskRelPath = `tasks/${bucket.taskRepo}/${bucket.taskSlug}`;
-    const taskName = taskNameByKey.get(key) ?? null;
+    const taskName = parseTaskNameFromToml(texts.get(`evals/harbor/${taskRelPath}/task.toml`) ?? '');
+    const metrics = texts.get(`evals/harbor/${taskRelPath}/tests/metrics.json`);
+    taskMetricsByRel.set(taskRelPath, metrics ? parseMetricsJsonDeclarations(metrics) : []);
+    taskHasContinuousByRel.set(taskRelPath, hasContinuousMetricInMetricsJson(metrics));
     const taskChecksum = computeHarborTaskChecksum(bucket.files);
     const proof =
       (taskName ? proofMap.get(`${taskName}\0${taskChecksum}`) : undefined) ?? proofMap.get(`\0${taskChecksum}`);
-    const receipt = receiptByKey.get(key) ?? null;
+    const receiptText = texts.get(`${proofPrefix}${key}.json`);
+    const receipt = receiptText ? parseProofReceiptJson(receiptText, bucket) : null;
     // Honour governed proof receipt ONLY on exact Harbor task_checksum match (fail-closed if task bytes changed).
     const receiptMatched = Boolean(
       receipt && receipt.taskChecksum === taskChecksum && receipt.oraclePassed && receipt.nopFailed
@@ -1889,7 +1999,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       suiteName,
       group: isActiveDefault ? 'general' : 'targeted',
       isActiveDefault,
-      isEditable: true,
+      isEditable: sc.consistentCount,
       tasks: sc.tasks,
       unprovenTasks,
       hasContinuousMetrics,
@@ -1900,9 +2010,10 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     seenSuitePaths.add(sc.relSuite);
   }
 
-  for (const shipped of SHIPPED_DEFAULT_SUITES) {
+  for (const shipped of shippedSuites) {
     if (seenSuitePaths.has(shipped.suitePath)) continue;
     const isActiveDefault = shipped.suitePath === activeEvalSuite;
+    const profileTxt = texts.get(profilePath(shipped.suitePath));
     suites.push({
       suitePath: shipped.suitePath,
       suiteName: shipped.suiteName,
@@ -1912,7 +2023,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       tasks: [],
       unprovenTasks: [],
       hasContinuousMetrics: false,
-      profile: shippedProfileByPath.get(shipped.suitePath) ?? null,
+      profile: profileTxt ? parseSuiteProfileYaml(profileTxt) : null,
       metricLock: buildMetricLockForSuite(shipped.suitePath, shipped.suiteName, []),
     });
   }
@@ -1938,6 +2049,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
 // ---- Express route registration ----
 
 export interface TaskStagingRouteDeps {
+  readInputBytes?: InputReader;
   stagedTaskStore?: StagedTaskStore;
   oboApiCall?: ApiCall;
   oboRunSql?: SqlRunner;
@@ -2029,9 +2141,16 @@ export function registerTaskStagingRoutes(
 
   app.get('/api/cc/benchmarks/suites', async (req, res) => {
     try {
+      const studySuite = req.query?.studySuite;
+      if (studySuite !== undefined && typeof studySuite !== 'string')
+        throw new TaskStagingRefused('Invalid study suite name.');
       const payload = await asUser(req, () =>
         listBenchmarkSuitesAndTasks({
+          studySuite,
           includeSampleCoverage: req.query?.sampleCoverage === '1',
+          // Injected SQL-only backends must not accidentally use the ambient workspace client.
+          readInputBytes:
+            deps.readInputBytes ?? (deps.oboRunSql || deps.oboApiCall ? undefined : readVolumeStreamBounded),
           catalog: env.catalog,
           target: env.target,
           kitFolder: env.kitFolder,
