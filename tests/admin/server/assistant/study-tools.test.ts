@@ -4,6 +4,7 @@ import { deflateRawSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
 import { STUDY_SPECS_EXPLICIT_COLUMNS, type StudyArmsPlan, type StudyValueCard } from '@app/shared/study-types';
 import type { SqlRunner } from '@app/server/install-record';
+import type { StudioLaunchHistory } from '@app/shared/studio-launch-history';
 import { wrapUntrustedData } from '@app/server/assistant/hooks';
 import type { StudyTemplateAsset } from '@app/server/assistant/study-templates';
 import {
@@ -337,6 +338,99 @@ describe('study step proposal authority', () => {
     });
   }
 
+  it('reports only the open measurement, including sandbox retries, until matching scores arrive', async () => {
+    const row = lockedResultsSnapshot({
+      job_key: 'cap_harbor_regression',
+      attempts: 5,
+      arms: [{ name: 'candidate' }],
+    });
+    const history: StudioLaunchHistory = {
+      studyId: 'study-1',
+      revision: 1,
+      studyLockDigest: row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('study_lock_digest')],
+      valueCardDigest: row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('value_card_digest')],
+      launches: [
+        {
+          kind: 'measurement',
+          status: 'running',
+          runId: '214',
+          measurement: {
+            jobId: '42',
+            startedAtMs: Date.now(),
+            phase: 'running',
+            cases: 14,
+            attempts: 5,
+            concurrency: 2,
+            setups: [
+              { name: 'current', rounds: [{ state: 'reported' }] },
+              { name: 'candidate', rounds: [{ state: 'retrying', excluded: 14, reason: 'sandbox' }] },
+            ],
+          },
+        },
+      ],
+    };
+    const readLaunchHistory = vi.fn(() => Promise.resolve(history));
+    const readDenylistObo = vi.fn(() => Promise.resolve<string[]>([]));
+    const runSql = vi.fn<SqlRunner>((sql, params) => {
+      if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
+      if (params?.tbl) return Promise.resolve([row]);
+      return Promise.resolve([]);
+    });
+    const get = createAssistantTools(
+      makeBaseDeps({
+        studio: { studyId: 'study-1', revision: 1, step: 10 },
+        readLaunchHistory,
+        readDenylistObo,
+        runSql,
+        wrapOutput: (_source, data) => JSON.stringify(data),
+      })
+    ).find((t) => t.name === 'get_study_state')!;
+    const ask = (studyId = 'study-1') => get.handler({ studyId, step: 10 }, {});
+    expect((await ask('other')).isError).toBe(true);
+    expect(readLaunchHistory).not.toHaveBeenCalled();
+    const result = await ask();
+    expect(JSON.parse(proposalText(result))).toMatchObject({
+      runId: '214',
+      status: 'running',
+      progress: { setups: history.launches[0].measurement?.setups },
+    });
+    expect(proposalText(result)).not.toMatch(/passRate|verdict|private|task_slug/);
+    expect(runSql).toHaveBeenCalledTimes(2);
+    readDenylistObo.mockResolvedValueOnce(['candidate']);
+    expect((await ask()).isError).toBe(true);
+    for (const drift of [
+      { studyId: 'other' },
+      { revision: 2 },
+      { studyLockDigest: 'a'.repeat(64) },
+      { valueCardDigest: '' },
+    ]) {
+      readLaunchHistory.mockResolvedValueOnce({ ...history, ...drift });
+      expect((await ask()).isError).toBe(true);
+    }
+    readLaunchHistory.mockRejectedValueOnce(new Error('private failure'));
+    const denied = await ask();
+    expect(denied.isError).toBe(true);
+    expect(proposalText(denied)).not.toContain('private failure');
+    readDenylistObo.mockRejectedValueOnce(new Error('private Files API error'));
+    expect(proposalText(await ask())).not.toContain('private');
+    runSql.mockRejectedValueOnce(new Error('private snapshot SQL diagnostic'));
+    expect(proposalText(await ask())).not.toContain('private');
+    for (const launches of [
+      [],
+      [...history.launches, { kind: 'calibration' as const, status: 'pending' as const, runId: null }],
+    ]) {
+      readLaunchHistory.mockResolvedValueOnce({ ...history, launches });
+      expect(JSON.parse(proposalText(await ask()))).toMatchObject({ status: 'unverified' });
+    }
+    for (const status of ['failed', 'pending', 'unknown', 'partial'] as const) {
+      history.launches = [{ kind: 'measurement', status, runId: status === 'failed' ? '214' : null }];
+      expect(JSON.parse(proposalText(await ask()))).toMatchObject({ status });
+    }
+    expect(runSql.mock.calls.every(([sql, params]) => sql.includes('is_account_group_member') || !!params?.tbl)).toBe(
+      true
+    );
+  });
+
   it('explains only the verified first score for the open revision without returning task details', async () => {
     const row = lockedResultsSnapshot({ job_key: 'cap_harbor_regression', attempts: 4, arms: [], baseline_only: true });
     let later = false;
@@ -370,6 +464,7 @@ describe('study step proposal authority', () => {
                 '',
                 '',
                 '',
+                '0',
                 '1',
               ],
             ]);
@@ -496,6 +591,7 @@ describe('study step proposal authority', () => {
       '',
       '',
       '',
+      '0',
       '2',
     ]);
     const read = (denylist: string[] = []) => {
@@ -517,6 +613,22 @@ describe('study step proposal authority', () => {
     };
     return { candidate, current, setups, read };
   }
+
+  it('tells the agent that every attempt failed setup without assigning a score or exposing an error message', async () => {
+    const { candidate, read, setups } = comparisonResults();
+    candidate[2] = candidate[3] = 'incomplete';
+    const setup = setups[1];
+    setup[9] = '[]';
+    setup[10] = '["system-ai-genie_one_mcp"]';
+    setup[11] = '[]';
+    setup[17] = 'ontology';
+    setup[18] = '2';
+    const result = await read();
+    expect(JSON.parse(proposalText(result))).toMatchObject({
+      runs: [{ verdict: 'incomplete', setup: { startupFailure: 'ontology_discovery', trials: 4 } }, { runId: 'job-2' }],
+    });
+    expect(proposalText(result)).not.toMatch(/tools\/list|exception_message|pairedComparison":\{/);
+  });
 
   it('reports the verified comparison when current lacks only a historical baseline', async () => {
     const { read, setups } = comparisonResults();

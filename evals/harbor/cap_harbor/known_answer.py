@@ -39,6 +39,7 @@ from collections import Counter
 from concurrent.futures import FIRST_COMPLETED, wait
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1035,6 +1036,7 @@ def run_known_answer_check(
     suite_digest_override: str | None = None,
     dry_run: bool = False,
     runner: Callable[[list[str], Path], subprocess.CompletedProcess[str]] | None = None,
+    before_grading: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     """Execute the deterministic known-answer check across every non-canary task in `suite`."""
     from cap_harbor import benchmark_gen as bg
@@ -1087,6 +1089,8 @@ def run_known_answer_check(
     vol = Path(volume_root)
     if vol.is_symlink():
         raise ValueError(f"symlink not allowed as volume_root: {vol}")
+    if before_grading is not None:
+        before_grading()  # After input validation, before any files, progress markers or graders.
     runs_root = vol / "_known_answer" / "_runs" / check_id
     runs_root.mkdir(parents=True, exist_ok=False)
 
@@ -1223,7 +1227,22 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--image-schema", default="")
     p.add_argument("--suite-digest", default="", help="Optional explicit harbor_trials.suite_digest override")
     p.add_argument("--dry-run", default="false", help="true|false: plan cases and exclusions without running Sandboxes")
+    p.add_argument("--ontology-access", default="", help="Trial access check (tools or a lowercase SHA-256 domain digest)")
     return p
+
+
+def _check_ontology_access(a: argparse.Namespace) -> None:
+    from cap_harbor import ontology_access
+    from harbor_job import verified_trial_client
+
+    w = ontology_access.job_workspace(
+        a.job_run_id, EXPECTED_JOB_NAME,
+        parameters={"ontology_access": a.ontology_access, "suite": a.suite, "check_id": a.check_id,
+                    "suite_digest": a.suite_digest, "dry_run": a.dry_run},
+        trial_secret=a.trial_secret, trial_client_id=a.trial_client_id,
+    )
+    trial, _ = verified_trial_client(w, a)
+    ontology_access.require_access(a.ontology_access, trial)
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -1233,6 +1252,21 @@ def main(argv: list[str] | None = None) -> None:
     dry = str(a.dry_run or "false").strip().lower() in ("1", "true", "yes")
     if not dry and (not a.trial_secret or not a.trial_client_id):
         raise ValueError("--trial-secret and --trial-client-id are required unless --dry-run=true")
+    before_grading = None
+    if a.ontology_access:
+        from cap_harbor.ontology_access import validate_scope
+
+        validate_scope(a.ontology_access)
+        if not a.suite:
+            if a.dry_run != "false" or a.check_id or a.suite_digest:
+                raise ValueError("Standalone Ontology access requires dry_run=false and empty check_id and suite_digest")
+            _check_ontology_access(a)
+            return  # Standalone. No grader, progress stream, report or eval rows.
+        if not dry:
+            if a.dry_run != "false":
+                raise ValueError("Invalid dry_run for Ontology access")
+            before_grading = partial(_check_ontology_access, a)
+
     report = run_known_answer_check(
         code_dir=Path(a.code_dir),
         volume_root=Path(a.volume),
@@ -1245,6 +1279,7 @@ def main(argv: list[str] | None = None) -> None:
         image_schema=a.image_schema or None,
         suite_digest_override=a.suite_digest.strip() or None,
         dry_run=dry,
+        before_grading=before_grading,
     )
     cases_summary = [
         {"task": r.get("task"), "kind": r.get("kind"), "error": r.get("error")}

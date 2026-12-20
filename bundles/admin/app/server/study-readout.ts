@@ -160,14 +160,21 @@ const SETUPS_SQL = `${MATCHED_SQL}, observations AS (
                    AND split_part(t.labels['runtime_image'],'.',1) = :image_catalog
               THEN substr(t.labels['runtime_image'],-71) WHEN t.labels['runtime_image'] IS NOT NULL THEN 'invalid' END AS image_digest,
          CASE WHEN t.labels['mcp_tools'] = :ontology_tools THEN 'ontology'
-              WHEN t.labels['mcp_tools'] IS NOT NULL THEN 'invalid' END AS tool_scope
+              WHEN t.labels['mcp_tools'] IS NOT NULL THEN 'invalid' END AS tool_scope,
+         -- No exception text leaves the warehouse. Zero in any group suppresses
+         -- the all-attempts diagnosis. Only the exact provider marker identifies discovery.
+         CASE WHEN t.exception_type = 'SandboxBuildFailedError'
+                   AND t.reward_valid = false AND t.reward IS NULL AND t.agent_sec IS NULL
+              THEN CASE WHEN t.exception_message = 'required ontology tools could not be verified by tools/list'
+                             AND t.labels['mcp_tools'] = :ontology_tools THEN 2 ELSE 1 END
+              ELSE 0 END AS startup_failure
   FROM matched g JOIN IDENTIFIER(:usage) t ON g.run_id=t.run_id
   WHERE g.needs_review=0 AND g.runtime_min=g.runtime_max AND g.requirements_min=g.requirements_max
     AND g.pinning_min=g.pinning_max AND g.config_min=g.config_max AND g.wheelhouse_min=g.wheelhouse_max
 ), grouped AS (
   SELECT run_id, comparison_id, arm, gate_time, harness, harness_version, model, policy_digest,
          settings_hash, skill_names, server_names, destinations, mcp_tools, COUNT(DISTINCT trial_id) AS trials,
-         sdk_pin, absent_pin, image_digest, tool_scope
+         sdk_pin, absent_pin, image_digest, tool_scope, MIN(startup_failure) AS failed_start
   FROM observations
   GROUP BY run_id, comparison_id, arm, gate_time, harness, harness_version, model, policy_digest,
            settings_hash, skill_names, server_names, destinations, mcp_tools, sdk_pin, absent_pin, image_digest, tool_scope
@@ -293,7 +300,7 @@ function observedSetup(gate: string[], rows: string[][]): StudyObservedSetup | u
     gate[1] !== comparison ||
     id !== (arm === 'current' ? comparison : `${comparison}-${arm}`) ||
     !/^[0-9a-f]{64}$/.test(hash) ||
-    rows.some((row) => row.some((field, i) => (i < 11 || i >= 14) && field !== rows[0][i]))
+    rows.some((row) => row.some((field, i) => (i < 11 || (i >= 14 && i < 18)) && field !== rows[0][i]))
   )
     return;
 
@@ -353,6 +360,16 @@ function observedSetup(gate: string[], rows: string[][]): StudyObservedSetup | u
     }
   }
   if (
+    gate[2] === 'incomplete' &&
+    gate[3] === 'incomplete' &&
+    !gatewayVerifiedTrials &&
+    !setup.mcpUsage?.usedTrials &&
+    rows.every((row) => row[18] === '1' || row[18] === '2')
+  ) {
+    setup.startupFailure =
+      setup.ontologyReadOnly && rows.every((row) => row[18] === '2') ? 'ontology_discovery' : 'sandbox';
+  }
+  if (
     setup.harness ||
     setup.modelService ||
     setup.policyDigestPrefix ||
@@ -366,7 +383,7 @@ function observedSetup(gate: string[], rows: string[][]): StudyObservedSetup | u
 }
 
 function addObservedSetups(gates: string[][], runs: StudyReadoutRun[], results: string[][]) {
-  if (results.length > 2000 || results.some((r) => r.length !== 19 || Number(r[18]) !== results.length)) return;
+  if (results.length > 2000 || results.some((r) => r.length !== 20 || Number(r[19]) !== results.length)) return;
   const byRun = new Map<string, string[][]>();
   for (const row of results) {
     const group = byRun.get(row[0]) ?? [];

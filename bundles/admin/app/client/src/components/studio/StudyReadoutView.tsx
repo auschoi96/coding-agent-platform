@@ -38,6 +38,7 @@ import {
   isZeroWidthTie,
   measurementSummary,
   ontologyUsage,
+  startupFailureNote,
   readoutPercent,
   SDK_EVIDENCE_NOTE,
   setupComparisons,
@@ -291,7 +292,8 @@ function textReport(
         lines.push(`SDK configured · ${setup.sdkPackage}`, `Runtime image digest · ${setup.runtimeImageDigest}`);
       if (setup.absentSdkPackage) lines.push(`Control · SDK absence check configured for ${setup.absentSdkPackage}`);
       if (setup.sdkPackage || setup.absentSdkPackage) lines.push(SDK_EVIDENCE_NOTE);
-      if (setup.ontologyReadOnly)
+      if (setup.startupFailure) lines.push(startupFailureNote(setup));
+      else if (setup.ontologyReadOnly)
         lines.push(
           'Unity Ontology read-only access configured via Genie One MCP. These records do not confirm a Genie answer.',
           ontologyUsage(setup)

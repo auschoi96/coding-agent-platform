@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import io
 import json
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -32,6 +33,9 @@ PACKAGE = "example-sdk==0.12.0"
 SDK = dict(name="with-sdk", runtime_image=IMAGE, sdk_package=PACKAGE)
 TOOLS = "ontology_get_asset_info,ontology_list_domains,ontology_search"
 SERVER = "system.ai.genie_one_mcp"
+ACCESS_HOST = HOST.removeprefix("https://")
+ACCESS_PATH = f"/ai-gateway/mcp-services/{SERVER}"
+DOMAIN_SCOPE = hashlib.sha256("café ß".encode("utf-8")).hexdigest()
 ONTOLOGY = dict(name="with-ontology", mcp_servers=SERVER, mcp_tools=TOOLS)
 TASK = HARBOR_DIR / "tasks/cap-fix-median"
 
@@ -292,7 +296,8 @@ def test_provider_real_options_and_replay_both_arms_and_separate_verifier(tmp_pa
             assert observed["tools_list_verified"] and observed["mcp_tools"] == TOOLS
             command = env.exec.call_args.args[0]
             assert dbx.SANDBOX_TOKEN_COMMAND + " | /usr/bin/python3 -I -S" in command
-            assert "tools/call" not in command
+            # The embedded source supports both modes. Trials must select discovery only.
+            assert shlex.split(command)[-4:] == ["ontology", ACCESS_HOST, ACCESS_PATH, TOOLS]
         else:
             assert observed["mcp_servers"] == []
         verifier, api = fake_sandbox(monkeypatch, tmp_path, kw, verifier=True, reported=None)
@@ -373,20 +378,23 @@ def test_path_venv_real_metadata_and_control_absence(tmp_path, monkeypatch):
 
 
 class Response(io.BytesIO):
-    def __init__(self, data, *, stream=False):
-        self.status = 202 if data is None else 200
+    def __init__(self, data, *, stream=False, status=200):
+        self.status = status
         self.stream = stream
-        payload = json.dumps(data).encode()
+        payload = b"" if data is None else json.dumps(data).encode()
         super().__init__((b": ping\n\ndata: " + payload + b"\n\n") if stream else payload)
 
     def getheader(self, key, default=None):
         if key == "Content-Type":
             return "text/event-stream" if self.stream else "application/json"
+        if key == "Mcp-Session-Id":
+            return "synthetic-session"
         return default
 
 
 @pytest.mark.parametrize("missing", [False, True])
-def test_listing_only_with_fake_streamable_http(monkeypatch, missing):
+@pytest.mark.parametrize("ack", [202, 204, 200, 302, 401, 403, 429, 500])
+def test_listing_only_with_fake_streamable_http(monkeypatch, missing, ack):
     methods = []
 
     class Connection:
@@ -401,7 +409,8 @@ def test_listing_only_with_fake_streamable_http(monkeypatch, missing):
         def getresponse(self):
             method = self.body["method"]
             if method == "notifications/initialized":
-                return Response(None)
+                assert "id" not in self.body
+                return Response(None, status=ack)
             if method == "initialize":
                 result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}}
             else:
@@ -415,8 +424,250 @@ def test_listing_only_with_fake_streamable_http(monkeypatch, missing):
             pass
 
     monkeypatch.setattr(native_probe.http.client, "HTTPSConnection", Connection)
+    if ack not in (202, 204):
+        with pytest.raises(ValueError):
+            native_probe.check_tools("example.invalid", "/test", TOOLS.split(","), "synthetic")
+        assert methods == ["initialize", "notifications/initialized"]
+        return
     assert native_probe.check_tools("example.invalid", "/test", TOOLS.split(","), "synthetic") is not missing
     assert methods == ["initialize", "notifications/initialized", "tools/list"]
+
+
+@pytest.mark.parametrize("ack", [202, 204])
+def test_notification_ack_is_not_a_json_rpc_result(ack):
+    with pytest.raises(ValueError):
+        native_probe.rpc_result(Response({"jsonrpc": "2.0", "id": 1, "result": {}}, status=ack), 1)
+
+
+@pytest.mark.parametrize("failure", [502, 503, 504, "timeout", "reset", "disconnect"])
+@pytest.mark.parametrize("recover", [False, True])
+def test_transient_discovery_restarts_once_without_reusing_any_partial_list(monkeypatch, failure, recover):
+    methods = []
+    pauses = []
+    tools = TOOLS.split(",")
+
+    class Connection:
+        def __init__(self, host, timeout):
+            assert host == "example.invalid"
+
+        def request(self, verb, path, data, headers):
+            self.body = json.loads(data)
+            methods.append(self.body["method"])
+
+        def getresponse(self):
+            method = self.body["method"]
+            if method == "initialize":
+                return Response({"jsonrpc": "2.0", "id": 1, "result": {"protocolVersion": "2025-06-18"}})
+            if method == "notifications/initialized":
+                return Response(None, status=204)
+            assert method == "tools/list"
+            if self.body["id"] == 2:
+                if recover and methods.count("initialize") == 2:
+                    result = {"tools": [{"name": t} for t in tools]}
+                else:
+                    result = {"tools": [{"name": tools[0]}], "nextCursor": "cursor"}
+                return Response({"jsonrpc": "2.0", "id": 2, "result": result})
+            if isinstance(failure, str):
+                raise {"timeout": TimeoutError, "reset": ConnectionResetError,
+                       "disconnect": native_probe.http.client.RemoteDisconnected}[failure]
+            return Response(None, status=failure)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(native_probe.http.client, "HTTPSConnection", Connection)
+    monkeypatch.setattr(native_probe.time, "sleep", pauses.append)
+    if recover:
+        assert native_probe.check_tools("example.invalid", "/test", tools, "synthetic")
+    else:
+        with pytest.raises((TimeoutError, ConnectionResetError, native_probe._Unavailable)):
+            native_probe.check_tools("example.invalid", "/test", tools, "synthetic")
+    handshake = ["initialize", "notifications/initialized", "tools/list"]
+    assert methods == handshake + ["tools/list"] + handshake + ([] if recover else ["tools/list"])
+    assert pauses == [1]
+
+
+def _rpc(request_id, result):
+    return Response({"jsonrpc": "2.0", "id": request_id, "result": result})
+
+
+def _discovery(tools=TOOLS):
+    return [
+        _rpc(1, {"protocolVersion": "2025-06-18"}),
+        Response(None, status=204),
+        _rpc(2, {"tools": [{"name": name} for name in tools.split(",")]}),
+    ]
+
+
+def _page(request_id, domains, **extra):
+    return _rpc(request_id, {"isError": False, "structuredContent": {"domains": domains, **extra},
+                             "content": [{"type": "text", "text": "ignored synthetic text café ß"}]})
+
+
+def _access_cli(monkeypatch, capsys, replies, expected, *, scope=DOMAIN_SCOPE, args=None,
+                stdin="synthetic-input\n", retries=0):
+    requests = []
+
+    def record(verb, path, data, headers):
+        requests.append((verb, path, json.loads(data), headers.copy()))
+
+    connection = Mock()
+    connection.request.side_effect = record
+    connection.getresponse.side_effect = replies
+    connect = Mock(return_value=connection)
+    sleep = Mock()
+    monkeypatch.setattr(native_probe.http.client, "HTTPSConnection", connect)
+    monkeypatch.setattr(native_probe.time, "sleep", sleep)
+    if args is None:
+        args = [ACCESS_HOST, ACCESS_PATH, TOOLS, scope]
+    monkeypatch.setattr(sys, "argv", ["-c", "access", *args])
+    monkeypatch.setattr(sys, "stdin", io.StringIO(stdin))
+    with pytest.raises(SystemExit) as exit_info:
+        runpy.run_path(native_probe.__file__, run_name="__main__")
+    assert exit_info.value.code == (0 if expected == "verified" else 1)
+    assert capsys.readouterr() == (expected + "\n", "")
+    assert sleep.call_count == retries
+    assert connect.call_count == len(requests) == connection.close.call_count == len(replies)
+    for call, (verb, path, body, headers) in zip(connect.call_args_list, requests):
+        assert call.args == (ACCESS_HOST,)
+        assert (verb, path) == ("POST", ACCESS_PATH)
+        assert headers["Authorization"] == "Bearer synthetic-input"
+        if body["method"] != "initialize":
+            assert headers["Mcp-Session-Id"] == "synthetic-session"
+            assert headers["MCP-Protocol-Version"] == "2025-06-18"
+    return [body for _, _, body, _ in requests]
+
+
+@pytest.mark.parametrize("matches,expected", [
+    ([300], "verified"), ([0], "verified"), ([], "domain_not_visible"), ([0, 300], "ambiguous_domain"),
+])
+def test_access_exact_normalized_display_across_301_domains(monkeypatch, capsys, matches, expected):
+    domains = [{"name": f"opaque-{i}", "display_name": f"Café ß {i}"} for i in range(301)]
+    # Neither substrings, identifiers, descriptions nor a casefold-only match count.
+    domains[1] = {"name": "café ß", "display_name": "CAFÉ SS", "description": "café ß"}
+    for i in matches:
+        domains[i]["display_name"] = "  ＣＡＦＥ\u0301 ß\u3000" if i == 300 else "Café ß"
+    replies = _discovery()
+    for i in range(4):
+        token = {"next_page_token": f"opaque-page-{i + 1}"} if i < 3 else {}
+        replies.append(_page(i + 3, domains[100 * i:100 * (i + 1)], **token))
+    bodies = _access_cli(monkeypatch, capsys, replies, expected)
+    assert [b["method"] for b in bodies[:3]] == ["initialize", "notifications/initialized", "tools/list"]
+    for i, body in enumerate(bodies[3:]):
+        arguments = {"page_size": 100}
+        if i:
+            arguments["page_token"] = f"opaque-page-{i}"
+        assert body == {"jsonrpc": "2.0", "id": i + 3, "method": "tools/call",
+                        "params": {"name": "ontology_list_domains", "arguments": arguments}}
+
+
+def test_access_empty_page_and_paged_discovery_share_session(monkeypatch, capsys):
+    tools = [{"name": name} for name in TOOLS.split(",")]
+    replies = [*_discovery()[:2], _rpc(2, {"tools": tools[:1], "nextCursor": "more-tools"}),
+               _rpc(3, {"tools": tools[1:]}), _page(4, [], next_page_token="more-domains"),
+               _page(5, [{"name": "opaque", "display_name": "Café ß"}])]
+    bodies = _access_cli(monkeypatch, capsys, replies, "verified")
+    assert bodies[3]["params"] == {"cursor": "more-tools"}
+    assert bodies[5]["params"]["arguments"] == {"page_size": 100, "page_token": "more-domains"}
+
+
+@pytest.mark.parametrize("duplicate_id", [False, True])
+def test_invalid_pagination_cannot_report_an_ambiguous_domain(monkeypatch, capsys, duplicate_id):
+    first = {"name": "a", "display_name": "Café ß"}
+    second = {**first, "name": "a" if duplicate_id else "b"}
+    token = {} if duplicate_id else {"next_page_token": "repeated"}
+    replies = [*_discovery(), _page(3, [first], next_page_token="repeated"), _page(4, [second], **token)]
+    _access_cli(monkeypatch, capsys, replies, "unavailable")
+
+
+@pytest.mark.parametrize("scope,tools,expected", [
+    ("tools", TOOLS + ",other", "verified"),
+    ("tools", "ontology_list_domains", "tools_unavailable"),
+    (DOMAIN_SCOPE, "ontology_get_asset_info,ontology_list_domains", "tools_unavailable"),
+])
+def test_access_stops_after_discovery(monkeypatch, capsys, scope, tools, expected):
+    bodies = _access_cli(monkeypatch, capsys, _discovery(tools), expected, scope=scope)
+    assert [b["method"] for b in bodies] == ["initialize", "notifications/initialized", "tools/list"]
+
+
+def test_legacy_ontology_cli_204_still_only_lists_tools(monkeypatch, capsys):
+    connection = Mock()
+    connection.getresponse.side_effect = _discovery()
+    monkeypatch.setattr(native_probe.http.client, "HTTPSConnection", Mock(return_value=connection))
+    monkeypatch.setattr(sys, "argv", ["-c", "ontology", ACCESS_HOST, ACCESS_PATH, TOOLS])
+    monkeypatch.setattr(sys, "stdin", io.StringIO("synthetic-input\n"))
+    runpy.run_path(native_probe.__file__, run_name="__main__")
+    assert capsys.readouterr() == ("verified\n", "")
+    methods = [json.loads(call.args[2])["method"] for call in connection.request.call_args_list]
+    assert methods == ["initialize", "notifications/initialized", "tools/list"]
+
+
+@pytest.mark.parametrize("step,status", [(0, 403), (1, 403), (2, 403), (3, 403), (3, 503)])
+def test_access_denial_or_invocation_failure_is_redacted_and_final(monkeypatch, capsys, step, status):
+    replies = [*_discovery()[:step], Response({"message": HOST + "/private-error"}, status=status)]
+    _access_cli(monkeypatch, capsys, replies, "unavailable")
+
+
+def test_access_one_fresh_discovery_only(monkeypatch, capsys):
+    replies = [Response(None, status=503), *_discovery(), _page(3, [])]
+    _access_cli(monkeypatch, capsys, replies, "domain_not_visible", retries=1)
+
+
+@pytest.mark.parametrize("raw", [
+    b'{"jsonrpc":"2.0","id":3,"error":{"message":"private-error"}}',
+    b'{"jsonrpc":"2.0","id":3,"result":{"isError":true,"isError":false,"structuredContent":{"domains":[]}}}',
+    b'{"jsonrpc":"2.0","id":3,"result":{"isError":false,"structuredContent":{"domains":[]},"content":[NaN]}}',
+    b'{"jsonrpc":"2.0","id":4,"result":{"isError":false,"structuredContent":{"domains":[]}}}',
+])
+def test_access_rejects_ambiguous_or_invalid_rpc(monkeypatch, capsys, raw):
+    response = Response(None)
+    response.write(raw)
+    response.seek(0)
+    _access_cli(monkeypatch, capsys, [*_discovery(), response], "unavailable")
+
+
+@pytest.mark.parametrize("bad", [
+    {"content": [{"type": "text", "text": "café ß"}]}, {"isError": False},
+    {"isError": True, "structuredContent": {"domains": []}},
+    {"isError": 0, "structuredContent": {"domains": []}},
+    {"structuredContent": {"domains": []}},
+    *[{"isError": False, "structuredContent": page} for page in (
+        None, {}, {"domains": {}}, {"domains": [], "nextPageToken": "unknown"},
+        *[{"domains": [], "next_page_token": v} for v in (None, "", " ", 1, [])],
+        *[{"domains": [entry]} for entry in (None, {}, {"name": "opaque"}, {"display_name": "café ß"},
+             {"name": "opaque", "display_name": 1}, {"name": "opaque", "display_name": " "},
+             {"name": "opaque", "display_name": "other", "description": False})],
+        {"domains": [{"name": "opaque", "display_name": "other"}] * 101},
+    )],
+])
+def test_access_bad_later_page_never_verifies_an_early_match(monkeypatch, capsys, bad):
+    first = _page(3, [{"name": "opaque", "display_name": "Café ß"}], next_page_token="sensitive")
+    _access_cli(monkeypatch, capsys, [*_discovery(), first, _rpc(4, bad)], "unavailable")
+
+
+@pytest.mark.parametrize("tokens", [["a", "b", "a"], [str(i) for i in range(8)]])
+def test_access_cycle_or_page_budget_fails_closed(monkeypatch, capsys, tokens):
+    pages = [_page(i, [], next_page_token=t) for i, t in enumerate(tokens, 3)]
+    _access_cli(monkeypatch, capsys, [*_discovery(), *pages], "unavailable")
+
+
+@pytest.mark.parametrize("index,bad", [
+    *[(0, host) for host in (HOST, "a@b.invalid", "a.invalid:443", "a..invalid", "-a.invalid", "127.0.0.1")],
+    (1, ACCESS_PATH + "?query"), (1, "/other"), (2, TOOLS + ",other"), (2, "ontology_list_domains"),
+    (3, DOMAIN_SCOPE.upper()), (3, DOMAIN_SCOPE[:-1]), (3, "café ß"), (3, "tools\n"),
+])
+def test_access_invalid_target_or_scope_never_connects(monkeypatch, capsys, index, bad):
+    args = [ACCESS_HOST, ACCESS_PATH, TOOLS, DOMAIN_SCOPE]
+    args[index] = bad
+    _access_cli(monkeypatch, capsys, [], "unavailable", args=args)
+
+
+def test_isolated_access_cli_missing_stdin(monkeypatch, capsys):
+    _access_cli(monkeypatch, capsys, [], "unavailable", stdin="")
+    proc = subprocess.run([sys.executable, "-I", "-S", "-c", Path(native_probe.__file__).read_text(),
+                           "access", ACCESS_HOST, ACCESS_PATH, TOOLS, "tools"],
+                          input="", capture_output=True, text=True)
+    assert (proc.returncode, proc.stdout, proc.stderr) == (1, "unavailable\n", "")
 
 
 @pytest.mark.parametrize("spec", [SDK, ONTOLOGY])

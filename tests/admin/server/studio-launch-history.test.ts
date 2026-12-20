@@ -1,8 +1,15 @@
+import { createHash } from 'node:crypto';
 import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
 import { registerStudioLaunchHistory } from '@app/server/studio-launch-history';
-import { computeStudyLockDigest, computeValueCardDigest, validateClaimsMatrix } from '@app/server/studies';
 import {
+  computeStudyLockDigest,
+  computeValueCardDigest,
+  validateArmsPlan,
+  validateClaimsMatrix,
+} from '@app/server/studies';
+import {
+  buildJobParameters,
   buildKnownAnswerParamsSummary,
   buildParamsSummary,
   computeKnownAnswerParamsSha256,
@@ -10,6 +17,8 @@ import {
   EXPECTED_BROKER_JOB_NAMES,
 } from '@app/server/actions/broker';
 import { runSqlStatement, type ApiCall, type SqlRunner } from '@app/server/install-record';
+import { EXPLICIT_COMPONENTS, type LaunchEvalRunInput } from '@app/shared/action-types';
+import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
 import type { StudioLaunchRecord } from '@app/shared/studio-launch-history';
 
 const env = {
@@ -102,11 +111,17 @@ const spec = [
   '',
 ];
 
-function launch(kind: StudioLaunchRecord['kind'] = 'measurement', outcome = 'succeeded', run = '99') {
+function launch(
+  kind: StudioLaunchRecord['kind'] = 'measurement',
+  outcome = 'succeeded',
+  run = '99',
+  overrides?: Partial<LaunchEvalRunInput>,
+  estimate: number | null = 1
+) {
   const known = kind === 'known_answer';
-  const key: keyof typeof EXPECTED_BROKER_JOB_NAMES = known ? 'cap_known_answer' : plan.job_key;
+  const key: keyof typeof EXPECTED_BROKER_JOB_NAMES = known ? 'cap_known_answer' : (overrides?.job_key ?? plan.job_key);
   const check = { ...identity, suite, job_key: 'cap_known_answer' as const };
-  const evaluation: Parameters<typeof buildParamsSummary>[0] = {
+  const evaluation: LaunchEvalRunInput = {
     ...identity,
     job_key: plan.job_key,
     suite,
@@ -114,14 +129,17 @@ function launch(kind: StudioLaunchRecord['kind'] = 'measurement', outcome = 'suc
     ...(kind === 'calibration'
       ? { study_run_kind: kind, calibration_mode: true, attempts: 5, arms: calibrationArms }
       : { study_run_kind: 'measurement', attempts: plan.attempts, arms: [] }),
+    ...overrides,
   };
-  const summary = known ? buildKnownAnswerParamsSummary(check).summary : buildParamsSummary(evaluation, 1).summary;
+  const summary = known
+    ? buildKnownAnswerParamsSummary(check).summary
+    : buildParamsSummary(evaluation, estimate).summary;
   const prefix = [
     'a' + run,
     '123',
     known ? 'launch_known_answer' : 'launch_eval_run',
     key + ':42',
-    known ? computeKnownAnswerParamsSha256(check) : computeParamsSha256(evaluation, 1),
+    known ? computeKnownAnswerParamsSha256(check) : computeParamsSha256(evaluation, estimate),
     summary,
   ];
   const rows = [[...prefix, 'started', '', '']];
@@ -134,7 +152,8 @@ function launch(kind: StudioLaunchRecord['kind'] = 'measurement', outcome = 'suc
     params.n_concurrent = String(evaluation.n_concurrent);
     params.arms = JSON.stringify(evaluation.arms);
   }
-  return { rows, params, key, run };
+  if (overrides) Object.assign(params, buildJobParameters(evaluation));
+  return { rows, params, key, run, estimate };
 }
 
 function request(
@@ -194,7 +213,9 @@ function request(
     });
     expect(statement).toContain('clicked_by = current_user()');
     const rows = [...item.rows, ...(options.other?.rows ?? [])];
-    return Promise.resolve(rows.map((row) => [...row, String(options.limit ?? rows.length)]));
+    return Promise.resolve(
+      rows.map((row) => [...row, String(options.limit ?? rows.length), item.estimate?.toFixed(2) ?? 'unknown'])
+    );
   };
   const spApiCall = vi.fn<ApiCall>((method, path, args) => {
     expect(inUser).toBe(false);
@@ -212,13 +233,21 @@ function request(
     if (path === '/api/2.2/jobs/runs/get-output' && options.output) return options.output();
     expect(path).toBe('/api/2.2/jobs/runs/get');
     const selected = options.other && args?.run_id === options.other.run ? options.other : item;
+    const defaults: Record<string, string> =
+      selected.key === 'cap_harbor_codex'
+        ? { model: 'openai/demo.cap_gateway.coding_codex', reasoning_effort: 'medium' }
+        : { model: 'anthropic/demo.cap_gateway.coding_default' };
     expect(args).toEqual({ run_id: selected.run });
     return Promise.resolve({
       job_id: 42,
       run_id: options.runId ?? selected.run,
       start_time: options.startTime,
       tasks: options.tasks,
-      job_parameters: Object.entries(selected.params).map(([name, value]) => ({ name, value })),
+      job_parameters: Object.keys({ ...defaults, ...selected.params }).map((name) => ({
+        name,
+        value: selected.params[name],
+        default: defaults[name],
+      })),
       state: {
         life_cycle_state: options.life ?? 'TERMINATED',
         ...(options.result === null ? {} : { result_state: options.result ?? 'SUCCESS' }),
@@ -422,6 +451,11 @@ describe('Recover Studio launches from the signed-in user’s action history', (
       launches: [{ status: 'running' }],
     });
     expect((await request(launch(), { result: 'FAILED' })).body).toMatchObject({ launches: [{ status: 'failed' }] });
+    for (const life of ['INTERNAL_ERROR', 'SKIPPED', 'TERMINATED']) {
+      expect((await request(launch(), { life, result: null })).body).toMatchObject({
+        launches: [{ status: 'failed' }],
+      });
+    }
   });
   it.each([
     ['', 'pending'],
@@ -471,24 +505,29 @@ describe('Recover Studio launches from the signed-in user’s action history', (
   });
 });
 
+const startedAtMs = Date.now() - 3_600_000;
+const lastRequestMs = startedAtMs + 600_000;
+const activity = { trialIds: 17, requests: 61, errors: 2, lastRequestMs };
+const task = (task_key: string, run_id: number, done = false) => ({
+  task_key,
+  run_id,
+  state: done ? { life_cycle_state: 'TERMINATED', result_state: 'SUCCESS' } : { life_cycle_state: 'RUNNING' },
+});
+const deploy = task('deploy_check', 101, true);
+const harbor = task('harbor', 102);
+const live = { life: 'RUNNING', result: null, startTime: startedAtMs, tasks: [deploy, harbor] };
+const marker = (arm: string, round = 1) => `[${arm}] [round ${round}] harbor exit 0 after 42s\n`;
+const metadata = { job_id: 42, job_run_id: 99, run_id: 102 };
+const noReads = (result: Awaited<ReturnType<typeof request>>) => {
+  expect(result.usageReads).toEqual([]);
+  expect(result.spApiCall.mock.calls.some(([, url]) => url.endsWith('/get-output'))).toBe(false);
+};
+
 describe('Live calibration in verified Studio launch history', () => {
-  const startedAtMs = Date.now() - 3_600_000;
-  const lastRequestMs = startedAtMs + 600_000;
-  const task = (task_key: string, run_id: number, done = false) => ({
-    task_key,
-    run_id,
-    state: done ? { life_cycle_state: 'TERMINATED', result_state: 'SUCCESS' } : { life_cycle_state: 'RUNNING' },
-  });
-  const deploy = task('deploy_check', 101, true);
-  const harbor = task('harbor', 102);
-  const live = { life: 'RUNNING', result: null, startTime: startedAtMs, tasks: [deploy, harbor] };
   const running = { kind: 'calibration', status: 'running', runId: '99' };
   const basic = { jobId: '42', phase: 'running', startedAtMs, cases: 14, attempts: 5, setups: 3, concurrency: 2 };
-  const activity = { trialIds: 17, requests: 61, errors: 2, lastRequestMs };
   const usage = () => Promise.resolve([['17', '61', '2', String(lastRequestMs)]]);
-  const marker = (arm: string, round = 1) => `[${arm}] [round ${round}] harbor exit 0 after 42s\n`;
   const fullRound = (round: number) => ['known-bad', 'current', 'aa-null'].map((name) => marker(name, round)).join('');
-  const metadata = { job_id: 42, job_run_id: 99, run_id: 102 };
   const output = { metadata, logs_truncated: false, logs: fullRound(1) };
   it('preserves an expired session from the SQL client without exposing error text', async () => {
     const result = await request(launch('calibration'), { ...live, expired: true });
@@ -536,11 +575,6 @@ describe('Live calibration in verified Studio launch history', () => {
     }
   });
 
-  const noReads = (result: Awaited<ReturnType<typeof request>>) => {
-    expect(result.usageReads).toEqual([]);
-    expect(result.spApiCall.mock.calls.some(([, url]) => url.endsWith('/get-output'))).toBe(false);
-  };
-
   it('binds Harbor output and signed-in gateway aggregates to the audited run, returning display fields only', async () => {
     const item = launch('calibration');
     item.params.model = 'private setting';
@@ -582,8 +616,9 @@ describe('Live calibration in verified Studio launch history', () => {
       [
         'RUNNING',
         [deploy, task('harbor', 102, true), { ...task('gate', 103), state: { life_cycle_state: 'BLOCKED' } }],
-        'finishing',
+        'scoring',
       ],
+      ['RUNNING', [deploy, task('harbor', 102, true), task('gate', 103, true)], 'finishing'],
     ] as const) {
       const result = await request(launch('calibration'), { ...live, life, tasks });
       expect(result.status).toBe(200);
@@ -680,7 +715,7 @@ describe('Live calibration in verified Studio launch history', () => {
     }
   });
 
-  it('does not fetch optional evidence for a measurement or a terminal calibration', async () => {
+  it('does not fetch optional evidence for a measurement with the wrong plan or a terminal calibration', async () => {
     const measured = launch('measurement');
     const { attempts, n_concurrent, arms } = launch('calibration').params;
     Object.assign(measured.params, { attempts, n_concurrent, arms });
@@ -724,6 +759,314 @@ describe('Live calibration in verified Studio launch history', () => {
     ]) {
       expect(result.status).toBe(503);
       expect(result.body).toEqual(refused);
+      noReads(result);
+    }
+  });
+});
+
+describe('Live measurement in verified Studio launch history', () => {
+  const tools = { name: 'with-tools', mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS };
+  const running = { kind: 'measurement', status: 'running', runId: '99' };
+  const current = { name: 'current' };
+  const candidate = { name: 'with-tools' };
+  const basic = {
+    jobId: '42',
+    startedAtMs,
+    cases: 14,
+    attempts: 5,
+    concurrency: 2,
+    phase: 'running',
+    setups: [current, candidate],
+  };
+  const reported = { state: 'reported' };
+  const currentUsage = ['17', '61', '2', String(lastRequestMs), 'job-99'];
+  const plain = '[round 1] harbor exit 0 after 42s\n';
+  const output = (logs: string) => () => Promise.resolve({ metadata, logs_truncated: false, logs });
+
+  function measure({
+    baseline = false,
+    codex = false,
+    domain,
+    estimate = 1,
+    params,
+    ...options
+  }: Parameters<typeof request>[1] & {
+    baseline?: boolean;
+    codex?: boolean;
+    domain?: string;
+    estimate?: number | null;
+    params?: Record<string, string>;
+  } = {}) {
+    const inputs = {
+      job_key: codex ? ('cap_harbor_codex' as const) : plan.job_key,
+      attempts: 5,
+      n_concurrent: 2,
+      arms: baseline ? [] : [tools],
+    };
+    const arms_plan = validateArmsPlan({
+      ...inputs,
+      ...(domain && { ontology_domain: domain }),
+      ...(baseline ? { baseline_only: true } : { shipped_components: 'none' }),
+    });
+    const valueCard = baseline ? card : { claims: [{ ...card.claims[0], pre_registered_claim: 'better' as const }] };
+    const value_card_digest = computeValueCardDigest(valueCard);
+    const study_lock_digest = computeStudyLockDigest({ ...sealed, value_card_digest, arms_plan });
+    const row = [...spec];
+    row[8] = JSON.stringify(valueCard);
+    row[9] = value_card_digest;
+    row[15] = JSON.stringify(arms_plan);
+    row[16] = study_lock_digest;
+    const item = launch(
+      'measurement',
+      'succeeded',
+      '99',
+      {
+        ...inputs,
+        ...(baseline ? {} : EXPLICIT_COMPONENTS),
+        study_suite_digest: 'd'.repeat(64),
+        value_card_digest,
+        study_lock_digest,
+      },
+      estimate
+    );
+    // Drift only the actual Job parameters, keeping the study and its dispatch receipt intact.
+    Object.assign(item.params, params);
+    return request(item, { ...live, specs: [row], ...options });
+  }
+
+  it('binds interleaved reports and one signed-in usage aggregate to the right setups', async () => {
+    const logs = 'private output\n' + marker('current') + marker('with-tools') + marker('current', 2);
+    const result = await measure({
+      output: output(logs),
+      usage: () => Promise.resolve([['3', '9', '1', String(lastRequestMs + 1), 'job-99-with-tools'], currentUsage]),
+    });
+    expect(result.spApiCall).toHaveBeenLastCalledWith('GET', '/api/2.2/jobs/runs/get-output', { run_id: '102' });
+    expect(result.usageReads).toHaveLength(1);
+    const [{ inUser, statement, args }] = result.usageReads;
+    expect(inUser).toBe(true);
+    expect(statement).toMatch(/GROUP BY/i);
+    expect(args).toEqual({
+      usage: 'demo.cap_obs.gateway_requests',
+      started: String(startedAtMs),
+      tags: JSON.stringify(['job-99', 'job-99-with-tools']),
+    });
+    const setups = [
+      { ...current, rounds: [reported, reported], activity },
+      {
+        ...candidate,
+        rounds: [reported],
+        activity: { trialIds: 3, requests: 9, errors: 1, lastRequestMs: lastRequestMs + 1 },
+      },
+    ];
+    expect(result.body).toHaveProperty('launches', [{ ...running, measurement: { ...basic, setups } }]);
+    expect(JSON.stringify(result.body)).not.toMatch(/private output|job-99|genie_one_mcp|ontology_search/);
+  });
+
+  it('only shows a domain check for the exact locked name and the verified workspace run', async () => {
+    const domain = 'North Retail';
+    const scope = createHash('sha256').update('north retail').digest('hex');
+    const options = { domain, params: { ontology_access: scope } };
+    const marker = 'CAP_ONTOLOGY_ACCESS_V1 ' + scope + ' ';
+    const start = marker + 'started\n';
+    const verified = start + marker + 'verified\n';
+    for (const [logs, state] of [
+      [start, 'started'],
+      [verified, 'verified'],
+    ] as const) {
+      const result = await measure({ ...options, output: output(logs) });
+      expect(result.body).toHaveProperty('launches.0.access', { scope: 'domain', state });
+      expect(result.spApiCall.mock.calls.filter(([, url]) => url.includes('get-output'))).toHaveLength(1);
+      expect(JSON.stringify(result.body)).not.toContain(scope);
+      expect(JSON.stringify(result.body)).not.toContain(domain);
+    }
+    for (const logs of [
+      marker + 'verified\n',
+      start + start,
+      verified + verified,
+      verified.replace(scope, 'a'.repeat(64)),
+      start + marker + 'private failure\n',
+    ]) {
+      const result = await measure({ ...options, output: output(logs) });
+      expect(result.body).not.toHaveProperty('launches.0.access');
+    }
+    const denied = await measure({
+      ...options,
+      life: 'TERMINATED',
+      result: 'FAILED',
+      tasks: [deploy, { ...task('harbor', 102), state: { life_cycle_state: 'TERMINATED', result_state: 'FAILED' } }],
+      output: output(start + marker + 'domain_not_visible\n'),
+    });
+    expect(denied.body).toHaveProperty('launches.0.access', { scope: 'domain', state: 'domain_not_visible' });
+    expect(denied.usageReads).toHaveLength(0);
+    const closing = await measure({
+      ...options,
+      tasks: [
+        deploy,
+        { ...task('harbor', 102), state: { life_cycle_state: 'TERMINATED', result_state: 'FAILED' } },
+        task('integrity', 103),
+      ],
+      output: output(start + marker + 'domain_not_visible\n'),
+    });
+    expect(closing.body).toHaveProperty('launches.0.access', { scope: 'domain', state: 'domain_not_visible' });
+    expect(closing.usageReads).toHaveLength(0);
+    for (const value of ['', 'tools', 'f'.repeat(64)]) {
+      const changed = await measure({ domain, params: { ontology_access: value }, output: output(verified) });
+      expect(changed.status).toBe(503);
+      noReads(changed);
+    }
+  });
+
+  it('keeps a tool-only discovery distinct from a named domain check', async () => {
+    const prefix = 'CAP_ONTOLOGY_ACCESS_V1 tools ';
+    const result = await measure({
+      params: { ontology_access: 'tools' },
+      output: output(prefix + 'started\n' + prefix + 'verified\n'),
+    });
+    expect(result.body).toHaveProperty('launches.0.access', { scope: 'tools', state: 'verified' });
+  });
+
+  it.each(['', undefined])('accepts plain Harbor reports for a baseline with arms=%j', async (arms) => {
+    const result = await measure({ baseline: true, params: arms === undefined ? {} : { arms }, output: output(plain) });
+    const setups = [{ ...current, rounds: [reported] }];
+    expect(result.body).toHaveProperty('launches', [{ ...running, measurement: { ...basic, setups } }]);
+  });
+
+  it('matches an unpriced Codex launch with the recorded model and reasoning defaults', async () => {
+    const result = await measure({ codex: true, estimate: null });
+    expect(result.body).toHaveProperty('launches', [{ ...running, measurement: basic }]);
+  });
+
+  it('updates the same round through a Sandbox retry and reports a nonzero exit separately', async () => {
+    const retry = marker('current') + '[current] [round 1] re-running 14 excluded trials (SandboxBuildFailedError)\n';
+    const resume = retry + '[current] [round 1] harbor resume exit 0\n';
+    for (const [logs, state] of [
+      [retry, 'retrying'],
+      [resume, 'retried'],
+    ]) {
+      const result = await measure({ output: output(logs + marker('with-tools').replace('exit 0', 'exit 1')) });
+      const setups = [
+        { ...current, rounds: [{ state, excluded: 14, reason: 'sandbox' }] },
+        { ...candidate, rounds: [{ state: 'error' }] },
+      ];
+      expect(result.body).toHaveProperty('launches', [{ ...running, measurement: { ...basic, setups } }]);
+    }
+  });
+
+  it('omits rounds for unbound, truncated, ambiguous or noncontiguous reports', async () => {
+    const logs = marker('current');
+    for (const patch of [
+      { logs: plain },
+      { logs: marker('unknown') },
+      { logs: logs.trimEnd() },
+      { logs: logs + logs },
+      { logs: logs + marker('current', 3) },
+      { metadata: { ...metadata, job_id: 43 } },
+      { metadata: { ...metadata, job_run_id: 98 } },
+      { metadata: { ...metadata, run_id: 101 } },
+      { logs_truncated: true },
+    ]) {
+      const result = await measure({
+        output: () => Promise.resolve({ metadata, logs_truncated: false, logs, ...patch }),
+      });
+      expect(result.body).toHaveProperty('launches', [{ ...running, measurement: basic }]);
+    }
+  });
+
+  it('reports persistent exclusions only on the matching retry and never treats them as scores', async () => {
+    const retry =
+      marker('with-tools') + '[with-tools] [round 1] re-running 3 excluded trials (SandboxBuildFailedError)\n';
+    const resumed = retry + '[with-tools] [round 1] harbor resume exit 0\n';
+    const remaining = '[with-tools] [round 1] retry left 2 excluded trials\n';
+    const result = await measure({ output: output(resumed + remaining) });
+    expect(result.body).toHaveProperty('launches.0.measurement.setups.1.rounds', [
+      { state: 'retried', reason: 'sandbox', excluded: 3, remaining: 2 },
+    ]);
+    const failed = await measure({
+      output: output(marker('current') + resumed.replace('exit 0 after', 'exit 1 after')),
+    });
+    expect(failed.body).toHaveProperty('launches.0.measurement.setups', [
+      { ...current, rounds: [reported] },
+      { ...candidate, rounds: [{ state: 'error', initialError: true, excluded: 3, reason: 'sandbox' }] },
+    ]);
+    for (const logs of [
+      retry + remaining,
+      resumed + remaining + remaining,
+      resumed + remaining.replace('2 excluded', '4 excluded'),
+      resumed + remaining.replace('with-tools', 'current'),
+    ]) {
+      const invalid = await measure({ output: output(logs) });
+      expect(invalid.body).toHaveProperty('launches.0.measurement', basic);
+    }
+  });
+
+  it('keeps verified status and any independent evidence when output or usage is unavailable', async () => {
+    const denied = () => Promise.reject(new Error('private error'));
+    for (const [readOutput, usage, setup] of [
+      [denied, denied, current],
+      [denied, () => Promise.resolve([['1', '2', '0', String(lastRequestMs), 'job-99-unknown']]), current],
+      [denied, () => Promise.resolve([currentUsage]), { ...current, activity }],
+      [output(marker('current')), denied, { ...current, rounds: [reported] }],
+    ] as const) {
+      const result = await measure({ output: readOutput, usage });
+      const setups = [setup, candidate];
+      expect(result.body).toHaveProperty('launches', [{ ...running, measurement: { ...basic, setups } }]);
+    }
+  });
+
+  it('skips optional reads outside active Harbor and drops details on terminal runs', async () => {
+    for (const [life, tasks, phase] of [
+      ['QUEUED', undefined, 'queued'],
+      ['RUNNING', [task('deploy_check', 101)], 'preflight'],
+      ['RUNNING', [deploy, task('harbor', 102, true), task('gate', 103)], 'scoring'],
+      ['TERMINATING', live.tasks, 'finishing'],
+    ] as const) {
+      const result = await measure({ life, tasks });
+      expect(result.body).toHaveProperty('launches', [{ ...running, measurement: { ...basic, phase } }]);
+      noReads(result);
+    }
+    for (const [result, status] of [
+      ['SUCCESS', 'succeeded'],
+      ['FAILED', 'failed'],
+    ]) {
+      const terminal = await measure({ life: 'TERMINATED', result });
+      expect(terminal.body).toHaveProperty('launches', [
+        { ...running, status, ...(status === 'failed' && { stopped: { jobId: '42', reason: 'failed' } }) },
+      ]);
+      noReads(terminal);
+    }
+  });
+
+  it('withholds details and optional reads for ambiguous tasks or drift from the locked plan', async () => {
+    const scenarios: Parameters<typeof measure>[0][] = [
+      { tasks: [deploy, { task_key: 'harbor', run_id: 102 }] },
+      { tasks: [deploy, harbor, task('harbor', 103)] },
+      { tasks: [deploy, task('harbor', 101)] },
+      { tasks: [deploy, task('harbor', 99)] },
+      { params: { arms: 'malformed' } },
+      { baseline: true, params: { arms: '[]' } },
+      { params: { study_suite_digest: '' } },
+      { params: { study_suite_digest: 'd'.repeat(63) + 'a' } },
+      { params: { model: 'anthropic/demo.cap_gateway.other' } },
+      { codex: true, params: { model: 'openai/demo.cap_gateway.other' } },
+      { codex: true, params: { reasoning_effort: 'high' } },
+      { params: { arms: JSON.stringify([{ ...tools, name: 'other' }]) } },
+      { params: { arms: JSON.stringify([{ ...tools, mcp_tools: 'ontology_search' }]) } },
+      { params: { shipped_components: 'config' } },
+      { params: { variant: '' } },
+      { params: { attempts: '4' } },
+      { params: { n_concurrent: '3' } },
+    ];
+    for (const options of scenarios) {
+      const result = await measure(options);
+      expect(result.body).toHaveProperty('launches', [running]);
+      noReads(result);
+    }
+  });
+
+  it('does not read optional evidence on an access, study or run refusal', async () => {
+    for (const options of [{ member: false }, { params: { study_revision: '1' } }, { runId: '98' }]) {
+      const result = await measure(options);
+      expect(result.body).toEqual({ error: 'Could not verify recent study activity.' });
       noReads(result);
     }
   });

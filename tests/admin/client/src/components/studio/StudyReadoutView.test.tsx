@@ -906,6 +906,34 @@ describe('StudyReadoutView customer metrics', () => {
     }
   }
 
+  it('explains an all-attempt setup failure in the UI and downloads without reporting zero performance', async () => {
+    const failure = {
+      ...scoped,
+      trials: 140,
+      destinationModels: [],
+      gatewayVerifiedTrials: 0,
+      mcpUsage: null,
+      startupFailure: 'ontology_discovery' as const,
+    };
+    const run = { ...candidate, verdict: 'incomplete', evidence: undefined, observedSetup: failure };
+    const runs = [run, control];
+    const html = renderToStaticMarkup(<StudyReadoutView guided study={study} loadState={{ kind: 'partial', runs }} />);
+    for (const output of [html, await downloadReport(runs)]) {
+      expect(output).toContain('verify the required Unity Ontology tools');
+      expect(output).toContain('All 140 recorded attempts');
+      expect(output).not.toMatch(/0\.0%|Unity Ontology calls unknown|Measured change/);
+    }
+    const exportRun = (value: StudyReadoutRun) => studyResultsV1(study, { kind: 'partial', runs: [value] })?.runs[0];
+    expect(exportRun(run)?.observedSetup?.startupFailure).toBe('ontology_discovery');
+    for (const conflict of [
+      { ...run, verdict: 'safe' },
+      { ...run, evidence: candidate.evidence },
+      { ...run, observedSetup: { ...failure, gatewayVerifiedTrials: 1, destinationModels: ['model'] } },
+      { ...run, observedSetup: { ...isolated, startupFailure: 'ontology_discovery' as const } },
+    ])
+      expect(exportRun(conflict)?.observedSetup?.startupFailure).toBeUndefined();
+  });
+
   it('limits tool counts to MCP calls in the guided summary and report', async () => {
     const usage = { knownTrials: 3, usedTrials: 0, services: [] };
     const runs = [{ ...candidate, observedSetup: { ...sdk, mcpUsage: usage } }, control];

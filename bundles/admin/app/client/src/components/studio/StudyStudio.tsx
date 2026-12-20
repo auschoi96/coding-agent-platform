@@ -348,6 +348,7 @@ function StudioContent({
   const [creatingNew, setCreatingNew] = useState(false);
   const [mode, setMode] = useState<'chat' | 'manual' | 'review' | null>(null);
   const [measurement, setMeasurement] = useState<{ scope: string; runId: string } | null>(null);
+  const [waitingForMeasurement, setWaitingForMeasurement] = useState(false);
   const [conversationKey, setConversationKey] = useState(0);
   const conversational = kit?.studioConversation === true;
   const [sidebar, setSidebar] = useState<'saved' | 'suites' | 'activity' | null>(null);
@@ -1176,6 +1177,7 @@ function StudioContent({
       {runStep === 8 && (
         <TrustCheckController
           guided={guidedRun}
+          visible={inStudio}
           study={current}
           loadState={trustLoadState}
           canEdit={canEdit}
@@ -1191,6 +1193,7 @@ function StudioContent({
       {runStep === 9 && (
         <Step9LaunchPanel
           guided={guidedRun}
+          visible={inStudio}
           study={current}
           trustLoadState={trustLoadState}
           canEdit={canEdit}
@@ -1210,6 +1213,9 @@ function StudioContent({
           overrideLoadState={readoutLoadState}
           busy={busy}
           waitingForRun={measurement?.scope === activeCalKey ? measurement.runId : undefined}
+          watchLatest={canEdit && conversational && current.status !== 'archived'}
+          visible={inStudio}
+          onWaitingChange={setWaitingForMeasurement}
         />
       )}
     </>
@@ -1503,6 +1509,7 @@ function StudioContent({
                 onDirtyChange={setChatDirty}
                 study={current}
                 step={runStep}
+                measuring={runStep === 10 && waitingForMeasurement}
                 savedQuestion={savedQuestion}
                 busy={busy}
                 onCreate={handleCreateStudy}

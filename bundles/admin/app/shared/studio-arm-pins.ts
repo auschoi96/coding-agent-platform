@@ -2,6 +2,16 @@
 // Inspect submitted keys before any CSV normalization or optional-field projection.
 export const STUDIO_MCP_SERVER = 'system.ai.genie_one_mcp';
 export const STUDIO_MCP_TOOLS = 'ontology_get_asset_info,ontology_list_domains,ontology_search';
+
+export function validOntologyDomain(value: unknown): value is string {
+  return (
+    typeof value === 'string' &&
+    value.length <= 128 &&
+    value === value.normalize('NFKC').trim() &&
+    /^[\p{L}\p{N}][\p{L}\p{M}\p{N} .&/()_'-]*$/u.test(value) &&
+    !/^(?:dapi|dkea|dose|gh[pousr]_|github_pat_|sk-|xox[a-z]-|AKIA|ASIA)[\w-]{6,}/i.test(value)
+  );
+}
 export const STUDIO_RUNTIME_IMAGE_RE =
   /^([a-z0-9_]{1,255})\.cap_images\.(?![a-z0-9_-]*(?:___|_-|-_))[a-z0-9](?:[a-z0-9_-]{0,122}[a-z0-9])?@sha256:[0-9a-f]{64}$/;
 export const STUDIO_SDK_PACKAGE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*==[0-9]+(?:\.[0-9]+){1,3}$/;
@@ -11,6 +21,7 @@ export function hasStudioArmPins(arm: unknown): boolean {
 }
 
 const PLAN_KEYS = new Set([
+  'ontology_domain',
   'job_key',
   'current_model',
   'arms',
@@ -39,11 +50,19 @@ export function studioArmPinError(
     job_key?: unknown;
     current_model?: unknown;
     shipped_components?: unknown;
+    ontology_domain?: unknown;
   },
   catalog?: string
 ): string | null {
   if (hasStudioArmPins(plan)) return 'Set runtime_image, sdk_package or mcp_tools on a candidate arm only.';
   if (!Array.isArray(plan.arms)) return 'Provide the study arms as an array.';
+  if (
+    'ontology_domain' in plan &&
+    (!validOntologyDomain(plan.ontology_domain) ||
+      !plan.arms.some((a) => !!a && typeof a === 'object' && 'mcp_tools' in a))
+  ) {
+    return 'Use a published domain display name of up to 128 characters only with the Unity Ontology setup.';
+  }
   if (!plan.arms.some(hasStudioArmPins)) return null;
   if (plan.arms.length !== 1 || plan.shipped_components !== 'none')
     return "Use one isolated candidate with shipped_components set to 'none'.";

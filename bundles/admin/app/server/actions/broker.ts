@@ -77,6 +77,7 @@ import {
 import type { BenchmarkSuiteProfileSummary } from '../../shared/benchmark-types';
 import { getClaimRefusalReason, hasValidSuiteMargin } from '../../shared/claim-eligibility';
 import { calibrationIssue, selectLatestCalibrationReceipt } from '../../shared/study-calibration';
+import { ontologyAccessScope } from '../studio-access';
 import {
   STUDY_CALIBRATION_TABLE,
   STUDY_ID_RE,
@@ -2076,6 +2077,13 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
 
   // Revalidate the stored JSON as well as the submission. A digest alone
   // cannot establish that a plan is executable in this kit or environment.
+  if (armsPlan?.ontology_domain !== undefined && !Array.isArray(armsPlan.arms))
+    throw new ActionRefused(
+      'The saved Ontology setup is incomplete.',
+      409,
+      'Review and seal the study setup again.',
+      driftCode
+    );
   if (Array.isArray(armsPlan?.arms)) {
     const pinError = studioArmPinError(armsPlan, opts.catalog);
     if (pinError || (armsPlan.arms.some(hasStudioArmPins) && !defaultStudioEnvironment(environment)))
@@ -2260,7 +2268,9 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
     }
   }
 
+  const access = ontologyAccessScope(armsPlan);
   const resolved: StudyLaunchBinding = {
+    ...(access && { ontology_access: access }),
     study_id: opts.study_id,
     study_revision: revNum,
     value_card_digest: storedCardDigest,
@@ -2277,6 +2287,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
       exp.value_card_digest !== resolved.value_card_digest ||
       exp.study_lock_digest !== resolved.study_lock_digest ||
       exp.study_suite_digest !== resolved.study_suite_digest ||
+      exp.ontology_access !== resolved.ontology_access ||
       exp.study_run_kind !== resolved.study_run_kind
     ) {
       throw new ActionRefused(
@@ -4926,6 +4937,9 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     if (
       hasStudioArmPins(body) ||
       'params' in body ||
+      'study_binding' in body ||
+      'ontology_access' in body ||
+      'ontology_domain' in body ||
       Object.keys(body).some((key) => ALLOWED_LAUNCH_PARAM_KEYS.has(key))
     )
       throw new ActionRefused('Confirmation cannot override the reviewed inputs.', 400, 'Review the action again.');
@@ -5388,6 +5402,11 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         payload.action_name === 'launch_known_answer' && kaParams
           ? buildKnownAnswerJobParameters(kaParams)
           : buildJobParameters(evalParams!);
+      // The target comes only from the authenticated, rechecked study binding.
+      // Never forward an agent or browser supplied probe or a raw domain name.
+      if (payload.study_binding?.ontology_access && !kaParams?.dry_run) {
+        jobParams.ontology_access = payload.study_binding.ontology_access;
+      }
 
       // Claim the reviewed decision only after all preflight checks. Never release
       // a create-only claim, even if the Jobs response is lost or the app restarts.

@@ -113,6 +113,8 @@ resources:
           default: ""
         - name: study_run_kind
           default: ""
+        - name: ontology_access
+          default: ""
       environments:
         # Every environment installs the kit's wheel (artifact kit_evals in databricks.yml) from the evals_code volume: each task runs its
         # script from the installed copy (cap_kit_evals.run), so no task reads /Workspace, where serverless reads can fail for hours on a
@@ -296,6 +298,7 @@ resources:
               - "{{job.parameters.study_suite_digest}}"
               - --study-run-kind
               - "{{job.parameters.study_run_kind}}"
+              - "--ontology-access={{job.parameters.ontology_access}}"
               - --run-id
               - job-{{job.run_id}}
               - --volume
@@ -584,6 +587,8 @@ resources:
           default: ""
         - name: study_run_kind
           default: ""
+        - name: ontology_access
+          default: ""
       environments:
         - environment_key: base
           spec: *base_env
@@ -690,6 +695,7 @@ resources:
               - "{{job.parameters.study_suite_digest}}"
               - --study-run-kind
               - "{{job.parameters.study_run_kind}}"
+              - "--ontology-access={{job.parameters.ontology_access}}"
               - --attempts
               - "{{job.parameters.attempts}}"
               - --n-concurrent
@@ -1259,6 +1265,8 @@ resources:
           default: ""
         - name: dry_run
           default: "false"
+        - name: ontology_access
+          default: ""
       environments:
         - environment_key: harbor
           spec: *harbor_env
@@ -1282,6 +1290,7 @@ resources:
               - --job-run-id={{job.run_id}}
               - --suite-digest={{job.parameters.suite_digest}}
               - --dry-run={{job.parameters.dry_run}}
+              - "--ontology-access={{job.parameters.ontology_access}}"
               - --image-schema
               - ${var.catalog}.cap_images
               - --trial-secret

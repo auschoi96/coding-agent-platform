@@ -3,7 +3,7 @@ import { Button } from '@databricks/appkit-ui/react';
 import { useJson, useKit, AUTH_FAILURE_EVENT } from '@/lib/kit';
 import type { ConfigView } from '../../../../shared/cc-types';
 import { proposedSdkComparison, publishedToolComparison, studioSetupError } from '../../../../shared/studio-readiness';
-import { setupAlternatives, setupDescription } from '../../../../shared/studio-provision';
+import { isOntologySetup, setupAlternatives, setupDescription } from '../../../../shared/studio-provision';
 import type { StudioInventory } from '../../../../shared/studio-readiness';
 import { ChatSetup, setupSuiteUrl, unchangedSetup } from '@/lib/studio-setup';
 import { interviewQuestion } from '@/lib/interview-question';
@@ -31,6 +31,7 @@ import {
 } from '../../../../shared/studio-operations';
 import { studyTaskDraftMetrics, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
 import { taskReadiness } from './GuidedSetup';
+import { OntologyDomainField } from './Step7ArmsEditor';
 import { StudioTaskAdoption, recoverInstallation } from './StudioTaskAdoption';
 import { PrepareTaskSuite } from './PrepareTaskSuite';
 import { useGuidedPlan } from './useGuidedPlan';
@@ -121,7 +122,13 @@ function Configuration({ study, ...props }: Props) {
           </Button>
         </div>
       )}
-      <SetupReview {...props} study={study} disabled={props.disabled || Boolean(chat?.working)} chatPlan={chat?.plan} />
+      <SetupReview
+        key={scope}
+        {...props}
+        study={study}
+        disabled={props.disabled || Boolean(chat?.working)}
+        chatPlan={chat?.plan}
+      />
     </>
   );
 }
@@ -146,14 +153,9 @@ function SetupReview({
     !workspace.loading && !workspace.error ? publishedToolComparison(study, workspace.data?.mcpServers) : null;
   const sdkPlan = proposedSdkComparison(study);
   const plan = chatPlan ?? setup.proposal ?? study.arms_plan ?? suggestedPlan ?? selected ?? suggestion ?? sdkPlan;
-  const valid = validateStep7ArmsPlanClient(
-    study,
-    plan,
-    study.metrics,
-    study.claims_matrix,
-    study.environment,
-    catalog
-  );
+  const validate = (proposed: StudyArmsPlan | null) =>
+    validateStep7ArmsPlanClient(study, proposed, study.metrics, study.claims_matrix, study.environment, catalog);
+  const valid = validate(plan);
   const same = plan && valid.ok && unchangedSetup(plan, workspace.data);
   const setupIssue = plan && studioSetupError(study, plan);
   if (!plan && alternatives.length && !setup.question)
@@ -247,13 +249,16 @@ function SetupReview({
     );
   }
   const tasks = study.claims_matrix!.rows.length;
+  const ontology = isOntologySetup(plan);
+  const description = ontology ? null : setupDescription(plan);
+  const source = chatPlan ? 'chat' : setup.proposal ? 'proposal' : study.arms_plan ? 'saved' : 'suggestion';
   const configurations = [
     plan.job_key === 'cap_harbor_codex' ? 'Codex' : 'Claude Code',
     ...plan.arms.map((a) => a.name),
   ];
   return (
     <div className="space-y-3 text-sm">
-      {setupDescription(plan) && <p>{setupDescription(plan)}</p>}
+      {description && <p>{description}</p>}
       {plan === sdkPlan && (
         <p>
           Suggested comparison · The proposed setup uses your pinned SDK and driver. This compares the delivered work
@@ -297,30 +302,59 @@ function SetupReview({
             .join(' · ')}
         </p>
       ))}
-      {plan.arms.some((a) => a.mcp_servers) && (
+      {!ontology && plan.arms.some((a) => a.mcp_servers) && (
         <p>
           Configured access does not confirm that the agent can retrieve data. The results will identify observed use
           where available.
         </p>
       )}
-      <details>
-        <summary className="cursor-pointer">Inspect configuration</summary>
-        <pre className="max-h-64 overflow-auto text-xs">{JSON.stringify(plan, null, 2)}</pre>
-      </details>
-      <p>Locking this setup preserves the comparison. You’ll review costs before a paid run.</p>
-      <Button
-        data-testid="guided-seal"
+      <SetupLock
+        key={ontology ? JSON.stringify([source, plan]) : 'standard'}
+        plan={plan}
         disabled={disabled || workspace.loading || setup.working}
-        onClick={() => onSeal(plan)}
-      >
-        Lock this setup
-      </Button>
+        validate={(draft) => validate(draft).ok}
+        onSeal={onSeal}
+      />
       {selected && !chatPlan && (
         <Button variant="outline" disabled={disabled} onClick={() => setChoice('')}>
           Change version
         </Button>
       )}
     </div>
+  );
+}
+
+function SetupLock({
+  plan,
+  disabled,
+  validate,
+  onSeal,
+}: Pick<Props, 'disabled' | 'onSeal'> & { plan: StudyArmsPlan; validate: (plan: StudyArmsPlan) => boolean }) {
+  const [edit, setEdit] = useState<StudyArmsPlan>();
+  const reviewed = edit ?? plan;
+  const invalid = !!edit && !validate(edit);
+  return (
+    <>
+      {isOntologySetup(plan) && (
+        <OntologyDomainField guided plan={reviewed} disabled={disabled} invalid={invalid} onChange={setEdit} />
+      )}
+      {!invalid && (
+        <details>
+          <summary className="cursor-pointer">Inspect configuration</summary>
+          <pre className="max-h-64 overflow-auto text-xs">{JSON.stringify(reviewed, null, 2)}</pre>
+        </details>
+      )}
+      <p>Locking this setup preserves the comparison. You’ll review costs before a paid run.</p>
+      <Button
+        data-testid="guided-seal"
+        disabled={disabled || invalid}
+        onClick={() => {
+          if (!disabled && !invalid) onSeal(reviewed);
+        }}
+      >
+        Lock this setup
+      </Button>
+    </>
   );
 }
 

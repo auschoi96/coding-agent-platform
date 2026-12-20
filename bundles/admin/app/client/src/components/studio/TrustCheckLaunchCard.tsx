@@ -242,6 +242,18 @@ export function StudyLaunchPlan({
       </div>
     </>
   );
+  const access = card.study_binding?.ontology_access;
+  const check = access && (
+    <p className="rounded-md border border-info-line bg-info-subtle p-2 text-sm" data-testid="trial-access-review">
+      Before starting, I’ll use a temporary sandbox to check the three Unity Ontology tools as the trial identity
+      {access === 'tools'
+        ? ' only. No domain was selected.'
+        : ' and verify that it can see the domain “' +
+          (study?.arms_plan?.ontology_domain ?? 'selected in the study') +
+          '”.'}{' '}
+      If the check fails, the run stops before model calls. Compute charges may apply. Source data access is separate.
+    </p>
+  );
   if (guided) {
     const checking = card.action_name === 'launch_known_answer';
     const count = new Set(study?.claims_matrix?.rows.map((row) => row.task_slug)).size;
@@ -308,6 +320,7 @@ export function StudyLaunchPlan({
           )}
         </div>
         <dl className="grid gap-2 sm:grid-cols-2">{costs}</dl>
+        {check}
         {card.has_invisible_unicode && (
           <p role="alert">This plan contains hidden characters. Review the original setup before continuing.</p>
         )}
@@ -366,6 +379,7 @@ export function StudyLaunchPlan({
   return (
     <>
       {plan}
+      {check}
       <p>{card.spend_counting_note}</p>
       <p className="text-muted-foreground">{card.cost_basis_note}</p>
       <p className="text-muted-foreground">{card.audit_notice}</p>

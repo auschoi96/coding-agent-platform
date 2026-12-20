@@ -51,6 +51,8 @@ vi.mock('@databricks/appkit-ui/react', () => {
 vi.mock('lucide-react', () => {
   const Icon = () => null;
   return {
+    Activity: Icon,
+    ExternalLink: Icon,
     AlertTriangle: Icon,
     CheckCircle2: Icon,
     Play: Icon,
@@ -273,8 +275,12 @@ describe('Step9LaunchPanel', () => {
         expect(dom.container.textContent).not.toMatch(/step\s*\d/i);
         expect(resume).not.toHaveBeenCalled();
         if (['running', 'succeeded'].includes(status)) {
+          if (status === 'running') expect(findByTestId(dom.container, 'measurement-progress')).toBeTruthy();
           act(() => reactPropsOf(findByTestId(dom.container, 'resume-measurement')!)?.onClick?.({}));
           expect(resume).toHaveBeenCalledExactlyOnceWith('789');
+        } else if (status === 'pending') {
+          expect(findByTestId(dom.container, 'measurement-submitted')).toBeTruthy();
+          expect(findByTestId(dom.container, 'measurement-job')).toBeUndefined();
         } else expect(findByTestId(dom.container, 'study-activity')).toBeTruthy();
         expect(broker).not.toHaveBeenCalled();
       } finally {
@@ -282,6 +288,52 @@ describe('Step9LaunchPanel', () => {
       }
     }
   );
+
+  it('pauses the manual measurement watcher off the Studio tab and revalidates before any launch', async () => {
+    vi.useFakeTimers();
+    const broker = vi.fn();
+    const history = vi.fn(() => activity([{ kind: 'measurement', status: 'running', runId: '789' }]));
+    vi.stubGlobal('fetch', withHistory(broker, history));
+    const view = (visible: boolean) => (
+      <KitContext.Provider
+        value={{
+          user: 'tester',
+          catalog: 'demo',
+          target: 'prod',
+          kitFolder: 'kit',
+          probeAppId: 'test',
+          workspaceUrl: 'https://example.invalid',
+          studioConversation: true,
+        }}
+      >
+        <Step9LaunchPanel
+          visible={visible}
+          canEdit
+          study={makeStudy()}
+          trustLoadState={{ kind: 'ready', calibrations: [makeReceipt()] }}
+        />
+      </KitContext.Provider>
+    );
+    const mounted = mountReact(view(true), dom.container);
+    try {
+      await settled();
+      expect(history).toHaveBeenCalledTimes(1);
+      mounted.rerender(view(false));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000);
+      });
+      expect(history).toHaveBeenCalledTimes(1);
+      mounted.rerender(view(true));
+      await settled();
+      expect(history).toHaveBeenCalledTimes(2);
+      expect(findByTestId(dom.container, 'measurement-progress')).toBeTruthy();
+      expect(findByTestId(dom.container, 'step9-confirm-btn')).toBeUndefined();
+      expect(broker).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+      vi.useRealTimers();
+    }
+  });
 
   it.each([true, false])('keeps an ambiguous measurement blocked across modes (guided=%s)', async (guided) => {
     const broker = vi
@@ -362,6 +414,48 @@ describe('Step9LaunchPanel', () => {
       mounted.rerender(view('job-9234'));
       expect(findByTestId(dom.container, 'prepare-step9-launch-btn')).toBeTruthy();
       expect(broker).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it('keeps the reviewed launch when only an optional access report becomes unavailable', async () => {
+    const receipt = { kind: 'calibration', runId: '9002', status: 'succeeded' };
+    const history = vi
+      .fn()
+      .mockImplementationOnce(() => activity([{ ...receipt, access: { state: 'verified', scope: 'tools' } }]))
+      .mockImplementation(() => activity([receipt]));
+    const broker = vi
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(prepareResponse())
+      .mockResolvedValueOnce(
+        Response.json({
+          action_id: 'example',
+          job_key: 'cap_harbor_regression',
+          action_name: 'launch_eval_run',
+          run_id: '789',
+        })
+      );
+    vi.stubGlobal('fetch', withHistory(broker, history));
+    const mounted = mountReact(
+      <Step9LaunchPanel
+        guided
+        canEdit
+        study={makeStudy()}
+        trustLoadState={{ kind: 'ready', calibrations: [makeReceipt()] }}
+        onMeasurementStarted={vi.fn()}
+      />,
+      dom.container
+    );
+    const get = (id: string) => findByTestId(dom.container, id);
+    try {
+      await settled();
+      act(() => reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({}));
+      await settled();
+      act(() => reactPropsOf(get('step9-ack-unknown-cost')!)?.onChange?.({ target: { checked: true } }));
+      act(() => reactPropsOf(get('step9-confirm-btn')!)?.onClick?.({}));
+      await settled();
+      expect(broker.mock.calls.map(([url]) => url)).toEqual(['/api/cc/actions/prepare', '/api/cc/actions/confirm']);
     } finally {
       mounted.unmount();
     }

@@ -1,4 +1,6 @@
 import { MAX_EVAL_ATTEMPTS } from '../../../../shared/action-types';
+import { validOntologyDomain } from '../../../../shared/studio-arm-pins';
+import { isOntologySetup, setupDescription } from '../../../../shared/studio-provision';
 import { useRef, useState } from 'react';
 import { Badge, Button, Label } from '@databricks/appkit-ui/react';
 import { Plus, Trash2 } from 'lucide-react';
@@ -48,17 +50,81 @@ function patchArmDraft(arm: StudyArmDraft, patch: Partial<StudyArmDraft>): Study
   return next;
 }
 
+export function OntologyDomainField({
+  plan,
+  disabled,
+  guided,
+  invalid = plan.ontology_domain !== undefined && !validOntologyDomain(plan.ontology_domain),
+  onChange,
+}: {
+  plan: StudyArmsPlan;
+  disabled: boolean;
+  guided?: boolean;
+  invalid?: boolean;
+  onChange: (next: StudyArmsPlan) => void;
+}) {
+  // Keep spaces while typing a multiword name. Only the normalized value belongs in the plan.
+  const [input, setInput] = useState<{ plan: StudyArmsPlan; text: string }>();
+  const id = guided ? 'guided-ontology-domain' : 'step7-ontology-domain';
+  return (
+    <div className="space-y-1">
+      <label className="text-sm font-medium" htmlFor={id}>
+        {guided ? 'Which Unity Ontology domain should I check?' : 'Unity Ontology domain (optional)'}
+      </label>
+      <input
+        id={id}
+        data-testid={id}
+        type="text"
+        autoComplete="off"
+        disabled={disabled}
+        aria-describedby={id + '-help'}
+        aria-invalid={invalid}
+        className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+        value={input?.plan === plan ? input.text : (plan.ontology_domain ?? '')}
+        onChange={(event) => {
+          const text = event.target.value;
+          const domain = text.normalize('NFKC').trim();
+          const next = { ...plan };
+          if (domain) next.ontology_domain = domain;
+          else delete next.ontology_domain;
+          setInput({ plan: next, text });
+          onChange(next);
+        }}
+        onBlur={() => setInput(undefined)}
+      />
+      <div id={id + '-help'} className="text-sm text-muted-foreground">
+        {invalid ? (
+          <p role="alert" className="text-destructive">
+            Start with a letter or number and use up to 128 characters. Remove secrets or unsupported punctuation, or
+            clear the field.
+          </p>
+        ) : (
+          <>
+            {!disabled && <p>Enter the exact display name or leave this blank.</p>}
+            <p aria-live="polite">{setupDescription(plan)}</p>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
 export function Step7ArmsEditor({
   armsPlan,
   isStudyLocked,
   canEdit,
   busy,
   subagentsDir,
-  onChange,
+  onChange: changePlan,
   onProposeCanonicalByoArms,
 }: Step7ArmsEditorProps) {
   const editable = canEdit && !isStudyLocked && !busy;
   const excludePublished = armsPlan.shipped_components === 'none';
+  const ontology = isOntologySetup(armsPlan);
+  function onChange(next: StudyArmsPlan) {
+    if (ontology && !isOntologySetup(next)) delete next.ontology_domain;
+    changePlan(next);
+  }
   const nextRowKeyRef = useRef(armsPlan.arms.length);
   const [rowKeys, setRowKeys] = useState<string[]>(() => armsPlan.arms.map((_, i) => `arm-item-${i + 1}`));
   const [expandedEnvRows, setExpandedEnvRows] = useState<Record<string, boolean>>({});
@@ -241,13 +307,15 @@ export function Step7ArmsEditor({
             : 'The job includes published skills and MCP servers by default.'}{' '}
           Policies still apply.
         </p>
-        {editable && !armsPlan.baseline_only && (
+        {editable && !armsPlan.baseline_only && !ontology && (
           <p className="text-sm text-muted-foreground">
             To compare {armsPlan.job_key === 'cap_harbor_codex' ? 'Codex' : 'Claude Code'} with and without Genie,{' '}
             {!excludePublished && 'check this box and '}enter the Genie MCP server only on the candidate.
           </p>
         )}
       </div>
+
+      {ontology && <OntologyDomainField plan={armsPlan} disabled={!editable} onChange={onChange} />}
 
       {armsPlan.baseline_only ? (
         <p className="rounded-lg bg-muted p-3 text-sm" data-testid="step7-baseline-only">

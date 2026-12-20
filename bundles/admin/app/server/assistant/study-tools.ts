@@ -71,6 +71,7 @@ import {
   TaskMappingError,
 } from './study-task-files';
 import { redactSecrets } from './hooks';
+import { hasMeasurementRows, unsettledLaunch, type StudioLaunchHistory } from '../../shared/studio-launch-history';
 import type { visibleDraftContext } from './studio-skills';
 
 // Use only the readout's verified, sanitized projection. A missing tool log is
@@ -88,6 +89,7 @@ function setupSummary(setup: StudyObservedSetup | undefined) {
     configuredSdk: setup.sdkPackage,
     configuredSdkExclusion: setup.absentSdkPackage,
     ontologyReadOnly: setup.ontologyReadOnly,
+    startupFailure: setup.startupFailure,
     configuredSkills: names(setup.skills),
     configuredMcpServers: names(setup.mcpServers),
     mcpCalls: setup.mcpUsage
@@ -137,6 +139,7 @@ export interface StudyToolDeps {
   requestRawVolume?: RawVolumeRequester;
   readDenylistObo?: () => Promise<string[]>;
   studio?: AssistantPageContext['studio'];
+  readLaunchHistory?: () => Promise<StudioLaunchHistory>;
   visibleDraft?: ReturnType<typeof visibleDraftContext>;
   onStudyIntake?: (proposal: StudyIntakeProposal) => void;
   onStudyProposal?: (proposal: StudyStepProposal) => void;
@@ -608,7 +611,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
 
   const getStudyState = tool(
     'get_study_state',
-    'Read Study Studio revision, digests and calibration receipts. For an interview, use steps 1–7 to read one saved step. A null value means that step is empty. Use step 10 for verified results of the open study. Missing scores and intervals are unknown.',
+    'Read Study Studio revision, digests and calibration receipts. For an interview, use steps 1–7 to read one saved step. A null value means that step is empty. Use step 10 for measurement progress, retries or verified results of the open study. Missing scores and intervals are unknown.',
     {
       studyId: z.string().min(1).max(64),
       step: z.union([z.number().int().min(1).max(7), z.literal(10)]).optional(),
@@ -623,13 +626,65 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           const { latest } = await readProposalSnapshot(deps, studyId);
           if (latest.revision_num !== deps.studio.revision)
             throw new Error('Reload this study before discussing results.');
+          // Do not let scores from a previous launch answer a question about the live one.
+          const history =
+            latest.study_lock_digest && latest.status !== 'archived'
+              ? await deps.readLaunchHistory?.().catch(() => {
+                  throw new Error('Unable to verify measurement status. Check the study before starting another run.');
+                })
+              : undefined;
+          if (
+            history &&
+            (history.studyId !== studyId ||
+              history.revision !== latest.revision_num ||
+              history.studyLockDigest !== latest.study_lock_digest ||
+              history.valueCardDigest !== latest.value_card_digest)
+          )
+            throw new Error('Reload this study before discussing results.');
+          const measurement = history?.launches.find((r) => r.kind === 'measurement');
+          if (history && (!measurement || unsettledLaunch(history.launches.filter((r) => r !== measurement)))) {
+            return ok(deps.wrap, 'study_progress', {
+              status: 'unverified',
+              trialAccess: history.launches.find((r) => r.access)?.access,
+              scope:
+                'No confirmed measurement for this account and revision. Check the saved activity before another launch.',
+            });
+          }
+          const progress = async () => {
+            const data = {
+              studyId,
+              revision: latest.revision_num,
+              status: measurement?.status,
+              runId: measurement?.runId,
+              progress: measurement?.measurement,
+              trialAccess: measurement?.access,
+              stopped: measurement?.stopped?.reason,
+              scope:
+                'No verified scores for this measurement yet. Round reports describe runner activity only. A retry can still leave missing evidence.',
+            };
+            if (scanTextForSensitiveTerms(canonicalJsonStringify(data), await readDenylistForStudyTools(deps)).length)
+              throw new Error('The measurement contains restricted terms. Review it in Studio.');
+            const result = ok(deps.wrap, 'study_progress', data);
+            if (result.content[0].text.includes('\n...[truncated]')) throw new Error('Progress unavailable.');
+            return result;
+          };
+          if (measurement && measurement.status !== 'succeeded') return await progress();
           const readout = await readVerifiedStudyResults(deps.runSql, deps.catalog, studyId, latest).catch(() => {
             // Parser and query errors can include fragments of private gate data.
             throw new Error('Unable to verify results. Review the study in Studio.');
           });
+          if (
+            measurement &&
+            (readout.state === 'confirmed_empty' ||
+              (readout.state === 'partial' &&
+                (!latest.arms_plan || !hasMeasurementRows(readout.runs, 'job-' + measurement.runId, latest.arms_plan))))
+          )
+            return await progress();
           if (readout.state !== 'partial') return ok(deps.wrap, 'study_results', readout);
           const first = readout.runs.find((r) => r.originalReference || r.referenceAfterExclusion);
-          const recent = readout.runs.slice(0, 4);
+          const recent = measurement
+            ? readout.runs.filter((r) => r.comparison === 'job-' + measurement.runId)
+            : readout.runs.slice(0, 4);
           if (first && !recent.includes(first)) recent.push(first);
           for (const r of recent) {
             const labels = [r.runId, r.comparison, r.verdict, r.evidence?.arm, r.pair?.reference, r.pair?.candidate];
@@ -641,9 +696,12 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             revision: latest.revision_num,
             baselineOnly: Boolean(latest.arms_plan?.baseline_only),
             totalRuns: readout.runs.length,
+            trialAccess: measurement?.access,
+            ...(measurement && { selectedMeasurement: 'job-' + measurement.runId }),
             scope:
               'At most four recent runs and the first valid reference. A metric mean cannot prove every task met a requirement. ' +
               'When noPriorBaseline is true, incomplete means only that current lacks a historical comparison. ' +
+              'A startupFailure means all recorded attempts including retries stopped before agent execution. No score exists for that setup. ontology_discovery means the runner could not verify the required tools. Check discovery as the trial identity before retesting. ' +
               'In pairedComparison, delta measures candidate minus current in the same launch. Bounds are null when an interval cannot be estimated. ' +
               'Setup names over four entries are withheld. Configuration does not prove use. MCP calls do not identify a completed answer.',
             runs: recent.map((r) => ({
@@ -807,7 +865,13 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           })),
         });
       } catch (e) {
-        return err(deps.wrap, 'get_study_state', e);
+        // SQL, Files and Job errors may quote private records. Even a failure
+        // before the progress lookup must only return fixed text to the model.
+        return err(
+          deps.wrap,
+          'get_study_state',
+          args.step === 10 ? new Error('Unable to verify this measurement. Review the full results in Studio.') : e
+        );
       }
     },
     { annotations: readOnly }
@@ -931,6 +995,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           ],
           7: [
             'job_key',
+            'ontology_domain',
             'shipped_components',
             'attempts',
             'n_concurrent',

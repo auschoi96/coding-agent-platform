@@ -846,6 +846,30 @@ describe('TrustCheckController', () => {
     }
   });
 
+  it('shows submission progress when a saved measurement has no run ID yet', async () => {
+    vi.useFakeTimers();
+    const check = await guidedCheck([{ kind: 'measurement', status: 'pending', runId: null }]);
+    try {
+      expect(check.get('measurement-submitted')).toBeTruthy();
+      const reads = check.history.mock.calls.length;
+      check.rerender(check.view({ kind: 'ready', calibrations: [] }, { visible: false }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(90_000);
+      });
+      expect(check.history).toHaveBeenCalledTimes(reads);
+      check.rerender(check.view({ kind: 'ready', calibrations: [] }, { visible: true }));
+      await flush();
+      expect(check.history).toHaveBeenCalledTimes(reads + 1);
+      expect(check.get('measurement-submitted')).toBeTruthy();
+      expect(check.get('measurement-progress')).toBeUndefined();
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      expect(check.broker).not.toHaveBeenCalled();
+      expect(check.onProceedStep9).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
   it('recovers a saved measurement instead of starting another check', async () => {
     const check = await guidedCheck([{ kind: 'measurement', status: 'running', runId: '987' }]);
     try {
