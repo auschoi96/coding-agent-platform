@@ -592,6 +592,8 @@ has no error-code column), or the budget block (its response is undocumented). T
   of ruff, Bandit and detect-secrets in the agent's versions of the changed non-test files. No score or gate reads it. detect-secrets
   always runs with `--no-verify`: by default it sends each secret it finds to the vendor's API. Re-score older runs with a one-time run of
   `evals/harbor/cap_harbor/quality.py` (empty `--run-ids` scores every run; without `--table` it prints; `docs/evidence/m6-quality.md`).
+  A scanner process failure stops the affected quality batch before it writes rows. If Bandit reports
+  file errors, the Job log flags incomplete coverage. Counts cover only the files it could inspect.
   Scan older runs with a one-time run of `evals/harbor/cap_harbor/integrity.py` (empty `--run-ids` scans the whole volume;
   `docs/evidence/m6-integrity.md`).
 - **Vendor telemetry is off in eval runs.** Harbor sends job events, model names included, to PostHog unless `HARBOR_TELEMETRY=0`, and Codex
@@ -726,6 +728,13 @@ push: nothing else reads it. If it's expired, only the next image push fails.
 **Studio is checking consistency.** Calibration runs the current setup and comparison controls before
 the actual measurement. Check the planned trial count before approving. For example, 14 cases with five
 attempts and three setups means 210 calibration trials. The measurement has its own approval.
+
+Studio normally uses two workers per setup for this check. A study set to one worker keeps that
+lower default. Select **Use up to 4 workers per setup for this check** before reviewing the cost
+to run more cases in parallel. With three setups this can use up to 12 Sandboxes at once.
+Use the default if model rate limits or Sandbox capacity are tight. More workers can shorten the
+wait but can also cause throttling. The number of attempts, grading rules and worker count for
+the separately approved measurement stay the same.
 
 During calibration, Studio can show the Job phase, elapsed time including the queue, completed rounds
 reported by every setup, and delayed model activity. Request counts include retries and cannot establish

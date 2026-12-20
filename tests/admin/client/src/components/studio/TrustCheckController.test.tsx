@@ -283,6 +283,7 @@ async function guidedCheck(
         Response.json(
           makePrepareResponse({
             attempts: prepareParams(init).attempts,
+            n_concurrent: prepareParams(init).n_concurrent,
             study_binding: { ...makePrepareResponse().card.study_binding!, study_id: prepareParams(init).study_id! },
             action_name: 'launch_eval_run',
             job_key: prepareParams(init).job_key,
@@ -517,6 +518,143 @@ describe('TrustCheckController', () => {
       expect(check.onProceedStep9).not.toHaveBeenCalled();
       expect(check.broker).not.toHaveBeenCalled();
       expect(check.stage).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it.each([true, false])(
+    'offers four workers for this check only, with a separate review (guided=%s)',
+    async (guided) => {
+      const check = await guidedCheck([complete], true);
+      try {
+        const show = (revision: number) =>
+          check.rerender(
+            check.view({ kind: 'ready', calibrations: [] }, { guided, study: makeStudy({ revision_num: revision }) })
+          );
+        show(3);
+        await flush();
+        const scope = () => check.get('calibration-scope')?.textContent;
+        expect(scope()).toContain('2 workers per setup');
+        const choose = (checked: boolean) => {
+          act(() => propsOf(check.get('calibration-fast')!)!.onChange!({ target: { checked } }));
+        };
+        choose(true);
+        expect(scope()).toContain('4 workers per setup');
+        expect(scope()).toContain('12 Sandboxes');
+        expect(scope()).toContain('rate limits');
+        choose(false);
+        expect(scope()).toContain('2 workers per setup');
+        choose(true);
+        expect(check.stage).not.toHaveBeenCalled();
+        expect(check.broker).not.toHaveBeenCalled();
+        await click(check.get('launch-calibration-btn'));
+        expect(check.broker).toHaveBeenCalledTimes(1);
+        expect(prepareParams(check.broker.mock.calls[0][1])).toMatchObject({
+          attempts: 3,
+          n_concurrent: 4,
+          study_revision: 3,
+          study_run_kind: 'calibration',
+          study_lock_digest: DIGEST_LOCK,
+          arms: [{ name: 'aa-null' }, { name: 'known-bad' }],
+        });
+        expect(check.get('calibration-worker-review')?.textContent).toContain('4 workers per setup');
+        expect(check.get('calibration-worker-review')?.textContent).toContain('12 Sandboxes');
+        expect(check.get('trust-check-confirm-btn')).toBeTruthy();
+        expect(check.onProceedStep9).not.toHaveBeenCalled();
+        await click(check.get('trust-check-cancel-btn'));
+        show(4);
+        await flush();
+        expect(check.get('trust-check-confirm-btn')).toBeUndefined();
+        expect(check.broker).toHaveBeenCalledTimes(1);
+        show(3);
+        await flush();
+        expect(scope()).toContain('2 workers per setup');
+      } finally {
+        check.cleanup();
+      }
+    }
+  );
+
+  it('blocks confirmation if the returned card uses more workers than requested', async () => {
+    const check = await guidedCheck([complete], true);
+    try {
+      check.broker.mockReset().mockImplementationOnce((_url, init) =>
+        Promise.resolve(
+          Response.json(
+            makePrepareResponse({
+              action_name: 'launch_eval_run',
+              job_key: 'cap_harbor_regression',
+              attempts: 3,
+              arms: prepareParams(init).arms,
+              n_concurrent: 4,
+              calibration_mode: true,
+            })
+          )
+        )
+      );
+      await click(check.get('launch-calibration-btn'));
+      expect(prepareParams(check.broker.mock.calls[0][1]).n_concurrent).toBe(2);
+      expect(check.get('trust-check-launch-error')?.textContent).toContain('number of workers changed');
+      expect(check.get('trust-check-confirm-btn')).toBeUndefined();
+      expect(check.broker).toHaveBeenCalledTimes(1);
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it('speeds up final status reads after long rounds, then requires the matching saved result', async () => {
+    const check = await guidedCheck([complete, runningCheck()], true);
+    try {
+      const tick = async (ms: number) =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(ms);
+        });
+      await tick(50_000);
+      const during = check.history.mock.calls.length;
+      check.launches[1] = runningCheck({ phase: 'scoring' });
+      await tick(59_999);
+      expect(check.history).toHaveBeenCalledTimes(during);
+      await tick(1);
+      expect(check.history).toHaveBeenCalledTimes(during + 1);
+      expect(check.get('calibration-status')?.textContent).toContain('Scoring');
+      check.launches[1] = runningCheck({ phase: 'finishing' });
+      await tick(15_000);
+      expect(check.history).toHaveBeenCalledTimes(during + 2);
+      expect(check.onRefresh).not.toHaveBeenCalled();
+      check.launches[1] = { ...calibrationRun, status: 'succeeded' };
+      await tick(5_000);
+      expect(check.history).toHaveBeenCalledTimes(during + 3);
+      expect(check.onRefresh).toHaveBeenCalledTimes(1);
+      expect(check.get('trust-check-waiting')).toBeTruthy();
+      expect(check.onProceedStep9).not.toHaveBeenCalled();
+      check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }));
+      await tick(90_000);
+      expect(check.history).toHaveBeenCalledTimes(during + 3);
+      expect(check.onProceedStep9).toHaveBeenCalledTimes(1);
+      expect(check.broker).not.toHaveBeenCalled();
+      expect(check.stage).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it('uses a bounded burst of final reads without treating finished controls as Job success', async () => {
+    const check = await guidedCheck([{ ...complete, status: 'running', progress: { completed: 42, total: 42 } }], true);
+    try {
+      const start = check.history.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(44_999);
+      });
+      expect(check.history).toHaveBeenCalledTimes(start + 6);
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      check.launches[0] = complete;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1);
+      });
+      expect(check.get('launch-calibration-btn')).toBeTruthy();
+      expect(check.history).toHaveBeenCalledTimes(start + 7);
+      expect(check.broker).not.toHaveBeenCalled();
     } finally {
       check.cleanup();
     }
@@ -759,7 +897,7 @@ describe('TrustCheckController', () => {
       expect(get('trust-check-estimated-cost')?.textContent).toBe('$4.00');
       await click(get('trust-check-cancel-btn'));
       expect(broker).toHaveBeenCalledTimes(1);
-      broker.mockReset().mockResolvedValueOnce(Response.json(makePrepareResponse()));
+      broker.mockReset().mockResolvedValueOnce(Response.json(makePrepareResponse({ n_concurrent: 2 })));
       await click(get('launch-calibration-btn'));
       expect(stageResponse(stage.mock.calls[1][0]).bundle_slug).not.toBe(staged.bundle_slug);
       expect(get('trust-check-launch-error')?.textContent).toContain('does not include the staged');
@@ -991,6 +1129,7 @@ describe('TrustCheckController', () => {
               action_name: 'launch_eval_run',
               job_key: 'cap_harbor_regression',
               attempts: 3,
+              n_concurrent: 2,
               arms: prepareParams(broker.mock.calls[0][1]).arms,
               calibration_mode: true,
               estimated_cost_usd: null,

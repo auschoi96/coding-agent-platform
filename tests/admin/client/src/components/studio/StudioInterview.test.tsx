@@ -104,6 +104,7 @@ type Node = {
   textContent?: string;
 };
 type Handlers = {
+  onToggle?: (e: { currentTarget: { open: boolean } }) => void;
   value?: string;
   placeholder?: string;
   disabled?: boolean;
@@ -134,6 +135,9 @@ function change(node: Node | string, value: string) {
       currentTarget: { value },
     })
   );
+}
+function toggleHistory(open: boolean) {
+  act(() => handlers('studio-history').onToggle!({ currentTarget: { open } }));
 }
 async function click(id: string) {
   expect(handlers(id).disabled).not.toBe(true);
@@ -268,7 +272,12 @@ describe('Studio conversation', () => {
       })
     );
     await mount({ study, step: 2, activity: <p>Two cases verified</p> });
-    expect(chat).toHaveBeenCalledExactlyOnceWith('/api/cc/assistant/sessions/sess-one');
+    expect(chat).toHaveBeenCalledTimes(1);
+    expect(chat.mock.calls[0][0]).toBe('/api/cc/assistant/sessions/sess-one');
+    expect(chat.mock.calls[0][1]?.signal).toBeInstanceOf(AbortSignal);
+    expect(chat.mock.calls[0][1]?.cache).toBe('no-store');
+    expect(find('studio-history')?.textContent).toBe('Earlier messages (2)');
+    toggleHistory(true);
     expect(find('studio-history')?.textContent).toContain('My step 27 stays verbatim.');
     expect(dom.container.textContent).not.toMatch(/Step 2\b|Open Step|Manual setup|What would a good result/);
     expect(find('study-step-proposal-card')).toBeUndefined();
@@ -385,6 +394,7 @@ describe('Studio conversation', () => {
     change('studio-message', 'Can we also check regions?');
     app.rerender(view(true));
     app.rerender(view(false));
+    toggleHistory(true);
     expect(find('studio-history')?.textContent).toContain('Review the weekly report');
     expect(handlers(editor()).value).toBe('Catch missing totals');
     expect(handlers('studio-message').value).toBe('Can we also check regions?');
@@ -512,8 +522,36 @@ describe('Studio conversation', () => {
       })
     );
     await mount({ study, step: 2 });
-    expect(find('studio-history')?.textContent).toContain('Every row must match.');
     expect(find('studio-current-question')).toBeUndefined();
+    expect(find('studio-history')?.textContent).not.toContain('Every row must match.');
+    toggleHistory(true);
+    expect(find('studio-history')?.textContent).toContain('Every row must match.');
+    toggleHistory(false);
+    expect(find('studio-history')?.textContent).toBe('Earlier messages (2)');
+    expect(find('studio-current-question')).toBeUndefined();
+    expect(chat).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a superseded history read and ignores its response even if it completes late', async () => {
+    let finish!: (value: Response) => void;
+    chat.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      })
+    );
+    await mount({ study, step: 2 });
+    const signal = chat.mock.calls[0][1]?.signal;
+    expect(signal?.aborted).toBe(false);
+    app.rerender(<StudioInterview {...props} />);
+    expect(signal?.aborted).toBe(true);
+    await act(async () => {
+      finish(
+        Response.json({ sessionId: 'sess-one', messages: [{ id: 'u', role: 'user', text: 'Previous question' }] })
+      );
+      await Promise.resolve();
+    });
+    expect(find('studio-history')).toBeUndefined();
+    expect(find('studio-resume-chat')).toBeUndefined();
     expect(chat).toHaveBeenCalledTimes(1);
   });
 

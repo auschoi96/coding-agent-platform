@@ -142,6 +142,8 @@ function request(
   options: {
     member?: boolean;
     actor?: string;
+    other?: ReturnType<typeof launch>;
+    access?: SqlRunner;
     startTime?: number;
     usage?: () => Promise<string[][]>;
     deniedTable?: 'specs' | 'actions';
@@ -166,6 +168,7 @@ function request(
     },
   });
   let inUser = false;
+  const tables: string[] = [];
   const usageReads: { inUser: boolean; statement: string; args: Record<string, string> }[] = [];
   const oboRunSql: SqlRunner = (statement, args) => {
     expect(statement).toMatch(/^SELECT /);
@@ -175,6 +178,8 @@ function request(
       return options.usage?.() ?? Promise.resolve([]);
     }
     expect(inUser).toBe(true);
+    if (args?.specs || args?.actions) tables.push(args.specs ?? args.actions);
+    else if (options.access) return options.access(statement, args);
     if (statement === 'SELECT current_user()') return Promise.resolve([[options.actor ?? user]]);
     if (statement.includes('is_account_group_member')) return Promise.resolve([[String(options.member ?? true)]]);
     if (options.expired) return Promise.reject(Object.assign(new Error('private error'), { statusCode: 401 }));
@@ -188,7 +193,8 @@ function request(
       actions: 'demo.cap_obs.app_actions_v1',
     });
     expect(statement).toContain('clicked_by = current_user()');
-    return Promise.resolve(item.rows.map((row) => [...row, String(options.limit ?? item.rows.length)]));
+    const rows = [...item.rows, ...(options.other?.rows ?? [])];
+    return Promise.resolve(rows.map((row) => [...row, String(options.limit ?? rows.length)]));
   };
   const spApiCall = vi.fn<ApiCall>((method, path, args) => {
     expect(inUser).toBe(false);
@@ -205,13 +211,14 @@ function request(
     }
     if (path === '/api/2.2/jobs/runs/get-output' && options.output) return options.output();
     expect(path).toBe('/api/2.2/jobs/runs/get');
-    expect(args).toEqual({ run_id: item.run });
+    const selected = options.other && args?.run_id === options.other.run ? options.other : item;
+    expect(args).toEqual({ run_id: selected.run });
     return Promise.resolve({
       job_id: 42,
-      run_id: options.runId ?? item.run,
+      run_id: options.runId ?? selected.run,
       start_time: options.startTime,
       tasks: options.tasks,
-      job_parameters: Object.entries(item.params).map(([name, value]) => ({ name, value })),
+      job_parameters: Object.entries(selected.params).map(([name, value]) => ({ name, value })),
       state: {
         life_cycle_state: options.life ?? 'TERMINATED',
         ...(options.result === null ? {} : { result_state: options.result ?? 'SUCCESS' }),
@@ -246,11 +253,56 @@ function request(
   const req: Partial<Request> = { params: { id: options.study ?? id }, query: { run_id: '1234567' } };
   return handler(req as Request, response as Response).then(() => {
     expect(response.setHeader).toHaveBeenCalledWith('Cache-Control', 'no-store');
-    return { status, body, spApiCall, usageReads };
+    return { status, body, spApiCall, usageReads, tables };
   });
 }
 
 describe('Recover Studio launches from the signed-in user’s action history', () => {
+  it('starts both access checks together and keeps identity failure precedence with no protected reads', async () => {
+    let finish!: (rows: string[][]) => void;
+    const identity = new Promise<string[][]>((resolve) => {
+      finish = resolve;
+    });
+    const access = vi.fn<SqlRunner>((statement) =>
+      statement === 'SELECT current_user()' ? identity : Promise.resolve([['false']])
+    );
+    const pending = request(launch(), { access });
+    await new Promise<void>((done) => setImmediate(done));
+    expect(access).toHaveBeenCalledTimes(2);
+    expect(access).toHaveBeenCalledWith(expect.stringContaining('is_account_group_member'), {
+      group: 'cap-approvers-456-prod',
+    });
+    finish([['']]);
+    const denied = await pending;
+    expect(denied.status).toBe(401);
+    expect(denied.tables).toEqual([]);
+    expect(denied.spApiCall).not.toHaveBeenCalled();
+    const reader = await request(launch(), { member: false });
+    expect(reader.status).toBe(403);
+    expect(reader.tables).toEqual([]);
+    expect(reader.spApiCall).not.toHaveBeenCalled();
+  });
+
+  it('shares a Job lookup within one request but verifies every run and rechecks the Job on refresh', async () => {
+    const item = launch('calibration', 'succeeded', '98');
+    const other = launch();
+    const result = await request(item, { other });
+    expect(result.body).toHaveProperty('launches', [
+      { kind: 'calibration', status: 'succeeded', runId: '98' },
+      { kind: 'measurement', status: 'succeeded', runId: '99' },
+    ]);
+    expect(result.spApiCall.mock.calls.map(([, , args]) => args)).toEqual([
+      { job_id: '42' },
+      { run_id: '98' },
+      { run_id: '99' },
+    ]);
+    const changed = await request(item, { other, runAs: 'different' });
+    expect(changed.status).toBe(503);
+    expect(changed.spApiCall).toHaveBeenCalledTimes(1);
+    other.params.study_revision = '1';
+    expect((await request(item, { other })).status).toBe(503);
+  });
+
   const live = {
     life: 'RUNNING',
     result: '',

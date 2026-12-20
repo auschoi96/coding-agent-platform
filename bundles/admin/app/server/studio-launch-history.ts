@@ -14,8 +14,6 @@ import {
   APP_ACTIONS_TABLE,
   EXPECTED_BROKER_JOB_NAMES,
   computeKnownAnswerParamsSha256,
-  resolveCurrentUserObo,
-  verifyApproverObo,
 } from './actions/broker';
 import { buildRepairJobParameters, isActiveLifeCycleState } from './actions/rejudge';
 import {
@@ -28,7 +26,7 @@ import {
   type SqlRunner,
 } from './install-record';
 import type { KitEnv } from './kit';
-import { computeStudyLockDigest, computeValueCardDigest, rowToStudyRevision } from './studies';
+import { computeStudyLockDigest, computeValueCardDigest, rowToStudyRevision, verifyStudyAccess } from './studies';
 
 type Env = KitEnv & { warehouse: string };
 type Kind = StudioLaunchRecord['kind'];
@@ -233,8 +231,7 @@ const jobIdentity = z.object({
 type Audit = { kind: Kind; start: string; target: string; hash: string; terminal?: string; runId?: string };
 
 async function receipts(sql: SqlRunner, env: Env, id: string) {
-  const user = await resolveCurrentUserObo(sql);
-  await verifyApproverObo(sql, env.workspaceId, env.target);
+  const { user } = await verifyStudyAccess(sql, env, 'require-approver');
   const rows = await sql(
     `SELECT ${STUDY_SPECS_EXPLICIT_COLUMNS.join(', ')} FROM IDENTIFIER(:specs)
      WHERE study_id = :id ORDER BY revision_num DESC, created_at DESC LIMIT 2`,
@@ -350,6 +347,7 @@ async function statusOf(
   history: Awaited<ReturnType<typeof receipts>>,
   env: Env,
   api: ApiCall,
+  jobs: Map<string, Promise<unknown>>,
   usage: SqlRunner
 ): Promise<StudioLaunchRecord> {
   const { kind, terminal, runId } = action;
@@ -366,7 +364,11 @@ async function statusOf(
     !numericId.safeParse(runId).success
   )
     throw new Error('Invalid target');
-  const job = jobIdentity.parse(await api('GET', '/api/2.2/jobs/get', { job_id: jobId }));
+  // Calibration and measurement can target the same Job. Share only the concurrent
+  // metadata request, still checking each target before fetching its individual run.
+  const lookup = jobs.get(jobId) ?? api('GET', '/api/2.2/jobs/get', { job_id: jobId });
+  jobs.set(jobId, lookup);
+  const job = jobIdentity.parse(await lookup);
   if (
     job.job_id !== jobId ||
     job.settings.name !== EXPECTED_BROKER_JOB_NAMES[key] ||
@@ -449,9 +451,10 @@ export function registerStudioLaunchHistory(
                 cancelOnTimeout: true,
               })
         );
+      const jobs = new Map<string, Promise<unknown>>();
       const launches = await Promise.all(
         [...history.latest.values()].map((entry) =>
-          statusOf(entry, history, env, deps.spApiCall ?? databricksRequest, usage)
+          statusOf(entry, history, env, deps.spApiCall ?? databricksRequest, jobs, usage)
         )
       );
       res.json(studioLaunchHistory.parse({ ...history.identity, launches }));

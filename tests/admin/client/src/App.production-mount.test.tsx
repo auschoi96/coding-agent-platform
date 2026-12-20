@@ -1832,7 +1832,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
 
   // =========================================================================
   // PART 5: B2 Interview-to-Studio Proposal Review, Reject, Review in Studio,
-  //         Explicit Save (expected_revision), Canonical Reload, Guardrails,
+  //         Explicit Save (expected_revision), Persisted Revision, Guardrails,
   //         Lossy Read-Only, and Concurrent Write Conflict (Real <App /> Mount)
   // =========================================================================
 
@@ -1853,7 +1853,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     }
   }
 
-  it('Part 5 [B2]: create/open -> propose (with removals) -> reject (0 writes) -> review in Studio (typed handoff, URL unchanged) -> explicit save (expected_revision) -> canonical reload -> reopen', async () => {
+  it('Part 5 [B2]: create/open -> propose (with removals) -> reject (0 writes) -> review in Studio (typed handoff, URL unchanged) -> save without a second read -> reopen persisted revision', async () => {
     const rejectedProposal: StudyStepProposal = {
       proposalKind: 'study_step_proposal',
       studyId: 'study-b2',
@@ -1950,7 +1950,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
       'Proposed SQL migration decision brief'
     );
 
-    // Explicit Save in Studio -> POST /revisions with expected_revision: 1 + canonical GET reload
+    // A successful append returns the canonical revision directly.
     const saveBtn = findNodes(
       app.container,
       (n) => n.tagName === 'BUTTON' && /save purpose brief/i.test(n.textContent ?? '')
@@ -1961,14 +1961,16 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
 
     const revCalls = mock.calls.filter((c) => c.method === 'POST' && c.url === '/api/cc/studies/study-b2/revisions');
     expect(revCalls).toHaveLength(1);
-    expect(revCalls[0].body).toMatchObject({ expected_revision: 1 });
+    expect(revCalls[0].body).toMatchObject({ expected_revision: 1, purpose_brief: acceptedProposal.payload });
+    expect(mock.store.get('study-b2')).toMatchObject({ revision_num: 2, purpose_brief: acceptedProposal.payload });
+    expect(findByTestId(app.container, 'studio-proposal-staged')).toBeUndefined();
 
-    // Canonical GET reload occurred after POST
+    // A second latest-revision read could already belong to a different editor.
     const postIdx = mock.calls.findIndex((c) => c.method === 'POST' && c.url === '/api/cc/studies/study-b2/revisions');
     const reloadAfterPost = mock.calls
       .slice(postIdx + 1)
       .some((c) => c.method === 'GET' && c.url === '/api/cc/studies/study-b2');
-    expect(reloadAfterPost).toBe(true);
+    expect(reloadAfterPost).toBe(false);
 
     // Next unresolved question banner appears; zero lock/stage/approve/launch calls happened
     expect(findByTestId(app.container, 'studio-next-question')).toBeTruthy();
@@ -1978,7 +1980,9 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
 
     // Reopen Studio (unmount + remount real <App />) -> persisted rev 2 brief is loaded
     app.unmount();
+    const reopening = mock.calls.length;
     const reopened = await mountRealApp(dom);
+    expect(mock.calls.slice(reopening).some((c) => c.method === 'GET' && c.url === '/api/cc/studies')).toBe(true);
     expect(mock.store.get('study-b2')?.revision_num).toBe(2);
     await clickNode(findByTestId(reopened.container, 'studio-step-btn-2'));
     await flushMicrotasks(4);

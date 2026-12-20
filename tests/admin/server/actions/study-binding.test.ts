@@ -597,6 +597,85 @@ describe('Once-only Studio launches', () => {
     });
     return { putStudioClaim, saved };
   }
+  it('reviews four workers for calibration only and reserves the same launch across worker counts', async () => {
+    const sealed = makeSealedStudy({ n_concurrent: 2 });
+    const { putStudioClaim, saved } = storage();
+    const broker = () => createStudyHarness({ getStudy: () => sealed, putStudioClaim });
+    const first = broker();
+    const controls = [
+      { name: 'aa-null', variant: 'cal:aa-null' },
+      { name: 'known-bad', variant: 'cal:known-bad' },
+    ];
+    const prep = await first.callRoute(prepare, {
+      ...calibration,
+      params: { ...calibration.params, n_concurrent: 4 },
+    });
+    expect(prep.status).toBe(200);
+    expect(prep.body.card).toMatchObject({
+      studio_once: true,
+      calibration_mode: true,
+      study_binding: { study_run_kind: 'calibration', study_lock_digest: sealed.study_lock_digest },
+      attempts: sealed.arms_plan.attempts,
+      n_concurrent: 4,
+      arms: controls,
+    });
+    const receipt = await first.callRoute(confirm, { confirm_token: prep.body.confirm_token });
+    expect(receipt).toMatchObject({ status: 200, body: { run_id: '888001' } });
+    expect(first.runNowCalls).toHaveLength(1);
+    expect(first.runNowCalls[0].idempotency_token).toMatch(/^[a-f0-9]{64}$/);
+    const params = first.runNowCalls[0].job_parameters as Record<string, string>;
+    expect(params).toMatchObject({
+      study_run_kind: 'calibration',
+      study_lock_digest: sealed.study_lock_digest,
+      attempts: String(sealed.arms_plan.attempts),
+      n_concurrent: '4',
+    });
+    expect(JSON.parse(params.arms)).toEqual(controls);
+    expect(first.auditInserts[1]).toMatchObject({
+      status: 'succeeded',
+      action_id: receipt.body.action_id,
+      result_run_id: receipt.body.run_id,
+    });
+
+    // A fresh review on another broker changes the signed inputs, but cannot reserve this decision twice.
+    const second = broker();
+    const retry = await second.callRoute(prepare, calibration);
+    expect(retry.status).toBe(200);
+    expect(retry.body.card).toMatchObject({ n_concurrent: 2, attempts: sealed.arms_plan.attempts, arms: controls });
+    expect((await second.callRoute(confirm, { confirm_token: retry.body.confirm_token })).status).toBe(503);
+    expect(second.auditInserts.map((row) => row.status)).toEqual(['started', 'refused']);
+    expect(second.auditInserts[0].params_sha256).not.toBe(first.auditInserts[0].params_sha256);
+    expect(second.runNowCalls).toHaveLength(0);
+    expect(putStudioClaim).toHaveBeenCalledTimes(2);
+    expect(saved.size).toBe(1);
+    expect(JSON.parse([...saved.values()][0].toString())).toEqual({
+      actionId: receipt.body.action_id,
+      paramsDigest: first.auditInserts[0].params_sha256,
+    });
+  });
+
+  it('refuses four workers for a measurement sealed at two even with a passing calibration receipt', async () => {
+    const sealed = makeSealedStudy({ n_concurrent: 2 });
+    const { putStudioClaim } = storage();
+    const h = createStudyHarness({ getStudy: () => sealed, getCalibration, putStudioClaim });
+    const refused = await h.callRoute(prepare, { ...measurement, params: { ...measurement.params, n_concurrent: 4 } });
+    expect(refused.status).toBe(409);
+    expect(refused.body.error).toMatch(/n_concurrent/);
+    expect(refused.body.confirm_token).toBeUndefined();
+    expect(putStudioClaim).not.toHaveBeenCalled();
+    expect(h.runNowCalls).toHaveLength(0);
+
+    const prep = await h.callRoute(prepare, measurement);
+    expect(prep.status).toBe(200);
+    expect((await h.callRoute(confirm, { confirm_token: prep.body.confirm_token })).status).toBe(200);
+    expect(h.runNowCalls).toHaveLength(1);
+    expect(h.runNowCalls[0].job_parameters).toMatchObject({
+      study_run_kind: 'measurement',
+      study_suite_digest: CAL_SUITE_DIGEST,
+      n_concurrent: '2',
+    });
+  });
+
   it.each([check, calibration, measurement])(
     'protects independently prepared $action_name confirmations across app processes and mode switches',
     async (request) => {

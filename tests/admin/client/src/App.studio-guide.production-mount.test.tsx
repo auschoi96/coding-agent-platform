@@ -328,6 +328,7 @@ type DomNode = {
 
 type ReactPropsBag = {
   placeholder?: string;
+  onToggle?: (e: { currentTarget: { open: boolean } }) => void;
   onClick?: (e: unknown) => void;
   onSubmit?: (e: unknown) => void;
   onChange?: (e: unknown) => void;
@@ -381,6 +382,16 @@ async function clickNode(node: DomNode | undefined): Promise<void> {
     props!.onClick!({ button: 0, preventDefault: () => {}, stopPropagation: () => {} });
     await Promise.resolve();
   });
+}
+
+function expectHistory(node: DomNode | undefined, text: string) {
+  expect(node).toBeTruthy();
+  expect(node?.textContent).not.toContain(text);
+  const props = reactPropsOf(node!);
+  act(() => props!.onToggle!({ currentTarget: { open: true } }));
+  expect(node?.textContent).toContain(text);
+  act(() => props!.onToggle!({ currentTarget: { open: false } }));
+  expect(node?.textContent).not.toContain(text);
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -1005,7 +1016,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       await followReportLink(app.container, 'Continue in Studio');
       expect(routerHarness.lastRouter!.state.location.search).toBe('?view=studio&studioStudy=sdk-v2-release');
       expect(node('studio-revision-status')?.textContent).toContain('revision 7');
-      expect(node('studio-history')?.textContent).toContain('Review this old draft?');
+      expectHistory(node('studio-history'), 'Review this old draft?');
       expect(node('trust-check-controller')).toBeTruthy();
 
       await openStudyReport(app.container, 'draft-intake-v1');
@@ -1236,7 +1247,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       await flush();
       expectChat();
       expect(reactPropsOf(node('studio-message')!)?.value).toBe('');
-      expect(node('studio-history')?.textContent).toContain('Review this old draft?');
+      expectHistory(node('studio-history'), 'Review this old draft?');
       expect(node('study-step-proposal-card')).toBeUndefined();
       expect(node('studio-current-question')).toBeUndefined();
       expect(node('studio-activity')).toBeTruthy();
@@ -2434,7 +2445,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       expect(chatCalls()).toHaveLength(3);
       expect(node('study-step-proposal-card')?.textContent).toContain('Not saved');
       expect(node('studio-accept-proposal')?.textContent).toContain('Save and draft criteria');
-      expect(node('studio-history')?.textContent).toContain('Review the proposed workflow.');
+      expectHistory(node('studio-history'), 'Review the proposed workflow.');
       expect(node('studio-intake-proposal')).toBeUndefined();
       expect(chatCalls()[2].body).toMatchObject({
         sessionId,
@@ -2456,7 +2467,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       expect(node('studio-revision-status')?.textContent).toContain('Saved revision 2.');
       const question = node('studio-current-question')?.textContent;
       expect(question).toBe('What would make a result look right but still be wrong?');
-      expect(node('studio-history')?.textContent).toContain('Review your purpose brief.');
+      expectHistory(node('studio-history'), 'Review your purpose brief.');
       expect(node('studio-history')?.getAttribute?.('open')).toBeNull();
       expect(node('study-step-proposal-card')).toBeUndefined();
       await clickNode(node('studio-manual-mode'));
@@ -2664,7 +2675,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       expect(node('studio-chat-mode')?.getAttribute?.('aria-pressed')).toBe('true');
       expect(reads()).toHaveLength(2);
       expect(node('studio-resume-chat')).toBeUndefined();
-      expect(node('studio-history')?.textContent).toContain('Review this old draft?');
+      expectHistory(node('studio-history'), 'Review this old draft?');
       expect(node('studio-revision-status')?.textContent).toContain('Conversation resumed');
       expect(node('studio-current-question')?.textContent).toBe(
         'Are you ready to check that the tests catch mistakes?'

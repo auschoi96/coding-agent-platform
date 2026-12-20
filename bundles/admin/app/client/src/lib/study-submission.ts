@@ -189,6 +189,7 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
     const { signal } = controller;
     let reads = 0;
     let failures = 0;
+    let finalReads = 0;
     const scheduler = createVisibilityAwareScheduler(() => void check());
     const deadline = setTimeout(
       () => {
@@ -209,7 +210,17 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
         failures = 0;
         setSnapshot({ scope, records });
         if (waiting || records.some((r) => ['unknown', 'pending', 'running'].includes(r.status))) {
-          scheduler.schedule(nextMeasureWatchPollDelayMs(++reads));
+          // Quiet during long model runs. At the end, shorten the wait for a
+          // verified terminal state without polling gateway activity more often.
+          const finishing = records.some(
+            (r) => r.calibration?.phase === 'finishing' || (r.progress && r.progress.completed === r.progress.total)
+          );
+          const scoring = records.some((r) => r.calibration?.phase === 'scoring');
+          finalReads = finishing ? finalReads + 1 : 0;
+          reads++;
+          const delay =
+            finishing && finalReads <= 6 ? 5_000 : finishing || scoring ? 15_000 : nextMeasureWatchPollDelayMs(reads);
+          scheduler.schedule(delay);
         } else clearTimeout(deadline);
       } catch (e) {
         if (signal.aborted) return;

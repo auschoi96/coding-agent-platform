@@ -5,11 +5,15 @@ import argparse
 import hashlib
 import json
 import sys
+import threading
+from collections import Counter
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import harbor_job
 import pytest
+from cap_harbor import results
 from cap_harbor.results import failure_category, init_model, model_mismatches, trial_rows
 from harbor.models.trial.error_policy import ERROR_POLICIES
 from harbor.models.agent.context import AgentContext
@@ -51,6 +55,63 @@ def run_dir(tmp_path):
     (job / "lock.json").write_text(json.dumps({"harbor": {"version": "0.26.0", "git_commit_hash": "3cb62739"},
                                                "trials": [{"skills": [{"name": "release-notes", "digest": "d1"}]}, {"skills": []}]}))
     return run, job
+
+
+def test_saved_trial_reads_are_isolated_ordered_and_reused_once_per_row(tmp_path, monkeypatch):
+    run, _ = run_dir(tmp_path)
+    paths = sorted(run.glob("*/*/result.json"))
+    trajectories = []
+    for i, path in enumerate(paths):
+        trajectory = path.parent / "agent" / "trajectory.json"
+        trajectory.parent.mkdir()
+        trajectory.write_text(json.dumps({
+            "agent": {"name": "command"},
+            "session_id": f"synthetic-{i}",
+            "steps": [{"source": "agent", "tool_calls": [{"tool_call_id": "one", "function_name": f"tool_{i}"}]}],
+        }))
+        trajectories.append(trajectory)
+
+    # Force concurrent completion in a different order from the sorted result paths.
+    held = threading.Event()
+    first_group = threading.Barrier(3, timeout=6)
+    opened = Counter()
+    lock = threading.Lock()
+    read_text = Path.read_text
+
+    def instrumented(path, *args, **kwargs):
+        if path in trajectories or path in paths:
+            with lock:
+                opened[path] += 1
+        if path in paths[:3]:
+            first_group.wait()
+            if path == paths[0]:
+                assert held.wait(6)
+        if path == paths[-1]:
+            held.set()
+        return read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", instrumented)
+    rows = trial_rows(run, "job-1", "suites/x.yaml", "abc123", "pd")
+    assert opened == Counter(paths + trajectories)
+    assert len({r["recorded_at"] for r in rows}) == 1
+    assert [r["trial_id"] for r in rows] == [json.loads(read_text(p))["id"] for p in paths]
+    assert [r["session_ids"] for r in rows] == [[f"synthetic-{i}"] for i in range(len(paths))]
+    assert all(f"tool_{i}" in row["labels"]["tools_used"] for i, row in enumerate(rows))
+
+    monkeypatch.setattr(Path, "read_text", read_text)
+    monkeypatch.setattr(results, "read_trial_files", lambda items, fn: list(map(fn, items)))
+    serial = trial_rows(run, "job-1", "suites/x.yaml", "abc123", "pd")
+    assert rows == [dict(r, recorded_at=rows[0]["recorded_at"]) for r in serial]
+    # Never retain another scan's metadata, even if the supplied directory is the same.
+    trajectories[0].write_text('{"agent":{"name":"command"},"session_id":"new","steps":[]}')
+    assert trial_rows(run, "job-1", None, None, None)[0]["session_ids"] == ["new"]
+
+
+def test_saved_trial_read_does_not_publish_a_partial_batch_on_bad_input(tmp_path):
+    run, job = run_dir(tmp_path)
+    (job / "a__2" / "result.json").write_text("invalid")
+    with pytest.raises(ValueError):
+        trial_rows(run, "job-1", None, None, None)
 
 
 def test_trial_rows(tmp_path):
