@@ -723,6 +723,17 @@ Mint it just before you push images (the quickstart's step 1 block, into `CAP_IM
 push: nothing else reads it. If it's expired, only the next image push fails.
 
 ## 8. When things go wrong
+**Studio is checking consistency.** Calibration runs the current setup and comparison controls before
+the actual measurement. Check the planned trial count before approving. For example, 14 cases with five
+attempts and three setups means 210 calibration trials. The measurement has its own approval.
+
+During calibration, Studio can show the Job phase, elapsed time including the queue, completed rounds
+reported by every setup, and delayed model activity. Request counts include retries and cannot establish
+how many trials finished. **Refresh status** checks the current run without submitting another one.
+**Stay on this screen** prevents automatic navigation while the Job continues. If access is denied,
+have the workspace administrator check the environment's approver group and access to the study and
+action tables. Sign in again for an expired session. Reopen the saved study after access is restored.
+
 **Studio is checking known answers.** The grader tries a reference answer, an empty submission, and any
 applicable weak or deliberately flawed answers for each case. Up to three checks run at once in separate
 Sandboxes. They consume compute and make no model calls.

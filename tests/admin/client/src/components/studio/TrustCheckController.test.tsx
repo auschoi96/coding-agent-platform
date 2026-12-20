@@ -250,7 +250,28 @@ function prepareParams(init: RequestInit) {
 }
 
 const complete: StudioLaunchRecord = { kind: 'known_answer', status: 'succeeded', runId: '123' };
-async function guidedCheck(launches: StudioLaunchRecord[] = [complete], studioConversation = false) {
+const calibrationRun: StudioLaunchRecord = { kind: 'calibration', status: 'running', runId: '8881' };
+function runningCheck(overrides: Partial<NonNullable<StudioLaunchRecord['calibration']>> = {}): StudioLaunchRecord {
+  return {
+    ...calibrationRun,
+    calibration: {
+      jobId: '987654321098765432',
+      phase: 'running',
+      startedAtMs: Date.now() - 65000,
+      cases: 7,
+      attempts: 3,
+      setups: 3,
+      concurrency: 2,
+      ...overrides,
+    },
+  };
+}
+
+async function guidedCheck(
+  launches: StudioLaunchRecord[] = [complete],
+  studioConversation = false,
+  afterConfirm: StudioLaunchRecord = { ...calibrationRun, status: 'succeeded' }
+) {
   vi.useFakeTimers();
   const dom = installTestDom();
   const onRefresh = vi.fn();
@@ -297,13 +318,13 @@ async function guidedCheck(launches: StudioLaunchRecord[] = [complete], studioCo
     if (url.endsWith('/launch-history')) return history(url);
     if (url === stageUrl) return stage(init);
     const response = await broker(url, init);
-    if (url === '/api/cc/actions/confirm' && response.ok && launches.length)
-      launches.push({ kind: 'calibration', status: 'succeeded', runId: '8881' });
+    if (url === '/api/cc/actions/confirm' && response.ok && launches.length) launches.push(afterConfirm);
     return response;
   });
   const view = (
     loadState: TrustCheckLoadState,
-    overrides: Partial<React.ComponentProps<typeof TrustCheckController>> = {}
+    overrides: Partial<React.ComponentProps<typeof TrustCheckController>> = {},
+    workspaceUrl = 'https://example.invalid'
   ) => (
     <React.StrictMode>
       <KitContext.Provider
@@ -312,7 +333,7 @@ async function guidedCheck(launches: StudioLaunchRecord[] = [complete], studioCo
           user: 'tester',
           catalog: 'demo_cat',
           target: 'prod',
-          workspaceUrl: 'https://example.invalid',
+          workspaceUrl,
           kitFolder: 'kit',
           probeAppId: 'test',
         }}
@@ -449,6 +470,211 @@ describe('TrustCheckController', () => {
       expect(check.get('launch-calibration-btn')).toBeTruthy();
       expect(check.broker).not.toHaveBeenCalled();
       expect(check.stage).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it('recovers live calibration with elapsed time, delayed model activity and a workspace-only Job link', async () => {
+    const run = runningCheck({
+      roundsDone: 1,
+      activity: { requests: 92, trialIds: 12, errors: 1, lastRequestMs: Date.now() - 5000 },
+    });
+    const check = await guidedCheck([complete, run], true);
+    try {
+      const text = () => check.get('calibration-status')?.textContent;
+      expect(text()).toContain('Running trials');
+      expect(text()).toContain('63 planned trials');
+      expect(text()).toContain('7 cases × 3 attempts × 3 setups · 2 workers per setup');
+      expect(text()).toContain('1m 05s elapsed');
+      expect(text()).toContain('includes queue time');
+      expect(text()).toContain('1 of 3 full rounds reported');
+      expect(text()).toContain('92 model requests across 12 distinct trial IDs');
+      expect(text()).toContain('Last reported request');
+      expect(text()).toContain('1 request error');
+      expect(text()).toContain('counts can lag');
+      expect(text()).not.toMatch(/%|12 (finished|completed)|passed|remaining/i);
+      expect(check.get('calibration-job')?.getAttribute?.('href')).toBe(
+        'https://example.invalid/jobs/987654321098765432/runs/8881'
+      );
+      expect(check.get('calibration-job')?.getAttribute?.('rel')).toBe('noopener noreferrer');
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(text()).toContain('1m 06s elapsed');
+      const reads = check.history.mock.calls.length;
+      check.launches[1] = runningCheck({ phase: 'scoring', roundsDone: 3 });
+      await click(check.get('calibration-refresh'));
+      await flush();
+      expect(check.history.mock.calls.length).toBeGreaterThan(reads);
+      expect(text()).toContain('Scoring and checking results');
+      expect(check.get('calibration-model-activity')).toBeUndefined();
+      check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }, { guided: false }));
+      await flush();
+      expect(text()).toContain('3 of 3 full rounds reported');
+      expect(check.get('proceed-step9-btn')).toBeUndefined();
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      expect(check.onProceedStep9).not.toHaveBeenCalled();
+      expect(check.broker).not.toHaveBeenCalled();
+      expect(check.stage).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it('never infers rounds from gateway activity or advances before the matching receipt arrives', async () => {
+    const check = await guidedCheck([
+      complete,
+      runningCheck({ activity: { requests: 72, trialIds: 63, errors: 0, lastRequestMs: Date.now() } }),
+    ]);
+    try {
+      const text = check.get('calibration-status')?.textContent;
+      expect(text).toContain('72 model requests across 63 distinct trial IDs');
+      expect(text).not.toMatch(/round|%|passed/i);
+      check.launches[1] = { ...calibrationRun, status: 'succeeded' };
+      await click(check.get('calibration-refresh'));
+      await flush();
+      expect(check.get('calibration-status')).toBeUndefined();
+      expect(check.get('trust-check-waiting')).toBeTruthy();
+      expect(check.onProceedStep9).not.toHaveBeenCalled();
+      check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }));
+      expect(check.onProceedStep9).toHaveBeenCalledTimes(1);
+      expect(check.broker).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it.each([401, 403])('explains unavailable access and never resubmits after a %i response', async (status) => {
+    const check = await guidedCheck([complete, runningCheck()], true);
+    try {
+      check.history.mockResolvedValueOnce(Response.json({ error: 'private denial' }, { status }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20000);
+      });
+      const text = check.get('study-activity')?.textContent ?? '';
+      expect(text).toContain(status === 403 ? 'Studio approver access' : 'Sign in again');
+      expect(text).not.toContain('private denial');
+      expect(check.get('calibration-status')).toBeUndefined();
+      const calls = check.history.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120000);
+      });
+      expect(check.history).toHaveBeenCalledTimes(calls);
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      expect(check.broker).not.toHaveBeenCalled();
+      expect(check.stage).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it('stops on a denied confirmation preflight without another read or a launch', async () => {
+    const check = await guidedCheck([complete], true);
+    try {
+      await click(check.get('launch-calibration-btn'));
+      const reads = check.history.mock.calls.length;
+      check.history.mockResolvedValueOnce(Response.json({ error: 'private denial' }, { status: 403 }));
+      await click(check.get('trust-check-confirm-btn'));
+      await flush();
+      expect(check.get('study-activity')?.textContent).toContain('Studio approver access');
+      expect(check.history).toHaveBeenCalledTimes(reads + 1);
+      expect(check.broker).toHaveBeenCalledTimes(1);
+      expect(check.get('trust-check-confirm-btn')).toBeUndefined();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it('recovers from a transient calibration status failure with a read only', async () => {
+    const check = await guidedCheck([complete, runningCheck()], true);
+    try {
+      check.history.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20000);
+      });
+      expect(check.get('study-activity')?.textContent).toContain('check again automatically');
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      expect(check.get('calibration-status')).toBeUndefined();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(20000);
+      });
+      expect(check.get('calibration-status')).toBeTruthy();
+      expect(check.broker).not.toHaveBeenCalled();
+      expect(check.stage).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it('shows the confirmed run only after review, then stops automatic review without cancelling or relaunching', async () => {
+    const check = await guidedCheck([complete], true, runningCheck({ phase: 'queued' }));
+    try {
+      await click(check.get('launch-calibration-btn'));
+      expect(check.get('trust-check-estimated-cost')?.textContent).toBe('$4.00');
+      expect(check.get('calibration-status')).toBeUndefined();
+      expect(check.broker).toHaveBeenCalledTimes(1);
+      await click(check.get('trust-check-confirm-btn'));
+      await flush();
+      expect(check.get('calibration-status')?.textContent).toContain('Queued');
+      expect(check.get('calibration-status')?.textContent).not.toMatch(/rounds|model requests|%/);
+      expect(check.container.textContent).toContain('does not cancel');
+      check.launches[1] = runningCheck({ phase: 'finishing', roundsDone: 3 });
+      await click(check.get('calibration-refresh'));
+      await flush();
+      expect(check.get('calibration-status')?.textContent).toContain('Waiting for final Job status');
+      expect(check.get('trust-check-confirm-btn')).toBeUndefined();
+      await click(check.get('trust-check-dismiss-btn'));
+      expect(check.get('calibration-status')?.textContent).toContain('job keeps running');
+      check.launches[1] = { ...calibrationRun, status: 'succeeded' };
+      await click(check.get('calibration-refresh'));
+      await flush();
+      expect(check.get('proceed-step9-btn')).toBeUndefined();
+      check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }));
+      expect(check.get('proceed-step9-btn')).toBeTruthy();
+      expect(check.onProceedStep9).not.toHaveBeenCalled();
+      expect(check.stage).toHaveBeenCalledTimes(1);
+      expect(check.broker).toHaveBeenCalledTimes(2);
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it('keeps the existing activity notice without metadata and preserves other history problems', async () => {
+    const check = await guidedCheck([complete, calibrationRun]);
+    try {
+      expect(check.get('study-activity')?.textContent).toContain('Checking consistency');
+      expect(check.get('calibration-status')).toBeUndefined();
+      check.launches[1] = runningCheck();
+      for (const status of ['pending', 'partial', 'failed', 'unknown'] as const) {
+        check.launches[0] = { ...complete, status };
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(65_000);
+        });
+        expect(check.get('study-activity')).toBeTruthy();
+        expect(check.get('calibration-status')).toBeUndefined();
+        expect(check.get('launch-calibration-btn')).toBeUndefined();
+      }
+      expect(check.broker).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it('omits the run link for an unsafe workspace URL', async () => {
+    const check = await guidedCheck([complete, runningCheck({ phase: 'preflight', roundsDone: 0 })]);
+    try {
+      for (const url of [
+        'http://example.invalid',
+        'https://example.invalid/?from=other',
+        'https://example.invalid@other.invalid',
+      ]) {
+        check.rerender(check.view({ kind: 'ready', calibrations: [] }, {}, url));
+        await flush();
+        expect(check.get('calibration-status')?.textContent).toContain('Checking the setup');
+        expect(check.get('calibration-status')?.textContent).toContain('0 of 3 full rounds reported');
+        expect(check.get('calibration-job')).toBeUndefined();
+      }
     } finally {
       check.cleanup();
     }

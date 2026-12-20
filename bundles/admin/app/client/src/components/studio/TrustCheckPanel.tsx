@@ -19,9 +19,15 @@ import { AlertTriangle, CheckCircle2, Play, RefreshCw, ShieldAlert, ShieldCheck 
 import { studioText } from '@/lib/studio-language';
 import { isStudyStatusSealed } from '@/lib/studies';
 import { KNOWN_ANSWER_HONESTY_CAVEAT, evaluateStep9Gate, formatTrustPct } from '@/lib/trust-check';
-import { calibrationControl, PLAN_ONLY_INSTRUCTIONS, REPEATABILITY_NOTICE } from '@/lib/trust-check-actions';
+import {
+  calibrationControl,
+  PLAN_ONLY_INSTRUCTIONS,
+  REPEATABILITY_NOTICE,
+  resolveStudyTrustLaunchContext,
+} from '@/lib/trust-check-actions';
 import { resolveStudyCalibration } from '../../../../shared/study-calibration';
 import type { StudyCalibrationReceipt, StudySpecRevision } from '../../../../shared/study-types';
+import { CalibrationScale } from './StudioLaunchResult';
 
 export type TrustCheckLoadState =
   | { kind: 'loading' }
@@ -39,6 +45,21 @@ export interface TrustCheckPanelProps {
   onLaunchKnownAnswer?: () => void;
   onLaunchCalibration?: () => void;
   onProceedStep9?: () => void;
+}
+
+function PlannedCalibration({ study }: { study: StudySpecRevision }) {
+  const launch = resolveStudyTrustLaunchContext(study);
+  if (!launch.ok || !launch.context.lockedJobKey) return null;
+  const { defaultAttempts: attempts, defaultConcurrency: workers } = launch.context;
+  const cases = new Set(study.claims_matrix?.rows.map((row) => row.task_slug)).size;
+  // The default calibration runs current, its identical repeat, and the control.
+  const setups = 3;
+  return (
+    <div className="rounded-md border bg-muted/40 px-3 py-2 tabular-nums" data-testid="calibration-scope">
+      <p className="font-medium">{cases ? `${cases * attempts * setups} planned trials` : 'Planned check'}</p>
+      <CalibrationScale cases={cases} attempts={attempts} setups={setups} concurrency={workers} />
+    </div>
+  );
 }
 
 export function TrustCheckPanel({
@@ -97,6 +118,7 @@ export function TrustCheckPanel({
                   The known answers check finished. I’ll compare repeated attempts by the current setup before
                   measuring. This can incur model costs.
                 </p>
+                <PlannedCalibration study={study} />
                 {control === 'plan-only' ? (
                   <details>
                     <summary className="cursor-pointer">How I’ll test whether scoring detects weaker work</summary>
