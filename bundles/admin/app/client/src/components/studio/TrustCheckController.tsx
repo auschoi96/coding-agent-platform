@@ -4,7 +4,7 @@ import { TrustCheckLaunchCard } from '@/components/studio/TrustCheckLaunchCard';
 import { TrustCheckPanel, type TrustCheckLoadState } from '@/components/studio/TrustCheckPanel';
 import { incompleteLaunch, useStudyActivity, useStudyIdentity, useStudioOnce } from '@/lib/study-submission';
 import { studioText } from '@/lib/studio-language';
-import { ActivityNotice } from './StudioLaunchResult';
+import { ActivityNotice, CalibrationStatus } from './StudioLaunchResult';
 import { KitContext } from '@/lib/kit';
 import { isStudyStatusLaunchable } from '@/lib/studies';
 import { resolveStep9LaunchContext } from '@/lib/study-launch-actions';
@@ -52,6 +52,7 @@ function ScopedTrustCheck({
   catalog,
 }: TrustCheckControllerProps & { catalog?: string }) {
   const studioOnce = useStudioOnce(guided);
+  const workspaceUrl = useContext(KitContext)?.workspaceUrl;
   const activity = useStudyActivity(study, studioOnce && canEdit && isStudyStatusLaunchable(study.status), 'trust');
   const knownAnswerCompleted = activity.known?.status === 'succeeded';
   const launch = useTrustCheckLaunch({
@@ -92,6 +93,45 @@ function ScopedTrustCheck({
   // A response from the confirmation call is a dispatch receipt only. Never
   // advance to a paid check while activity is unknown or a run is pending.
   const incomplete = state.kind === 'confirmed' && incompleteLaunch(state.result);
+  // Enrich only the current calibration's waiting notice. Other unfinished history takes
+  // priority, and only the existing receipt watch below can advance to measurement review.
+  const calibration = activity.calibration;
+  const runningId =
+    calibration?.status === 'running' &&
+    (!activity.known || activity.known.status === 'succeeded') &&
+    !measured &&
+    !incomplete &&
+    (state.kind !== 'confirmed' ||
+      (state.launchKind === 'calibration' && String(state.result.run_id).replace(/^job-/, '') === calibration.runId))
+      ? calibration.runId
+      : null;
+  const stopWatching = guided && !manualCalibration && (runId || runningId) && !stopped && (
+    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+      <Button
+        type="button"
+        variant="ghost"
+        size="sm"
+        data-testid="trust-check-dismiss-btn"
+        onClick={() => setStopped(true)}
+      >
+        Stay on this screen
+      </Button>
+      <span>This stops the next review from opening automatically. It does not cancel the job.</span>
+    </div>
+  );
+  const notice =
+    activity.problem &&
+    (runningId && calibration?.calibration ? (
+      <CalibrationStatus
+        runId={runningId}
+        details={calibration.calibration}
+        workspaceUrl={workspaceUrl}
+        refresh={activity.refresh}
+        stopped={stopped}
+      />
+    ) : (
+      <ActivityNotice message={activity.problem} refresh={activity.refresh} progress={activity.progress} />
+    ));
   if (
     activity.problem &&
     !incomplete &&
@@ -99,7 +139,14 @@ function ScopedTrustCheck({
     state.kind !== 'preparing' &&
     state.kind !== 'confirming'
   ) {
-    return <ActivityNotice message={activity.problem} refresh={activity.refresh} progress={activity.progress} />;
+    return runningId && stopWatching ? (
+      <div className="space-y-2">
+        {notice}
+        {stopWatching}
+      </div>
+    ) : (
+      notice
+    );
   }
   const expectedRun = guided ? (stopped ? runId : undefined) : recovered;
   if (expectedRun && loadState.kind === 'ready') {
@@ -140,7 +187,7 @@ function ScopedTrustCheck({
           loadState={loadState}
           canEdit={canEdit}
           busy={busy || !!activity.problem}
-          waiting={activity.problem && <ActivityNotice message={activity.problem} refresh={activity.refresh} />}
+          waiting={notice}
           catalog={catalog}
           onRefresh={onRefresh}
           onProceedStep9={
@@ -167,17 +214,7 @@ function ScopedTrustCheck({
           busy={studioOnce && busy}
         />
       )}
-      {guided && runId && !stopped && (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          data-testid="trust-check-dismiss-btn"
-          onClick={() => setStopped(true)}
-        >
-          Stop checking for results
-        </Button>
-      )}
+      {stopWatching}
     </div>
   );
 }

@@ -1,14 +1,15 @@
 import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
 import { registerStudioLaunchHistory } from '@app/server/studio-launch-history';
-import { computeStudyLockDigest, computeValueCardDigest } from '@app/server/studies';
+import { computeStudyLockDigest, computeValueCardDigest, validateClaimsMatrix } from '@app/server/studies';
 import {
   buildKnownAnswerParamsSummary,
   buildParamsSummary,
   computeKnownAnswerParamsSha256,
+  computeParamsSha256,
   EXPECTED_BROKER_JOB_NAMES,
 } from '@app/server/actions/broker';
-import type { ApiCall, SqlRunner } from '@app/server/install-record';
+import { runSqlStatement, type ApiCall, type SqlRunner } from '@app/server/install-record';
 import type { StudioLaunchRecord } from '@app/shared/studio-launch-history';
 
 const env = {
@@ -24,7 +25,24 @@ const env = {
 const user = 'admin@example.com';
 const id = 'study-1';
 const suite = 'envs/prod/suites/example.yaml';
-const card = { claims: [] };
+const card = {
+  claims: [
+    {
+      claim_id: 'correctness',
+      claim_text: 'Repairs pass independent tests.',
+      estimand: 'fixed_suite' as const,
+      pre_registered_claim: 'baseline' as const,
+      ground_truth_source: 'independent_test_suite' as const,
+      ground_truth_ref: 'tests',
+      falsifier_rule: 'Any failing test.',
+      sequence_order: 1,
+    },
+  ],
+};
+const calibrationArms = [
+  { name: 'aa-null', variant: 'cal:aa-null' },
+  { name: 'known-bad', variant: 'cal:known-bad' },
+];
 const plan = {
   job_key: 'cap_harbor_regression' as const,
   attempts: 3,
@@ -34,7 +52,22 @@ const plan = {
 };
 const sealed = {
   value_card_digest: computeValueCardDigest(card),
-  claims_matrix: { suite_name: suite, rows: [] },
+  claims_matrix: validateClaimsMatrix(
+    {
+      suite_name: suite,
+      rows: Array.from({ length: 14 }, (_, i) => ({
+        claim_id: 'correctness',
+        task_slug: 'repair-' + i,
+        origin: 'uploaded',
+        work_type: 'repair',
+        claims_covered: ['correctness'],
+        prompt_goal: 'Repair the example.',
+        gating_reward_rule: 'All tests pass.',
+        report_only_metrics: [],
+      })),
+    },
+    new Set(['correctness'])
+  ),
   metrics: [],
   environment: { mode: 'default_ubuntu' as const },
   arms_plan: plan,
@@ -73,15 +106,22 @@ function launch(kind: StudioLaunchRecord['kind'] = 'measurement', outcome = 'suc
   const known = kind === 'known_answer';
   const key: keyof typeof EXPECTED_BROKER_JOB_NAMES = known ? 'cap_known_answer' : plan.job_key;
   const check = { ...identity, suite, job_key: 'cap_known_answer' as const };
-  const summary = known
-    ? buildKnownAnswerParamsSummary(check).summary
-    : buildParamsSummary({ ...identity, ...plan, suite, study_run_kind: kind, arms: [] }, 1).summary;
+  const evaluation: Parameters<typeof buildParamsSummary>[0] = {
+    ...identity,
+    job_key: plan.job_key,
+    suite,
+    n_concurrent: plan.n_concurrent,
+    ...(kind === 'calibration'
+      ? { study_run_kind: kind, calibration_mode: true, attempts: 5, arms: calibrationArms }
+      : { study_run_kind: 'measurement', attempts: plan.attempts, arms: [] }),
+  };
+  const summary = known ? buildKnownAnswerParamsSummary(check).summary : buildParamsSummary(evaluation, 1).summary;
   const prefix = [
     'a' + run,
     '123',
     known ? 'launch_known_answer' : 'launch_eval_run',
     key + ':42',
-    known ? computeKnownAnswerParamsSha256(check) : 'f'.repeat(64),
+    known ? computeKnownAnswerParamsSha256(check) : computeParamsSha256(evaluation, 1),
     summary,
   ];
   const rows = [[...prefix, 'started', '', '']];
@@ -89,6 +129,11 @@ function launch(kind: StudioLaunchRecord['kind'] = 'measurement', outcome = 'suc
   const params: Record<string, string> = known
     ? { suite, dry_run: 'false', check_id: '', suite_digest: '' }
     : { ...identity, suite, study_revision: '2', study_run_kind: kind, measurement_group: '' };
+  if (kind === 'calibration') {
+    params.attempts = String(evaluation.attempts);
+    params.n_concurrent = String(evaluation.n_concurrent);
+    params.arms = JSON.stringify(evaluation.arms);
+  }
   return { rows, params, key, run };
 }
 
@@ -96,10 +141,15 @@ function request(
   item = launch(),
   options: {
     member?: boolean;
+    actor?: string;
+    startTime?: number;
+    usage?: () => Promise<string[][]>;
+    deniedTable?: 'specs' | 'actions';
+    expired?: boolean;
     runAs?: string;
     specs?: string[][];
     life?: string;
-    result?: string;
+    result?: string | null;
     runId?: string;
     limit?: number;
     study?: string;
@@ -116,11 +166,20 @@ function request(
     },
   });
   let inUser = false;
+  const usageReads: { inUser: boolean; statement: string; args: Record<string, string> }[] = [];
   const oboRunSql: SqlRunner = (statement, args) => {
-    expect(inUser).toBe(true);
     expect(statement).toMatch(/^SELECT /);
-    if (statement === 'SELECT current_user()') return Promise.resolve([[user]]);
+    if ([statement, ...Object.values(args ?? {})].some((v) => v.includes('cap_obs.gateway_requests'))) {
+      usageReads.push({ inUser, statement, args: args ?? {} });
+      expect(inUser).toBe(true);
+      return options.usage?.() ?? Promise.resolve([]);
+    }
+    expect(inUser).toBe(true);
+    if (statement === 'SELECT current_user()') return Promise.resolve([[options.actor ?? user]]);
     if (statement.includes('is_account_group_member')) return Promise.resolve([[String(options.member ?? true)]]);
+    if (options.expired) return Promise.reject(Object.assign(new Error('private error'), { statusCode: 401 }));
+    if (options.deniedTable && args?.[options.deniedTable])
+      return Promise.reject(new Error('[INSUFFICIENT_PERMISSIONS] private details'));
     if (args?.specs) return Promise.resolve(options.specs ?? [spec]);
     expect(args).toMatchObject({
       user,
@@ -150,9 +209,13 @@ function request(
     return Promise.resolve({
       job_id: 42,
       run_id: options.runId ?? item.run,
+      start_time: options.startTime,
       tasks: options.tasks,
       job_parameters: Object.entries(item.params).map(([name, value]) => ({ name, value })),
-      state: { life_cycle_state: options.life ?? 'TERMINATED', result_state: options.result ?? 'SUCCESS' },
+      state: {
+        life_cycle_state: options.life ?? 'TERMINATED',
+        ...(options.result === null ? {} : { result_state: options.result ?? 'SUCCESS' }),
+      },
     });
   });
   registerStudioLaunchHistory(
@@ -183,7 +246,7 @@ function request(
   const req: Partial<Request> = { params: { id: options.study ?? id }, query: { run_id: '1234567' } };
   return handler(req as Request, response as Response).then(() => {
     expect(response.setHeader).toHaveBeenCalledWith('Cache-Control', 'no-store');
-    return { status, body, spApiCall };
+    return { status, body, spApiCall, usageReads };
   });
 }
 
@@ -352,6 +415,264 @@ describe('Recover Studio launches from the signed-in user’s action history', (
     ]) {
       expect(result.status).toBe(503);
       expect(result.body).toEqual({ error: 'Could not verify recent study activity.' });
+    }
+  });
+});
+
+describe('Live calibration in verified Studio launch history', () => {
+  const startedAtMs = Date.now() - 3_600_000;
+  const lastRequestMs = startedAtMs + 600_000;
+  const task = (task_key: string, run_id: number, done = false) => ({
+    task_key,
+    run_id,
+    state: done ? { life_cycle_state: 'TERMINATED', result_state: 'SUCCESS' } : { life_cycle_state: 'RUNNING' },
+  });
+  const deploy = task('deploy_check', 101, true);
+  const harbor = task('harbor', 102);
+  const live = { life: 'RUNNING', result: null, startTime: startedAtMs, tasks: [deploy, harbor] };
+  const running = { kind: 'calibration', status: 'running', runId: '99' };
+  const basic = { jobId: '42', phase: 'running', startedAtMs, cases: 14, attempts: 5, setups: 3, concurrency: 2 };
+  const activity = { trialIds: 17, requests: 61, errors: 2, lastRequestMs };
+  const usage = () => Promise.resolve([['17', '61', '2', String(lastRequestMs)]]);
+  const marker = (arm: string, round = 1) => `[${arm}] [round ${round}] harbor exit 0 after 42s\n`;
+  const fullRound = (round: number) => ['known-bad', 'current', 'aa-null'].map((name) => marker(name, round)).join('');
+  const metadata = { job_id: 42, job_run_id: 99, run_id: 102 };
+  const output = { metadata, logs_truncated: false, logs: fullRound(1) };
+  it('preserves an expired session from the SQL client without exposing error text', async () => {
+    const result = await request(launch('calibration'), { ...live, expired: true });
+    expect(result.status).toBe(401);
+    expect(result.body).toEqual({ error: 'Could not verify recent study activity.' });
+    expect(result.spApiCall).not.toHaveBeenCalled();
+  });
+
+  it('returns a permission response for required history tables without exposing their errors', async () => {
+    for (const deniedTable of ['specs', 'actions'] as const) {
+      const result = await request(launch('calibration'), { ...live, deniedTable });
+      expect(result.status).toBe(403);
+      expect(result.body).toEqual({ error: 'Could not verify recent study activity.' });
+      expect(result.usageReads).toEqual([]);
+      expect(result.spApiCall).not.toHaveBeenCalled();
+    }
+  });
+
+  it('cancels slow optional warehouse work and returns verified status even if the transport stalls', async () => {
+    const api = vi.fn<ApiCall>().mockResolvedValue({ status: { state: 'PENDING' } });
+    await runSqlStatement('123', 'SELECT count(*) FROM example', {}, api, {
+      waitTimeout: '5s',
+      poll: false,
+      cancelOnTimeout: true,
+    });
+    expect(api).toHaveBeenCalledExactlyOnceWith(
+      'POST',
+      '/api/2.0/sql/statements',
+      undefined,
+      expect.objectContaining({ wait_timeout: '5s', on_wait_timeout: 'CANCEL' })
+    );
+    vi.useFakeTimers();
+    try {
+      const result = request(launch('calibration'), {
+        ...live,
+        output: () => Promise.resolve(output),
+        usage: () => new Promise(() => undefined),
+      });
+      await vi.advanceTimersByTimeAsync(6100);
+      expect((await result).body).toHaveProperty('launches', [
+        { ...running, calibration: { ...basic, roundsDone: 1 } },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  const noReads = (result: Awaited<ReturnType<typeof request>>) => {
+    expect(result.usageReads).toEqual([]);
+    expect(result.spApiCall.mock.calls.some(([, url]) => url.endsWith('/get-output'))).toBe(false);
+  };
+
+  it('binds Harbor output and signed-in gateway aggregates to the audited run, returning display fields only', async () => {
+    const item = launch('calibration');
+    item.params.model = 'private setting';
+    const logs = 'private output https://example.invalid/logs\n' + fullRound(1) + fullRound(2) + marker('current', 3);
+    const result = await request(item, { ...live, output: () => Promise.resolve({ ...output, logs }), usage });
+    expect(result.status).toBe(200);
+    expect(result.spApiCall).toHaveBeenCalledTimes(3);
+    expect(result.spApiCall).toHaveBeenLastCalledWith('GET', '/api/2.2/jobs/runs/get-output', { run_id: '102' });
+    expect(result.usageReads).toHaveLength(1);
+    const [{ inUser, statement, args }] = result.usageReads;
+    expect(inUser).toBe(true);
+    expect(args).toEqual({
+      usage: 'demo.cap_obs.gateway_requests',
+      started: String(startedAtMs),
+      tags: JSON.stringify(['job-99', 'job-99-aa-null', 'job-99-known-bad']),
+    });
+    expect(statement).toMatch(/count\(distinct .*cap\.run_id.*cap\.trial_id/i);
+    expect(statement).toContain("service_type = 'MODEL_SERVICE'");
+    expect(statement).toMatch(/array_contains\(from_json\(:tags, .*request_tags\['cap\.run_id'\]\)/i);
+    expect(statement).toContain(':started');
+    expect(result.body).toEqual({
+      studyId: id,
+      revision: 2,
+      studyLockDigest: lock,
+      valueCardDigest: identity.value_card_digest,
+      launches: [{ ...running, calibration: { ...basic, roundsDone: 2, activity } }],
+    });
+  });
+
+  it('uses the parent queue start and phase without reading logs or usage outside active Harbor', async () => {
+    for (const [life, tasks, phase] of [
+      ['QUEUED', undefined, 'queued'],
+      ['PENDING', [], 'queued'],
+      ['RUNNING', [task('deploy_check', 101)], 'preflight'],
+      ...['quality', 'integrity', 'gate'].map(
+        (name) => ['RUNNING', [deploy, task('harbor', 102, true), task(name, 103)], 'scoring'] as const
+      ),
+      ['TERMINATING', live.tasks, 'finishing'],
+      [
+        'RUNNING',
+        [deploy, task('harbor', 102, true), { ...task('gate', 103), state: { life_cycle_state: 'BLOCKED' } }],
+        'finishing',
+      ],
+    ] as const) {
+      const result = await request(launch('calibration'), { ...live, life, tasks });
+      expect(result.status).toBe(200);
+      expect(result.body).toHaveProperty('launches', [{ ...running, calibration: { ...basic, phase } }]);
+      noReads(result);
+    }
+  });
+
+  it('counts only complete contiguous rounds across every setup, never a verdict even after all exits', async () => {
+    const all = Array.from({ length: 5 }, (_, i) => fullRound(i + 1)).join('');
+    const result = await request(launch('calibration'), {
+      ...live,
+      output: () => Promise.resolve({ ...output, logs: all }),
+    });
+    expect(result.body).toHaveProperty('launches', [{ ...running, calibration: { ...basic, roundsDone: 5 } }]);
+    for (const logs of [
+      marker('current') + marker('aa-null'),
+      fullRound(2),
+      fullRound(1) + fullRound(3),
+      fullRound(1).replace('exit 0', 'exit 1'),
+      fullRound(1).replace('[current]', 'quoted [current]'),
+      fullRound(1).replace('42s', '42s extra'),
+      fullRound(1).trimEnd(),
+    ]) {
+      const partial = await request(launch('calibration'), {
+        ...live,
+        output: () => Promise.resolve({ ...output, logs }),
+      });
+      expect(partial.body).toHaveProperty('launches', [{ ...running, calibration: basic }]);
+    }
+  });
+
+  it('discards unbound, unavailable or truncated output independently of valid usage', async () => {
+    for (const patch of [
+      { metadata: { ...metadata, job_id: 43 } },
+      { metadata: { ...metadata, job_run_id: 100 } },
+      { metadata: { ...metadata, run_id: 101 } },
+      { logs_truncated: true },
+      { logs_truncated: undefined },
+      { logs: output.logs + 'x'.repeat(1024 * 1024) },
+      null,
+    ]) {
+      const result = await request(launch('calibration'), {
+        ...live,
+        usage,
+        output: () =>
+          patch ? Promise.resolve({ ...output, ...patch }) : Promise.reject(new Error('Private logs error')),
+      });
+      expect(result.body).toHaveProperty('launches', [{ ...running, calibration: { ...basic, activity } }]);
+    }
+  });
+
+  it('keeps verified rounds when optional activity is missing, denied, stale or inconsistent', async () => {
+    for (const rows of [
+      [],
+      [['0', '0', '0', '']],
+      [['2', '1', '0', String(lastRequestMs)]],
+      [['1', '1', '2', String(lastRequestMs)]],
+      [['1', '1', '0', String(startedAtMs - 1)]],
+      [['1', '1', '0', String(Date.now() + 600_000)]],
+      [['1', '1', '0', String(lastRequestMs), 'private data']],
+      null,
+    ]) {
+      const result = await request(launch('calibration'), {
+        ...live,
+        output: () => Promise.resolve(output),
+        usage: () => (rows ? Promise.resolve(rows) : Promise.reject(new Error('Private usage error'))),
+      });
+      expect(result.body).toHaveProperty('launches', [{ ...running, calibration: { ...basic, roundsDone: 1 } }]);
+    }
+  });
+
+  it('falls back to launch status without optional reads on missing, stale or ambiguous metadata', async () => {
+    for (const options of [
+      { tasks: undefined, startTime: undefined },
+      { tasks: undefined },
+      { tasks: [deploy, harbor, harbor] },
+      { tasks: [deploy, task('harbor', 101)] },
+      { tasks: [deploy, task('harbor', 99)] },
+      { tasks: [{ ...harbor, state: { life_cycle_state: 'RUNNING', result_state: 'FAILED' } }] },
+      { result: 'SUCCESS' },
+      { startTime: Date.now() - 86_500_000 },
+    ]) {
+      const result = await request(launch('calibration'), { ...live, ...options });
+      expect(result.body).toHaveProperty('launches', [running]);
+      noReads(result);
+    }
+    for (const overrides of [{ attempts: '6' }, { n_concurrent: '0' }, { arms: 'malformed' }, { arms: '[]' }]) {
+      const item = launch('calibration');
+      Object.assign(item.params, overrides);
+      const result = await request(item, live);
+      expect(result.body).toHaveProperty('launches', [running]);
+      noReads(result);
+    }
+  });
+
+  it('does not fetch optional evidence for a measurement or a terminal calibration', async () => {
+    const measured = launch('measurement');
+    const { attempts, n_concurrent, arms } = launch('calibration').params;
+    Object.assign(measured.params, { attempts, n_concurrent, arms });
+    const measurement = await request(measured, live);
+    expect(measurement.body).toHaveProperty('launches', [{ ...running, kind: 'measurement' }]);
+    noReads(measurement);
+    for (const [result, status] of [
+      ['SUCCESS', 'succeeded'],
+      ['FAILED', 'failed'],
+    ]) {
+      const terminal = await request(launch('calibration'), { ...live, life: 'TERMINATED', result });
+      expect(terminal.body).toHaveProperty('launches', [{ ...running, status }]);
+      noReads(terminal);
+    }
+  });
+
+  it('verifies actor, sealed study, Job and exact run before optional reads and returns no details on refusal', async () => {
+    const refused = { error: 'Could not verify recent study activity.' };
+    const drift = [...spec];
+    drift[13] = JSON.stringify({ ...sealed.claims_matrix, rows: sealed.claims_matrix.rows.slice(1) });
+    for (const { status, ...options } of [
+      { actor: '', status: 401 },
+      { member: false, status: 403 },
+      { specs: [drift], status: 503 },
+    ]) {
+      const result = await request(launch('calibration'), { ...live, ...options });
+      expect(result.status).toBe(status);
+      expect(result.body).toEqual(refused);
+      expect(result.spApiCall).not.toHaveBeenCalled();
+      noReads(result);
+    }
+    const stale = launch('calibration');
+    stale.params.study_revision = '1';
+    const wrong = launch('calibration');
+    wrong.params.study_lock_digest = 'b'.repeat(64);
+    for (const result of [
+      await request(stale, live),
+      await request(wrong, live),
+      await request(launch('calibration'), { ...live, runAs: 'another' }),
+      await request(launch('calibration'), { ...live, runId: '1234567' }),
+    ]) {
+      expect(result.status).toBe(503);
+      expect(result.body).toEqual(refused);
+      noReads(result);
     }
   });
 });

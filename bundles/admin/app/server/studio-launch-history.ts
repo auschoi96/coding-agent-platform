@@ -1,6 +1,13 @@
 import type { Application } from 'express';
 import { z } from 'zod';
-import { knownAnswerProgress, studioLaunchHistory, type StudioLaunchRecord } from '../shared/studio-launch-history';
+import {
+  calibrationActivity,
+  calibrationStatus,
+  knownAnswerProgress,
+  studioLaunchHistory,
+  type CalibrationStatus,
+  type StudioLaunchRecord,
+} from '../shared/studio-launch-history';
 import { STUDY_ID_RE, STUDY_SPECS_EXPLICIT_COLUMNS, STUDY_SPECS_TABLE } from '../shared/study-types';
 import {
   ActionRefused,
@@ -12,6 +19,7 @@ import {
 } from './actions/broker';
 import { buildRepairJobParameters, isActiveLifeCycleState } from './actions/rejudge';
 import {
+  classifyDatabricksError,
   databricksRequest,
   PLAIN_CATALOG_RE,
   runSqlStatement,
@@ -28,6 +36,7 @@ const numericId = z.union([z.int().positive(), z.string().regex(/^[1-9]\d{0,17}$
 const metadata = z.object({
   job_id: numericId,
   run_id: numericId,
+  start_time: z.unknown().optional(),
   tasks: z.unknown().optional(),
   job_parameters: z.array(z.object({ name: z.string().regex(/^[a-zA-Z0-9_]+$/) }).passthrough()),
   state: z.object({ life_cycle_state: z.string(), result_state: z.string().nullish() }),
@@ -39,12 +48,10 @@ const checkOutput = z.object({
   logs: z.string().max(1024 * 1024),
 });
 
-// Output is untrusted and may be delayed, missing or truncated. Only expose a contiguous
-// series from this Job's counter. Completion and permission to launch still require Job state.
-async function readCheckProgress(api: ApiCall, run: z.infer<typeof metadata>): Promise<StudioLaunchRecord['progress']> {
-  const tasks = checkTasks.safeParse(run.tasks);
-  if (!tasks.success) return;
-  const taskId = tasks.data[0].run_id;
+type VerifiedRun = z.infer<typeof metadata>;
+
+// Output is untrusted and may be delayed, missing or truncated. Never return raw logs to a browser.
+async function verifiedTaskOutput(api: ApiCall, run: VerifiedRun, taskId: string) {
   if (taskId === run.run_id) return;
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -58,22 +65,166 @@ async function readCheckProgress(api: ApiCall, run: z.infer<typeof metadata>): P
     if (!parsed.success) return;
     const { metadata: task, logs } = parsed.data;
     if (task.job_id !== run.job_id || task.job_run_id !== run.run_id || task.run_id !== taskId) return;
-    let completed = -1;
-    let total: number | undefined;
-    for (const line of logs.split('\n').slice(0, -1)) {
-      if (!line.startsWith('CAP_KNOWN_ANSWER_PROGRESS_V1 ')) continue;
-      const fields = /^CAP_KNOWN_ANSWER_PROGRESS_V1 ([1-9]\d{0,17}) (0|[1-9]\d{0,3}) ([1-9]\d{0,3})\r?$/.exec(line);
-      if (!fields || fields[1] !== run.run_id || Number(fields[2]) !== completed + 1) return;
-      total ??= Number(fields[3]);
-      if (Number(fields[3]) !== total || Number(fields[2]) > total) return;
-      completed++;
-    }
-    return knownAnswerProgress.safeParse({ completed, total }).data;
+    return logs;
   } catch {
     return;
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function readCheckProgress(api: ApiCall, run: VerifiedRun): Promise<StudioLaunchRecord['progress']> {
+  const tasks = checkTasks.safeParse(run.tasks);
+  if (!tasks.success) return;
+  const logs = await verifiedTaskOutput(api, run, tasks.data[0].run_id);
+  if (!logs) return;
+  let completed = -1;
+  let total: number | undefined;
+  for (const line of logs.split('\n').slice(0, -1)) {
+    if (!line.startsWith('CAP_KNOWN_ANSWER_PROGRESS_V1 ')) continue;
+    const fields = /^CAP_KNOWN_ANSWER_PROGRESS_V1 ([1-9]\d{0,17}) (0|[1-9]\d{0,3}) ([1-9]\d{0,3})\r?$/.exec(line);
+    if (!fields || fields[1] !== run.run_id || Number(fields[2]) !== completed + 1) return;
+    total ??= Number(fields[3]);
+    if (Number(fields[3]) !== total || Number(fields[2]) > total) return;
+    completed++;
+  }
+  return knownAnswerProgress.safeParse({ completed, total }).data;
+}
+
+const controlNames = z
+  .array(z.object({ name: z.enum(['aa-null', 'known-bad', 'known-good-oracle-hint']) }))
+  .min(2)
+  .max(3);
+const runTasks = z
+  .array(
+    z.object({
+      task_key: z.string(),
+      run_id: numericId,
+      state: z.object({ life_cycle_state: z.string(), result_state: z.string().nullish() }),
+    })
+  )
+  .max(32);
+
+// Harbor prints one exit per setup per interleaved attempt. Only report whole, contiguous
+// rounds. A returned process says nothing about individual trial scores or the final verdict.
+function observedRounds(logs: string | undefined, names: string[], attempts: number) {
+  if (!logs) return;
+  const counts = new Map(names.map((name) => [name, 0]));
+  for (const line of logs.split('\n').slice(0, -1)) {
+    const exit = /^\[([a-z-]{1,40})\] \[round ([1-5])\] harbor exit (-?\d{1,4}) after \d{1,7}s\r?$/.exec(line);
+    if (!exit) continue;
+    const [, name, round, code] = exit;
+    const prior = counts.get(name);
+    if (code !== '0' || prior === undefined || Number(round) !== prior + 1 || Number(round) > attempts) return;
+    counts.set(name, Number(round));
+  }
+  return Math.min(...counts.values()) || undefined;
+}
+
+// The caller's warehouse permissions apply. Read counts from this workspace and run only.
+// Usage may be unavailable or delayed. Never use it to decide whether the Job finished.
+async function observedActivity(sql: SqlRunner, catalog: string, runId: string, names: string[], start: number) {
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const base = 'job-' + runId;
+    const tags = names.map((name) => (name === 'current' ? base : base + '-' + name));
+    const query = sql(
+      "SELECT COUNT(DISTINCT request_tags['cap.run_id'], request_tags['cap.trial_id']), COUNT(*), " +
+        'count_if(status_code >= 400), unix_millis(max(event_time)) FROM IDENTIFIER(:usage) ' +
+        'WHERE event_time >= timestamp_millis(CAST(:started AS BIGINT)) AND event_time <= current_timestamp() ' +
+        "AND service_type = 'MODEL_SERVICE' AND array_contains(from_json(:tags, 'ARRAY<STRING>'), request_tags['cap.run_id']) " +
+        "AND nullif(request_tags['cap.trial_id'], '') IS NOT NULL",
+      { usage: catalog + '.cap_obs.gateway_requests', started: String(start), tags: JSON.stringify(tags) }
+    );
+    // The warehouse cancels a slow statement. A separate deadline also covers
+    // a stalled network request so optional activity cannot hide the Job status.
+    const rows = await Promise.race([
+      query,
+      new Promise<string[][]>((resolve) => {
+        timeout = setTimeout(() => resolve([]), 6000);
+      }),
+    ]);
+    if (
+      rows.length !== 1 ||
+      rows[0].length !== 4 ||
+      !rows[0].every((x) => typeof x === 'string' && /^\d{1,15}$/.test(x))
+    )
+      return;
+    const [trialIds, requests, errors, lastRequestMs] = rows[0].map(Number);
+    if (lastRequestMs < start || lastRequestMs > Date.now() + 60000) return;
+    return calibrationActivity.safeParse({ trialIds, requests, errors, lastRequestMs }).data;
+  } catch {
+    return;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+async function readCalibration(
+  run: VerifiedRun,
+  params: Record<string, string>,
+  cases: number,
+  api: ApiCall,
+  sql: SqlRunner,
+  catalog: string
+): Promise<CalibrationStatus | undefined> {
+  if (
+    !/^[1-5]$/.test(params.attempts) ||
+    !/^[1-4]$/.test(params.n_concurrent) ||
+    !params.arms ||
+    params.arms.length > 32768 ||
+    typeof run.start_time !== 'number' ||
+    run.start_time > Date.now() + 60000 ||
+    run.start_time < Date.now() - 86400000
+  )
+    return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(params.arms);
+  } catch {
+    return;
+  }
+  const controls = controlNames.safeParse(parsed);
+  if (!controls.success) return;
+  const names = ['current', ...controls.data.map((a) => a.name)];
+  if (new Set(names).size !== names.length || !names.includes('aa-null') || !names.includes('known-bad')) return;
+  const parent = run.state.life_cycle_state;
+  const tasks = runTasks.safeParse(run.tasks ?? []);
+  if (
+    !tasks.success ||
+    new Set(tasks.data.map((t) => t.task_key)).size !== tasks.data.length ||
+    new Set(tasks.data.map((t) => t.run_id)).size !== tasks.data.length ||
+    tasks.data.some((t) => t.run_id === run.run_id)
+  )
+    return;
+  const ongoing = (key: string) =>
+    tasks.data.find((t) => t.task_key === key && t.state.life_cycle_state === 'RUNNING' && !t.state.result_state);
+  const harbor = ongoing('harbor');
+  let phase: CalibrationStatus['phase'];
+  if (parent === 'QUEUED' || parent === 'PENDING') phase = 'queued';
+  else if (parent === 'TERMINATING') phase = 'finishing';
+  else if (parent !== 'RUNNING' || run.state.result_state) return;
+  else if (ongoing('deploy_check')) phase = 'preflight';
+  else if (harbor) phase = 'running';
+  else if (['gate', 'quality', 'integrity'].some(ongoing)) phase = 'scoring';
+  else if (tasks.data.some((t) => t.task_key === 'harbor' && t.state.result_state === 'SUCCESS')) phase = 'finishing';
+  else return;
+  const basic = calibrationStatus.safeParse({
+    jobId: run.job_id,
+    phase,
+    startedAtMs: run.start_time,
+    cases,
+    attempts: Number(params.attempts),
+    setups: names.length,
+    concurrency: Number(params.n_concurrent),
+  });
+  if (!basic.success || phase !== 'running' || !harbor) return basic.data;
+  const [logs, activity] = await Promise.all([
+    verifiedTaskOutput(api, run, harbor.run_id),
+    observedActivity(sql, catalog, run.run_id, names, run.start_time),
+  ]);
+  const roundsDone = observedRounds(logs, names, basic.data.attempts);
+  return { ...basic.data, ...(activity && { activity }), ...(roundsDone && { roundsDone }) };
 }
 const jobIdentity = z.object({
   job_id: numericId,
@@ -187,6 +338,7 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       valueCardDigest: value_card_digest,
     },
     suite: claims_matrix.suite_name,
+    cases: claims_matrix.rows.length,
     job: arms_plan.job_key,
     latest,
   };
@@ -197,7 +349,8 @@ async function statusOf(
   action: Audit,
   history: Awaited<ReturnType<typeof receipts>>,
   env: Env,
-  api: ApiCall
+  api: ApiCall,
+  usage: SqlRunner
 ): Promise<StudioLaunchRecord> {
   const { kind, terminal, runId } = action;
   if (terminal === 'partial') return { kind, status: 'partial', runId: null };
@@ -262,7 +415,11 @@ async function statusOf(
         : 'unknown';
   const progress =
     kind === 'known_answer' && state.life_cycle_state === 'RUNNING' ? await readCheckProgress(api, run) : undefined;
-  return { kind, status, runId, ...(progress && { progress }) };
+  const calibration =
+    kind === 'calibration' && status === 'running'
+      ? await readCalibration(run, params, history.cases, api, usage, env.catalog)
+      : undefined;
+  return { kind, status, runId, ...(progress && { progress }), ...(calibration && { calibration }) };
 }
 
 export function registerStudioLaunchHistory(
@@ -282,14 +439,35 @@ export function registerStudioLaunchHistory(
       const sql: SqlRunner =
         deps.oboRunSql ?? ((statement, params) => runSqlStatement(env.warehouse, statement, params));
       const history = await asUser(req, () => receipts(sql, env, id));
+      const usage: SqlRunner = (statement, params) =>
+        asUser(req, () =>
+          deps.oboRunSql
+            ? deps.oboRunSql(statement, params)
+            : runSqlStatement(env.warehouse, statement, params, databricksRequest, {
+                waitTimeout: '5s',
+                poll: false,
+                cancelOnTimeout: true,
+              })
+        );
       const launches = await Promise.all(
-        [...history.latest.values()].map((entry) => statusOf(entry, history, env, deps.spApiCall ?? databricksRequest))
+        [...history.latest.values()].map((entry) =>
+          statusOf(entry, history, env, deps.spApiCall ?? databricksRequest, usage)
+        )
       );
       res.json(studioLaunchHistory.parse({ ...history.identity, launches }));
     } catch (e) {
-      res
-        .status(e instanceof ActionRefused ? e.status : 503)
-        .json({ error: 'Could not verify recent study activity.' });
+      const unauthenticated =
+        typeof e === 'object' &&
+        e !== null &&
+        (('status' in e && e.status === 401) || ('statusCode' in e && e.statusCode === 401));
+      const status = unauthenticated
+        ? 401
+        : classifyDatabricksError(e) === 'permission_denied'
+          ? 403
+          : e instanceof ActionRefused
+            ? e.status
+            : 503;
+      res.status(status).json({ error: 'Could not verify recent study activity.' });
     }
   });
 }

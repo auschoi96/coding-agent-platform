@@ -135,6 +135,48 @@ function renderReceipts(calibrations: StudyCalibrationReceipt[]) {
 }
 
 describe('Studio P4-3: TrustCheckPanel & Step 9 Gate', () => {
+  it('previews unique cases with the launch defaults before cost review, without exposing controls to viewers', () => {
+    const row = {
+      claim_id: 'first',
+      task_slug: 'alpha',
+      origin: 'uploaded' as const,
+      work_type: 'fix',
+      claims_covered: [],
+      prompt_goal: 'fix',
+      gating_reward_rule: 'pass',
+      report_only_metrics: [],
+    };
+    const study = makeLockedStudy({
+      claims_matrix: {
+        suite_name: 'example',
+        rows: [row, { ...row, claim_id: 'second' }, { ...row, claim_id: 'third', task_slug: 'beta' }],
+      },
+      arms_plan: { job_key: 'cap_harbor_codex', attempts: 4, n_concurrent: 1, arms: [{ name: 'current' }] },
+    });
+    const review = vi.fn();
+    const show = (canEdit: boolean) =>
+      renderToStaticMarkup(
+        <TrustCheckPanel
+          study={study}
+          guided
+          knownAnswerCompleted
+          canEdit={canEdit}
+          loadState={{ kind: 'ready', calibrations: [] }}
+          onLaunchCalibration={review}
+        />
+      );
+    expect(show(false)).not.toContain('launch-calibration-btn');
+    const html = show(true);
+    expect(html).toContain('24 planned trials');
+    expect(html).toContain('2 cases × 4 attempts × 3 setups · 1 worker per setup');
+    expect(html.indexOf('24 planned trials')).toBeLessThan(html.indexOf('launch-calibration-btn'));
+    expect(html).toContain('Repeatability only');
+    study.claims_matrix!.rows = [];
+    expect(show(true)).toContain('Case count unavailable');
+    expect(show(true)).not.toContain('0 planned trials');
+    expect(review).not.toHaveBeenCalled();
+  });
+
   it.each([
     { study_id: 'another-study' },
     { value_card_digest: 'd'.repeat(64) },

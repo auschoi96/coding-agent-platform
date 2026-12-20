@@ -135,6 +135,21 @@ export function useStudioOnce(guided: boolean) {
   return guided || kit?.studioConversation === true;
 }
 
+class ActivityReadError extends Error {
+  readonly status: number;
+  constructor(status: number) {
+    super('Unable to check recent activity.');
+    this.status = status;
+  }
+}
+
+function activityReadProblem(status: number) {
+  if (status === 401) return 'Sign in again and reload this study to check your run. It may still be running.';
+  if (status === 403)
+    return 'Your account can’t read this study’s run history. Ask a workspace admin to check Studio approver access, then reload this page. Your run may still be active.';
+  return 'I couldn’t verify recent activity. Starting another run could duplicate work.';
+}
+
 async function readActivity(
   study: Pick<StudySpecRevision, 'study_id' | 'revision_num' | 'study_lock_digest' | 'value_card_digest'>,
   signal: AbortSignal
@@ -144,7 +159,7 @@ async function readActivity(
     cache: 'no-store',
     signal,
   });
-  if (!res.ok) throw new Error('Unable to check recent activity.');
+  if (!res.ok) throw new ActivityReadError(res.status);
   const data = studioLaunchHistory.parse(await res.json());
   if (
     data.studyId !== study.study_id ||
@@ -164,7 +179,7 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
   const run = String(submission?.result?.run_id ?? '').replace(/^job-/, '');
   const requested = submission?.kind;
   const scope = JSON.stringify([key, enabled, reload, requested, submission?.state, run]);
-  const [snapshot, setSnapshot] = useState<{ scope: string; records?: LaunchRecord[]; error?: boolean }>();
+  const [snapshot, setSnapshot] = useState<{ scope: string; records?: LaunchRecord[]; error?: string }>();
   const active = useRef<AbortController | null>(null);
   const { study_id, revision_num, study_lock_digest, value_card_digest } = study;
   useEffect(() => {
@@ -173,14 +188,16 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
     active.current = controller;
     const { signal } = controller;
     let reads = 0;
+    let failures = 0;
     const scheduler = createVisibilityAwareScheduler(() => void check());
     const deadline = setTimeout(
       () => {
         controller.abort();
         scheduler.stop();
-        setSnapshot({ scope, error: true });
+        setSnapshot({ scope, error: 'Automatic status checks paused. Check again to see whether the run finished.' });
       },
-      2 * 60 * 60 * 1000
+      // A paid calibration alone can run for four hours before downstream scoring.
+      (phase === 'trust' ? 8 : 2) * 60 * 60 * 1000
     );
     async function check() {
       try {
@@ -189,13 +206,23 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
         const expected = records.find((r) => r.kind === requested);
         const waiting = requested && (!expected || (run && run !== expected.runId));
         if (waiting && expected?.runId) throw new Error('Another request was recorded.');
+        failures = 0;
         setSnapshot({ scope, records });
         if (waiting || records.some((r) => ['unknown', 'pending', 'running'].includes(r.status))) {
           scheduler.schedule(nextMeasureWatchPollDelayMs(++reads));
         } else clearTimeout(deadline);
-      } catch {
+      } catch (e) {
+        if (signal.aborted) return;
+        const status = e instanceof ActivityReadError ? e.status : 0;
+        // Retry only transient GET failures. Never repeat a launch, refresh a forbidden
+        // request automatically or let the last successful response authorize another run.
+        if ((status >= 500 || status === 408 || status === 429 || e instanceof TypeError) && ++failures <= 3) {
+          setSnapshot({ scope, error: 'Run status is temporarily unavailable. I’ll check again automatically.' });
+          scheduler.schedule(nextMeasureWatchPollDelayMs(failures));
+          return;
+        }
         clearTimeout(deadline);
-        if (!signal.aborted) setSnapshot({ scope, error: true });
+        setSnapshot({ scope, error: activityReadProblem(status) });
       }
     }
     scheduler.runNow();
@@ -204,7 +231,7 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
       scheduler.stop();
       clearTimeout(deadline);
     };
-  }, [scope, enabled, requested, run, study_id, revision_num, study_lock_digest, value_card_digest]);
+  }, [scope, enabled, phase, requested, run, study_id, revision_num, study_lock_digest, value_card_digest]);
 
   const current = enabled && snapshot?.scope === scope ? snapshot : undefined;
   const records = current?.records;
@@ -218,7 +245,7 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
   const problem = !enabled
     ? null
     : current?.error
-      ? 'I couldn’t verify recent activity. Starting another run could duplicate work.'
+      ? current.error
       : !records
         ? 'Checking recent activity…'
         : (submission?.result && incompleteLaunch(submission.result)) || pending?.status === 'partial'
@@ -243,7 +270,11 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
       const latest = await readActivity(study, signal);
       if (signal.aborted) return false;
       if (JSON.stringify(latest) === JSON.stringify(records)) return true;
-    } catch {
+    } catch (error) {
+      if (!signal.aborted && error instanceof ActivityReadError && (error.status === 401 || error.status === 403)) {
+        setSnapshot({ scope, error: activityReadProblem(error.status) });
+        return false;
+      }
       // Pause on a failed or stale preflight. A fresh read cannot authorize a write.
     }
     if (!signal.aborted) setReload((n) => n + 1);

@@ -1,8 +1,165 @@
+import { useEffect, useState } from 'react';
 import { Alert, AlertDescription, AlertTitle, Button } from '@databricks/appkit-ui/react';
-import { AlertTriangle, CheckCircle2 } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ExternalLink, RefreshCw } from 'lucide-react';
 import type { ConfirmActionResponse } from '../../../../shared/action-types';
 import type { StudioLaunchRecord } from '../../../../shared/studio-launch-history';
 import { studioText } from '@/lib/studio-language';
+import { formatElapsedDuration } from '@/lib/measure-run-watch';
+
+const calibrationPhases = {
+  queued: 'Queued',
+  preflight: 'Checking the setup',
+  running: 'Running trials',
+  scoring: 'Scoring and checking results',
+  finishing: 'Waiting for final Job status',
+};
+
+function calibrationRunUrl(workspaceUrl: string | undefined, jobId: string, runId: string) {
+  if (!workspaceUrl || !/^[1-9]\d{0,17}$/.test(jobId) || !/^[1-9]\d{0,17}$/.test(runId)) return null;
+  try {
+    const url = new URL(workspaceUrl);
+    if (url.protocol !== 'https:' || url.username || url.password || url.pathname !== '/' || url.search || url.hash)
+      return null;
+    return `${url.origin}/jobs/${jobId}/runs/${runId}`;
+  } catch {
+    return null;
+  }
+}
+
+function CalibrationElapsed({ start }: { start: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const tick = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(tick);
+  }, []);
+  return <span className="tabular-nums">{formatElapsedDuration(now - start)} elapsed · includes queue time</span>;
+}
+
+export function CalibrationStatus({
+  runId,
+  details,
+  workspaceUrl,
+  refresh,
+  stopped,
+}: {
+  runId: string;
+  details: NonNullable<StudioLaunchRecord['calibration']>;
+  workspaceUrl?: string;
+  refresh: () => void;
+  stopped: boolean;
+}) {
+  const url = calibrationRunUrl(workspaceUrl, details.jobId, runId);
+  const { activity, roundsDone } = details;
+  return (
+    <section
+      aria-label="Calibration status"
+      className="min-w-0 space-y-3 rounded-lg border bg-card p-3 text-sm [overflow-wrap:anywhere] sm:p-4"
+      data-testid="calibration-status"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="font-semibold">Consistency check</h3>
+        <span
+          role="status"
+          className="inline-flex items-center gap-2 rounded-full bg-primary/10 px-2.5 py-1 text-xs font-medium"
+        >
+          <span className="size-1.5 rounded-full bg-primary" aria-hidden="true" />
+          {calibrationPhases[details.phase]}
+        </span>
+      </div>
+      <p>These trials check how much scores vary before you run the study comparison.</p>
+      <div className="space-y-1.5 rounded-md bg-muted/50 px-3 py-2.5 tabular-nums">
+        <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
+          <strong>{details.cases * details.attempts * details.setups} planned trials</strong>
+          <CalibrationElapsed start={details.startedAtMs} />
+        </div>
+        <CalibrationScale {...details} />
+        {(roundsDone !== undefined || activity) && (
+          <div className="space-y-1 border-t pt-2">
+            {roundsDone !== undefined && (
+              <div className="space-y-2 pb-1">
+                <p className="font-medium">
+                  {roundsDone} of {details.attempts} full {details.attempts === 1 ? 'round' : 'rounds'} reported
+                </p>
+                <div
+                  className="flex gap-1"
+                  role="progressbar"
+                  aria-label="Rounds reported"
+                  aria-valuemin={0}
+                  aria-valuemax={details.attempts}
+                  aria-valuenow={roundsDone}
+                >
+                  {Array.from({ length: details.attempts }, (_, index) => (
+                    <span
+                      key={index}
+                      className={`h-1.5 flex-1 rounded-full ${index < roundsDone ? 'bg-primary' : 'bg-foreground/15'}`}
+                    />
+                  ))}
+                </div>
+              </div>
+            )}
+            {activity && (
+              <div data-testid="calibration-model-activity">
+                <p>
+                  {activity.requests.toLocaleString()} model {activity.requests === 1 ? 'request' : 'requests'} across{' '}
+                  {activity.trialIds} distinct trial {activity.trialIds === 1 ? 'ID' : 'IDs'}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  Last reported request{' '}
+                  <time dateTime={new Date(activity.lastRequestMs).toISOString()}>
+                    {new Date(activity.lastRequestMs).toLocaleTimeString()}
+                  </time>
+                  {' · '}
+                  {activity.errors} request {activity.errors === 1 ? 'error' : 'errors'}
+                </p>
+              </div>
+            )}
+            <p className="text-xs text-muted-foreground">
+              {roundsDone !== undefined && 'Each round covers one attempt per case across all setups. '}
+              {activity
+                ? 'A trial can make several requests. These counts can lag and don’t show how many trials finished.'
+                : 'Round reports can lag. The saved result determines whether you can measure.'}
+            </p>
+          </div>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-3">
+        <Button type="button" size="sm" variant="outline" data-testid="calibration-refresh" onClick={refresh}>
+          <RefreshCw className="size-3.5" aria-hidden="true" /> Refresh status
+        </Button>
+        {url && (
+          <a
+            href={url}
+            target="_blank"
+            rel="noopener noreferrer"
+            data-testid="calibration-job"
+            className="inline-flex items-center gap-1 text-sm underline underline-offset-4"
+          >
+            Open Job run <ExternalLink className="size-3.5" aria-hidden="true" />
+          </a>
+        )}
+      </div>
+      <p className="text-xs text-muted-foreground">
+        You can leave this page and return to the study.{' '}
+        {stopped && 'Review won’t open automatically on this visit. The job keeps running.'}
+      </p>
+    </section>
+  );
+}
+
+export function CalibrationScale({
+  cases,
+  attempts,
+  setups,
+  concurrency,
+}: Pick<NonNullable<StudioLaunchRecord['calibration']>, 'cases' | 'attempts' | 'setups' | 'concurrency'>) {
+  return (
+    <p className="text-muted-foreground">
+      {cases ? `${cases} ${cases === 1 ? 'case' : 'cases'}` : 'Case count unavailable'} × {attempts}{' '}
+      {attempts === 1 ? 'attempt' : 'attempts'} × {setups} setups · {concurrency}{' '}
+      {concurrency === 1 ? 'worker' : 'workers'} per setup
+    </p>
+  );
+}
 
 export function ActivityNotice({
   message,

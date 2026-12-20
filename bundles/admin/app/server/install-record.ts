@@ -141,7 +141,7 @@ export async function runSqlStatement(
   statement: string,
   params: Record<string, string> = {},
   apiCall: ApiCall = databricksRequest,
-  options: { waitTimeout?: string; poll?: boolean } = {}
+  options: { waitTimeout?: string; poll?: boolean; cancelOnTimeout?: boolean } = {}
 ): Promise<string[][]> {
   const parameters = Object.entries(params).map(([name, value]) => ({ name, value, type: 'STRING' }));
   let r = (await apiCall('POST', '/api/2.0/sql/statements', undefined, {
@@ -149,6 +149,7 @@ export async function runSqlStatement(
     statement,
     parameters,
     wait_timeout: options.waitTimeout ?? '30s',
+    ...(options.cancelOnTimeout && { on_wait_timeout: 'CANCEL' }),
   })) as Json;
   for (let i = 0; i < 20; i++) {
     const status = isObj(r.status) ? r.status : {};
