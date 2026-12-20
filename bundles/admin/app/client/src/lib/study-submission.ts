@@ -249,5 +249,6 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
     if (!signal.aborted) setReload((n) => n + 1);
     return false;
   }
-  return { known, calibration, measurement, problem, verify, refresh: () => setReload((n) => n + 1) };
+  const progress = pending?.kind === 'known_answer' && pending.status === 'running' ? pending.progress : undefined;
+  return { known, calibration, measurement, problem, progress, verify, refresh: () => setReload((n) => n + 1) };
 }

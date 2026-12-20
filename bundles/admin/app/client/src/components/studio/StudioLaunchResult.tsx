@@ -1,12 +1,45 @@
 import { Alert, AlertDescription, AlertTitle, Button } from '@databricks/appkit-ui/react';
 import { AlertTriangle, CheckCircle2 } from 'lucide-react';
 import type { ConfirmActionResponse } from '../../../../shared/action-types';
+import type { StudioLaunchRecord } from '../../../../shared/studio-launch-history';
 import { studioText } from '@/lib/studio-language';
 
-export function ActivityNotice({ message, refresh }: { message: string; refresh: () => void }) {
+export function ActivityNotice({
+  message,
+  refresh,
+  progress,
+}: {
+  message: string;
+  refresh: () => void;
+  progress?: StudioLaunchRecord['progress'];
+}) {
   return (
     <div className="space-y-2 text-sm" data-testid="study-activity">
-      <p role="status">{message}</p>
+      <p role="status" className="flex flex-wrap items-baseline justify-between gap-x-3">
+        {message}
+        {progress && (
+          <span className="font-medium tabular-nums">
+            {progress.completed} of {progress.total} checks finished
+          </span>
+        )}
+      </p>
+      {progress && (
+        <>
+          <progress
+            data-testid="known-answer-progress"
+            className="block h-2 w-full overflow-hidden rounded-full accent-primary"
+            aria-label="Known answer checks finished"
+            value={progress.completed}
+            max={progress.total}
+          />
+          <p className="text-muted-foreground">
+            {progress.completed === progress.total
+              ? 'Finishing the report.'
+              : 'Each case has several checks. No model calls are needed.'}{' '}
+            You can leave this page and return to the study.
+          </p>
+        </>
+      )}
       {message !== 'Checking recent activity…' && (
         <Button type="button" size="sm" variant="outline" onClick={refresh}>
           Check again

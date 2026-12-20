@@ -2,6 +2,7 @@ import { useContext, useState, useEffect, useRef } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { KitContext, useJson } from '@/lib/kit';
 import { validateStep7ArmsPlanClient } from '@/lib/studies';
+import { setupSuiteUrl } from '@/lib/studio-setup';
 import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
 import { studyTaskDraftMetrics, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
 import type { DraftStages } from '../BenchmarkTaskUploadPanel';
@@ -48,7 +49,7 @@ interface Props {
 
 export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach, prepare, onPrepared }: Props) {
   const kit = useContext(KitContext);
-  const suites = useJson<BenchmarkSuitesResponse>('/api/cc/benchmarks/suites');
+  const suites = useJson<BenchmarkSuitesResponse>(setupSuiteUrl(study, kit?.target));
   const matrix = study.claims_matrix!;
   const setup = useGuidedPlan(study, kit?.catalog);
   const [answer, setAnswer] = useState('');

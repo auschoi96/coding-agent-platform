@@ -1,6 +1,6 @@
 import type { Application } from 'express';
 import { z } from 'zod';
-import { studioLaunchHistory, type StudioLaunchRecord } from '../shared/studio-launch-history';
+import { knownAnswerProgress, studioLaunchHistory, type StudioLaunchRecord } from '../shared/studio-launch-history';
 import { STUDY_ID_RE, STUDY_SPECS_EXPLICIT_COLUMNS, STUDY_SPECS_TABLE } from '../shared/study-types';
 import {
   ActionRefused,
@@ -28,9 +28,53 @@ const numericId = z.union([z.int().positive(), z.string().regex(/^[1-9]\d{0,17}$
 const metadata = z.object({
   job_id: numericId,
   run_id: numericId,
+  tasks: z.unknown().optional(),
   job_parameters: z.array(z.object({ name: z.string().regex(/^[a-zA-Z0-9_]+$/) }).passthrough()),
   state: z.object({ life_cycle_state: z.string(), result_state: z.string().nullish() }),
 });
+const checkTasks = z.tuple([z.object({ task_key: z.literal('known_answer_check'), run_id: numericId })]);
+const checkOutput = z.object({
+  metadata: z.object({ job_id: numericId, job_run_id: numericId, run_id: numericId }),
+  logs_truncated: z.literal(false),
+  logs: z.string().max(1024 * 1024),
+});
+
+// Output is untrusted and may be delayed, missing or truncated. Only expose a contiguous
+// series from this Job's counter. Completion and permission to launch still require Job state.
+async function readCheckProgress(api: ApiCall, run: z.infer<typeof metadata>): Promise<StudioLaunchRecord['progress']> {
+  const tasks = checkTasks.safeParse(run.tasks);
+  if (!tasks.success) return;
+  const taskId = tasks.data[0].run_id;
+  if (taskId === run.run_id) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const response = await Promise.race([
+      api('GET', '/api/2.2/jobs/runs/get-output', { run_id: taskId }),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), 3000);
+      }),
+    ]);
+    const parsed = checkOutput.safeParse(response);
+    if (!parsed.success) return;
+    const { metadata: task, logs } = parsed.data;
+    if (task.job_id !== run.job_id || task.job_run_id !== run.run_id || task.run_id !== taskId) return;
+    let completed = -1;
+    let total: number | undefined;
+    for (const line of logs.split('\n').slice(0, -1)) {
+      if (!line.startsWith('CAP_KNOWN_ANSWER_PROGRESS_V1 ')) continue;
+      const fields = /^CAP_KNOWN_ANSWER_PROGRESS_V1 ([1-9]\d{0,17}) (0|[1-9]\d{0,3}) ([1-9]\d{0,3})\r?$/.exec(line);
+      if (!fields || fields[1] !== run.run_id || Number(fields[2]) !== completed + 1) return;
+      total ??= Number(fields[3]);
+      if (Number(fields[3]) !== total || Number(fields[2]) > total) return;
+      completed++;
+    }
+    return knownAnswerProgress.safeParse({ completed, total }).data;
+  } catch {
+    return;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 const jobIdentity = z.object({
   job_id: numericId,
   settings: z.object({ name: z.string(), run_as: z.object({ service_principal_name: z.string() }) }),
@@ -216,7 +260,9 @@ async function statusOf(
       : ['FAILED', 'CANCELED', 'TIMEDOUT'].includes(state.result_state ?? '')
         ? 'failed'
         : 'unknown';
-  return { kind, status, runId };
+  const progress =
+    kind === 'known_answer' && state.life_cycle_state === 'RUNNING' ? await readCheckProgress(api, run) : undefined;
+  return { kind, status, runId, ...(progress && { progress }) };
 }
 
 export function registerStudioLaunchHistory(

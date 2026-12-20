@@ -1,6 +1,19 @@
 import { createContext } from 'react';
 import type { ConfigView } from '../../../shared/cc-types';
-import type { StudyArmsPlan } from '../../../shared/study-types';
+import { BENCHMARK_SAFE_ID_RE } from '../../../shared/benchmark-types';
+import type { StudyArmsPlan, StudySpecRevision } from '../../../shared/study-types';
+
+export function setupSuiteUrl(study: StudySpecRevision, target?: string) {
+  const root = '/api/cc/benchmarks/suites';
+  const path = study.claims_matrix?.suite_name;
+  const name = path
+    ?.split('/')
+    .pop()
+    ?.replace(/\.yaml$/, '');
+  if (!target || !name || !BENCHMARK_SAFE_ID_RE.test(name) || path !== 'envs/' + target + '/suites/' + name + '.yaml')
+    return root;
+  return root + '?studySuite=' + encodeURIComponent(name);
+}
 
 // Only the configuration panel for the open revision can claim the conversation.
 // The review panel and lock button consume the same, unsaved proposal.

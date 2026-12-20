@@ -1223,6 +1223,21 @@ def _prepare_isolated_proof_cases(
     return has_weak, cases
 
 
+@contextlib.contextmanager
+def _proof_case_pool(trial_secret: str, workers: int):
+    """Share one process environment across isolated controls. Join all workers before restoring it."""
+    previous = os.environ.get("HARBOR_TELEMETRY")
+    os.environ["HARBOR_TELEMETRY"] = "0"
+    try:
+        with _scoped_trial_secret_env(trial_secret), ThreadPoolExecutor(max_workers=workers) as pool:
+            yield pool
+    finally:
+        if previous is None:
+            os.environ.pop("HARBOR_TELEMETRY", None)
+        else:
+            os.environ["HARBOR_TELEMETRY"] = previous
+
+
 def _run_proof_cases_parallel(
     *,
     cases: list[tuple[str, str, Path]],
@@ -1239,28 +1254,9 @@ def _run_proof_cases_parallel(
         (case, proof_agent, f"{id_prefix}-{case}", build_cmd(proof_agent, case_task_dir, f"{id_prefix}-{case}"))
         for case, proof_agent, case_task_dir in cases
     ]
-    had_tel = "HARBOR_TELEMETRY" in os.environ
-    prev_tel = os.environ.get("HARBOR_TELEMETRY")
-    os.environ["HARBOR_TELEMETRY"] = "0"
-    results_by_case: dict[str, subprocess.CompletedProcess[str]] = {}
-    try:
-        with _scoped_trial_secret_env(trial_secret):
-            with ThreadPoolExecutor(max_workers=max(1, len(planned))) as pool:
-                futures = {case: pool.submit(run_cmd, cmd, code_dir) for case, _agent, _rid, cmd in planned}
-                first_exc: BaseException | None = None
-                for case, fut in futures.items():
-                    try:
-                        results_by_case[case] = fut.result()
-                    except BaseException as exc:  # noqa: BLE001 - drain all sibling futures before re-raising
-                        if first_exc is None:
-                            first_exc = exc
-                if first_exc is not None:
-                    raise first_exc
-    finally:
-        if had_tel and prev_tel is not None:
-            os.environ["HARBOR_TELEMETRY"] = prev_tel
-        else:
-            os.environ.pop("HARBOR_TELEMETRY", None)
+    with _proof_case_pool(trial_secret, max(1, len(planned))) as pool:
+        futures = {case: pool.submit(run_cmd, cmd, code_dir) for case, _agent, _rid, cmd in planned}
+        results_by_case = {case: future.result() for case, future in futures.items()}
 
     rewards: dict[str, dict[str, Any] | None] = {"good": None, "nop": None, "weak": None}
     script_errors: dict[str, str] = {}

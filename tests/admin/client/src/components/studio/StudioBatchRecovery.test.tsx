@@ -138,7 +138,8 @@ beforeEach(() => {
   vi.stubGlobal('fetch', (path: string, init?: RequestInit) => {
     const method = init?.method ?? 'GET';
     if (method === 'GET') {
-      if (path === '/api/cc/benchmarks/suites') return Promise.resolve(Response.json({ suites: [], customTasks: [] }));
+      if (path === '/api/cc/benchmarks/suites?studySuite=totals')
+        return Promise.resolve(Response.json({ suites: [], customTasks: [] }));
       if (path === api + '/experience') return read();
       const i = reviewUrls.indexOf(path);
       if (i >= 0) {
