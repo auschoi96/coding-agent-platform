@@ -32,6 +32,7 @@ export const SWR_ALLOWED_QUERY_KEYS: ReadonlySet<string> = new Set([
   'gateway_24h',
   'harness_session_reporting_7d',
   'harness_versions',
+  'home_adoption_7d',
   'integrity_summary',
   'latest_deploys',
   'partial_group_launches',

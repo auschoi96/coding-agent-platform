@@ -4,6 +4,19 @@ export type CoercibleQueryKey = keyof {
   [K in keyof QueryRegistry as string extends K ? never : K]: QueryRegistry[K];
 };
 
+const ADOPTION_NUMERIC_COLUMNS = [
+  'active_devs_7d',
+  'active_dev_days_7d',
+  'priced_dev_days_7d',
+  'unpriced_cost_rows_7d',
+  'requests_7d',
+  'tokens_7d',
+  'list_cost_7d',
+  'cost_per_active_dev_day',
+  'sessions_30d',
+  'null_session_requests_7d',
+];
+
 /**
  * Numeric SQL columns per analytics query, matching `shared/appkit-types/analytics.d.ts`.
  * Pinned 100% column-for-column against `analytics.d.ts` by `query-coercion.test.ts`.
@@ -94,6 +107,7 @@ export const QUERY_NUMERIC_COLUMNS: Record<CoercibleQueryKey, readonly string[]>
   gateway_24h: ['requests', 'succeeded', 'denied', 'throttled', 'server_errors', 'failed'],
   harness_session_reporting_7d: ['requests_7d', 'null_session_requests_7d'],
   harness_versions: ['principals', 'requests'],
+  home_adoption_7d: ADOPTION_NUMERIC_COLUMNS,
   integrity_run_flags: [],
   integrity_summary: ['trials_scanned', 'hack', 'suspicious', 'no_trajectory'],
   latest_deploys: ['plan_add', 'plan_change', 'plan_delete'],
@@ -119,18 +133,7 @@ export const QUERY_NUMERIC_COLUMNS: Record<CoercibleQueryKey, readonly string[]>
   sessions_7d: ['sessions', 'looped', 'touched_credentials', 'tool_errors', 'model_errors'],
   task_proof_status: ['oracle_passed', 'nop_failed'],
   task_quarantine: [],
-  value_adoption_7d: [
-    'active_devs_7d',
-    'active_dev_days_7d',
-    'priced_dev_days_7d',
-    'unpriced_cost_rows_7d',
-    'requests_7d',
-    'tokens_7d',
-    'list_cost_7d',
-    'cost_per_active_dev_day',
-    'sessions_30d',
-    'null_session_requests_7d',
-  ],
+  value_adoption_7d: ADOPTION_NUMERIC_COLUMNS,
   value_change_effects: [
     'plan_add',
     'plan_change',
@@ -222,6 +225,7 @@ export const QUERY_ARRAY_COLUMNS: Record<CoercibleQueryKey, readonly string[]> =
   gateway_24h: [],
   harness_session_reporting_7d: [],
   harness_versions: [],
+  home_adoption_7d: [],
   integrity_run_flags: [],
   integrity_summary: [],
   latest_deploys: [],
@@ -282,6 +286,7 @@ export const QUERY_BOOLEAN_COLUMNS: Record<CoercibleQueryKey, readonly string[]>
   gateway_24h: [],
   harness_session_reporting_7d: [],
   harness_versions: [],
+  home_adoption_7d: [],
   integrity_run_flags: ['answered'],
   integrity_summary: [],
   latest_deploys: [],

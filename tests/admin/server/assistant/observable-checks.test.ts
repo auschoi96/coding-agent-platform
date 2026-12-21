@@ -47,6 +47,9 @@ ${method}  # optional
     'raise (MissingObservation("no evidence"))',
     'raise (MissingObservation)("no evidence") from err',
     'reason: str = "missing"; raise MissingObservation(reason)',
+    'reason = "no "; reason += "count"; raise MissingObservation(reason)',
+    'global source; raise MissingObservation(source)',
+    'unused = 3; del unused; raise MissingObservation("none")',
     'raise (\n            # no branch\n            MissingObservation("missing")\n        )',
   ])('handles a one-line method with %s', (body) => {
     const tests = `class  Report ( TestCase ) :\r\n\tdef  test_detail ( self ) -> None :  ${body}  # reason`;
@@ -62,6 +65,21 @@ ${method}  # optional
         [id]
       )
     ).toBe(true);
+  });
+
+  it('keeps checking after updates, deletes and a scope declaration in a mapped body', () => {
+    const tests = [
+      suite,
+      method,
+      '        ' + imported,
+      '        global evidence',
+      '        temp = 0',
+      '        del temp',
+      '        reason = "missing "',
+      '        reason += "count"',
+      '        raise MissingObservation(reason)',
+    ].join('\n');
+    expect(hasUnobservableCheck(tests, [id])).toBe(true);
   });
 
   it('allows common indentation and continued imports in a snippet', () => {

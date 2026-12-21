@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { SourceInfoPopover, SwrBadge } from '@/components/ui';
 import { AttentionList } from '@/components/kit/AttentionList';
@@ -16,8 +16,9 @@ import {
   type HomeAttentionCheck,
 } from '@/lib/home-attention';
 import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
+import { isAuthFailure } from '@/lib/swr-cache';
 import { formatMetricCiSummary, metricToneClass, type GateMetricCiRow } from '@/lib/metric-cis';
-import { useSwrAnalyticsQuery, useSwrJson } from '@/lib/swr-query';
+import { useSwrAnalyticsQuery, useSwrJson, type SwrResult } from '@/lib/swr-query';
 import {
   buildValueHeadlineModel,
   splitValueAttempts,
@@ -69,15 +70,19 @@ function Sparkline({ values, className }: { values: number[]; className?: string
   );
 }
 
+function humanSessionCount(rows: SwrResult<'fleet_sessions_fast'> | null) {
+  if (!Array.isArray(rows) || !rows.length) return null;
+  let total = 0;
+  for (const row of rows) {
+    if (!row?.requester_type || !Number.isSafeInteger(row.sessions) || row.sessions <= 0) return null;
+    if (row.requester_type === 'USER') total += row.sessions;
+  }
+  return total;
+}
+
 export function ValuePage() {
-  const baseParams = useCatalogParams();
-  const baseCatalogAndEnvParams = useCatalogAndEnvParams();
-  const [sqlRetryNonce, setSqlRetryNonce] = useState(0);
-  const params = useMemo(() => (sqlRetryNonce === 0 ? baseParams : { ...baseParams }), [baseParams, sqlRetryNonce]);
-  const catalogAndEnvParams = useMemo(
-    () => (sqlRetryNonce === 0 ? baseCatalogAndEnvParams : { ...baseCatalogAndEnvParams }),
-    [baseCatalogAndEnvParams, sqlRetryNonce]
-  );
+  const params = useCatalogParams();
+  const catalogAndEnvParams = useCatalogAndEnvParams();
 
   const tablePresence = useSwrAnalyticsQuery('value_table_presence', params);
   const presenceReady = tablePresence.data !== null && !tablePresence.error;
@@ -101,12 +106,31 @@ export function ValuePage() {
   const workTypes = useSwrAnalyticsQuery('value_work_types', params, { autoStart: hasGateResults });
   const nonValueCountsQuery = useSwrAnalyticsQuery('value_non_value_counts', params, { autoStart: hasGateResults });
   const workTypeChips = useSwrAnalyticsQuery('value_work_type_chips', params, { autoStart: hasBenchmarkExamples });
-  const adoption = useSwrAnalyticsQuery('value_adoption_7d', params);
+  const adoption = useSwrAnalyticsQuery('home_adoption_7d', params);
   const serviceUsage = useSwrAnalyticsQuery('service_usage_7d', params);
   const serviceUsageDaily = useSwrAnalyticsQuery('service_usage_daily_7d', params);
   const changeMarkersDaily = useSwrAnalyticsQuery('change_markers_daily', params);
   const gateway24h = useSwrAnalyticsQuery('gateway_24h', params);
   const sessions7d = useSwrAnalyticsQuery('sessions_7d', params);
+  const denied =
+    isAuthFailure(sessions7d.error, sessions7d.errorCode) ||
+    classifyCheckError(sessions7d.error, sessions7d.errorCode) === 'not_permitted';
+  const tracePending =
+    sessions7d.loading || sessions7d.isStale || (!sessions7d.error && !denied && sessions7d.data === null);
+  const traceCount = denied ? null : humanSessionCount(sessions7d.data);
+  const tracesMissing = !tracePending && (Boolean(sessions7d.error) || traceCount === null);
+
+  // Only use rows the scoped query hook still exposes. A failed trace read
+  // never authorizes recovering old data directly from browser storage.
+  const needGateway = tracesMissing && traceCount === null;
+  const fastSessions = useSwrAnalyticsQuery('fleet_sessions_fast', params, { autoStart: needGateway });
+  const gatewayCount = needGateway && !fastSessions.error ? humanSessionCount(fastSessions.data) : null;
+  const provisional = gatewayCount !== null && gatewayCount > 0;
+  const displayedSessions = traceCount ?? (provisional ? gatewayCount : null);
+  const sessionSource = provisional ? fastSessions : sessions7d;
+  const sessionLoading = tracePending || (needGateway && fastSessions.loading);
+  const traceChecksUnavailable = tracesMissing || tracePending;
+  const verifiedSessions = traceChecksUnavailable ? null : traceCount;
   const failureClusters = useSwrAnalyticsQuery('session_failure_clusters', params, { autoStart: hasSessionReview });
   const benchmarkMetrics = useSwrAnalyticsQuery('eval_run_metrics', params, { autoStart: hasGateResults });
   const gateMetricCis = useSwrAnalyticsQuery('eval_gate_metric_cis', params, { autoStart: hasGateMetricResults });
@@ -211,13 +235,6 @@ export function ValuePage() {
       }))
       .sort((a, b) => b.requests - a.requests);
 
-    // Without a configuration signal, a successful empty trace view can also mean trace_table="unavailable".
-    const humanRows = sessions7d.data?.filter((r) => r.requester_type === 'USER');
-    const humanSessions7d =
-      sessions7d.data?.length && humanRows?.every((r) => Number.isFinite(r.sessions))
-        ? humanRows.reduce((acc, r) => acc + r.sessions, 0)
-        : null;
-
     const gwRows = gateway24h.data;
     let gwReqsSum = 0;
     let gwSucc = 0;
@@ -229,24 +246,24 @@ export function ValuePage() {
         lastRequestAt = r.last_request_at;
       }
     }
-    const gwReqs = gwRows !== null ? gwReqsSum : null;
+    const gwReqs = gwRows?.length ? gwReqsSum : null;
     const gwSuccessRate = gwReqs !== null && gwReqs > 0 ? gwSucc / gwReqs : null;
 
     const unpricedCostRows7d = summary?.unpriced_cost_rows_7d ?? 0;
+    const unpricedModels = unpricedCostRows7d > 0;
     const pricedDevDays7d = summary?.priced_dev_days_7d ?? 0;
     const activeDevDays7d = summary?.active_dev_days_7d ?? 0;
     const costPerActiveDevDay = summary?.cost_per_active_dev_day ?? null;
     const partlyPriced =
-      costPerActiveDevDay !== null &&
-      (unpricedCostRows7d > 0 || (pricedDevDays7d > 0 && pricedDevDays7d < activeDevDays7d));
-    const activeDevs7d = adoption.data !== null ? (summary?.active_devs_7d ?? 0) : null;
+      costPerActiveDevDay !== null && (unpricedModels || (pricedDevDays7d > 0 && pricedDevDays7d < activeDevDays7d));
+    const activeDevs7d = summary?.active_devs_7d ?? null;
     const services = serviceUsage.data ?? [];
 
     return {
       activeDevs7d,
-      humanSessions7d,
       costPerActiveDevDay,
       partlyPriced,
+      unpricedModels,
       gwSuccessRate,
       gwReqs,
       lastRequestAt,
@@ -256,12 +273,13 @@ export function ValuePage() {
         (activeDevs7d ?? 0) > 0 ||
         (summary?.requests_7d ?? 0) > 0 ||
         (gwReqs ?? 0) > 0 ||
-        (humanSessions7d ?? 0) > 0 ||
+        (displayedSessions ?? 0) > 0 ||
         services.length > 0 ||
         silentHarnesses.length > 0,
     };
-  }, [adoption.data, gateway24h.data, serviceUsage.data, sessions7d.data]);
-  const missingSessionEvidence = !sessions7d.loading && !sessions7d.error && adoptionStats.humanSessions7d === null;
+  }, [adoption.data, gateway24h.data, serviceUsage.data, displayedSessions]);
+  const missingSessionEvidence = tracesMissing && !sessions7d.error;
+  const missingSummary = !adoption.loading && !adoption.error && adoptionStats.activeDevs7d === null;
 
   const workTypesLoading =
     tablePresence.loading || (hasGateResults && (workTypes.loading || nonValueCountsQuery.loading));
@@ -417,8 +435,8 @@ export function ValuePage() {
       observedUsage: {
         hasAnyActivity: adoptionStats.hasAnyActivity,
         activeDevs7d: adoptionStats.activeDevs7d,
-        humanSessions7d: adoptionStats.humanSessions7d,
-        sessionsLoading: adoptionStats.humanSessions7d === null && sessions7d.loading,
+        humanSessions7d: verifiedSessions,
+        sessionsLoading: tracePending,
         sessionsAsOf: sessions7d.asOf,
         costPerActiveDevDay: adoptionStats.costPerActiveDevDay,
       },
@@ -427,7 +445,7 @@ export function ValuePage() {
     adoptionStats.activeDevs7d,
     adoptionStats.costPerActiveDevDay,
     adoptionStats.hasAnyActivity,
-    adoptionStats.humanSessions7d,
+    verifiedSessions,
     changeRows,
     chipsBySlug,
     hasGateResults,
@@ -435,7 +453,7 @@ export function ValuePage() {
     nonValueCountsQuery.error,
     presenceReady,
     sessions7d.asOf,
-    sessions7d.loading,
+    tracePending,
     valueWorkTypeRows,
   ]);
 
@@ -461,7 +479,7 @@ export function ValuePage() {
     return buildHomeAttentionItems({
       services: serviceUsage.error ? [] : adoptionStats.services,
       changes: tablePresence.error || activeChangeEffects.error ? [] : changeRows,
-      sessions: sessions7d.error ? [] : (sessions7d.data ?? []),
+      sessions: traceChecksUnavailable ? [] : (sessions7d.data ?? []),
       failureClusters: clusters,
       driftRows,
       pendingChanges,
@@ -489,7 +507,7 @@ export function ValuePage() {
     reviewSummaryRes.error,
     serviceUsage.error,
     sessions7d.data,
-    sessions7d.error,
+    traceChecksUnavailable,
     tablePresence.error,
   ]);
 
@@ -541,9 +559,9 @@ export function ValuePage() {
         ? classifyCheckError(tablePresence.error, tablePresence.errorCode)
         : hasSessionReview && failureClusters.error
           ? classifyCheckError(failureClusters.error, failureClusters.errorCode)
-          : sessions7d.loading || tablePresence.loading || (hasSessionReview && failureClusters.loading)
+          : tracePending || tablePresence.loading || (hasSessionReview && failureClusters.loading)
             ? 'loading'
-            : !presenceReady || (hasSessionReview && failureClusters.data === null)
+            : missingSessionEvidence || !presenceReady || (hasSessionReview && failureClusters.data === null)
               ? 'failed'
               : 'ok';
 
@@ -553,8 +571,12 @@ export function ValuePage() {
       { id: 'approvals', label: 'approvals', status: approvalsStatus },
       { id: 'rate_limits', label: 'rate limits', status: sqlStatus(serviceUsage) },
       { id: 'changes', label: 'changes', status: changesStatus },
-      { id: 'sessions', label: missingSessionEvidence ? 'session reviews' : 'sessions', status: sessionsStatus },
-      { id: 'silent_harnesses', label: 'silent harnesses', status: sqlStatus(adoption) },
+      {
+        id: 'sessions',
+        label: missingSessionEvidence ? 'sessions (trace data unavailable)' : 'sessions',
+        status: sessionsStatus,
+      },
+      { id: 'silent_harnesses', label: 'silent harnesses', status: missingSummary ? 'failed' : sqlStatus(adoption) },
     ];
   }, [
     actionsStatus.data,
@@ -572,45 +594,53 @@ export function ValuePage() {
     failureClusters.loading,
     hasSessionReview,
     missingSessionEvidence,
+    missingSummary,
     presenceReady,
     serviceUsage,
     sessions7d.error,
     sessions7d.errorCode,
-    sessions7d.loading,
+    tracePending,
     tablePresence.error,
     tablePresence.errorCode,
     tablePresence.loading,
   ]);
 
   const attentionCheckSummary = useMemo(() => summarizeAttentionChecks(attentionChecks), [attentionChecks]);
-  // Missing traces limit coverage even when all queries succeeded. Only query failures can be retried.
-  const uncheckedLabels = missingSessionEvidence
-    ? [...attentionCheckSummary.uncheckedLabels, 'sessions (trace data unavailable)']
-    : attentionCheckSummary.uncheckedLabels;
 
-  const handleRetryUnchecked = useCallback(() => {
-    let needsSqlRetry = false;
+  // Recreating identical parameters does not restart an AppKit request.
+  function handleRetrySql() {
+    for (const query of [
+      tablePresence,
+      workTypes,
+      nonValueCountsQuery,
+      adoption,
+      serviceUsage,
+      serviceUsageDaily,
+      gateway24h,
+      benchmarkMetrics,
+      driftLatest,
+      activeChangeEffects,
+      failureClusters,
+      ...(needGateway ? [fastSessions] : []),
+    ]) {
+      if (query.error && !query.refreshing) void query.revalidate?.();
+    }
+    if (sessions7d.error && !sessions7d.refreshing) void sessions7d.revalidate?.();
+  }
+
+  function handleRetryUnchecked() {
     for (const check of attentionChecks) {
       if (check.status !== 'failed' && check.status !== 'not_permitted') continue;
-      if (check.id === 'spend_cap') {
-        actionsStatus.reload();
-      } else if (check.id === 'approvals') {
-        changeSetsList.reload();
-      } else {
-        needsSqlRetry = true;
-      }
+      if (check.id === 'spend_cap') actionsStatus.reload();
+      if (check.id === 'approvals') changeSetsList.reload();
     }
-    if (needsSqlRetry) {
-      setSqlRetryNonce((n) => n + 1);
-    }
-  }, [actionsStatus, attentionChecks, changeSetsList]);
-
-  const handleRetrySql = useCallback(() => {
-    setSqlRetryNonce((n) => n + 1);
-  }, []);
+    if (missingSummary && !adoption.refreshing) void adoption.revalidate?.();
+    if (missingSessionEvidence && !sessions7d.refreshing) void sessions7d.revalidate?.();
+    handleRetrySql();
+  }
 
   const coreAdoptionLoading = adoption.loading || serviceUsage.loading || gateway24h.loading;
-  const coreAdoptionError = adoption.error || serviceUsage.error || gateway24h.error;
+  const coreAdoptionError = [adoption.error, serviceUsage.error, gateway24h.error].filter(Boolean).join(' · ');
   const spendCardLoading = isSpendCardLoading(serviceUsageDaily, serviceUsage);
   const spendCardError = serviceUsageDaily.error && serviceUsage.error ? serviceUsage.error : null;
   const changeDates = useMemo(
@@ -623,7 +653,10 @@ export function ValuePage() {
     const failed: Array<{ id: string; label: string; raw: string }> = [];
     if (workTypesError) failed.push({ id: 'value_runs', label: 'value evaluations', raw: workTypesError });
     if (coreAdoptionError) failed.push({ id: 'adoption', label: 'adoption and spend', raw: coreAdoptionError });
-    if (sessions7d.error) failed.push({ id: 'sessions', label: 'sessions', raw: sessions7d.error });
+    if (sessions7d.error) failed.push({ id: 'sessions', label: 'session trace checks', raw: sessions7d.error });
+    if (needGateway && fastSessions.error) {
+      failed.push({ id: 'gateway_sessions', label: 'Gateway session IDs', raw: fastSessions.error });
+    }
     if (spendCardError && !coreAdoptionError) {
       failed.push({ id: 'gateway_activity', label: 'gateway activity', raw: spendCardError });
     }
@@ -637,12 +670,15 @@ export function ValuePage() {
   }, [
     benchmarkMetricsEffectiveError,
     coreAdoptionError,
+    needGateway,
+    fastSessions.error,
     sessions7d.error,
     spendCardError,
     tablePresence.error,
     workTypesError,
   ]);
 
+  const onlyTraceError = homeErrorGroup.length === 1 && homeErrorGroup[0].id === 'sessions';
   const silentNamesText = useMemo(() => {
     const names = adoptionStats.silentHarnesses.slice(0, 2).map((h) => escapeInvisibleChars(h.harness));
     if (names.length === 0) return '';
@@ -651,10 +687,28 @@ export function ValuePage() {
     return `${names[0]}, ${names[1]} and ${adoptionStats.silentHarnesses.length - 2} more`;
   }, [adoptionStats.silentHarnesses]);
 
-  const spendUnknownReason = adoption.error ? 'Spend query unavailable' : 'No priced cost rows in the last 7 days';
+  const sessionNote = [
+    provisional ? 'Provisional count from Gateway session IDs for human users over the last 7 days.' : null,
+    traceChecksUnavailable && displayedSessions !== null && !provisional
+      ? sessions7d.error
+        ? 'Showing cached sessions (refresh failed)'
+        : 'Showing cached sessions from the last successful check.'
+      : null,
+    tracesMissing ? 'Trace checks unavailable.' : null,
+    silentNamesText
+      ? `Partial coverage because ${silentNamesText} ${adoptionStats.silentHarnesses.length === 1 ? "doesn't" : "don't"} report session IDs.`
+      : null,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const spendUnknownReason =
+    adoption.error || adoptionStats.activeDevs7d === null
+      ? 'Spend query unavailable'
+      : 'No priced cost rows in the last 7 days';
 
   const spendSubLine = adoptionStats.partlyPriced
-    ? 'List price, partly priced: some models unpriced. Billing lags about a day.'
+    ? `List price, partly priced with ${adoptionStats.unpricedModels ? 'some models unpriced' : 'some developer-days unpriced'}. Billing lags about a day.`
     : 'List price. Billing lags about a day.';
 
   const showMetricsSection =
@@ -709,9 +763,9 @@ export function ValuePage() {
         <ValueHeadlineCard
           model={headlineModel}
           loading={workTypesLoading}
-          sessions7dCount={adoptionStats.humanSessions7d}
-          sessionsLoading={sessions7d.loading}
-          sessionsFailed={Boolean(sessions7d.error) && adoptionStats.humanSessions7d === null}
+          sessions7dCount={verifiedSessions}
+          sessionsLoading={tracePending}
+          sessionsFailed={Boolean(sessions7d.error)}
           valueRunsFailed={Boolean(workTypesError)}
           onRetryValueRuns={handleRetrySql}
           workTypeBars={workTypeBars}
@@ -724,15 +778,31 @@ export function ValuePage() {
       {homeErrorGroup.length > 0 && (
         <div data-testid="home-error-banner">
           <KitBanner
-            variant="risk"
-            title={`Couldn't load: ${homeErrorGroup.map((g) => g.label).join(', ')}.`}
+            variant={onlyTraceError && displayedSessions !== null ? 'caution' : 'risk'}
+            title={
+              onlyTraceError
+                ? 'Session trace checks unavailable.'
+                : `Couldn't load: ${homeErrorGroup.map((g) => g.label).join(', ')}.`
+            }
             action={
-              <Button type="button" variant="outline" size="sm" onClick={handleRetrySql}>
-                Retry
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={onlyTraceError ? () => void sessions7d.revalidate?.() : handleRetrySql}
+                disabled={onlyTraceError && sessions7d.refreshing}
+              >
+                {onlyTraceError ? 'Retry traces' : 'Retry'}
               </Button>
             }
           >
-            <details data-testid="home-error-details" className="text-xs text-destructive">
+            {onlyTraceError && provisional && (
+              <p>
+                The session count uses Gateway session IDs. Tool activity and error checks need access to the configured
+                trace source.
+              </p>
+            )}
+            <details data-testid="home-error-details" className="text-xs break-words">
               <summary className="cursor-pointer font-medium">Show technical details</summary>
               <ul className="mt-1.5 space-y-1 font-mono text-xs">
                 {homeErrorGroup.map((g) => (
@@ -751,7 +821,10 @@ export function ValuePage() {
         <SectionEvidenceHeader
           title="Adoption and spend"
           evidence="Observed"
-          source="cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests, cap_obs.agent_sessions"
+          source={
+            'cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests' +
+            (provisional ? '' : ', cap_obs.agent_sessions')
+          }
           updatedAt={adoptionStats.lastRequestAt}
           freshness={adoption.asOf ?? sessions7d.asOf}
         />
@@ -760,7 +833,11 @@ export function ValuePage() {
           <p className="text-sm text-muted-foreground" data-testid="home-adoption-unavailable">
             Adoption and spend data is unavailable. Retry above to reload.
           </p>
-        ) : !coreAdoptionLoading && !sessions7d.loading && !sessions7d.error && !adoptionStats.hasAnyActivity ? (
+        ) : !coreAdoptionLoading &&
+          !sessionLoading &&
+          !sessions7d.error &&
+          adoptionStats.activeDevs7d === 0 &&
+          !adoptionStats.hasAnyActivity ? (
           <p className="text-sm text-muted-foreground" data-testid="value-empty-adoption">
             No developer activity in gateway usage yet. Usage rows arrive about 25 minutes after the first request.
             {missingSessionEvidence && ' Session trace data unavailable.'}
@@ -773,28 +850,26 @@ export function ValuePage() {
               value={adoptionStats.activeDevs7d !== null ? count(adoptionStats.activeDevs7d) : null}
               loading={adoption.loading && adoption.data === null}
               unknown={adoptionStats.activeDevs7d === null && !adoption.loading}
-              unknownReason={adoption.error ? 'Adoption query unavailable' : 'No active developers in the last 7 days'}
-              comparison="Human developers, last 7 days"
+              unknownReason="Adoption summary unavailable"
+              comparison="Human developers, last 7 completed UTC days"
             />
             <KitStat
               testId="home-stat-sessions"
               label="Sessions"
-              value={adoptionStats.humanSessions7d !== null ? count(adoptionStats.humanSessions7d) : null}
-              loading={adoptionStats.humanSessions7d === null && sessions7d.loading}
+              value={displayedSessions !== null ? count(displayedSessions) : null}
+              loading={displayedSessions === null && sessionLoading}
               loadingNote={sessions7d.warming ? 'Warming the SQL warehouse…' : 'Loading sessions…'}
-              unknown={adoptionStats.humanSessions7d === null && !sessions7d.loading}
-              unknownReason={sessions7d.error ? 'Sessions query unavailable' : 'Session trace data unavailable'}
-              partial={adoptionStats.silentHarnesses.length > 0 && adoptionStats.humanSessions7d !== null}
-              caveat={
+              unknown={displayedSessions === null && !sessionLoading}
+              unknownReason={
                 sessions7d.error
-                  ? 'Showing cached sessions (refresh failed)'
-                  : adoptionStats.silentHarnesses.length > 0
-                    ? `Partial: ${silentNamesText} ${adoptionStats.silentHarnesses.length === 1 ? "doesn't" : "don't"} report session IDs`
-                    : undefined
+                  ? 'Sessions query unavailable. Trace checks unavailable.'
+                  : 'Session trace data unavailable'
               }
+              partial={Boolean(sessionNote) && displayedSessions !== null}
+              caveat={sessionNote || undefined}
               comparison="Human sessions, last 7 days"
-              asOf={sessions7d.asOf}
-              refreshing={sessions7d.refreshing}
+              asOf={sessionSource.asOf}
+              refreshing={sessionSource.refreshing}
             />
             <KitStat
               testId="home-stat-spend-per-dev-day"
@@ -817,7 +892,7 @@ export function ValuePage() {
                   ? 'Gateway query unavailable'
                   : adoptionStats.gwReqs !== null
                     ? `${count(adoptionStats.gwReqs)} requests in the last 24 hours`
-                    : 'No requests in the last 24 hours'
+                    : 'Gateway requests unavailable'
               }
               comparison={
                 adoptionStats.gwReqs !== null
@@ -846,7 +921,7 @@ export function ValuePage() {
           items={attentionItems}
           loading={attentionCheckSummary.anyLoading}
           error={null}
-          uncheckedLabels={uncheckedLabels}
+          uncheckedLabels={attentionCheckSummary.uncheckedLabels}
           onRetryUnchecked={attentionCheckSummary.uncheckedLabels.length ? handleRetryUnchecked : undefined}
           emptyText="Nothing needs you right now."
         />

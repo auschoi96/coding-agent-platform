@@ -39,12 +39,13 @@ function alwaysMissing(body: SyntaxNode, source: string) {
       if (!target || (target.name !== 'VariableName' && target.name !== 'MemberExpression')) return false;
       return /^(?:cap_observation\s*\.\s*)?MissingObservation$/.test(source.slice(target.from, target.to));
     }
-    // Leave conditional exits, exception handlers and other control flow to
-    // Harbor. An early return can be the test's legitimate positive path.
+    // Skip all straight-line setup, including annotations and augmented
+    // assignments. A preceding compound statement can contain a valid return
+    // or catch a raise, so leave those cases to the actual reference proof.
     if (
-      !['ImportStatement', 'AssignStatement', 'PassStatement', 'ExpressionStatement', 'AssertStatement'].includes(
-        statement.name
-      )
+      statement.type.isError ||
+      statement.getChild('Body') ||
+      ['ReturnStatement', 'YieldStatement', 'BreakStatement', 'ContinueStatement'].includes(statement.name)
     )
       return false;
   }
