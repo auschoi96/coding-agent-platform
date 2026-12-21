@@ -438,6 +438,7 @@ export async function streamAssistantChat(params: StreamChatParams): Promise<voi
       slug: row.task_slug,
       work: row.work_type,
       goal: row.prompt_goal,
+      ...(row.lookup && { lookup: row.lookup }),
       checks: [...(row.required_metrics ?? []), ...row.report_only_metrics],
     })),
   };

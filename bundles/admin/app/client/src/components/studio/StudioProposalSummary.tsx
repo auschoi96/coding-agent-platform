@@ -162,6 +162,7 @@ export function StudioProposalSummary({ proposal }: { proposal: StudyStepProposa
               .filter(Boolean)
               .join(' · ')}
           />
+          {plan.reasoning_effort && <SummaryLine label="Codex reasoning effort" text={plan.reasoning_effort} />}
           {plan.arms.length > 0 && (
             <SummaryLine label="Compare with" text={plan.arms.map((arm) => arm.name).join(', ')} />
           )}
@@ -262,7 +263,7 @@ function attemptSelector(attempts: number | null | undefined, change: (value: nu
 function setup(plan: StudyArmsPlan, change: (plan: StudyArmsPlan) => void) {
   // Only a plain current-only draft can switch agents without invalidating
   // model choices, comparison settings or other agent-specific configuration.
-  const chooseAgent = plan.baseline_only && !plan.arms.length && !plan.current_model;
+  const chooseAgent = plan.baseline_only && !plan.arms.length && !plan.current_model && !plan.reasoning_effort;
   function update(patch: Partial<StudyArmsPlan>) {
     const next = { ...plan, ...patch };
     delete next.estimated_cost_usd;

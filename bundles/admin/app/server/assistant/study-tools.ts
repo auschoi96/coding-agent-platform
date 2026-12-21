@@ -71,6 +71,7 @@ import {
   TaskMappingError,
 } from './study-task-files';
 import { redactSecrets } from './hooks';
+import { LookupDraftError } from './study-lookup';
 import { hasMeasurementRows, unsettledLaunch, type StudioLaunchHistory } from '../../shared/studio-launch-history';
 import type { visibleDraftContext } from './studio-skills';
 
@@ -98,7 +99,21 @@ function setupSummary(setup: StudyObservedSetup | undefined) {
           trialsWithCalls: setup.mcpUsage.usedTrials,
         }
       : null,
+    ...(setup.ontologyReadOnly &&
+      setup.mcpUsage && {
+        ontology: {
+          completeRecords: setup.mcpUsage.knownTrials === setup.trials,
+          searchTrials: ontologyTrials(setup, 'ontology_search'),
+          assetTrials: ontologyTrials(setup, 'ontology_get_asset_info'),
+        },
+      }),
   };
+}
+
+function ontologyTrials(setup: StudyObservedSetup, tool: string) {
+  const server = setup.mcpServers?.[0];
+  if (!server || !setup.mcpUsage) return null;
+  return setup.mcpUsage.services.find((s) => s.name === server)?.tools.find((t) => t.name === tool)?.trials ?? 0;
 }
 
 // Only a verified candidate retains a baseline rate in the readout. Never
@@ -111,6 +126,7 @@ function pairedComparison(evidence: StudyRunEvidence | undefined) {
     low !== null && high !== null && -1 <= low && low < high && low <= delta && delta <= high && high <= 1;
   return {
     currentPassRate: baselineRate,
+    maximumPossibleLift: 1 - baselineRate,
     candidatePassRate: passRate,
     delta,
     low: interval ? low : null,
@@ -144,7 +160,10 @@ export interface StudyToolDeps {
   onStudyIntake?: (proposal: StudyIntakeProposal) => void;
   onStudyProposal?: (proposal: StudyStepProposal) => void;
   taskDraft?: { study: StudySpecRevision; slug: string; denylist: string[]; original?: StudioTaskDraft };
-  onTaskRejected?: (draft?: StudioTaskDraft, reason?: 'layout' | 'test_hook' | 'screening' | 'invalid') => void;
+  onTaskRejected?: (
+    draft?: StudioTaskDraft,
+    reason?: 'layout' | 'test_hook' | 'lookup' | 'screening' | 'invalid'
+  ) => void;
   onStudyTaskProposal?: (proposal: StudyTaskFilesProposal) => void;
   proposeDraft?: (
     input: Omit<SignDraftProposalInput, 'userId' | 'sessionId'>
@@ -361,6 +380,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
         return Promise.resolve(ok(deps.wrap, 'propose_study_task_files', { taskSlug: draft.slug, staged: false }));
       } catch (error) {
         if (screened && error instanceof TaskMappingError) deps.onTaskRejected?.(args);
+        else if (screened && error instanceof LookupDraftError) deps.onTaskRejected?.(undefined, 'lookup');
         else
           deps.onTaskRejected?.(
             undefined,
@@ -376,7 +396,10 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           content: [
             {
               type: 'text',
-              text: 'Task files did not pass validation. Use the exact saved metric names and allowed file layout, with synthetic details only.',
+              text:
+                screened && error instanceof LookupDraftError
+                  ? error.message
+                  : 'Task files did not pass validation. Use the exact saved metric names and allowed file layout, with synthetic details only.',
             },
           ],
           isError: true,
@@ -703,7 +726,8 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
               'When noPriorBaseline is true, incomplete means only that current lacks a historical comparison. ' +
               'A startupFailure means all recorded attempts including retries stopped before agent execution. No score exists for that setup. ontology_discovery means the runner could not verify the required tools. Check discovery as the trial identity before retesting. ' +
               'In pairedComparison, delta measures candidate minus current in the same launch. Bounds are null when an interval cannot be estimated. ' +
-              'Setup names over four entries are withheld. Configuration does not prove use. MCP calls do not identify a completed answer.',
+              'Setup names over four entries are withheld. Configuration does not prove use. MCP calls do not identify a completed answer. Search and asset counts can overlap. Maximum possible lift is 1 minus the paired baseline rate.',
+            guidedLookups: latest.claims_matrix?.rows.filter((row) => row.lookup).length,
             runs: recent.map((r) => ({
               runId: r.runId,
               comparison: r.comparison,
@@ -1000,6 +1024,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             'attempts',
             'n_concurrent',
             'current_model',
+            'reasoning_effort',
             'arms',
             'estimated_cost_usd',
             'mde_note',

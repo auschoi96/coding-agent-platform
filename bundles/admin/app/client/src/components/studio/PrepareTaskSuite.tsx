@@ -242,6 +242,10 @@ async function watchProof(signal: AbortSignal, proof: Proof, stagingId: string, 
           ['failed_proof', 'failed_lint'].includes(summary.status)
         ) {
           const points = summary.proofPoints;
+          if (summary.proofErrors?.includes('studio_lookup_metric'))
+            throw new FailedProof(
+              'The lookup check must accept the reference and reject the competing interpretation. Review the rule, sample records and weak answer.'
+            );
           if (summary.proofErrors?.some((reason) => reason.includes('studio_incomplete')))
             throw new FailedProof(
               'The grader couldn’t complete all required checks. Review the sample data and example answers.'

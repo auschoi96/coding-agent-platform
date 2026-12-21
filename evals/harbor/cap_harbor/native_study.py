@@ -123,7 +123,7 @@ def check_evidence(root: Path, arm: arms.Arm) -> None:
             raise ValueError("missing or mismatched native study setup evidence")
 
 
-def validate_suite(code_dir: Path, suite: str, expected_digest: str, is_canary) -> None:
+def validate_suite(code_dir: Path, suite: str, expected_digest: str, is_canary) -> dict[str, tuple[str, str, str]]:
     """Use Harbor's exact task checksums and the non-canary digest used by results.trial_rows."""
     import yaml
     from harbor.models.task.task import Task
@@ -145,6 +145,7 @@ def validate_suite(code_dir: Path, suite: str, expected_digest: str, is_canary) 
             raise ValueError("only a boolean environment.force_build is supported")
     checksums = set()
     names = set()
+    lookups = {}
     for entry in doc["tasks"]:
         if not isinstance(entry, dict) or set(entry) != {"path"} or not isinstance(entry["path"], str):
             raise ValueError("native study requires local path-only task entries")
@@ -166,5 +167,80 @@ def validate_suite(code_dir: Path, suite: str, expected_digest: str, is_canary) 
         native_replay_plan(task.paths.environment_dir, cfg.environment)
         if not is_canary(path):
             checksums.add(task.checksum)
+            if "studio_lookup_metric" in cfg.metadata or "studio_lookup_digest" in cfg.metadata:
+                metric = cfg.metadata.get("studio_lookup_metric")
+                digest = cfg.metadata.get("studio_lookup_digest")
+                if (not isinstance(metric, str) or not re.fullmatch("[a-z][a-z0-9_]{0,63}", metric)
+                        or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):
+                    raise ValueError("incomplete lookup metadata")
+                lookups[task.name] = (task.checksum, metric, digest)
     if not checksums or hashlib.sha256("\n".join(sorted(checksums)).encode()).hexdigest() != expected_digest:
         raise ValueError("local tasks do not match the sealed study_suite_digest")
+    return lookups
+
+
+def bind_lookups(matrix: dict, tagged: dict[str, tuple[str, str, str]]) -> dict[str, str]:
+    """Bind the installed tasks to the independently sealed rules, including the empty legacy case."""
+    expected = {}
+    for case in matrix["rows"]:
+        if "lookup" not in case:
+            continue
+        slug, lookup = case["task_slug"], case["lookup"]
+        if (slug in expected or set(lookup) != {"source", "rule", "alternative", "metric"}
+                or not all(isinstance(v, str) and v for v in lookup.values())
+                or lookup["metric"] not in case["required_metrics"]):
+            raise ValueError("invalid study lookup")
+        # Match canonicalJsonStringify on this fixed object of string values.
+        encoded = json.dumps(lookup, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        expected[slug] = (lookup["metric"], hashlib.sha256(encoded).hexdigest())
+    found = {name.split("/")[-1]: (metric, digest) for name, (_, metric, digest) in tagged.items()}
+    if len(found) != len(tagged) or found != expected:
+        raise ValueError("installed tasks do not match the sealed lookup cases")
+    return {name: checksum for name, (checksum, _, _) in tagged.items()}
+
+
+def sealed_lookups(results_table, labels, suite, tagged):
+    """Read only this study as cap-eval before model spend. Never infer intent from an uploaded tag."""
+    from pyspark.sql import SparkSession, functions as F
+
+    try:
+        if not re.fullmatch(r"[A-Za-z_0-9]+\.cap_evals\.harbor_trials", results_table or ""):
+            raise ValueError
+        table = results_table.removesuffix("harbor_trials") + "study_specs_v1"
+        rows = (SparkSession.builder.getOrCreate().table(table)
+                .where(F.col("study_id") == labels["study_id"])
+                .select("revision_num", "status", "value_card_digest", "study_lock_digest", "claims_matrix_json")
+                .orderBy(F.col("revision_num").desc()).limit(2).collect())
+        row = rows[0]
+        if (len(rows) == 2 and rows[1].revision_num == row.revision_num
+                or str(row.revision_num) != labels["study_revision"]
+                or row.status not in {"study_locked", "calibrated", "running", "completed"}
+                or row.value_card_digest != labels["value_card_digest"]
+                or row.study_lock_digest != labels["study_lock_digest"]):
+            raise ValueError
+        matrix = json.loads(row.claims_matrix_json)
+        if matrix["suite_name"] != suite:
+            raise ValueError
+        return bind_lookups(matrix, tagged)
+    except Exception:
+        raise ValueError("could not verify the sealed lookup cases against the installed suite") from None
+
+
+def observed_lookup(root: Path, arm: arms.Arm, harness: str, targets: dict[str, str]) -> bool:
+    """An invocation on a scored, tagged case, never discovery or a control. No reward threshold."""
+    from harbor.models.trial.result import TrialResult
+    from cap_harbor.ontology_lookup import lookup_tools
+
+    if not targets or arm.name == "current" or arm.mcp_tools != arms.ONTOLOGY_TOOLS:
+        return False
+    check_evidence(root, arm)
+    for path in (root / "round-01").glob("*/result.json"):
+        trial = TrialResult.model_validate_json(path.read_text())
+        settings = trial.config.environment.kwargs
+        if (trial.reward_valid and trial.task_name in targets and trial.task_checksum == targets[trial.task_name]
+                and trial.trial_name == path.parent.name and trial.agent_info.name == harness
+                and trial.agent_result is not None and not trial.config.agent.load_trajectory
+                and not trial.config.source_trial and settings.get("trial_arm") == arm.name
+                and settings.get("trial_run_id") == arm.run_id and lookup_tools(path.parent, harness)):
+            return True
+    return False

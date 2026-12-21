@@ -110,7 +110,9 @@ const record = z
     calibration: calibrationStatus.optional(),
     measurement: measurementStatus.optional(),
     access: ontologyCheck.optional(),
-    stopped: z.object({ jobId, reason: z.enum(['cancelled', 'timeout', 'skipped', 'failed']) }).optional(),
+    stopped: z
+      .object({ jobId, reason: z.enum(['cancelled', 'timeout', 'skipped', 'failed', 'lookup_unverified']) })
+      .optional(),
   })
   .refine((r) => !r.calibration || (r.kind === 'calibration' && r.status === 'running'))
   .refine((r) => !r.measurement || (r.kind === 'measurement' && r.status === 'running'))

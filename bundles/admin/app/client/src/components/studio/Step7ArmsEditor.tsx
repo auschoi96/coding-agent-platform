@@ -123,6 +123,7 @@ export function Step7ArmsEditor({
   const ontology = isOntologySetup(armsPlan);
   function onChange(next: StudyArmsPlan) {
     if (ontology && !isOntologySetup(next)) delete next.ontology_domain;
+    if (next.job_key !== 'cap_harbor_codex') delete next.reasoning_effort;
     changePlan(next);
   }
   const nextRowKeyRef = useRef(armsPlan.arms.length);
@@ -246,6 +247,26 @@ export function Step7ArmsEditor({
             placeholder="anthropic/<catalog>.cap_gateway.<service>"
           />
         </div>
+        {armsPlan.job_key === 'cap_harbor_codex' && (
+          <div className="space-y-1">
+            <Label htmlFor="step7-reasoning-effort">Codex reasoning effort</Label>
+            <select
+              id="step7-reasoning-effort"
+              disabled={!editable}
+              className="w-full rounded-md border border-border bg-background px-2.5 py-1.5 text-sm"
+              value={armsPlan.reasoning_effort ?? ''}
+              onChange={(e) => {
+                const next = { ...armsPlan };
+                if (e.target.value === 'high') next.reasoning_effort = 'high';
+                else delete next.reasoning_effort;
+                onChange(next);
+              }}
+            >
+              <option value="">Job default</option>
+              <option value="high">High</option>
+            </select>
+          </div>
+        )}
         <div className="space-y-1">
           <Label htmlFor="step7-estimated-cost">Estimated cost USD (optional)</Label>
           <input

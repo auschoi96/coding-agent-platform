@@ -221,7 +221,7 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
     }
   });
 
-  it('detects real coding_default Opus-vs-Sonnet LIVE-vs-repo drift and sets pricingDestinationModel strictly from LIVE UC destination', async () => {
+  it('flags a changed coding_default primary and a stale cap_assistant fallback while pricing live destinations', async () => {
     const apiCall: ApiCall = vi.fn((_m: string, reqPath: string) => {
       if (reqPath === '/api/2.0/workspace/export') {
         return Promise.resolve(
@@ -297,8 +297,8 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
         return Promise.resolve(
           makeLiveUcModelService(
             'cap_cat.cap_gateway.cap_assistant',
-            'system.ai.databricks-claude-sonnet-5-5',
-            'system.ai.databricks-claude-sonnet-5'
+            'system.ai.databricks-gpt-6-3-astra',
+            'system.ai.databricks-claude-sonnet-5-5'
           )
         );
       }
@@ -349,15 +349,16 @@ describe('Item (9) server/parts.ts — Repo contract, LIVE-vs-repo drift, parity
       },
     });
 
-    // Until the upgrade lands, price the installed assistant using its live Sonnet destination.
+    // The primary already matches. A leftover fallback alone must still signal drift.
     const assistant = res.body.models.rows.find((r) => r.shortName === 'cap_assistant');
     expect(assistant).toMatchObject({
       isAdminOnly: true,
       hasDrift: true,
-      pricingDestinationModel: 'system.ai.databricks-claude-sonnet-5-5',
+      driftSummary: 'live fallback [system.ai.databricks-claude-sonnet-5-5] != repo [none]',
+      pricingDestinationModel: 'system.ai.databricks-gpt-6-3-astra',
       repo: {
         destinations: ['system.ai.databricks-gpt-6-3-astra'],
-        fallbacks: ['system.ai.databricks-claude-sonnet-5-5', 'system.ai.databricks-claude-sonnet-5'],
+        fallbacks: [],
       },
     });
   });

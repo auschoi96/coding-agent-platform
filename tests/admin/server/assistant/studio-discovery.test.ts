@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { discoverStudioAssets } from '@app/server/assistant/studio-discovery';
+import { discoverStudioAssets, verifyInstalledLookups } from '@app/server/assistant/studio-discovery';
+import { lookupMetadata, lookupNotice } from '@app/server/assistant/study-lookup';
 import { computeHarborTaskChecksum } from '@app/server/tasks-staging';
 import type { ApiCall, SqlRunner } from '@app/server/install-record';
 
@@ -91,6 +92,48 @@ function fixture(extra: Record<string, string> = {}) {
 }
 
 describe('current Studio inventory', () => {
+  it('matches the reviewed rule to the installed task and rejects stale or contradictory lookups', async () => {
+    const lookup = {
+      metric: 'correct_scope',
+      source: 'Operations glossary v3',
+      rule: 'Use only scanned shipments',
+      alternative: 'Count printed labels',
+    };
+    const row = {
+      claim_id: 'C1',
+      task_slug: example,
+      origin: 'uploaded' as const,
+      work_type: 'report',
+      claims_covered: ['C1'],
+      prompt_goal: 'Prepare the KPI',
+      gating_reward_rule: 'correct_scope == 1',
+      required_metrics: ['correct_scope'],
+      report_only_metrics: [],
+      lookup,
+    };
+    const matrix = { suite_name: 'envs/prod/suites/clients.yaml', rows: [row] };
+    const make = (instruction = 'Prepare the shipping KPI', stamp = lookupMetadata(lookup)) =>
+      fixture({
+        [suiteRoot + 'clients.yaml']: yaml(example),
+        [taskRoot + example + '/task.toml']:
+          '[task]\nname = "examples/' + example + '"\n[metadata]\n' + stamp.join('\n') + '\n',
+        [taskRoot + example + '/instruction.md']: instruction + lookupNotice(true),
+      }).deps;
+    await verifyInstalledLookups(make(), matrix, true);
+    await expect(verifyInstalledLookups(make(), matrix, false)).rejects.toThrow();
+    for (const deps of [
+      make('Work offline'),
+      make(lookup.rule),
+      make(undefined, []),
+      make(undefined, lookupMetadata({ ...lookup, source: 'Replaced source' })),
+      fixture().deps,
+    ]) {
+      await expect(verifyInstalledLookups(deps, matrix, true)).rejects.toThrow();
+    }
+    const untouched = make();
+    await verifyInstalledLookups(untouched, { ...matrix, rows: [{ ...row, lookup: undefined }] }, true);
+    expect(untouched.apiCall).not.toHaveBeenCalled();
+  });
   it('matches Mason SDK by task example and scoped runtime names, returning only published names and installed proof counts', async () => {
     const { deps, root, proof } = fixture();
     const result = await discoverStudioAssets(deps);

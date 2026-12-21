@@ -71,7 +71,7 @@ function matchedTasks(paired: StudyRunEvidence, current: StudyReadoutRun, candid
   return { examples, currentTrials, trials, currentPassed: sum((r) => r.currentPassed), passed: sum((r) => r.passed) };
 }
 
-function explainTie(matched: ReturnType<typeof matchedTasks>) {
+function explainTie(matched: ReturnType<typeof matchedTasks>, suggestRetest: boolean) {
   const { examples } = matched;
   let observation = 'The averages tied. Individual task results could still differ.';
   if (examples) {
@@ -81,7 +81,10 @@ function explainTie(matched: ReturnType<typeof matchedTasks>) {
       ? `Pass rates matched on ${scope}. Current passed ${matched.currentPassed}/${matched.currentTrials} trials and the candidate passed ${matched.passed}/${matched.trials}.`
       : 'Gains on some tasks offset losses on others.';
   }
-  return `${observation} This tie cannot tell us which setup is better or prove they are equivalent. Retest both setups on more representative tasks where you expect a difference.`;
+  const note = `${observation} This tie cannot tell us which setup is better or prove they are equivalent.`;
+  return suggestRetest
+    ? note + ' Retest both setups on more representative tasks where you expect a difference.'
+    : note;
 }
 
 export function comparisonEvidence(study: StudySpecRevision, id: string, group: StudyReadoutRun[]) {
@@ -121,20 +124,29 @@ export function comparisonEvidence(study: StudySpecRevision, id: string, group: 
   return { current, others, comparison, paired };
 }
 
-export function setupComparisons(study: StudySpecRevision, runs: StudyReadoutRun[]) {
+// Group projected runs before interpreting configuration or tool evidence.
+function measurements(study: StudySpecRevision, runs: StudyReadoutRun[]) {
   const groups = new Map<string, StudyReadoutRun[]>();
-  for (const run of runs.map(projectReadoutRun)) {
+  for (const run of runs) {
     if (!groups.has(run.comparison)) groups.set(run.comparison, []);
     groups.get(run.comparison)!.push(run);
   }
   return [...groups].map(([id, group]) => {
     const { current, others, comparison, paired } = comparisonEvidence(study, id, group);
+    const mcp = paired && current && comparison ? interpretMcp(current, comparison) : undefined;
+    return { id, group, current, others, comparison, paired, mcp };
+  });
+}
+
+export function setupComparisons(study: StudySpecRevision, runs: StudyReadoutRun[]) {
+  return measurements(study, runs.map(projectReadoutRun)).map((measurement) => {
+    const { current, comparison, paired, mcp } = measurement;
     const matched = paired && current && comparison ? matchedTasks(paired, current, comparison) : undefined;
     const tieNote =
       paired && isZeroWidthTie(paired) && comparison?.verdict === 'inconclusive' && matched
-        ? explainTie(matched)
+        ? explainTie(matched, !mcp || mcp.status === 'called')
         : undefined;
-    return { id, group, current, others, comparison, paired, matched, tieNote };
+    return { ...measurement, matched, tieNote };
   });
 }
 
@@ -142,9 +154,10 @@ export function setupComparisons(study: StudySpecRevision, runs: StudyReadoutRun
 // never become the headline for a run whose results are still pending.
 export function measurementSummary(study: StudySpecRevision, runs: StudyReadoutRun[], focusRun?: string) {
   const id = focusRun ?? runs[0]?.comparison;
-  const group = runs.filter((r) => r.comparison === id);
-  if (!id || !group.length) return 'No matching measurement is available yet.';
-  const startup = group.map(projectReadoutRun).find((r) => r.observedSetup?.startupFailure);
+  const [measurement] = measurements(study, runs.filter((r) => r.comparison === id).map(projectReadoutRun));
+  if (!id || !measurement) return 'No matching measurement is available yet.';
+  const { group, current, comparison, paired, mcp } = measurement;
+  const startup = group.find((r) => r.observedSetup?.startupFailure);
   if (startup?.observedSetup?.startupFailure) {
     const cause =
       startup.observedSetup.startupFailure === 'ontology_discovery'
@@ -152,7 +165,6 @@ export function measurementSummary(study: StudySpecRevision, runs: StudyReadoutR
         : 'Sandbox setup failed before the agent started.';
     return cause + (group.length === 1 ? ' This setup has no score.' : ' This setup has no score to compare.');
   }
-  const { current, comparison, paired } = comparisonEvidence(study, id, group);
   if (study.arms_plan?.baseline_only) {
     const ev = current?.evidence;
     if (
@@ -185,9 +197,10 @@ export function measurementSummary(study: StudySpecRevision, runs: StudyReadoutR
   if (!paired || !comparison || !current)
     return 'Review each measured setup. There is no single verified comparison to summarize.';
   const uncertainty = comparison.verdict === 'inconclusive' ? ' The comparison is inconclusive.' : '';
-  if (paired.delta === 0) return `Both setups averaged ${readoutPercent(paired.passRate!)}.${uncertainty}`;
+  const caveat = mcp && mcp.status !== 'called' ? ' ' + mcp.summary : '';
+  if (paired.delta === 0) return `Both setups averaged ${readoutPercent(paired.passRate!)}.${uncertainty}${caveat}`;
   const direction = paired.delta! > 0 ? 'higher' : 'lower';
-  return `${escapeInvisibleChars(paired.arm)} averaged ${readoutPercent(paired.passRate!)}, ${(100 * Math.abs(paired.delta!)).toFixed(1)} percentage points ${direction} than the current setup (${readoutPercent(paired.baselineRate!)}).${uncertainty}`;
+  return `${escapeInvisibleChars(paired.arm)} averaged ${readoutPercent(paired.passRate!)}, ${(100 * Math.abs(paired.delta!)).toFixed(1)} percentage points ${direction} than the current setup (${readoutPercent(paired.baselineRate!)}).${uncertainty}${caveat}`;
 }
 
 const mean = z.number().min(0).max(1);
@@ -347,6 +360,81 @@ export function startupFailureNote(s: StudyObservedSetup) {
 }
 
 const ontologyTools = new Set(STUDIO_MCP_TOOLS.split(','));
+
+interface McpInterpretation {
+  status: 'called' | 'unverified' | 'discovery_only' | 'unused';
+  summary: string;
+  guidance: string;
+}
+
+// Interpret only the isolated candidate in an already verified comparison.
+// usedTrials covers every MCP service, including unrelated ones.
+function interpretMcp(current: StudyReadoutRun, candidate: StudyReadoutRun): McpInterpretation | undefined {
+  const base = current.observedSetup;
+  const setup = candidate.observedSetup;
+  if (
+    !base ||
+    !setup ||
+    current.originalReference ||
+    current.referenceAfterExclusion ||
+    candidate.originalReference ||
+    candidate.referenceAfterExclusion ||
+    base.startupFailure ||
+    setup.startupFailure ||
+    base.absentSdkPackage ||
+    base.mcpServers?.length !== 0 ||
+    setup.mcpServers?.length !== 1 ||
+    base.skills?.length !== 0 ||
+    setup.skills?.length !== 0 ||
+    base.harness !== setup.harness ||
+    base.harnessVersion !== setup.harnessVersion ||
+    base.modelService !== setup.modelService
+  )
+    return;
+
+  const server = setup.mcpServers[0];
+  const ontology = setup.ontologyReadOnly;
+  const capability = ontology ? 'Unity Ontology' : isGenieService(server) ? 'Genie One' : server;
+  const usage = setup.mcpUsage;
+  const services =
+    usage?.services.filter((s) => (isGenieService(server) ? isGenieService(s.name) : s.name === server)) ?? [];
+  const tools = services.flatMap((s) => s.tools);
+  const discovery = ontology && tools.some((t) => t.name === 'ontology_list_domains');
+  const lookup = ontology && tools.some((t) => t.name === 'ontology_search' || t.name === 'ontology_get_asset_info');
+  const coverage = usage
+    ? `Tool records cover ${usage.knownTrials} of ${setup.trials} candidate trials.`
+    : 'Complete tool records are unavailable.';
+  const complete = usage?.knownTrials === setup.trials;
+  if (lookup || (!ontology && tools.length)) {
+    return {
+      status: 'called',
+      summary: lookup ? 'Unity Ontology search or asset lookup was recorded.' : `The candidate called ${capability}.`,
+      guidance: (complete ? '' : coverage + ' ') + 'A call does not confirm a successful answer.',
+    };
+  }
+  if (!complete) {
+    return {
+      status: 'unverified',
+      summary: discovery
+        ? 'The candidate requested Unity Ontology domains. Search and asset lookup remain unverified.'
+        : `The candidate’s use of ${capability} is unverified.`,
+      guidance:
+        `${coverage} Check tool logging before drawing conclusions about use.` +
+        (discovery ? ' A call does not confirm a successful answer.' : ''),
+    };
+  }
+  const limit = discovery
+    ? 'Domain discovery alone cannot confirm a successful answer or show whether lookup helps.'
+    : 'Tool records are complete. The scores cannot show whether using this tool helps.';
+  const need = ontology ? 'a lookup' : 'the tool';
+  return {
+    status: discovery ? 'discovery_only' : 'unused',
+    summary: discovery
+      ? 'Unity Ontology calls were limited to domain discovery. No search or asset lookup was recorded.'
+      : `${capability} was configured but unused (0 of ${setup.trials} candidate ${setup.trials === 1 ? 'trial' : 'trials'}).`,
+    guidance: `${limit} Check the tasks for locally supplied definitions or offline-only instructions. Retest both setups on tasks that need ${need} and verify the calls.`,
+  };
+}
 
 // A tool list records distinct names per trial. Only a service containing exclusively
 // ontology tools gives a deduplicated trial count across those tools.
@@ -598,11 +686,13 @@ export function studyResultsV1(study: StudySpecRevision, state: StudyReadoutLoad
   const plan = study.arms_plan?.report_pair;
   const baselineOnly = study.arms_plan?.baseline_only;
   const runIds = new Set(state.runs.map((r) => r.runId));
+  const runs = state.runs.map(projectReadoutRun);
+  const mcpByCandidate = new Map(measurements(study, runs).map(({ comparison, mcp }) => [comparison, mcp]));
   return {
     version: 1,
     revision: study.revision_num,
     metrics,
-    runs: state.runs.map((run) => {
+    runs: runs.map((run) => {
       const ev = ['broken', 'incomplete', 'not_tested', 'sandbox_void'].includes(run.verdict.toLowerCase())
         ? undefined
         : run.evidence;
@@ -610,6 +700,7 @@ export function studyResultsV1(study: StudySpecRevision, state: StudyReadoutLoad
       const reference =
         baselineOnly && current && ev.passRate != null && (run.originalReference || run.referenceAfterExclusion);
       const p = run.pair;
+      const mcp = mcpByCandidate.get(run);
       const lockedPair =
         p &&
         plan &&
@@ -619,7 +710,8 @@ export function studyResultsV1(study: StudySpecRevision, state: StudyReadoutLoad
         state.runs.some((r) => r.comparison === run.comparison && r.runId === p.referenceRun);
       return {
         runId: run.runId,
-        ...setupFields(run),
+        ...(run.observedSetup && { observedSetup: run.observedSetup }),
+        ...(mcp && { mcpInterpretation: mcp }),
         currentRunId: runIds.has(run.comparison) ? run.comparison : null,
         verdict: exportVerdicts.has(run.verdict) ? run.verdict : null,
         costUsd: run.costUsd,

@@ -84,6 +84,39 @@ describe('Step7ArmsEditor (lossless Step 7 editable arms[])', () => {
     dom.cleanup();
   });
 
+  it('offers high effort only for Codex and clears it on default or harness change', async () => {
+    const initial: StudyArmsPlan = { job_key: 'cap_harbor_codex', attempts: 2, arms: [], baseline_only: true };
+    const onChange = vi.fn<(plan: StudyArmsPlan) => void>();
+    const view = (armsPlan: StudyArmsPlan, locked = false) => (
+      <Step7ArmsEditor
+        armsPlan={armsPlan}
+        isStudyLocked={locked}
+        canEdit
+        busy={false}
+        subagentsDir=""
+        onChange={onChange}
+        onProposeCanonicalByoArms={vi.fn()}
+      />
+    );
+    const mounted = mountReact(view(initial), dom.container);
+    const field = () => byId(dom.container, 'step7-reasoning-effort');
+    expect(reactPropsOf(field()!)?.value).toBe('');
+    await setVal(field(), 'high');
+    const high = onChange.mock.calls.at(-1)![0];
+    expect(high).toStrictEqual({ ...initial, reasoning_effort: 'high' });
+    mounted.rerender(view(high, true));
+    expect(reactPropsOf(field()!)).toMatchObject({ value: 'high', disabled: true });
+    mounted.rerender(view(high));
+    await setVal(field(), '');
+    expect(onChange.mock.calls.at(-1)![0]).toStrictEqual(initial);
+    await setVal(byId(dom.container, 'step7-job-key'), 'cap_harbor_regression');
+    const claude = onChange.mock.calls.at(-1)![0];
+    expect(claude).toStrictEqual({ ...initial, job_key: 'cap_harbor_regression' });
+    mounted.rerender(view(claude));
+    expect(field()).toBeUndefined();
+    mounted.unmount();
+  });
+
   it('edits one optional display name on the isolated plan and drops it when the candidate is removed', async () => {
     const initial: StudyArmsPlan = {
       job_key: 'cap_harbor_regression',

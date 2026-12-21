@@ -90,7 +90,7 @@ the file. The config's `update_time` and `updated_user_id` (same API call) say w
 | Job | Harness | Parameters |
 |---|---|---|
 | `cap-harbor-regression` | Claude Code | `suite`, `agent` (`oracle` or `nop` spend no tokens), `model` (`anthropic/<catalog>.cap_gateway.<service>`), `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers`, `shipped_components`, `arms` |
-| `cap-harbor-codex` | Codex (paused: run it only to look, playbook section 7) | `suite`, `model` (`openai/<catalog>.cap_gateway.<service>`), `reasoning_effort`, `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers`, `shipped_components` |
+| `cap-harbor-codex` | Codex (on demand, playbook section 7) | `suite`, `model` (`openai/<catalog>.cap_gateway.<service>`), `reasoning_effort`, `attempts`, `n_concurrent`, `baseline_run_ids`, `variant`, `skills`, `mcp_servers`, `shipped_components` |
 
 Start one as the admin after a yes; the Job runs as `cap-eval`. Find the ID with `databricks jobs list --name <job> -p P -o json | jq -r
 '.[0].job_id'`, then:

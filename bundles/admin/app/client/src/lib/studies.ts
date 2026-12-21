@@ -166,6 +166,7 @@ export function createStudy(payload: CreateStudyPayload): Promise<StudyMutationR
 export function isBareCurrentArmPlaceholder(arm: StudyArmsPlan['arms'][number]): boolean {
   if ((arm.name ?? '').trim() !== 'current') return false;
   const hasAnyConfig =
+    'reasoning_effort' in arm ||
     Boolean(arm.kind && arm.kind !== 'harness') ||
     Boolean(arm.agent?.trim()) ||
     Boolean(arm.model?.trim()) ||

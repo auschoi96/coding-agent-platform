@@ -193,6 +193,45 @@ describe('trust-check-actions', () => {
     expect(req.params.arms[2]).not.toHaveProperty('instructions_file');
   });
 
+  it('uses sealed high effort for Codex calibration only and leaves the default absent', () => {
+    const study = makeSealedStudy({
+      arms_plan: {
+        job_key: 'cap_harbor_codex',
+        current_model: 'openai/demo_cat.cap_gateway.coding_codex',
+        attempts: 5,
+        shipped_components: 'none',
+        arms: [{ name: 'candidate' }],
+      },
+    });
+    const inherited = buildCalibrationPrepareRequest(study);
+    expect(inherited.params).not.toHaveProperty('reasoning_effort');
+    study.arms_plan!.reasoning_effort = 'high';
+    expect(buildCalibrationPrepareRequest(study).params).toStrictEqual({
+      ...inherited.params,
+      reasoning_effort: 'high',
+    });
+    expect(buildKnownAnswerPrepareRequest(study).params).not.toHaveProperty('reasoning_effort');
+    study.arms_plan!.job_key = 'cap_harbor_regression';
+    expect(() => buildCalibrationPrepareRequest(study)).toThrow(/reasoning_effort/);
+    expect(canLaunchStudyCalibration(study, true)).toBe(false);
+  });
+
+  it('refuses a calibration review with changed effort before confirmation', async () => {
+    const study = makeSealedStudy({
+      arms_plan: { job_key: 'cap_harbor_codex', attempts: 1, arms: [], baseline_only: true, reasoning_effort: 'high' },
+    });
+    const review = (params_summary: string) => {
+      const card = { job_key: 'cap_harbor_codex', n_concurrent: 4, params_summary };
+      vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ card })));
+      return prepareCalibrationForStudy(study);
+    };
+    await expect(review('job=cap_harbor_codex effort=high')).resolves.toHaveProperty('card');
+    for (const summary of ['', 'effort=medium', 'effort=high effort=low'])
+      await expect(review(summary)).rejects.toThrow(/reasoning effort/);
+    delete study.arms_plan!.reasoning_effort;
+    await expect(review('effort=high')).rejects.toThrow(/reasoning effort/);
+  });
+
   it('refuses missing Claude instructions and refuses Claude-only instructions on Codex', () => {
     const study = makeSealedStudy();
     expect(() => buildCalibrationPrepareRequest(study)).toThrow(/stage/i);

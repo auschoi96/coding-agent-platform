@@ -1553,6 +1553,7 @@ def run_interleaved_arms(
     cap: float | None = None,
     poll: float | None = None,
     on_round_complete=None,
+    first_round_check=None,
 ) -> dict[str, ArmOutcome]:
     """H4 (E1.3a): execute multi-arm runs attempt-by-attempt in interleaved rounds (`round_id = 1..attempts`).
 
@@ -1615,6 +1616,10 @@ def run_interleaved_arms(
                         returncodes[name] = rc
                     if res and not resumed_codes[name]:
                         resumed_codes[name] = res
+        # Only a newly designed guided lookup comparison opts in. Keep both
+        # sides together, including when one was never able to start.
+        if round_id == 1 and first_round_check is not None and not first_round_check():
+            break
         if on_round_complete is not None and round_id < n_rounds:
             round_survivors = [p for p in active if p.arm.name not in errors and p.arm.name not in stopped_early]
             if round_survivors:
@@ -2285,14 +2290,15 @@ def main(argv: list[str] | None = None) -> int:
         )
     except ValueError as e:
         p.error(f"--arms: {e}")
+    lookup_targets = {}
     try:
         study_labels = validate_study_args(a, arms)
         if arms[0].native_settings():
             from cap_harbor.native_study import validate_suite
             from gate import canaries_of
 
-            validate_suite(Path(a.code_dir), a.suite, study_labels["study_suite_digest"],
-                           lambda path: _is_canary_task(path, loaded_profile, canaries_of)[0])
+            tagged = validate_suite(Path(a.code_dir), a.suite, study_labels["study_suite_digest"],
+                                    lambda path: _is_canary_task(path, loaded_profile, canaries_of)[0])
     except ValueError as e:
         p.error(str(e))
     multi = len(arms) > 1
@@ -2323,6 +2329,10 @@ def main(argv: list[str] | None = None) -> int:
         ontology_access.require_access(a.ontology_access, trial)
     else:
         w = WorkspaceClient()
+    if arms[0].ontology_control:
+        from cap_harbor.native_study import sealed_lookups
+
+        lookup_targets = sealed_lookups(a.results_table, study_labels, a.suite, tagged)
     # G1 + H2 Choice A: snapshot each arm's configured priority-1 destination and active fallback routes before spend.
     configured_routing = {
         m: resolve_configured_routing(w, m)
@@ -2446,13 +2456,34 @@ def main(argv: list[str] | None = None) -> int:
                 on_round_complete = _on_round_complete
 
             if multi or use_early_stop:
+                lookup_verified = False
+
+                def _first_round_check() -> bool:
+                    nonlocal lookup_verified
+                    from cap_harbor.native_study import observed_lookup
+
+                    candidate = plans[1]
+                    try:
+                        lookup_verified = observed_lookup(candidate.local_out, candidate.arm, a.agent, lookup_targets)
+                    except Exception:
+                        # Do not expose logs, model text or customer records. Both
+                        # finalizers still scrub the first round before exit.
+                        lookup_verified = False
+                    print(f"CAP_ONTOLOGY_LOOKUP_V1 {a.run_id} {'observed' if lookup_verified else 'unverified'}", flush=True)
+                    return lookup_verified
+
                 outcomes = run_interleaved_arms(
                     plans,
                     a.attempts,
                     lambda plan, round_id, mode: run_arm_round(plan, round_id, a, env, log_mode=mode),
                     lambda plan, rc, res: finalize_arm(plan, a, scrub_values, model_mismatches, returncode=rc, resumed=res),
                     on_round_complete=on_round_complete,
+                    **({"first_round_check": _first_round_check} if lookup_targets else {}),
                 )
+                if lookup_targets and not lookup_verified:
+                    # Leave the scrubbed first-round artifacts available for
+                    # diagnosis. No partial arm may reach the score tables.
+                    raise RuntimeError("STUDIO_ONTOLOGY_LOOKUP_UNVERIFIED")
             else:
                 outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, scrub_values, model_mismatches))
         finally:

@@ -1455,6 +1455,36 @@ def _finite_proof_num(payload: dict[str, Any] | None, key: str) -> float | None:
     return fval if math.isfinite(fval) else None
 
 
+def _studio_lookup_metric_passes(
+    task_dir: Path,
+    metrics: dict[str, Any] | None,
+    good: dict[str, Any] | None,
+    weak: dict[str, Any] | None,
+) -> bool:
+    """Require the selected gate itself to catch the weak answer in a scanned upload."""
+    metadata = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8")).get("metadata")
+    if not isinstance(metadata, dict) or "studio_lookup_metric" not in metadata:
+        return True
+    name = metadata["studio_lookup_metric"]
+    if not isinstance(name, str) or not metrics or not isinstance(good, dict) or not isinstance(weak, dict):
+        return False
+
+    # validate_metrics_file has checked the test IDs and fraction range. V1 test
+    # fractions are implicitly gating, while V2 also permits other metric kinds.
+    specs = metrics["metrics"] if metrics.get("schema_version") == 2 else metrics
+    spec = specs.get(name)
+    if not spec or not spec.get("tests") or spec.get("kind", "gating") != "gating":
+        return False
+    if spec.get("direction", "higher_is_better") != "higher_is_better":
+        return False
+    key = f"metric.{name}"
+    reference, counterexample = good.get(key), weak.get(key)
+    return (
+        type(reference) in (int, float) and reference == 1
+        and type(counterexample) in (int, float) and 0 <= counterexample < 1
+    )
+
+
 def _evaluate_uploaded_proof(
     code_dir: Path,
     *,
@@ -1474,6 +1504,12 @@ def _evaluate_uploaded_proof(
       `good >= 1.0`, `nop == 0.0`, optional `weak < 1.0`, zero `script_errors`, and `integrity >= 1.0` whenever
       an `integrity` key is reported.
     """
+    # Only a staged weak fixture can provide the counterexample for a lookup.
+    if not _studio_lookup_metric_passes(task_dir, metrics, good, weak if require_weak else None):
+        return False, [
+            "studio_lookup_metric requires a test-backed 0..1 gating metric that scores 1 on good and less than 1 on weak"
+        ]
+
     uses_from_session_template = any((task_dir / rel).is_file() for rel in TEMPLATE_PARITY_FILES)
     if uses_from_session_template:
         return _load_evaluate_three_point(code_dir)(

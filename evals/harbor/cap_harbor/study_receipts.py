@@ -136,6 +136,7 @@ def load_latest_study_spec(spark, F, specs_table: str, study_id: str) -> dict[st
                     "attempts": int(ap["attempts"]) if isinstance(ap.get("attempts"), int) and not isinstance(ap.get("attempts"), bool) else None,
                     "current_model": str(ap.get("current_model") or "").strip() or None,
                     "candidate_arm_names": sorted(cand_names),
+                    **({"reasoning_effort": ap["reasoning_effort"]} if "reasoning_effort" in ap else {}),
                 }
                 # This summary goes into the gate report. Keep command settings out.
                 native = [s for s in raw_arms if isinstance(s, dict) and any(k in s for k in RUNNER_PINS)]
@@ -261,6 +262,8 @@ def measurement_runner_diffs(spark, F, trials_table: str, run_ids: list[str], la
         seen.add(row.run_id)
         want = {**study_labels, "comparison": comparison, "arm": name, "harness": harness, "variant": want_variant,
                 **{k: settings.get(k) for k in RUNNER_PINS}}
+        if "reasoning_effort" in plan:
+            want["reasoning_effort"] = plan["reasoning_effort"]
         for key, value in want.items():
             if _field(row, key) != value:
                 diffs.add(f"{name}.{key}")

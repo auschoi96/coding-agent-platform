@@ -103,6 +103,7 @@ describe('runtime: 09:02Z mandatory security invariants (static options & subpro
       'eval-analyst': {
         description: 'Triage eval runs',
         prompt: 'Analyze eval runs.',
+        effort: 'low',
         tools: ['mcp__cap-kit__list_eval_runs', 'mcp__cap-kit__get_gate_verdict'],
         maxTurns: 4,
       },
@@ -157,6 +158,9 @@ describe('runtime: 09:02Z mandatory security invariants (static options & subpro
     expect(opts.persistSession).toBe(false);
     expect(opts.maxTurns).toBe(DEFAULT_MAX_TURNS);
     expect(opts.maxTurns).toBeLessThanOrEqual(6);
+    expect(opts.thinking).toEqual({ type: 'adaptive' });
+    expect(opts.effort).toBe('high');
+    expect(opts.maxThinkingTokens).toBeUndefined();
 
     const env = opts.env ?? {};
     const envKeys = Object.keys(env);
@@ -176,6 +180,9 @@ describe('runtime: 09:02Z mandatory security invariants (static options & subpro
     expect(env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe('1');
 
     // Subagents keep explicit read-only tools and explicitly disallow all built-ins + Agent.
+    expect(opts.agents?.['eval-analyst']?.effort).toBe('high');
+    expect(opts.agents?.['change-reviewer']?.effort).toBe('high');
+    expect(validAgents['eval-analyst'].effort).toBe('low');
     expect(opts.agents?.['eval-analyst']?.tools).toEqual([
       'mcp__cap-kit__list_eval_runs',
       'mcp__cap-kit__get_gate_verdict',
@@ -509,6 +516,8 @@ describe('runtime: runAssistantTurn end-to-end orchestration (0 live calls)', ()
     let observedBrokerActive = 0;
 
     const mockQuery: QueryRunner = ({ options }) => {
+      expect(options.thinking).toEqual({ type: 'adaptive' });
+      expect(options.effort).toBe('high');
       observedConfigDir = options.env?.CLAUDE_CONFIG_DIR ?? '';
       observedBrokerActive = broker.activeSessionCount();
 
@@ -992,6 +1001,51 @@ describe('runtime: Studio turn limit', () => {
   });
 
   const success: SDKResultSuccess = { ...result, subtype: 'success', is_error: false, result: 'Final answer' };
+
+  it('pins high effort for existing studies, including agent definitions and per-call overrides', async () => {
+    const agent: AgentDefinition = { description: 'Review', prompt: 'Review', tools: [READ_TOOLS[0]], effort: 'low' };
+    const query: QueryRunner = async function* ({ options }) {
+      expect(options.thinking).toEqual({ type: 'adaptive' });
+      expect(options.effort).toBe('high');
+      for (const name of ALLOWED_SUBAGENT_TYPES) {
+        expect(options.agents?.[name]?.effort).toBe('high');
+      }
+      const input = { subagent_type: 'study-researcher', prompt: 'Review', effort: 'low' };
+      for (const tool of ['Agent', 'Task']) {
+        expect(await options.canUseTool?.(tool, input, makeCanUseToolOptions())).toEqual({
+          behavior: 'allow',
+          updatedInput: { ...input, effort: 'high' },
+        });
+      }
+      const nested = await options.canUseTool?.('Agent', input, makeCanUseToolOptions({ agentID: 'child' }));
+      expect(nested?.behavior).toBe('deny');
+      yield success;
+    };
+    const { turn } = startTurn(query, {
+      pageContext: { pathname: '/evals', studio: { studyId: 'example', revision: 2, step: 3 } },
+      agents: Object.fromEntries(ALLOWED_SUBAGENT_TYPES.map((name) => [name, agent])),
+      allowedMcpTools: READ_TOOLS,
+    });
+    await turn;
+  });
+
+  it('pins SDK reasoning for both a new study and its correction', async () => {
+    const query = vi.fn<QueryRunner>(() => stream({ ...success, num_turns: 1, stop_reason: 'end_turn' }));
+    const { turn } = startTurn(query, {
+      visibleRevision: {
+        correction: () => ({ prompt: 'Correct', systemPrompt: 'Studio', server: { command: 'unused' } }),
+        reply: () => undefined,
+      },
+    });
+    await turn;
+    expect(query).toHaveBeenCalledTimes(2);
+    for (const [{ options }] of query.mock.calls) {
+      expect(options.thinking).toEqual({ type: 'adaptive' });
+      expect(options.effort).toBe('high');
+      expect(options.maxThinkingTokens).toBeUndefined();
+    }
+  });
+
   it('returns the normal Studio answer without invoking turn-limit recovery', async () => {
     const hasValidatedStudyProposal = vi.fn(() => false);
     const { turn, events } = startTurn(() => stream(delta('Check each total.'), success), {

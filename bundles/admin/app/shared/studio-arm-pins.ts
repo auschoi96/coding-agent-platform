@@ -24,6 +24,7 @@ const PLAN_KEYS = new Set([
   'ontology_domain',
   'job_key',
   'current_model',
+  'reasoning_effort',
   'arms',
   'attempts',
   'n_concurrent',
@@ -42,6 +43,33 @@ const ARM_KEYS = new Set([
   'mcp_tools',
 ]);
 
+export function studioEffortError(plan: {
+  job_key?: unknown;
+  reasoning_effort?: unknown;
+  arms: readonly unknown[];
+}): string | null {
+  if (!Array.isArray(plan.arms)) return 'Provide the study arms as an array.';
+  if (plan.arms.some((a) => a && typeof a === 'object' && 'reasoning_effort' in a))
+    return 'Set reasoning_effort on the study plan only. It applies to every Codex arm.';
+  if (plan.reasoning_effort === undefined) return null;
+  if (
+    plan.job_key !== 'cap_harbor_codex' ||
+    plan.reasoning_effort !== 'high' ||
+    plan.arms.some(
+      (a: unknown) =>
+        a && typeof a === 'object' && (('kind' in a && a.kind === 'command') || ('agent' in a && a.agent !== 'codex'))
+    )
+  )
+    return "Set reasoning_effort to 'high' for Codex only, or omit it for the Job default.";
+  return null;
+}
+
+// The broker emits exactly one effort field for an override and none for inheritance.
+export function matchesStudioEffort(summary: string | undefined, expected: 'high' | undefined): boolean {
+  const fields = summary?.split(' ').filter((field) => field.startsWith('effort=')) ?? [];
+  return expected ? fields.length === 1 && fields[0] === 'effort=' + expected : !fields.length;
+}
+
 // Preview callers can validate syntax without a catalog. The server passes the
 // installed catalog (including an empty value, which must never match an image).
 export function studioArmPinError(
@@ -49,13 +77,15 @@ export function studioArmPinError(
     arms: readonly unknown[];
     job_key?: unknown;
     current_model?: unknown;
+    reasoning_effort?: unknown;
     shipped_components?: unknown;
     ontology_domain?: unknown;
   },
   catalog?: string
 ): string | null {
   if (hasStudioArmPins(plan)) return 'Set runtime_image, sdk_package or mcp_tools on a candidate arm only.';
-  if (!Array.isArray(plan.arms)) return 'Provide the study arms as an array.';
+  const effortError = studioEffortError(plan);
+  if (effortError) return effortError;
   if (
     'ontology_domain' in plan &&
     (!validOntologyDomain(plan.ontology_domain) ||

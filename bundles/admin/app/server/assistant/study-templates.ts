@@ -15,6 +15,7 @@ const BASE_TEMPLATE_IDS = [
   'customer_handoff_v1',
   'sdk_factory_comparison_v1',
   'first_measurement_v1',
+  'source_lookup_v1',
 ] as const;
 
 export const STUDY_TEMPLATE_IDS = [...BASE_TEMPLATE_IDS, ...benchmarkPatterns.map((pattern) => pattern.id)] as const;
@@ -49,13 +50,83 @@ export const STEP_7_GUIDE =
   'Example shape for raw Claude Code versus a candidate with one managed tool, with placeholder names to replace: ' +
   '{"job_key":"cap_harbor_regression","attempts":5,"n_concurrent":2,"current_model":"anthropic/<catalog>.cap_gateway.<service>","shipped_components":"none","arms":[{"name":"with-tool","mcp_servers":"<catalog>.<schema>.<tool>"}]}. ' +
   'Use a comma-separated string for mcp_servers. For Codex use the openai/ prefix. Never copy placeholders. ' +
-  'Omit current_model if no model was selected. A candidate inherits it when model is omitted. Omit variant and report_pair for a single change. ' +
+  'For Codex high effort set reasoning_effort to high at the top level. Never substitute the Job default for a selected model. Omit current_model if no model was selected. A candidate inherits it when model is omitted. Omit variant and report_pair for a single change. ' +
   'Keep published components unless the user wants an isolated setup. Do not change workspace defaults to make the comparison.';
 
 // These examples are complete Step 1 payloads. Substitute the user's harness and evidence before proposing.
 const exampleHarness = ALLOWED_ARM_AGENTS[0];
 
 const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTemplateAsset>> = {
+  source_lookup_v1: {
+    id: 'source_lookup_v1',
+    version: '1.0',
+    title: 'Resolve a disputed shipping metric',
+    summary:
+      'Synthetic design example only. Never copy this source or assume the rule exists. Replace it with an authorized reference. ' +
+      'Both setups receive the same shipment events. Withhold the policy from the public files. Grade the population even if rounded rates agree.',
+    body: {
+      subject_kind: 'workflow',
+      subject_ref: 'Does Unity Ontology help the operations team report on-time shipping under the published policy?',
+      example_ids: [],
+      design: {
+        mode: 'compare',
+        harness: exampleHarness,
+        attempts: 5,
+        execution: { kind: 'tool', verification: 'offline', target: 'Unity Ontology' },
+        evidence: 'Synthetic illustration of a customer-supplied shipping policy and a disputed monthly dashboard.',
+        checks: [
+          {
+            name: 'eligible_orders',
+            description: 'Report the exact eligible order IDs and their on-time classifications.',
+            required: true,
+            verify:
+              'Reconcile IDs and dispatch times with an independently labeled event ledger for the requested month.',
+            fail: 'A canceled order is included or a label print replaces the qualifying event.',
+          },
+          {
+            name: 'dispatch_rate',
+            description:
+              'The numerator, denominator, period and rate in percent match the independently calculated report.',
+            required: true,
+            verify: 'Recompute from the labeled rows, deduplicating rescans. Round half up to two decimals.',
+            fail: 'A coincidentally correct percentage hides two incorrect counts.',
+          },
+        ],
+        tasks: [
+          {
+            slug: 'month-end-dispatch',
+            work: 'metric reconciliation',
+            goal: 'Report the published on-time shipping KPI for March from the order event history. Return the counts, IDs, classifications and percentage.',
+            checks: ['eligible_orders', 'dispatch_rate'],
+            lookup: {
+              metric: 'eligible_orders',
+              source: 'Dispatch policy, revision 7',
+              rule: 'Use first carrier acceptance before the local cutoff, excluding canceled orders',
+              alternative: 'Use the label printing time as dispatch',
+            },
+          },
+          {
+            slug: 'late-rescan',
+            work: 'held-out reconciliation',
+            goal: 'Reconcile the published April shipping KPI after a clock change and a batch of duplicate scans. Return counts, IDs, classifications and percentage for fresh records.',
+            checks: ['eligible_orders', 'dispatch_rate'],
+            lookup: {
+              metric: 'eligible_orders',
+              source: 'Dispatch policy, revision 7',
+              rule: 'Use first carrier acceptance before the local cutoff, excluding canceled orders',
+              alternative: 'Use last scan in UTC as dispatch',
+            },
+          },
+          {
+            slug: 'unambiguous-orders',
+            work: 'control',
+            goal: 'Summarize an explicitly classified shipment ledger for May, including all supplied orders exactly once.',
+            checks: ['dispatch_rate'],
+          },
+        ],
+      },
+    },
+  },
   customer_handoff_v1: {
     id: 'customer_handoff_v1',
     version: '1.0',

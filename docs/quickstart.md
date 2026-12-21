@@ -131,10 +131,9 @@ production in a second pull request, after its evals (`docs/admin-playbook.md` s
 - **The session views** parse every request's messages when they're queried: each request repeats the whole conversation, so they read
   a lot of text. They look back 30 days (Terraform `trace_view_days`). The eval dashboard's session pages and the two online alerts
   query them on `cap-evals`; the daily review reads them from its Job's serverless compute.
-- **Model tokens** are billed for developer traffic and for approver requests to the Kit Assistant. The assistant uses GPT-6.3 Astra with Claude Sonnet 5.5 and Sonnet 5 as fallbacks. Its dedicated service (`cap_gateway.cap_assistant`) defaults to 30 requests per minute per user. The drawer shows `cost unknown` when pricing is unavailable.
+- **Model tokens** are billed for developer traffic and for approver requests to the Kit Assistant. In Study Studio and general admin chat, the assistant uses only GPT-6.3 Astra with high reasoning effort. Its dedicated service (`cap_gateway.cap_assistant`) has no fallback and defaults to 30 requests per minute per user. The drawer shows `cost unknown` when pricing is unavailable.
 - **The nightly eval run,** once you unpause it (step 6): about $4.30 a night at list price on the default suite (`suites/calibrated.yaml`, 10 tasks × 5 attempts,
-  Claude Code), plus about an hour of serverless compute. Each run after an applied change costs the same. Codex evals are paused
-  (`docs/admin-playbook.md` section 7), so they cost nothing.
+  Claude Code), plus about an hour of serverless compute. Each run after an applied change costs the same. Codex evaluations run on demand and incur separate charges when launched.
 
 **How long it takes:** not measured yet; the first clean-room install will record it.
 
@@ -797,7 +796,7 @@ echo "latest oracle run per suite (suite, run, trials, reward 1, no reward, star
   images: each trial replays the task's Dockerfile, so Sandboxes need outbound access to the Ubuntu package archive). Treat the 10-task
   default suite as a breakage and large-drop canary (anchors, harness crashes, trajectory hacks, and large pass-rate drops) rather than a
   small-shift detector or routine Safe certifier; **Inconclusive** is a common reading on unchanged 10-task runs. Both scheduled runs
-  ship paused, because they spend model tokens: the nightly run about $4.30 a night, and the run after a change the same each time (Claude Code only: Codex evals are paused).
+  ship paused, because they spend model tokens: the nightly run about $4.30 a night, and the run after a change the same each time (Claude Code only).
   Turning one on is how you accept that cost. Once both checks pass, set `canary_pause_status: "UNPAUSED"` under `bundles.evals` in
   `config/$KIT_ENV/kit.yaml` to start the nightly run, and `change_eval_pause_status: "UNPAUSED"` to run the Claude Code eval Job after
   every applied change (`docs/admin-playbook.md`, "Nightly canary, and runs after a change"); then write the bundle values again (step

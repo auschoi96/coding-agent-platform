@@ -1106,6 +1106,8 @@ def test_g7_metric_results_receive_bare_study_labels_and_mismatch_marks_ineligib
     (_SDK, _SDK, {"configured_primary_model": "other"}, "configured_primary_model"),
     (_SDK, _SDK, {"policy_digest": "changed"}, "policy_digest"),
     (_TOOLS, _TOOLS, {"policy_digest": "changed"}, None),
+    (_TOOLS, _TOOLS, {"sealed_effort": "high"}, "reasoning_effort"),
+    (_TOOLS, _TOOLS, {"sealed_effort": "high", "actual_effort": "high"}, None),
     (_SDK, _SDK, {"current_model": "anthropic/model"}, None),
     (_SDK, _SDK, {"current_model": "anthropic/other"}, "model"),
     (_SDK, _SDK, {"skills": ["extra"]}, "skills"),
@@ -1126,6 +1128,10 @@ def test_measurement_runner_binding(monkeypatch, tmp_path, sealed, launched, cha
     if "current_model" in change:
         plan["current_model"] = change["current_model"]
         change = {}
+    if "sealed_effort" in change:
+        change = dict(change)
+        plan["reasoning_effort"] = change.pop("sealed_effort")
+    actual_effort = change.pop("actual_effort", None)
     spec = {"study_id": "demo", "revision_num": 1, "status": "study_locked", "value_card_digest": CARD_DIGEST,
             "study_lock_digest": LOCK_DIGEST, "arms_plan_json": json.dumps(plan)}
     study = {"study_id": "demo", "study_revision": "1", "study_run_kind": "measurement",
@@ -1139,6 +1145,8 @@ def test_measurement_runner_binding(monkeypatch, tmp_path, sealed, launched, cha
     for arm in parsed:
         for i in range(3):
             row = usage_row(arm.run_id, f"t{i}__0", f"t{i}", 1.0)
+            if actual_effort:
+                row["reasoning_effort"] = actual_effort
             row.update(suite_digest=study["study_suite_digest"], harness=harness, model=arm.model,
                        rewards={"metric.score": 1.0}, variant=arm.variant, mcp_servers=[_SERVER] if arm.mcp_tools else [])
             labels = {**study, "arm_config_digest": arms.digest(arm.native_settings()),

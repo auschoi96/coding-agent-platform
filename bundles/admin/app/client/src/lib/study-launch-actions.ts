@@ -11,6 +11,7 @@ import {
   validateGatewayModelFqnClient,
 } from '@/lib/studies';
 import { evaluateStep9Gate, selectLatestMatchingCalibrationReceipt } from '@/lib/trust-check';
+import { matchesStudioEffort, studioEffortError } from '../../../shared/studio-arm-pins';
 import type {
   ConfirmActionResponse,
   EvalArmSpec,
@@ -41,6 +42,7 @@ export interface ResolvedStep9LaunchContext {
   attempts: number;
   nConcurrent: number;
   currentModel?: string;
+  reasoningEffort?: 'high';
   shippedComponents?: 'none';
   candidateArms: EvalArmSpec[];
 }
@@ -120,6 +122,8 @@ export function resolveStep9LaunchContext(
     };
   }
 
+  const effortError = studioEffortError(armsPlan);
+  if (effortError) return { ok: false, reason: effortError, needsCalibration: false };
   const currentModel =
     typeof armsPlan.current_model === 'string' && armsPlan.current_model.trim()
       ? armsPlan.current_model.trim()
@@ -209,6 +213,7 @@ export function resolveStep9LaunchContext(
       attempts: armsPlan.attempts,
       nConcurrent,
       ...(currentModel ? { currentModel } : {}),
+      ...(armsPlan.reasoning_effort ? { reasoningEffort: armsPlan.reasoning_effort } : {}),
       ...(armsPlan.shipped_components === 'none' ? { shippedComponents: 'none' } : {}),
       candidateArms,
     },
@@ -266,6 +271,14 @@ export function validatePreparedStudyBinding(
       error: 'Prepared launch card study_suite_digest does not match the calibrated suite digest; Confirm refused.',
     };
   }
+  if (
+    (expected.reasoningEffort && prepared.card.job_key !== 'cap_harbor_codex') ||
+    !matchesStudioEffort(prepared.card.params_summary, expected.reasoningEffort)
+  )
+    return {
+      ok: false,
+      error: 'The prepared reasoning effort differs from the sealed study. Review the launch again.',
+    };
   return { ok: true, binding };
 }
 
@@ -281,6 +294,7 @@ export function buildStep9MeasurementRequest(ctx: ResolvedStep9LaunchContext): L
     n_concurrent: ctx.nConcurrent,
     arms: ctx.candidateArms,
     ...(ctx.currentModel ? { model: ctx.currentModel } : {}),
+    ...(ctx.reasoningEffort ? { reasoning_effort: ctx.reasoningEffort } : {}),
     ...(ctx.shippedComponents === 'none' ? { shipped_components: 'none' } : {}),
     study_id: ctx.studyId,
     study_revision: ctx.studyRevision,

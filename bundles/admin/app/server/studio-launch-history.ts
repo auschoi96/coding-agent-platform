@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Application, Request } from 'express';
 import { z } from 'zod';
 import { EXPLICIT_COMPONENTS } from '../shared/action-types';
+import { matchesStudioEffort, studioEffortError } from '../shared/studio-arm-pins';
 import {
   calibrationActivity,
   calibrationStatus,
@@ -311,8 +312,12 @@ async function readMeasurement(
 // Keep the broker's serialization order when recomputing its audit hash.
 function matchesPlanArms(
   value: unknown,
-  plan: StudyArmsPlan
+  plan: StudyArmsPlan,
+  calibration: boolean
 ): value is ReturnType<typeof projectStudyArmsPlanToBrokerArms> {
+  // Controls replace the candidates during calibration. Keep their original
+  // serialized fields for the exact dispatch hash below.
+  if (calibration) return controlNames.safeParse(value).success;
   return isDeepStrictEqual(value, projectStudyArmsPlanToBrokerArms(plan));
 }
 
@@ -320,6 +325,8 @@ function matchesPlanArms(
 // commands, headers, or a name taken directly from an unverified log line.
 function sameSetups(plan: StudyArmsPlan, run: VerifiedRun, params: Record<string, string>, action: Audit) {
   try {
+    const calibration = action.kind === 'calibration';
+    if ((params.arms?.length ?? 0) > 32768) return false;
     const arms: unknown = JSON.parse(params.arms || '[]');
     const price = action.estimate === 'unknown' ? null : Number(action.estimate);
     // An omitted setting in the sealed plan inherits the Job default at launch.
@@ -333,13 +340,17 @@ function sameSetups(plan: StudyArmsPlan, run: VerifiedRun, params: Record<string
     return (
       !!action.estimate &&
       (price === null || (Number.isFinite(price) && price >= 0)) &&
-      /^[a-f0-9]{64}$/.test(params.study_suite_digest) &&
-      matchesPlanArms(arms, plan) &&
+      ((calibration && !params.study_suite_digest) || /^[a-f0-9]{64}$/.test(params.study_suite_digest)) &&
+      matchesPlanArms(arms, plan, calibration) &&
       (arms.length > 0 ? JSON.stringify(arms) === params.arms : !params.arms) &&
       (params.shipped_components || 'config') === (plan.shipped_components ?? 'config') &&
       (params.variant || '') === (plan.shipped_components === 'none' ? EXPLICIT_COMPONENTS.variant : '') &&
       (plan.current_model ? params.model === plan.current_model : inherited('model')) &&
-      (plan.job_key === 'cap_harbor_codex' ? inherited('reasoning_effort') : !params.reasoning_effort) &&
+      (plan.reasoning_effort
+        ? params.reasoning_effort === plan.reasoning_effort
+        : plan.job_key === 'cap_harbor_codex'
+          ? inherited('reasoning_effort')
+          : !params.reasoning_effort) &&
       (!params.agent || params.agent === (plan.job_key === 'cap_harbor_codex' ? 'codex' : 'claude-code')) &&
       !params.skills &&
       !params.mcp_servers &&
@@ -348,17 +359,19 @@ function sameSetups(plan: StudyArmsPlan, run: VerifiedRun, params: Record<string
         {
           job_key: plan.job_key,
           suite: params.suite,
-          attempts: plan.attempts,
+          attempts: calibration ? Number(params.attempts) : plan.attempts,
           n_concurrent: Number(params.n_concurrent),
           arms,
           ...(plan.current_model ? { model: plan.current_model } : {}),
+          ...(plan.reasoning_effort ? { reasoning_effort: plan.reasoning_effort } : {}),
           ...(plan.shipped_components === 'none' ? EXPLICIT_COMPONENTS : {}),
           study_id: params.study_id,
           study_revision: Number(params.study_revision),
           study_lock_digest: params.study_lock_digest,
           value_card_digest: params.value_card_digest,
-          study_suite_digest: params.study_suite_digest,
-          study_run_kind: 'measurement',
+          ...(params.study_suite_digest && { study_suite_digest: params.study_suite_digest }),
+          ...(calibration && { calibration_mode: true }),
+          study_run_kind: calibration ? 'calibration' : 'measurement',
         },
         price
       ) === action.hash
@@ -401,6 +414,7 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
     !metrics ||
     !environment ||
     !arms_plan ||
+    studioEffortError(arms_plan) ||
     computeValueCardDigest(value_card) !== value_card_digest ||
     computeStudyLockDigest({ value_card_digest, claims_matrix, metrics, environment, arms_plan }) !== study_lock_digest
   )
@@ -448,7 +462,8 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       target.split(':')[0] !== key ||
       !fields.includes('job=' + key) ||
       (!fields.includes('suite=' + claims_matrix.suite_name) && !fields.some((f) => f.startsWith('suites='))) ||
-      (!known && !fields.includes('study_run_kind=' + kind))
+      (!known && !fields.includes('study_run_kind=' + kind)) ||
+      !matchesStudioEffort(summary, known ? undefined : arms_plan.reasoning_effort)
     )
       throw new Error('Wrong configuration');
     const prev = byAction.get(action);
@@ -562,6 +577,7 @@ async function statusOf(
     params.study_lock_digest !== identity.studyLockDigest ||
     params.value_card_digest !== identity.valueCardDigest ||
     params.study_run_kind !== kind ||
+    (kind === 'calibration' && key === 'cap_harbor_codex' && !sameSetups(history.plan, run, params, action)) ||
     params.measurement_group
   )
     throw new Error('Different study');
@@ -624,7 +640,9 @@ async function statusOf(
                 ? 'timeout'
                 : state.life_cycle_state === 'SKIPPED'
                   ? 'skipped'
-                  : 'failed',
+                  : expected && logs?.split(/\r?\n/).includes(`CAP_ONTOLOGY_LOOKUP_V1 job-${runId} unverified`)
+                    ? 'lookup_unverified'
+                    : 'failed',
         }
       : undefined;
   return {

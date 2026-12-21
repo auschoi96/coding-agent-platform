@@ -27,7 +27,7 @@ import { AlertTriangle, Download, RefreshCw } from 'lucide-react';
 import { StatusBadge } from '@/components/ui';
 import { MetricRule } from './BusinessBenchmark';
 import { StudyPairReport } from './StudyPairReport';
-import { RunSetups, StudyRunLink } from './RunSetups';
+import { McpNotice, RunSetups, StudyRunLink } from './RunSetups';
 import { studioText } from '@/lib/studio-language';
 import { escapeInvisibleChars } from '@/lib/format';
 import { formatMetricDelta, formatMetricInterval, formatMetricValue } from '@/lib/metric-cis';
@@ -263,12 +263,15 @@ function ClaimCoverage({ study, run }: { study: StudySpecRevision; run: StudyRea
 function textReport(
   summary: string,
   results: NonNullable<ReturnType<typeof studyResultsV1>>,
-  comparisons: ReturnType<typeof setupComparisons>
+  comparisons: ReturnType<typeof setupComparisons>,
+  active: ReturnType<typeof setupComparisons>[number] | undefined
 ) {
+  const notice = active?.mcp && active.mcp.status !== 'called' ? active.mcp : undefined;
   const lines = [
     `Study results · Revision ${results.revision}`,
     '',
     summary,
+    ...(notice ? [notice.guidance] : []),
     '',
     'This report covers recorded measurement runs for this revision. Costs are estimated list prices in USD.',
     'A tool call alone cannot establish a completed response or its provider. No baseline was changed by this report.',
@@ -293,15 +296,16 @@ function textReport(
       if (setup.absentSdkPackage) lines.push(`Control · SDK absence check configured for ${setup.absentSdkPackage}`);
       if (setup.sdkPackage || setup.absentSdkPackage) lines.push(SDK_EVIDENCE_NOTE);
       if (setup.startupFailure) lines.push(startupFailureNote(setup));
-      else if (setup.ontologyReadOnly)
-        lines.push(
-          'Unity Ontology read-only access configured via Genie One MCP. These records do not confirm a Genie answer.',
-          ontologyUsage(setup)
-        );
+      else if (setup.ontologyReadOnly) {
+        lines.push('Unity Ontology read-only access configured via Genie One MCP.', ontologyUsage(setup));
+        if (!run.mcpInterpretation) lines.push('These records do not confirm a Genie answer.');
+      }
       if (setup.mcpUsage)
         lines.push(
-          `MCP calls recorded in ${setup.mcpUsage.usedTrials} of ${setup.mcpUsage.knownTrials} trials with tool records.`
+          `Across all servers, MCP calls recorded in ${setup.mcpUsage.usedTrials} of ${setup.mcpUsage.knownTrials} trials with tool records.`
         );
+      if (run.mcpInterpretation && (!notice || run.currentRunId !== active?.id))
+        lines.push(run.mcpInterpretation.summary, run.mcpInterpretation.guidance);
     }
     if (run.originalReference) lines.push('Original reference. The accepted baseline is separate.');
     if (run.referenceAfterExclusion)
@@ -493,15 +497,15 @@ export function StudyReadoutView({
   const costSummary = summarizePartialReadoutCosts(loadState.runs);
   const results = studyResultsV1(study, loadState);
   const summary = guided ? measurementSummary(study, loadState.runs, focusRun) : '';
-  const ordered =
-    guided && focusRun
-      ? [...loadState.runs].sort((a, b) => Number(b.comparison === focusRun) - Number(a.comparison === focusRun))
-      : loadState.runs;
+  const ordered = focusRun
+    ? [...loadState.runs].sort((a, b) => Number(b.comparison === focusRun) - Number(a.comparison === focusRun))
+    : loadState.runs;
   const comparisons = setupComparisons(study, ordered);
+  const active = focusRun ? comparisons.find((c) => c.id === focusRun) : comparisons[0];
   const downloadResults = (asText = false) => {
     if (!results) return;
     const url = URL.createObjectURL(
-      new Blob([asText ? textReport(summary, results, comparisons) : JSON.stringify(results, null, 2)], {
+      new Blob([asText ? textReport(summary, results, comparisons, active) : JSON.stringify(results, null, 2)], {
         type: asText ? 'text/plain;charset=utf-8' : 'application/json',
       })
     );
@@ -533,7 +537,7 @@ export function StudyReadoutView({
           <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="space-y-1">
               <div className="flex flex-wrap items-center gap-2">
-                <CardTitle className="text-base">
+                <CardTitle className="text-base [overflow-wrap:anywhere]">
                   {guided ? (
                     summary
                   ) : (
@@ -597,6 +601,7 @@ export function StudyReadoutView({
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
+          <McpNotice mcp={active?.mcp} inHeadline={guided} />
           {study.purpose_brief?.summary && (
             <h2 className="text-base font-medium">Study goal · {escapeInvisibleChars(study.purpose_brief.summary)}</h2>
           )}
@@ -690,7 +695,7 @@ export function StudyReadoutView({
 
           {study.arms_plan?.report_pair && <StudyPairReport plan={study.arms_plan.report_pair} runs={loadState.runs} />}
 
-          <RunSetups comparisons={comparisons} guided={guided} />
+          <RunSetups comparisons={comparisons} guided={guided} focusRun={focusRun} />
           {costSummary.unknownCount > 0 && (
             <Alert data-testid="partial-readout-unpriced-note">
               <AlertTriangle className="h-4 w-4" aria-hidden="true" />

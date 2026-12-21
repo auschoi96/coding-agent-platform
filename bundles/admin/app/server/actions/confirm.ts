@@ -69,6 +69,7 @@ const ISOLATED_PARAM_KEYS = new Set([
   'attempts',
   'n_concurrent',
   'model',
+  'reasoning_effort',
   'variant',
   'shipped_components',
   'calibration_mode',
@@ -309,7 +310,7 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
     if (typeof raw.job_key !== 'string' || !VALID_KNOWN_ANSWER_JOB_KEYS.has(raw.job_key)) return null;
     if (!isPlainObject(raw.validated_known_answer_params)) return null;
     const ka = raw.validated_known_answer_params;
-    if (hasStudioArmPins(ka) || 'arms' in ka) return null;
+    if (hasStudioArmPins(ka) || 'arms' in ka || 'reasoning_effort' in ka) return null;
     if (typeof ka.job_key !== 'string' || ka.job_key !== raw.job_key || typeof ka.suite !== 'string' || !ka.suite) {
       return null;
     }
@@ -404,6 +405,17 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
     return null;
   }
   if (hasStudioArmPins(vp)) return null;
+  if (
+    vp.reasoning_effort !== undefined &&
+    (parsedStudyBinding || vp.study_id !== undefined) &&
+    (!parsedStudyBinding ||
+      vp.job_key !== 'cap_harbor_codex' ||
+      raw.job_key !== vp.job_key ||
+      raw.target_resource !== `${vp.job_key}:${raw.job_id}` ||
+      vp.reasoning_effort !== 'high' ||
+      Object.entries(parsedStudyBinding).some(([key, value]) => key !== 'ontology_access' && vp[key] !== value))
+  )
+    return null;
   if (parsedArms.some(hasStudioArmPins)) {
     if (
       !parsedStudyBinding ||
@@ -424,6 +436,7 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
         arms: parsedArms,
         job_key: vp.job_key,
         current_model: vp.model,
+        reasoning_effort: vp.reasoning_effort,
         shipped_components: vp.shipped_components,
       })
     )

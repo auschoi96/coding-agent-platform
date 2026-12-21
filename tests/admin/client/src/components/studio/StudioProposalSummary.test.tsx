@@ -182,12 +182,14 @@ describe('StudioProposalSummary', () => {
       field: 'arms_plan',
       payload: {
         job_key: 'cap_harbor_codex',
+        reasoning_effort: 'high',
         attempts: 1,
         arms: [{ name: 'alternative' }],
       },
     });
     expect(environment).toContain('Default Ubuntu');
     expect(setup).toMatch(/Codex.*Compare with.*alternative.*1 attempt per task/);
+    expect(setup).toMatch(/Codex reasoning effort.*high/);
     expect(environment + setup).not.toMatch(/step\s*\d+|cap_harbor|arms_plan/i);
   });
 

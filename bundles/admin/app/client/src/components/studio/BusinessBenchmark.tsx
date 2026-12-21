@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { escapeInvisibleChars as safe } from '@/lib/format';
 import type { StudyClaimsMatrixRow, StudyMetricTemplateSpec, StudySpecRevision } from '../../../../shared/study-types';
+import { LookupCounts, LookupGuidance, LookupReference } from './LookupReview';
 
 function applies(metric: StudyMetricTemplateSpec, task: StudyClaimsMatrixRow) {
   return metric.kind === 'gating'
@@ -38,6 +39,7 @@ export function BusinessBenchmark({
   const cases = active ? allCases.filter((task) => applies(active, task)) : allCases;
   const claims = study.value_card?.claims ?? [];
   const count = new Set(allCases.map((t) => t.task_slug)).size;
+  const lookupCount = new Set(allCases.filter((task) => task.lookup).map((task) => task.task_slug)).size;
   const mappedCount = new Set(cases.map((t) => t.task_slug)).size;
   return (
     <details
@@ -50,12 +52,19 @@ export function BusinessBenchmark({
         <span className="ml-2 text-muted-foreground">
           {count} {count === 1 ? 'case' : 'cases'} · {required.length} required · {metrics.length - required.length}{' '}
           report only
+          {lookupCount > 0 && (
+            <>
+              {' · '}
+              <LookupCounts lookups={lookupCount} total={count} />
+            </>
+          )}
         </span>
       </summary>
       <div className="space-y-5 border-t p-4">
         {study.claims_matrix?.suite_name && (
           <p className="text-xs text-muted-foreground">Suite · {safe(study.claims_matrix.suite_name)}</p>
         )}
+        {lookupCount > 0 && <LookupGuidance />}
         <section>
           <h2 className="font-medium">Business metrics</h2>
           {metrics.length ? (
@@ -103,11 +112,13 @@ export function BusinessBenchmark({
                   <summary className="cursor-pointer">
                     <span className="font-medium">{safe(task.task_slug)}</span>
                     <span className="ml-2 text-xs text-muted-foreground">
+                      {lookupCount > 0 && (task.lookup ? 'Lookup case · ' : 'Control case · ')}
                       {safe(task.work_type)} · {checks.length} required · {task.report_only_metrics.length} report only
                     </span>
                   </summary>
                   <div className="ml-4 mt-2 space-y-2">
                     <p>{safe(task.prompt_goal)}</p>
+                    {task.lookup && <LookupReference lookup={task.lookup} />}
                     <p>
                       <strong className="font-medium">Pass rule</strong> · {safe(task.gating_reward_rule)}
                     </p>

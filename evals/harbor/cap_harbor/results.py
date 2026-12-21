@@ -644,7 +644,13 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
         control_error = r.agent_info.name in ("oracle", "nop") and not complete_studio_control(
             rewards, reference=r.agent_info.name == "oracle",
         )
-        tools_used = format_tools_used(trajectory_tools(trial_dir, read_trajectory=read_trajectory))
+        tool_names = trajectory_tools(trial_dir, read_trajectory=read_trajectory)
+        if base_labels.get("mcp_tools") and r.agent_info.name == "codex":
+            # The ATIF conversion can omit the MCP namespace. Only restore it
+            # when this trial's matching native record identifies the service.
+            from cap_harbor.ontology_lookup import lookup_tools
+            tool_names.extend(lookup_tools(trial_dir, "codex"))
+        tools_used = format_tools_used(tool_names)
         trial_labels = {**base_labels, **({"tools_used": tools_used} if tools_used else {})} or None
         return {
             "run_id": run_id,

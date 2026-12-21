@@ -206,6 +206,7 @@ function initialPlan(study: StudySpecRevision | null): StudyArmsPlan {
       attempts: study?.value_card?.planned_attempts ?? DEFAULT_ARMS_PLAN.attempts,
       n_concurrent: saved?.n_concurrent ?? DEFAULT_ARMS_PLAN.n_concurrent,
       ...(saved?.current_model ? { current_model: saved.current_model } : {}),
+      ...(saved?.reasoning_effort ? { reasoning_effort: saved.reasoning_effort } : {}),
       arms: [],
     };
   }
@@ -215,6 +216,7 @@ function initialPlan(study: StudySpecRevision | null): StudyArmsPlan {
     ...components,
     attempts: study?.value_card?.planned_attempts ?? DEFAULT_ARMS_PLAN.attempts,
     ...(saved && { job_key: saved.job_key, current_model: saved.current_model }),
+    ...(saved?.reasoning_effort ? { reasoning_effort: saved.reasoning_effort } : {}),
   };
 }
 

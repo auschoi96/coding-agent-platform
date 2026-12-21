@@ -2,7 +2,8 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { MAX_BATCH_IMPORT_TASKS } from '../../shared/benchmark-types';
 import { unavailableStudioInventory, type StudioInventory } from '../../shared/studio-readiness';
-import { scanTextForSensitiveTerms } from '../../shared/study-types';
+import { scanTextForSensitiveTerms, type StudyClaimsMatrix } from '../../shared/study-types';
+import { checkLookupDraft, lookupMetadata, lookupNotice } from './study-lookup';
 import { isSecretKeyName, mapWithConcurrency } from '../changes';
 import {
   ENV_NAME_RE,
@@ -99,7 +100,9 @@ function filters({ query, denylist }: DiscoveryInput) {
 }
 type Filters = ReturnType<typeof filters>;
 
-async function installed({ apiCall, kitFolder, target, catalog }: DiscoveryInput) {
+type InstallReader = Pick<DiscoveryInput, 'apiCall' | 'kitFolder' | 'target' | 'catalog' | 'readVolumeFileBytesObo'>;
+
+async function installed({ apiCall, kitFolder, target, catalog }: InstallReader) {
   const response = await apiCall('GET', '/api/2.0/workspace/export', {
     path: installRecordPath(kitFolder),
     format: 'SOURCE',
@@ -122,7 +125,7 @@ async function installed({ apiCall, kitFolder, target, catalog }: DiscoveryInput
   return { release: record.release, inputs: record.inputs_digest };
 }
 
-async function snapshot({ catalog, target, readVolumeFileBytesObo }: DiscoveryInput, inputs: string) {
+async function snapshot({ catalog, target, readVolumeFileBytesObo }: InstallReader, inputs: string) {
   const root = `/Volumes/${catalog}/cap_ops/inputs/${target}/${inputs}/`;
   async function checked(path: string, hash: string, limit: number) {
     const bytes = await readVolumeFileBytesObo(root + path, limit);
@@ -166,6 +169,43 @@ const suiteSchema = z.strictObject({
     .min(1)
     .max(MAX_SUITE_TASKS),
 });
+
+// A reused suite must carry the exact reviewed lookup contracts. A proof for
+// a local-only task with the same slug would otherwise authorize paid work.
+export async function verifyInstalledLookups(input: InstallReader, matrix: StudyClaimsMatrix, ontology: boolean) {
+  if (!matrix.rows.some((row) => row.lookup)) return;
+  const path = matrix.suite_name ?? '';
+  const prefix = `envs/${input.target}/suites/`;
+  if (!path.startsWith(prefix) || !path.endsWith('.yaml') || !SUITE_NAME_RE.test(path.slice(prefix.length, -5)))
+    throw new Error();
+  const record = await installed(input);
+  const snap = await snapshot(input, record.inputs);
+  const suite = suiteSchema.parse(parsePlainKitYaml(await snap.read('evals/harbor/' + path, 64 * 1024)));
+  const entries = new Map(suite.tasks.map(({ path }) => [path.split('/')[2], path]));
+  if (entries.size !== suite.tasks.length || entries.size !== matrix.rows.length) throw new Error();
+  await mapWithConcurrency(matrix.rows, 4, async (row) => {
+    const member = entries.get(row.task_slug);
+    if (!member) throw new Error();
+    const task = 'evals/harbor/' + member + '/';
+    const toml = await snap.read(task + 'task.toml', 64 * 1024);
+    const expected = row.lookup ? lookupMetadata(row.lookup) : [];
+    const actual = toml.split(/\r?\n/).filter((line) => /^\s*studio_lookup_/.test(line));
+    if (
+      parseTaskNameFromToml(toml) !== member.slice(6) ||
+      actual.length !== expected.length ||
+      actual.some((line, i) => line !== expected[i])
+    )
+      throw new Error();
+    if (row.lookup) {
+      const instruction = await snap.read(task + 'instruction.md', 64 * 1024);
+      const notice = lookupNotice(ontology);
+      if (!instruction.trimEnd().endsWith(notice)) throw new Error();
+      checkLookupDraft(row.lookup, instruction.trimEnd().slice(0, -notice.length), []);
+    }
+  });
+  const after = await installed(input);
+  if (record.inputs !== after.inputs || record.release !== after.release) throw new Error();
+}
 
 // Receipts describe the installed tree only. Never load trials, instructions, graders or solutions.
 async function proofCount({ index, read }: Snapshot, env: string, tasks: string[]) {

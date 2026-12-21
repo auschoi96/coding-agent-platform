@@ -45,7 +45,13 @@ export function MeasurementStopped({
   refresh: () => void;
 }) {
   const workspaceUrl = useContext(KitContext)?.workspaceUrl;
-  const message = { cancelled: 'was cancelled', timeout: 'timed out', skipped: 'was skipped', failed: 'failed' };
+  const message = {
+    cancelled: 'was cancelled',
+    timeout: 'timed out',
+    skipped: 'was skipped',
+    failed: 'failed',
+    lookup_unverified: 'stopped after the first round',
+  };
   return (
     <section
       data-testid="measurement-stopped"
@@ -54,6 +60,13 @@ export function MeasurementStopped({
       <p role="status" className="font-semibold">
         Measurement {message[stopped.reason]}
       </p>
+      {stopped.reason === 'lookup_unverified' && (
+        <p>
+          Harbor couldn’t confirm an Ontology search or asset response on a lookup case. No comparison was published.
+          Check tool access, the task instructions and any rule supplied in the starter files. First-round charges may
+          apply.
+        </p>
+      )}
       <p>
         Your study is saved. Check run {runId} before approving another measurement. Refreshing only checks the status.
       </p>
