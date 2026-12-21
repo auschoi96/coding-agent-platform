@@ -1851,8 +1851,10 @@ it('offers a reviewable CSV correction, survives a stale read and verifies only 
     verify.onClick();
     verify.onClick();
   });
-  await advance(1);
-  expect(writes()).toEqual([corrections, operations]);
+  // Web Crypto hashes the saved study ID outside the fake timer queue.
+  await act(async () => {
+    await vi.waitFor(() => expect(writes()).toEqual([corrections, operations]), { interval: 5 });
+  });
   expect(posts[1].body).toEqual({
     revision: 7,
     command: { kind: 'prove', tasks: [updatedRef] },
