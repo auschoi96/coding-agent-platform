@@ -170,7 +170,8 @@ def validate_suite(code_dir: Path, suite: str, expected_digest: str, is_canary) 
             if "studio_lookup_metric" in cfg.metadata or "studio_lookup_digest" in cfg.metadata:
                 metric = cfg.metadata.get("studio_lookup_metric")
                 digest = cfg.metadata.get("studio_lookup_digest")
-                if (not isinstance(metric, str) or not re.fullmatch("[a-z][a-z0-9_]{0,63}", metric)
+                from cap_harbor.benchmark_metrics import METRIC_NAME_RE
+                if (not isinstance(metric, str) or not METRIC_NAME_RE.fullmatch(metric)
                         or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):
                     raise ValueError("incomplete lookup metadata")
                 lookups[task.name] = (task.checksum, metric, digest)
@@ -230,6 +231,7 @@ def observed_lookup(root: Path, arm: arms.Arm, harness: str, targets: dict[str, 
     """An invocation on a scored, tagged case, never discovery or a control. No reward threshold."""
     from harbor.models.trial.result import TrialResult
     from cap_harbor.ontology_lookup import lookup_tools
+    from cap_harbor.benchmark_metrics import incomplete_required_grading
 
     if not targets or arm.name == "current" or arm.mcp_tools != arms.ONTOLOGY_TOOLS:
         return False
@@ -237,7 +239,8 @@ def observed_lookup(root: Path, arm: arms.Arm, harness: str, targets: dict[str, 
     for path in (root / "round-01").glob("*/result.json"):
         trial = TrialResult.model_validate_json(path.read_text())
         settings = trial.config.environment.kwargs
-        if (trial.reward_valid and trial.task_name in targets and trial.task_checksum == targets[trial.task_name]
+        if (trial.reward_valid and trial.verifier_result and not incomplete_required_grading(trial.verifier_result.rewards or {})
+                and trial.task_name in targets and trial.task_checksum == targets[trial.task_name]
                 and trial.trial_name == path.parent.name and trial.agent_info.name == harness
                 and trial.agent_result is not None and not trial.config.agent.load_trajectory
                 and not trial.config.source_trial and settings.get("trial_arm") == arm.name

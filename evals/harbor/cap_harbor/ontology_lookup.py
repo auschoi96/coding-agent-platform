@@ -117,7 +117,8 @@ def _payload(value, depth=0):
                 return None
         return {"pages": [(p["name"], p["display_name"], p.get("description")) for p in pages]}
     page = value.get("knowledge_page")
-    if (value.get("asset_type") == "knowledge_page" and re.fullmatch(r"pages/[^\s/]+", value["asset_id"])
+    # The request enum is lower case. Gateway responses can use the wire enum.
+    if (value.get("asset_type") in ("knowledge_page", "KNOWLEDGE_PAGE") and re.fullmatch(r"pages/[^\s/]+", value["asset_id"])
             and isinstance(page, dict) and _ok(page) and _text(page.get("body"))):
         return {"asset_id": value["asset_id"], "body": page["body"]}
     return None
@@ -202,12 +203,14 @@ def _claude_names(agent: Path, session: str, calls: dict) -> set[str]:
     return {name for name, _, _ in calls.values()} if answered == calls.keys() else set()
 
 
-def _codex_names(agent: Path, session: str, calls: dict) -> set[str]:
+def _codex_names(agent: Path, session: str, calls: dict, *, requests_only: bool = False) -> set[str]:
     """Reattach the namespace dropped by Codex._convert_session_events in Harbor 0.26."""
     sessions = agent / "sessions"
     # A fully qualified ATIF name needs no reconstruction. If the native
     # session was retained, still reject contradictions in the original.
     if not sessions.exists() and not sessions.is_symlink():
+        if requests_only:
+            raise ValueError
         return {name for name, _, _ in calls.values() if name in _CANONICAL}
     seen, answered = {}, set()
     current = False
@@ -235,13 +238,15 @@ def _codex_names(agent: Path, session: str, calls: dict) -> set[str]:
         cid = payload.get("call_id")
         if cid not in calls:
             continue
+        if requests_only and item != "function_call":
+            continue
         name, args, data = calls[cid]
         if not current or not _ok(event) or not _ok(payload) or payload.get("role", "assistant") != "assistant":
             raise ValueError
         if item == "function_call":
             namespace = payload.get("namespace")
             if (cid in seen or payload["name"] != name
-                    or (namespace not in _CODEX_NS if name in _TOOLS else namespace is not None)
+                    or (namespace not in _CODEX_NS if name in _TOOLS or requests_only else namespace is not None)
                     or _parse(payload["arguments"]) != args):
                 raise ValueError
             seen[cid] = namespace
@@ -252,7 +257,41 @@ def _codex_names(agent: Path, session: str, calls: dict) -> set[str]:
             answered.add(cid)
         else:
             raise ValueError
+    if requests_only:
+        if seen.keys() != calls.keys():
+            raise ValueError
+        return {f"{_NAMESPACE}__{name}" for name, _, _ in calls.values()}
     return {_CODEX[name] for name, _, _ in calls.values()} if answered == calls.keys() else set()
+
+
+def codex_call_names(trial_dir: Path, trajectory: dict) -> set[str] | None:
+    """Restore bare MCP request names for reporting. A failed call is still an attempt.
+
+    No matching request record means unknown attribution, never proof of disuse.
+    This projection cannot satisfy the spend guard.
+    """
+    try:
+        calls = {}
+        for step in trajectory["steps"]:
+            for call in step.get("tool_calls") or []:
+                name = call["function_name"]
+                if name not in _TOOLS and name != "ontology_list_domains":
+                    continue
+                cid = call["tool_call_id"]
+                if (not _ID.fullmatch(cid) or cid in calls or step.get("source") != "agent"
+                        or not _fresh(step) or not _fresh(step.get("extra") or {})):
+                    return None
+                calls[cid] = (name, call["arguments"], None)
+        if not calls:
+            return set()
+        agent = trial_dir / "agent"
+        session = trajectory["session_id"]
+        if (trial_dir.is_symlink() or agent.is_symlink() or not _ID.fullmatch(session)
+                or trajectory.get("continued_trajectory_ref")):
+            return None
+        return _codex_names(agent, session, calls, requests_only=True)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
+        return None
 
 
 def _matched(harness, extra, call, result):

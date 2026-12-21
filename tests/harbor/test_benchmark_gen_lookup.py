@@ -109,6 +109,23 @@ def test_only_lookup_fails_on_weak_and_only_format_fails_on_nop(upload):
     assert upload(observations=True, change=change)["status"] == "passed"
 
 
+@pytest.mark.parametrize("observations", [False, True])
+def test_adoption_rechecks_legacy_reports_against_the_named_business_metric(upload, tmp_path, observations):
+    report = upload(observations=observations)
+    task = tmp_path / "_tasks_staging/lookup"
+    proof = tmp_path / "_uploaded_proofs/proof-lookup"
+    report["proof"]["weak"]["metric.lookup"] = 1
+    (proof / "report.json").write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="revalidation"):
+        adopt_benchmark.verify_uploaded_proof_report(
+            proof, expected_files_manifest=bg._hash_task_tree(task), task_dir=task, code_dir=HARBOR_DIR,
+        )
+
+
+def test_weak_failure_on_a_shared_check_cannot_demonstrate_the_business_rule(upload):
+    _assert_lookup_failure(upload(spec={"kind": "gating", "tests": ["format"]}))
+
+
 @pytest.mark.parametrize("tag", ['""', '" lookup "', '"unknown"', '["lookup"]', "false", "1"])
 def test_invalid_tag_cannot_select_another_metric(upload, tag):
     _assert_lookup_failure(upload(tag=tag))

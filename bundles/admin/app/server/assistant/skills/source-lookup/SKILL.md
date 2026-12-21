@@ -5,6 +5,8 @@ description: Design and prepare work where an authorized business definition can
 
 # Test decisions that depend on published knowledge
 
+Use authorized examples as design evidence. Set example_ids to an empty array for these cases. The separate session generator cannot carry a frozen lookup rule. Use a dedicated test ID for each assertion on lookup.metric. Never share those tests with other metrics.
+
 For a guided Unity Ontology comparison, tell the customer both agents get identical directions. When available they must call ontology_search with user_question and search_query, then use ontology_get_asset_info on the matching page. No extra skill is installed. A domain listing alone does not count. Report actual retrieval separately from quality. Never add a candidate-only instruction without identifying the change as a different workflow.
 
 For a comparison involving Unity Ontology, Genie or another knowledge service, identify a real ambiguity. What should a qualified analyst look up before giving the answer? Use a customer-approved definition, source and revision or effective date. A list of services, visible domain, template or synthetic policy is never evidence of what is published. Use authorized context first. If the reference is missing, ask one question for the source or definition. Do not invent its contents or ask for credentials. Explain any remaining uncertainty about trial access to the asset.

@@ -1475,7 +1475,10 @@ def _studio_lookup_metric_passes(
     spec = specs.get(name)
     if not spec or not spec.get("tests") or spec.get("kind", "gating") != "gating":
         return False
-    if spec.get("direction", "higher_is_better") != "higher_is_better":
+    if (spec.get("direction", "higher_is_better") != "higher_is_better"
+            or spec.get("source", "tests") != "tests"
+            or any(set(spec["tests"]).intersection(other.get("tests", []))
+                   for key, other in specs.items() if key != name)):
         return False
     key = f"metric.{name}"
     reference, counterexample = good.get(key), weak.get(key)

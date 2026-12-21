@@ -724,7 +724,7 @@ export function registerAssistantRoutes(
           taskInstructions(taskDraft.study, slug),
           ...(repairSource === 'lookup'
             ? [
-                'The proposed case gave away the governing rule or discouraged retrieval. Regenerate from the locked brief. Keep the rule out of all agent-visible files. Permit read-only lookup. Put competing interpretations only in the proof scripts and verifier.',
+                'The proposed case gave away the governing rule, discouraged retrieval or shared lookup assertions. Regenerate from the locked brief. Keep the rule out of all agent-visible files. Permit read-only lookup. Put competing interpretations only in proof scripts and the verifier. Use test IDs exclusive to the required lookup metric.',
               ]
             : []),
           ...(repairSource === 'test_hook'

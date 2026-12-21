@@ -49,6 +49,17 @@ const draft: StudioTaskDraft = {
 };
 
 describe('Source-dependent benchmarks', () => {
+  it('refuses a session-only conversion or a shared test that could pass proof on a formatting error', () => {
+    expect(() => compileStudyDesign(sample.design, { ...subject, example_ids: ['synthetic'] })).toThrow(
+      /saved-plan generator/
+    );
+    expect(() =>
+      compileStudyTaskFiles(comparison(), slug, {
+        ...draft,
+        metricTests: [draft.metricTests[0], { ...draft.metricTests[1], tests: draft.metricTests[0].tests }],
+      })
+    ).toThrow(LookupDraftError);
+  });
   it('selects a worked example for the interview and the saved role for each draft', () => {
     const design = studioInstructions('Would Unity Ontology help?');
     expect(design).toContain('month-end-dispatch');

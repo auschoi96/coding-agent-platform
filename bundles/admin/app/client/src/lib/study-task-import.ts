@@ -68,6 +68,10 @@ export function prepareStudyTask(
     throw new Error('Study changed. Reopen the current plan in Studio.');
   const task = study.claims_matrix?.rows[index];
   if (!task || !STUDY_TASK_SLUG_RE.test(task.task_slug)) throw new Error('Select a saved task with a valid task name.');
+  if (task.lookup)
+    throw new Error(
+      'Draft the lookup from the saved plan. Session generation cannot retain the governing rule and its proof.'
+    );
   if (task.origin !== 'from_session')
     throw new Error('For PR or uploaded tasks, use Suites & tasks to stage the files, compile metrics and run Prove.');
   if (!/^[a-zA-Z0-9][a-zA-Z0-9 _-]{0,63}$/.test(task.work_type))

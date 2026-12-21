@@ -174,6 +174,12 @@ describe('Studio prepares isolated configurations', () => {
       if (list[0] === 'ontology_*') {
         intent.target = STUDIO_MCP_SERVER;
         study.purpose_brief!.summary = 'Compare the published KPI definition.';
+        study.claims_matrix!.rows[0].lookup = {
+          metric: 'scope',
+          source: 'Delivery glossary v3',
+          rule: 'Use the first scan',
+          alternative: 'Use the label date',
+        };
       }
       const plan = assessStudioReadiness(study, inventory).suggestedPlan!;
       expect(plan.arms).toEqual([

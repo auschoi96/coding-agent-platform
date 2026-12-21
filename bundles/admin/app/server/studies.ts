@@ -455,6 +455,11 @@ export function validateClaimsMatrix(
       );
     }
     const lookup = lookupSpec.optional().safeParse(item.lookup);
+    if (item.lookup !== undefined && origin !== 'uploaded') {
+      throw new StudyRefused(
+        'Lookup cases need the saved-plan generator. Use examples as context and create the lookup cases from a reviewed brief without attaching sessions.'
+      );
+    }
     if (!lookup.success || (lookup.data && !required?.includes(lookup.data.metric))) {
       throw new StudyRefused(
         `claims_matrix.rows[${i}] needs a required lookup metric, reference source, rule and distinct plausible alternative.`

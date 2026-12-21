@@ -83,7 +83,7 @@ def test_installed_lookup_tags_cannot_override_the_sealed_plan(monkeypatch, chan
 
 @pytest.mark.parametrize("change", [
     "unrelated", "wrong_checksum", "excluded", "control", "wrong_arm", "wrong_run", "wrong_harness",
-    "unverified", "failed_task", "passed_task", "other_round", "no_receipt",
+    "unverified", "failed_task", "passed_task", "other_round", "no_receipt", "incomplete_grading",
 ])
 def test_only_the_current_scored_candidate_can_establish_use(monkeypatch, tmp_path, change):
     control, candidate = parse(ONTOLOGY)
@@ -95,6 +95,8 @@ def test_only_the_current_scored_candidate_can_establish_use(monkeypatch, tmp_pa
         "trial_arm": "other" if change == "wrong_arm" else candidate.name,
         "trial_run_id": "other" if change == "wrong_run" else candidate.run_id,
     }
+    if change == "incomplete_grading":
+        task.verifier_result.rewards.update({"studio_incomplete": 1, "reward": 0})
     write(trial, task)
     if change != "no_receipt":
         (trial / "runtime-evidence.json").write_text(json.dumps({
@@ -113,10 +115,10 @@ def test_only_the_current_scored_candidate_can_establish_use(monkeypatch, tmp_pa
     else:
         assert check() is (change in ("passed_task", "failed_task"))
     # The recorded evidence must not change even a zero reward.
-    if change == "failed_task":
+    if change in ("failed_task", "incomplete_grading"):
         labels = {"mcp_tools": candidate.mcp_tools}
         row, = results.trial_rows(tmp_path, candidate.run_id, None, None, None, labels=labels)
-        assert row["labels"]["tools_used"] == name and row["reward"] == 0
+        assert row["reward_valid"] == (change == "failed_task") and row["reward"] == 0
         assert labels == {"mcp_tools": candidate.mcp_tools}
 
 

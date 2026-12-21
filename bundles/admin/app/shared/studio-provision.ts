@@ -3,12 +3,18 @@ import type { StudioExecution, StudioInventory, StudyScope } from './studio-read
 import type { StudyArmDraft, StudyArmsPlan } from './study-types';
 import { MAX_EVAL_ATTEMPTS } from './action-types';
 
-export function ontologyRequested(study: Pick<StudyScope, 'purpose_brief'>) {
+export function ontologyRequested(
+  study: Pick<StudyScope, 'purpose_brief'> & Partial<Pick<StudyScope, 'claims_matrix'>>
+) {
   const intent = study.purpose_brief?.execution;
   if (intent?.kind !== 'tool') return false;
   return (
     /^(?:unity[ ._-])?ontology(?: mcp(?: tools)?)?$/i.test(intent.target ?? '') ||
-    intent.target?.toLowerCase() === STUDIO_MCP_SERVER
+    (intent.target?.toLowerCase() === STUDIO_MCP_SERVER &&
+      (!!study.claims_matrix?.rows.some((row) => row.lookup) ||
+        /\b(?:unity ontology|ontology_(?:search|list_domains|get_asset_info))\b/i.test(
+          study.purpose_brief?.summary ?? ''
+        )))
   );
 }
 

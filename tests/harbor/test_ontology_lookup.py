@@ -93,6 +93,24 @@ def _codex(tmp_path, name="ontology_search", *, orphan=False, output=..., namesp
     return doc, rollout, events
 
 
+@pytest.mark.parametrize("name,output", [
+    ("ontology_list_domains", {"domains": [{"display_name": "demo"}]}),
+    ("ontology_search", {"pages": [], "snippets": [], "errors": []}),
+    ("ontology_search", {"isError": True, "message": "Access denied"}),
+])
+def test_codex_calls_are_observable_even_when_they_cannot_validate_a_lookup(tmp_path, name, output):
+    doc, rollout, _ = _codex(tmp_path, name, output=_blocks(output))
+    assert reader.lookup_tools(tmp_path, "codex") == set()
+    assert reader.codex_call_names(tmp_path, doc) == {NS + "__" + name}
+    rollout.unlink()
+    assert reader.codex_call_names(tmp_path, doc) is None
+
+
+def test_codex_accepts_the_gateway_response_enum_but_still_requires_a_matching_page(tmp_path):
+    _codex(tmp_path, "ontology_get_asset_info", output=_blocks({**INFO, "asset_type": "KNOWLEDGE_PAGE"}))
+    assert reader.lookup_tools(tmp_path, "codex") == {ASSET}
+
+
 def test_claude_bundled_parallel_calls_with_reversed_results(tmp_path, capsys):
     _claude(tmp_path, (DOMAINS, ASSET, "Bash", SEARCH, "ontology_search", SEARCH))
     assert reader.lookup_tools(tmp_path, "claude-code") == {SEARCH, ASSET}

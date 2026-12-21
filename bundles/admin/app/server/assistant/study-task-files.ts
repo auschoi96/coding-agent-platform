@@ -19,7 +19,7 @@ import { redactSecrets } from '../redact';
 import { MAX_TASK_FILES, normalizeUploadedTaskFiles } from '../tasks-staging';
 import verifierFiles from './study-task-verifier.json';
 import observationVerifier from './study-observation-verifier.json';
-import { checkLookupDraft, lookupNotice, lookupMetadata, lookupPlanError } from './study-lookup';
+import { checkLookupDraft, LookupDraftError, lookupNotice, lookupMetadata, lookupPlanError } from './study-lookup';
 
 const MAX_DRAFT_BYTES = 96 * 1024;
 const PACKAGE_NOTICE_START = '\n\nCheck whether the Python distribution `';
@@ -254,6 +254,13 @@ export function compileStudyTaskFiles(
     !duplicate &&
     Object.keys(byMetric).length === metrics.length &&
     metrics.every((metric) => Object.prototype.hasOwnProperty.call(byMetric, metric.name));
+  if (mappingValid && task.lookup) {
+    const name = task.lookup.metric;
+    const ids = new Set(byMetric[name]);
+    if (!ids.size || draft.metricTests.some((entry) => entry.name !== name && entry.tests.some((id) => ids.has(id)))) {
+      throw new LookupDraftError();
+    }
+  }
   const expected = [...new Set(Object.values(byMetric).flat())].sort();
   const observes = /\b(?:MissingObservation|cap_observation)\b/.test(draft.tests);
   if (
