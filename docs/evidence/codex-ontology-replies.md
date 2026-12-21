@@ -23,3 +23,9 @@ The regression tests use the pinned Harbor converter and a reduced synthetic fix
 ```sh
 python -m pytest tests/harbor/test_ontology_lookup.py tests/harbor/test_studio_lookup_gate.py
 ```
+
+## Explaining an individual case in Studio
+
+A separate read-only check reproduced a failure when a reviewer asked about one case in a 14-case study. Reading the entire saved matrix exceeded the 16 KiB tool response limit. The revised Studio tool can list case names and read the selected case with its linked metrics from the open revision. It uses the signed-in reviewer's existing access and cannot read trial files.
+
+In a local replay with the saved design, the complete matrix was still refused. The selected case fit in 2,989 bytes, including the published rule, competing interpretation, three required checks and two report-only measures. This describes the intended grading criteria. A separate proof or measurement is needed to say how a submission performed.

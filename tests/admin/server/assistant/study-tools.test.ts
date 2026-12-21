@@ -1,7 +1,9 @@
-import { computeValueCardDigest, computeStudyLockDigest } from '@app/server/studies';
+import { computeValueCardDigest, computeStudyLockDigest, validateClaimsMatrix } from '@app/server/studies';
+import { validateMetricTemplates } from '@app/server/metric-template';
 import { createHash } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import { STUDY_SPECS_EXPLICIT_COLUMNS, type StudyArmsPlan, type StudyValueCard } from '@app/shared/study-types';
 import type { SqlRunner } from '@app/server/install-record';
 import type { StudioLaunchHistory } from '@app/shared/studio-launch-history';
@@ -20,6 +22,7 @@ import {
   ASSISTANT_STUDY_PROPOSAL_TOOL_NAMES,
   ASSISTANT_SUBAGENTS,
   createAssistantTools,
+  MAX_TOOL_OUTPUT_BYTES,
   type AssistantToolDeps,
 } from '@app/server/assistant/tools';
 
@@ -165,6 +168,333 @@ it('looks up attached active examples by ID before applying the list limit', asy
   ).find((t) => t.name === 'read_uploaded_session_summary')!;
   const result = await tool.handler({ exampleIds: ['older-example'], limit: 1 }, {});
   expect(JSON.parse(proposalText(result))).toMatchObject({ count: 1, sessions: [{ example_id: 'older-example' }] });
+});
+
+describe('saved Studio case explanations', () => {
+  const studyId = 'inventory-review';
+  const studio = { studyId, revision: 7, step: 5 };
+  const gate = {
+    schema_version: 1,
+    template_id: 'inventory_check',
+    name: 'quantity_match',
+    kind: 'gating',
+    description: 'The reconciled quantity agrees with the published inventory rule.',
+    direction: 'higher_is_better',
+    range: [0, 1],
+    unit: null,
+    source: 'tests',
+  };
+  const coverage = {
+    ...gate,
+    name: 'source_coverage',
+    kind: 'continuous',
+    source: 'collector',
+    provenance: 'parent-process',
+    description: 'Fraction of movement records accounted for in the reconciliation.',
+    command: { argv: ['python3', '/tests/hidden/coverage.py'] },
+    parse: { mode: 'json_path_number', value_expr: '$.coverage' },
+  };
+  const balance = { ...gate, name: 'balance_match', description: 'The movement ledger balances by warehouse.' };
+  const catalog = validateMetricTemplates([gate, coverage, balance]);
+  if (!catalog.ok) throw new Error(catalog.errors.join(' '));
+
+  // Synthetic cases with distinct business rules, plus a control that needs no lookup.
+  const scenarios = [
+    ['partial-returns', 'Count only units received and accepted.', 'Count the entire return authorization.'],
+    ['stock-in-transit', 'Retain units at the origin until receipt.', 'Move them when the transfer is booked.'],
+    ['consigned-stock', 'Exclude units owned by the supplier.', 'Count all units held on site.'],
+    ['inspection-hold', 'Set aside units still awaiting inspection.', 'Release units as soon as they arrive.'],
+    ['split-deliveries', 'Use the quantity on each delivery receipt.', 'Recognize the entire order on first receipt.'],
+    ['cancelled-orders', 'Release the reservation after confirmation.', 'Release it when cancellation is requested.'],
+    ['replacement-stock', 'Recognize replacement units on arrival.', 'Count replacements when the claim opens.'],
+    ['damaged-cartons', 'Deduct the inspected damaged quantity.', 'Deduct every unit in the affected shipment.'],
+    ['expiry-dates', 'Apply the expiry date for each lot.', 'Use the latest expiry date for the item.'],
+    ['cycle-counts', 'Apply only the approved adjustment.', 'Use the first count recorded for the bin.'],
+    ['pack-conversion', 'Use the pack size on the receipt.', 'Apply the current catalogue pack size.'],
+    ['reversed-receipts', 'Reverse the linked original receipt.', 'Discard all receipts on that date.'],
+    ['late-postings', 'Assign the movement to its effective period.', 'Use the period when the entry was keyed.'],
+    ['balance-control', '', ''],
+  ];
+  const matrix = validateClaimsMatrix(
+    {
+      suite_name: 'envs/prod/suites/private-fixture-suite.yaml',
+      rows: scenarios.map(([slug, rule, alternative], i) => {
+        const topic = slug.replace(/-/g, ' ');
+        return {
+          task_slug: slug,
+          claim_id: 'C1',
+          claims_covered: ['C1'],
+          origin: 'uploaded',
+          work_type: 'inventory reporting',
+          prompt_goal:
+            `Reconcile the opening balance, receipts and closing count for ${topic} in the weekly warehouse ledger. ` +
+            'Identify the affected quantities and reporting period, show the movement lines supporting each adjustment, ' +
+            'and note any records that cannot be reconciled from the supplied evidence.',
+          required_metrics: [rule ? gate.name : balance.name],
+          report_only_metrics: rule ? [coverage.name] : [],
+          ...(rule && {
+            lookup: {
+              metric: gate.name,
+              source:
+                `Warehouse reporting handbook, section ${i + 1} on ${topic}. ` +
+                'Use the approved edition effective on the closing date of the ledger.',
+              rule:
+                rule +
+                ' Apply this treatment to the movement record before calculating the closing quantity for each warehouse.',
+              alternative:
+                alternative +
+                ' This interpretation changes the closing balance even when the source ledger is internally consistent.',
+            },
+          }),
+          proof_status: {
+            good: true,
+            weak: true,
+            nop: true,
+            integrity: true,
+            proof_id: 'private-fixture-proof-' + slug,
+          },
+        };
+      }),
+    },
+    new Set(['C1']),
+    catalog.value
+  );
+  const [selected] = matrix.rows;
+  // With the smaller matrix, ignoring a bad selector would return the entire step successfully.
+  const smallMatrix = { ...matrix, rows: [selected, matrix.rows[1], matrix.rows[matrix.rows.length - 1]] };
+  const snapshot = (overrides: Record<string, string> = {}) =>
+    studySnapshot({
+      study_id: studyId,
+      revision_num: '7',
+      current_step: '5',
+      status: 'card_locked',
+      claims_matrix_json: JSON.stringify(smallMatrix),
+      metrics_json: JSON.stringify(catalog.value),
+      ...overrides,
+    });
+
+  function open(row = snapshot(), context: AssistantToolDeps['studio'] | null = studio) {
+    const runSql = vi.fn<SqlRunner>((sql) =>
+      Promise.resolve(sql.includes('is_account_group_member') ? [['true']] : [row])
+    );
+    const readDenylistObo = vi.fn(() => Promise.resolve<string[]>([]));
+    const otherRead = vi.fn(() => Promise.reject(new Error('private-fixture diagnostic')));
+    const tool = createAssistantTools(
+      makeBaseDeps({
+        studio: context ?? undefined,
+        runSql,
+        readDenylistObo,
+        apiCall: otherRead,
+        readVolumeFileBytesObo: otherRead,
+        requestRawVolume: otherRead,
+        readLaunchHistory: otherRead,
+      })
+    ).find((t) => t.name === 'get_study_state')!;
+    const ask = (args: Record<string, unknown>) => tool.handler({ studyId, step: 5, ...args }, {});
+    return { tool, ask, runSql, readDenylistObo, otherRead };
+  }
+
+  type Reply = Awaited<ReturnType<ReturnType<typeof open>['ask']>>;
+  const savedRevision = z.object({
+    study_id: z.literal(studyId),
+    revision_num: z.literal(studio.revision),
+    scope: z.string().regex(/saved (?:study )?(?:design|plan)/i),
+  });
+  function body(reply: Reply): unknown {
+    expect(reply.content).toHaveLength(1);
+    const match = /^<untrusted_data source="[^"]+">\n([\s\S]+)\n<\/untrusted_data>$/.exec(proposalText(reply));
+    expect(match).not.toBeNull();
+    return JSON.parse(match![1]) as unknown;
+  }
+  function refused(reply: Reply) {
+    expect(reply.isError).toBe(true);
+    expect(z.strictObject({ error: z.string().min(1) }).safeParse(body(reply)).success).toBe(true);
+    expect(proposalText(reply)).not.toMatch(
+      /private-fixture|partial-returns|quantity_match|source_coverage|stock-in-transit|Reconcile the opening balance|\/tests\/hidden|\[truncated\]/
+    );
+  }
+
+  it('reads the whole small step and withholds the entire 14-case matrix when it exceeds the output limit', async () => {
+    const small = await open().ask({});
+    expect(small.isError).toBeUndefined();
+    expect(body(small)).toMatchObject({ field: 'claims_matrix', value: smallMatrix });
+    expect(matrix.rows).toHaveLength(14);
+    expect(Buffer.byteLength(JSON.stringify(matrix, null, 2))).toBeGreaterThan(MAX_TOOL_OUTPUT_BYTES);
+    const large = await open(snapshot({ claims_matrix_json: JSON.stringify(matrix) })).ask({});
+    refused(large);
+    expect(proposalText(large)).toMatch(/output limit|too large/i);
+  });
+
+  it('reads only the exact case and its metric definitions from a 14-case saved design', async () => {
+    const { ask, tool, runSql, readDenylistObo, otherRead } = open(
+      snapshot({ claims_matrix_json: JSON.stringify(matrix) })
+    );
+    const schema = z.object(tool.inputSchema as z.ZodRawShape);
+    for (const selector of [{ caseSlug: selected.task_slug }, { caseListOffset: 0 }]) {
+      const args = { studyId, step: 5, ...selector };
+      expect(schema.parse(args)).toEqual(args);
+    }
+    const reply = await ask({ caseSlug: selected.task_slug });
+    expect(reply.isError).toBeUndefined();
+    const data = body(reply);
+    expect(savedRevision.safeParse(data).success).toBe(true);
+    expect(data).toMatchObject({
+      case: {
+        task_slug: selected.task_slug,
+        prompt_goal: selected.prompt_goal,
+        work_type: selected.work_type,
+        gating_reward_rule: 'quantity_match == 1',
+        lookup: selected.lookup,
+      },
+      required_metrics: [{ name: gate.name, description: gate.description }],
+      report_only_metrics: [{ name: coverage.name, description: coverage.description }],
+    });
+    const text = proposalText(reply);
+    for (const sibling of matrix.rows.slice(1)) {
+      expect(text).not.toContain(sibling.task_slug);
+      expect(text).not.toContain(sibling.prompt_goal);
+      if (sibling.lookup) expect(text).not.toContain(sibling.lookup.rule);
+    }
+    expect(text).not.toMatch(
+      /private-fixture|balance_match|\/tests\/hidden|"command"|"argv"|"parse"|alice@example|ex-1/
+    );
+    expect(Buffer.byteLength(text)).toBeLessThanOrEqual(MAX_TOOL_OUTPUT_BYTES);
+    expect(runSql.mock.calls.map(([, params]) => params)).toEqual([
+      { group: 'cap-approvers-123456-prod' },
+      { tbl: 'test_cat.cap_evals.study_specs_v1', study_id: studyId },
+    ]);
+    expect(runSql.mock.calls[1][0]).toMatch(/WHERE study_id = :study_id/);
+    expect(runSql.mock.calls.every(([sql]) => /^\s*SELECT\b/i.test(sql))).toBe(true);
+    expect(readDenylistObo).toHaveBeenCalled();
+    expect(otherRead).not.toHaveBeenCalled();
+  });
+
+  it('keeps a control case free of lookup criteria and unrelated metrics', async () => {
+    const { ask } = open();
+    const reply = await ask({ caseSlug: 'balance-control' });
+    expect(reply.isError).toBeUndefined();
+    expect(body(reply)).toMatchObject({
+      case: { task_slug: 'balance-control', gating_reward_rule: 'balance_match == 1' },
+      required_metrics: [{ name: balance.name, description: balance.description }],
+      report_only_metrics: [],
+    });
+    expect(proposalText(reply)).not.toMatch(/"lookup"|quantity_match|source_coverage|private-fixture/);
+  });
+
+  it('pages stable case names without details, gaps or duplicate slugs', async () => {
+    const rows = [...matrix.rows, ...matrix.rows.slice(0, 9).map((r) => ({ ...r, task_slug: r.task_slug + '-prior' }))];
+    const { ask, otherRead } = open(snapshot({ claims_matrix_json: JSON.stringify({ rows }) }));
+    const seen: string[] = [];
+    let offset: number | null = 0;
+    do {
+      const args = { caseListOffset: offset };
+      const reply = await ask(args);
+      expect(reply.isError).toBeUndefined();
+      const data = body(reply);
+      const page = savedRevision
+        .extend({
+          case_slugs: z.array(z.string()).min(1).max(20),
+          next_offset: z.number().int().nullable(),
+        })
+        .strict()
+        .parse(data);
+      expect(body(await ask(args))).toEqual(data);
+      seen.push(...page.case_slugs);
+      expect(page.next_offset).toBe(seen.length < rows.length ? seen.length : null);
+      offset = page.next_offset;
+    } while (offset !== null);
+    expect([...seen].sort()).toEqual(rows.map((r) => r.task_slug).sort());
+    expect(otherRead).not.toHaveBeenCalled();
+  });
+
+  it.each([{ caseSlug: selected.task_slug }, { caseListOffset: 0 }])(
+    'reads %j only for an authorized, unambiguous open revision',
+    async (selector) => {
+      for (const context of [null, 'new', { ...studio, studyId: 'different' }] as const) {
+        const { ask, runSql } = open(snapshot(), context);
+        refused(await ask(selector));
+        expect(runSql).not.toHaveBeenCalled();
+      }
+      const { ask, runSql, readDenylistObo, otherRead } = open();
+      runSql.mockResolvedValueOnce([['false']]);
+      refused(await ask(selector));
+      expect(runSql).toHaveBeenCalledTimes(1);
+      for (const rows of [[snapshot({ revision_num: '8' })], [snapshot(), snapshot()], []]) {
+        runSql.mockResolvedValueOnce([['true']]).mockResolvedValueOnce(rows);
+        refused(await ask(selector));
+      }
+      runSql.mockResolvedValueOnce([['true']]).mockRejectedValueOnce(new Error('private-fixture SQL'));
+      refused(await ask(selector));
+      expect(readDenylistObo).not.toHaveBeenCalled();
+      expect(
+        runSql.mock.calls.every(
+          ([sql, params]) =>
+            /^\s*SELECT\b/i.test(sql) &&
+            (sql.includes('is_account_group_member') || params?.tbl === 'test_cat.cap_evals.study_specs_v1')
+        )
+      ).toBe(true);
+      readDenylistObo.mockRejectedValueOnce(new Error('private-fixture list'));
+      refused(await ask(selector));
+      expect(otherRead).not.toHaveBeenCalled();
+    }
+  );
+
+  it.each([
+    { caseSlug: 'partial' },
+    { caseSlug: 'Partial-Returns' },
+    { caseSlug: 'partial-returns ' },
+    { caseSlug: selected.task_slug, caseListOffset: 0 },
+    { caseSlug: selected.task_slug, step: 4 },
+    { caseListOffset: 0, step: 10 },
+    { caseListOffset: 0, step: undefined },
+    { caseListOffset: -1 },
+    { caseListOffset: 0.5 },
+  ])('refuses an inexact case or invalid selector %j', async (selector) => {
+    refused(await open().ask(selector));
+  });
+
+  it.each([
+    ['a lookup source', { caseSlug: selected.task_slug }, 'Warehouse reporting handbook'],
+    ['a linked metric description', { caseSlug: selected.task_slug }, coverage.description],
+    ['a later slug on the same page', { caseListOffset: 0 }, 'stock-in-transit'],
+  ] as const)('withholds the entire response for a denylisted term in %s', async (_field, selector, term) => {
+    const { ask, readDenylistObo } = open();
+    readDenylistObo.mockResolvedValueOnce([term]);
+    const reply = await ask(selector);
+    refused(reply);
+    expect(proposalText(reply)).not.toContain(term);
+  });
+
+  it.each([
+    ['malformed JSON', '{"rows":[{"task_slug":"private-fixture"'],
+    ['duplicate slugs', JSON.stringify({ rows: [selected, selected] })],
+    ['missing slug', JSON.stringify({ rows: [selected, { prompt_goal: 'private-fixture' }] })],
+  ])('refuses both selectors for a matrix with %s', async (_reason, claims_matrix_json) => {
+    const { ask } = open(snapshot({ claims_matrix_json }));
+    refused(await ask({ caseListOffset: 0 }));
+    refused(await ask({ caseSlug: selected.task_slug }));
+  });
+
+  it.each([
+    ['invalid goal', { prompt_goal: null }],
+    ['missing rule', { gating_reward_rule: '' }],
+    ['missing metric', { required_metrics: ['unknown_check'], lookup: undefined }],
+    ['misclassified report', { report_only_metrics: [balance.name] }],
+    ['duplicate report', { report_only_metrics: [coverage.name, coverage.name] }],
+    ['invalid lookup', { lookup: { ...selected.lookup, alternative: selected.lookup?.rule } }],
+    ['oversized prompt', { prompt_goal: 'private-fixture '.repeat(1200) }],
+  ] as const)('withholds the entire explanation on case validation failure (%s)', async (_reason, change) => {
+    const claims_matrix_json = JSON.stringify({ rows: [{ ...selected, ...change }] });
+    refused(await open(snapshot({ claims_matrix_json })).ask({ caseSlug: selected.task_slug }));
+  });
+
+  it.each([
+    ['unreadable catalog', '['],
+    ['missing description', JSON.stringify([{ ...gate, description: '' }, coverage])],
+    ['duplicate definition', JSON.stringify([gate, coverage, gate])],
+  ])('refuses invalid saved metrics (%s)', async (_reason, metrics_json) => {
+    refused(await open(snapshot({ metrics_json })).ask({ caseSlug: selected.task_slug }));
+  });
 });
 
 describe('study step proposal authority', () => {

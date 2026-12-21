@@ -25,6 +25,7 @@ import {
   STUDY_SPECS_EXPLICIT_COLUMNS,
   STUDY_SPECS_LOCKED_VIEW,
   STUDY_SPECS_TABLE,
+  STUDY_TASK_SLUG_RE,
   validateStudyCardInput,
   validateByoRequirementsLock,
   studyModeError,
@@ -347,6 +348,62 @@ function savedDesignCounts(row: (string | null)[]) {
   return { saved_metric_count: count('metrics_json'), planned_task_count: count('claims_matrix_json') };
 }
 
+// This lookup is for the signed-in reviewer's conversation. Trial prompts and
+// task files must never receive the reviewer-only lookup rule or alternative.
+function savedCaseView(study: StudySpecRevision, slug?: string, offset?: number) {
+  const rows = study.claims_matrix?.rows;
+  if (!Array.isArray(rows)) throw new Error('Missing case list.');
+  const slugs = rows.map((row) => row?.task_slug);
+  if (slugs.some((s) => typeof s !== 'string' || !STUDY_TASK_SLUG_RE.test(s)) || new Set(slugs).size !== rows.length)
+    throw new Error('The saved case names are invalid or ambiguous.');
+  const revision = { study_id: study.study_id, revision_num: study.revision_num };
+  if (offset !== undefined) {
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > slugs.length) throw new Error('Invalid list offset.');
+    const end = offset + 20;
+    return {
+      ...revision,
+      scope: 'Case names in the saved design.',
+      case_slugs: slugs.slice(offset, end),
+      next_offset: end < slugs.length ? end : null,
+    };
+  }
+  const row = rows.find((r) => r.task_slug === slug);
+  if (
+    !row ||
+    !Array.isArray(row.report_only_metrics) ||
+    !row.report_only_metrics.every((n) => typeof n === 'string' && n.trim())
+  )
+    throw new Error('Missing case or invalid metric links.');
+  const catalog = validateMetricTemplates(study.metrics, {
+    subjectAllowedExecutables: study.environment?.allowed_cli_executables ?? [],
+  });
+  if (!catalog.ok) throw new Error('Invalid metric definitions.');
+  const [task] = validateClaimsMatrix({ rows: [row] }).rows;
+  const required = task.required_metrics ?? catalog.value.filter((m) => m.kind === 'gating').map((m) => m.name);
+  const metricDefinitions = (names: string[], gating: boolean) => {
+    if (new Set(names).size !== names.length) throw new Error('Duplicate metric link.');
+    return names.map((name) => {
+      const metric = catalog.value.find((m) => m.name === name && (m.kind === 'gating') === gating);
+      if (!metric) throw new Error('Missing or misclassified metric.');
+      const { description, direction, range, unit, source, gating_threshold } = metric;
+      return { name, description, direction, range, unit, source, gating_threshold };
+    });
+  };
+  return {
+    ...revision,
+    scope: 'One case in the saved design. This describes intended acceptance criteria. Proof and scores are separate.',
+    case: {
+      task_slug: task.task_slug,
+      work_type: task.work_type,
+      prompt_goal: task.prompt_goal,
+      gating_reward_rule: task.gating_reward_rule,
+      lookup: task.lookup,
+    },
+    required_metrics: metricDefinitions(required, true),
+    report_only_metrics: metricDefinitions(task.report_only_metrics, false),
+  };
+}
+
 export function createStudyAssistantTools(deps: StudyToolDeps) {
   const readOnly = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
   const proposalOnly = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
@@ -636,15 +693,36 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
 
   const getStudyState = tool(
     'get_study_state',
-    'Read Study Studio revision, digests and calibration receipts. For an interview, use steps 1–7 to read one saved step. A null value means that step is empty. Use step 10 for measurement progress, retries or verified results of the open study. Missing scores and intervals are unknown.',
+    'Read Study Studio revision, digests and calibration receipts. Use steps 1–7 to read one saved step. For a question about a case, use step 5 with caseSlug for its criteria, or caseListOffset 0 to find its name. A null value means the step is empty. Use step 10 for progress or verified results. Missing scores and intervals are unknown.',
     {
       studyId: z.string().min(1).max(64),
       step: z.union([z.number().int().min(1).max(7), z.literal(10)]).optional(),
+      caseSlug: z.string().regex(STUDY_TASK_SLUG_RE).optional(),
+      caseListOffset: z.number().int().nonnegative().optional(),
     },
     async (args) => {
       try {
         assertValidCatalog(deps.catalog);
         const studyId = validateStudyId(args.studyId);
+        if (args.caseSlug !== undefined || args.caseListOffset !== undefined) {
+          if (
+            args.step !== 5 ||
+            (args.caseSlug !== undefined &&
+              (args.caseListOffset !== undefined || !STUDY_TASK_SLUG_RE.test(args.caseSlug))) ||
+            !deps.studio ||
+            deps.studio === 'new' ||
+            deps.studio.studyId !== studyId
+          )
+            throw new Error();
+          const { latest } = await readProposalSnapshot(deps, studyId);
+          if (latest.revision_num !== deps.studio.revision) throw new Error();
+          const data = savedCaseView(latest, args.caseSlug, args.caseListOffset);
+          if (scanTextForSensitiveTerms(canonicalJsonStringify(data), await readDenylistForStudyTools(deps)).length)
+            throw new Error();
+          const result = ok(deps.wrap, `study:${studyId}`, data);
+          if (result.content[0].text.includes('\n...[truncated]')) throw new Error();
+          return result;
+        }
         if (args.step === 10) {
           if (!deps.studio || deps.studio === 'new' || deps.studio.studyId !== studyId)
             throw new Error('Open the study to discuss its results.');
@@ -896,7 +974,11 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
         return err(
           deps.wrap,
           'get_study_state',
-          args.step === 10 ? new Error('Unable to verify this measurement. Review the full results in Studio.') : e
+          args.caseSlug !== undefined || args.caseListOffset !== undefined
+            ? new Error('Unable to read the requested case from this revision. Check the saved case names in Studio.')
+            : args.step === 10
+              ? new Error('Unable to verify this measurement. Review the full results in Studio.')
+              : e
         );
       }
     },
