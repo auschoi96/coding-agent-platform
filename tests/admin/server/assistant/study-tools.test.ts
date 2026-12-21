@@ -381,6 +381,19 @@ describe('saved Studio case explanations', () => {
     expect(proposalText(reply)).not.toMatch(/"lookup"|quantity_match|source_coverage|private-fixture/);
   });
 
+  it('preserves the original rule and all gating metrics for a legacy case without explicit links', async () => {
+    const rule = 'Both quantity and balance must match.';
+    const legacy = { ...selected, required_metrics: undefined, lookup: undefined, gating_reward_rule: rule };
+    const { ask } = open(snapshot({ claims_matrix_json: JSON.stringify({ rows: [legacy] }) }));
+    const reply = await ask({ caseSlug: legacy.task_slug });
+    expect(reply.isError).toBeUndefined();
+    expect(body(reply)).toMatchObject({
+      case: { gating_reward_rule: rule },
+      required_metrics: [{ name: gate.name }, { name: balance.name }],
+      report_only_metrics: [{ name: coverage.name }],
+    });
+  });
+
   it('pages stable case names without details, gaps or duplicate slugs', async () => {
     const rows = [...matrix.rows, ...matrix.rows.slice(0, 9).map((r) => ({ ...r, task_slug: r.task_slug + '-prior' }))];
     const { ask, otherRead } = open(snapshot({ claims_matrix_json: JSON.stringify({ rows }) }));
@@ -478,6 +491,7 @@ describe('saved Studio case explanations', () => {
   it.each([
     ['invalid goal', { prompt_goal: null }],
     ['missing rule', { gating_reward_rule: '' }],
+    ['rule contradicts the linked required check', { gating_reward_rule: 'balance_match == 1' }],
     ['missing metric', { required_metrics: ['unknown_check'], lookup: undefined }],
     ['misclassified report', { report_only_metrics: [balance.name] }],
     ['duplicate report', { report_only_metrics: [coverage.name, coverage.name] }],

@@ -378,7 +378,11 @@ function savedCaseView(study: StudySpecRevision, slug?: string, offset?: number)
     subjectAllowedExecutables: study.environment?.allowed_cli_executables ?? [],
   });
   if (!catalog.ok) throw new Error('Invalid metric definitions.');
-  const [task] = validateClaimsMatrix({ rows: [row] }).rows;
+  // Sealing derives the rule from the linked metrics. A read must never
+  // silently repair a conflicting saved rule or present both as authoritative.
+  const [task] = validateClaimsMatrix({ rows: [row] }, undefined, catalog.value).rows;
+  if (task.required_metrics && task.gating_reward_rule !== row.gating_reward_rule)
+    throw new Error('The saved rule disagrees with the linked metrics.');
   const required = task.required_metrics ?? catalog.value.filter((m) => m.kind === 'gating').map((m) => m.name);
   const metricDefinitions = (names: string[], gating: boolean) => {
     if (new Set(names).size !== names.length) throw new Error('Duplicate metric link.');
