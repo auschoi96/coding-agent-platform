@@ -179,6 +179,58 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
     hook.unmount();
   });
 
+  it.each([401, 403])('shows a successful retry after access returns and hides it again on HTTP %i', async (status) => {
+    liveState = {
+      data: null,
+      loading: false,
+      error: 'Query execution failed',
+      errorCode: 'FORBIDDEN',
+      warehouseStatus: null,
+    };
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ type: 'result', data: [{ requests: '14' }] }))
+      .mockResolvedValueOnce(Response.json({ error: 'Query execution failed' }, { status }));
+    vi.stubGlobal('fetch', fetchMock);
+    const hook = renderSwrHook();
+    expect(hook.current.data).toBeNull();
+    await act(async () => {
+      expect(await hook.current.revalidate?.()).toBe(true);
+    });
+    expect(hook.current.data).toEqual([{ requests: 14 }]);
+    expect(hook.current.error).toBeNull();
+    expect(hook.current.errorCode).toBeNull();
+    expect(hook.current.loading).toBe(false);
+    hook.rerender();
+    expect(hook.current.data).toEqual([{ requests: 14 }]);
+    await act(async () => {
+      expect(await hook.current.revalidate?.()).toBe(false);
+    });
+    expect(hook.current.data).toBeNull();
+    expect(hook.current.errorCode).toBe(status === 403 ? 'FORBIDDEN' : 'UNAUTHENTICATED');
+    expect(store.keys().filter((k) => k.startsWith(SWR_KEY_PREFIX))).toEqual([]);
+    hook.unmount();
+  });
+
+  it('does not carry a successful retry into a second identical denial', async () => {
+    const denied = { data: null, loading: false, error: 'Forbidden', errorCode: 'FORBIDDEN', warehouseStatus: null };
+    liveState = denied;
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValueOnce(Response.json([{ requests: '7' }])));
+    const hook = renderSwrHook();
+    await act(async () => {
+      expect(await hook.current.revalidate?.()).toBe(true);
+    });
+    expect(hook.current.data).toEqual([{ requests: 7 }]);
+    liveState = { ...denied, loading: true, error: null, errorCode: null };
+    hook.rerender();
+    liveState = denied;
+    hook.rerender();
+    expect(hook.current.data).toBeNull();
+    expect(hook.current.errorCode).toBe('FORBIDDEN');
+    expect(store.keys().filter((k) => k.startsWith(SWR_KEY_PREFIX))).toEqual([]);
+    hook.unmount();
+  });
+
   it('H4: never writes live.data to SWR cache when live.error is truthy', () => {
     liveState = {
       data: [{ requests: 999 }],

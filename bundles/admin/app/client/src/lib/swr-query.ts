@@ -184,23 +184,30 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
   const { catalog, user } = useKit();
   const autoStart = options?.autoStart ?? true;
   const paramsHash = stableParamsHash(parameters);
-  const scopeKey = `${catalog}::${user}::${String(queryKey)}::${paramsHash}`;
   const live = useAnalyticsQuery<TResult, K, 'JSON_ARRAY'>(
     queryKey,
     parameters as Parameters<typeof useAnalyticsQuery<TResult, K, 'JSON_ARRAY'>>[1],
     options
   );
   const liveAuthFailed = isAuthFailure(live.error, live.errorCode);
+  // AppKit keeps its initial error mounted when a retry uses the query
+  // endpoint directly. A successful retry belongs only to this query and
+  // this specific denial. A later denial must hide the prior response again.
+  const denial = liveAuthFailed ? JSON.stringify([live.error, live.errorCode, live.loading]) : null;
+  const scopeKey = useMemo(
+    () => ({ catalog, user, queryKey, paramsHash, denial }),
+    [catalog, user, queryKey, paramsHash, denial]
+  );
 
   const [revalState, setRevalState] = useState<{
-    scopeKey: string;
+    scopeKey: typeof scopeKey | null;
     data: TResult | null;
     error: string | null;
     errorCode: string | null;
     succeededAt: number | null;
     inFlight: boolean;
   }>({
-    scopeKey: '',
+    scopeKey: null,
     data: null,
     error: null,
     errorCode: null,
@@ -210,7 +217,7 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
 
   const activeReval = revalState.scopeKey === scopeKey ? revalState : null;
   const revalAuthFailed = activeReval ? isAuthFailure(activeReval.error, activeReval.errorCode) : false;
-  const authFailed = liveAuthFailed || revalAuthFailed;
+  const authFailed = revalAuthFailed || (liveAuthFailed && activeReval?.data == null);
 
   const revalControllerRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
@@ -221,7 +228,7 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
       revalControllerRef.current?.abort();
       revalControllerRef.current = null;
     };
-  }, []);
+  }, [scopeKey]);
 
   useEffect(() => {
     if (authFailed) {
@@ -231,8 +238,12 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
 
   const liveData = useMemo(() => coerceAnalyticsRows(queryKey, live.data), [live.data, queryKey]);
 
-  const [liveMeta, setLiveMeta] = useState<{ scopeKey: string; dataRef: unknown; succeededAt: number | null }>({
-    scopeKey: '',
+  const [liveMeta, setLiveMeta] = useState<{
+    scopeKey: typeof scopeKey | null;
+    dataRef: unknown;
+    succeededAt: number | null;
+  }>({
+    scopeKey: null,
     dataRef: null,
     succeededAt: null,
   });
@@ -328,6 +339,8 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
         } catch {
           // Keep HTTP status message
         }
+        if (response.status === 401) code = 'UNAUTHENTICATED';
+        if (response.status === 403) code = 'FORBIDDEN';
         const failedAuth = isAuthFailure(message, code);
         if (failedAuth) clearSwrCache();
         setRevalState((prev) => ({
@@ -460,7 +473,7 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
   return {
     data,
     loading,
-    error: effectiveError,
+    error: effectiveError ?? (authFailed ? 'Access denied.' : null),
     errorCode: effectiveErrorCode,
     warehouseStatus: live.warehouseStatus,
     refreshing,
