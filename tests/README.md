@@ -13,6 +13,12 @@ Use a source checkout to run these suites. The standard release excludes this di
 | `tests/terraform/` | Mock plans for account, workspace and child modules | Follow the mock plan steps below |
 
 Use the pinned tools and clean environments in the matching workflows under `.github/workflows/`.
+For a local edit, pass the affected test file to Vitest or pytest first. For example, run
+`python -m pytest -q tests/harbor/test_jobs_argv_smoke.py` when changing the default arguments of an evaluation Job.
+The operations workflow tests the notebook on Python 3.10 and deployment code on Python 3.12.
+For pull requests with unchanged operations code, tests, release builder and operations workflow,
+the second notebook run on 3.12 checks the SDK, rendered Terraform inputs, Unicode handling, installation
+and recovery. Other pull requests, main and manual runs exercise the complete notebook suite on both versions.
 Run Harbor and operations in separate Python 3.12 environments. The bootstrap compatibility run uses Python 3.10
 with `python -m pytest -q -o tmp_path_retention_policy=failed tests/ops/test_bootstrap.py`.
 For app tests that call Python, set `CAP_HARBOR_PYTHON` to the Harbor interpreter.

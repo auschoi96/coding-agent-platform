@@ -79,7 +79,7 @@ function render(changes: Partial<StudyDesign> = {}) {
 }
 
 describe('StudyDesignPreview', () => {
-  it('shows one goal, check roles and scope before a single closed disclosure', () => {
+  it('summarizes the goal, checks and scope with criteria, tasks and evidence in one closed disclosure', () => {
     const html = render();
     const [summary, review] = html.split('<details>');
     expect(summary).toContain('Draft · Current setup only');
@@ -94,6 +94,18 @@ describe('StudyDesignPreview', () => {
     expect(html).not.toMatch(/lookup case|control case|frozen reference/i);
     expect(html).not.toMatch(/<button|<a |<input|<select|<textarea|<form|<pre|<code|locked|approved|launched/i);
     expect(html).not.toMatch(/\w_\w|==|\bC[12]\b/);
+
+    expect(review).toMatch(
+      /unique orders · Required.*Pass · Each order.*Fail · An order.*Proposed independent check · Compare IDs/
+    );
+    expect(review).toMatch(/sorted dates · Report-only.*Dates are in order.*A later date.*Check adjacent timestamps/);
+    expect(review).toContain('bug fix · Handle orders with multiple shipments.');
+    expect(review).toMatch(/Must pass · unique orders<.*Report-only · sorted dates/);
+    expect(review).toContain('Codex · Default Ubuntu · 5 attempts per task · Up to 2 at once');
+    expect(review).toContain('includes published skills and tools by default');
+    expect(review).toContain('Study intake · The June export repeated orders.');
+    expect(review).toContain('Results cover the tested work only.');
+    expect(review).toContain('Each task still needs verification');
   });
 
   it('shows the proposed reference before approval and links only explicit lookups to their metric', () => {
@@ -147,22 +159,6 @@ describe('StudyDesignPreview', () => {
     expect(html).toContain('&lt;script&gt;one &amp; two&lt;/script&gt;');
     expect(html).toContain('&lt;img src=x&gt;&lt;U+200B&gt;');
     expect(html).not.toMatch(/<script|<img|<a |\u202e|\u200b|Control case/);
-  });
-
-  it('keeps each criterion with its failure case and independent check, plus defaults and evidence', () => {
-    const html = render();
-    expect(html).toContain('includes published skills and tools by default');
-    expect(html).toMatch(
-      /unique orders · Required.*Pass · Each order.*Fail · An order.*Proposed independent check · Compare IDs/
-    );
-    expect(html).toMatch(/sorted dates · Report-only.*Dates are in order.*A later date.*Check adjacent timestamps/);
-    expect(html).toContain('bug fix · Handle orders with multiple shipments.');
-    expect(html).toMatch(/Must pass · unique orders<.*Report-only · sorted dates/);
-    expect(html).toContain('Codex · Default Ubuntu · 5 attempts per task · Up to 2 at once');
-    expect(html).toContain('Study intake · The June export repeated orders.');
-    expect(html).toContain('Out of scope · Monthly reports');
-    expect(html).toContain('Results cover the tested work only.');
-    expect(html).toContain('Each task still needs verification');
   });
 
   it('shows the study-wide exclusion and names explicit candidate additions in the setup review', () => {

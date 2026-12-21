@@ -881,7 +881,8 @@ def test_e1_no_change_64_task_random_suite_with_default_profile_reads_no_false_b
     task_names = [f"task-{i:02d}" for i in range(64)]
     anchors = gate.anchors_of(profile, task_names)
     assert anchors == set()
-    assert not gate.has_unjustified_margin(profile)
+    unjustified = gate.has_unjustified_margin(profile)
+    assert not unjustified
 
     broken_with_e1 = 0
     broken_without_anchors = 0
@@ -907,7 +908,7 @@ def test_e1_no_change_64_task_random_suite_with_default_profile_reads_no_false_b
         card_e1 = gate.ladder(
             gaps=[], has_baseline=True, hack_trials=0, stable_broken=stable_e1, d=diffs, seed=1,
             margin=profile["margin"], informativeness=info,
-            unjustified_margin=gate.has_unjustified_margin(profile),
+            unjustified_margin=unjustified,
         )
         if card_e1["rung"] == "broken" and stable_e1:
             broken_with_e1 += 1

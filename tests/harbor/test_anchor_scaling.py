@@ -8,6 +8,7 @@ import json
 import math
 import random
 import sys
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 
 import gate
@@ -62,29 +63,28 @@ def test_h6_simulation_grid_aa_false_broken_bounded_and_real_breaks_caught():
     base = {t: (20, 20) for t in anchors}
     runs = 1500
 
+    def sampled_failures(rng, k, probabilities, draws):
+        # Count identical three-anchor draws within each cell. Keep the task names, draw order and multiplicities.
+        samples = Counter(
+            tuple((task, (_binom_draw(rng, k, p), k)) for task, p in probabilities.items())
+            for _ in range(draws)
+        )
+        for sample, count in samples.items():
+            yield gate.stable_failures(dict(sample), base, anchors=anchors), count
+
     for p_null in (0.95, 0.976):
         for k in (5, 10, 20):
             rng = random.Random(_derive_seed("h6_null", p_null, k))
-            broken = 0
-            for _ in range(runs):
-                cand = {t: (_binom_draw(rng, k, p_null), k) for t in anchors}
-                if gate.stable_failures(cand, base, anchors=anchors):
-                    broken += 1
+            null = sampled_failures(rng, k, dict.fromkeys(anchors, p_null), runs)
+            broken = sum(count for failed, count in null if failed)
             rate = broken / runs
             assert rate <= 0.02, f"A/A false Broken too high at p={p_null}, k={k}: {rate:.4f}"
 
     # Detection power when 1 of 3 anchors truly breaks (p drops to 0.20 or 0.0).
     for k, min_power in ((5, 0.90), (10, 0.99), (20, 0.99)):
         rng = random.Random(_derive_seed("h6_power", k))
-        caught = 0
-        for _ in range(1000):
-            cand = {
-                "anchor_0": (_binom_draw(rng, k, 0.20), k),
-                "anchor_1": (_binom_draw(rng, k, 0.976), k),
-                "anchor_2": (_binom_draw(rng, k, 0.976), k),
-            }
-            if "anchor_0" in gate.stable_failures(cand, base, anchors=anchors):
-                caught += 1
+        power = sampled_failures(rng, k, {"anchor_0": 0.20, "anchor_1": 0.976, "anchor_2": 0.976}, 1000)
+        caught = sum(count for failed, count in power if "anchor_0" in failed)
         assert caught / 1000 >= min_power, f"Broken anchor power too low at k={k}: {caught / 1000:.3f}"
 
 

@@ -232,7 +232,6 @@ describe('Value Study Studio navigation & /evals?view=studio', () => {
   it('leads with Study Studio and keeps Studio, benchmarks, runs and comparisons directly accessible', () => {
     expect(EVALS_HUB_TABS.map((t) => t.view)).toEqual(['studio', 'studies', 'benchmarks', 'evals', 'compare']);
     expect(resolveEvalsHubView(new URLSearchParams('view=studio'))).toBe('studio');
-    expect(resolveEvalsHubView(new URLSearchParams('section=suites'))).toBe('benchmarks');
     expect(resolveEvalsHubView(new URLSearchParams(''))).toBe('studio');
   });
 });

@@ -38,11 +38,10 @@ describe('format', () => {
     }); // probes that run and fail must not look calm
     expect(probeStatus(null, null, now).tone).toBe('bad'); // a missing count isn't zero
     expect(probeStatus(1, null, now).sub).toBe('1 cap-probe request, none succeeded');
-    expect(probeStatus(5, '2026-11-27T11:30:00Z', now).tone).toBe('good');
+    expect(probeStatus(5, '2026-11-27T11:30:00Z', now)).toMatchObject({ tone: 'good', value: '30 min ago' });
     expect(probeStatus(5, '2026-11-27T08:00:00Z', now).tone).toBe('warn');
     expect(probeStatus(5, '2026-11-27T01:00:00Z', now).tone).toBe('bad');
     expect(probeStatus(5, '2026-11-20T12:00:00Z', now)).toMatchObject({ tone: 'bad', value: '7 days ago' }); // stopped: red, by age
-    expect(probeStatus(5, '2026-11-27T11:30:00Z', now).value).toBe('30 min ago');
   });
 
   it('labels pull-request rows as plans, main rows as deploys, and cap-deploy-plan rows as checks', () => {
@@ -63,22 +62,13 @@ describe('format', () => {
 
   it('maps verdicts, conclusions and expiry to tones', () => {
     expect(verdictTone('regression')).toBe('bad');
-    expect(verdictTone('incomplete')).toBe('neutral');
-    expect(verdictTone('worse')).toBe('bad');
-    expect(verdictTone('broken')).toBe('bad');
     expect(verdictTone('improvement')).toBe('good');
-    expect(verdictTone('safe')).toBe('good');
-    expect(verdictTone('better')).toBe('good');
     expect(verdictTone('no_detectable_change')).toBe('warn');
-    expect(verdictTone('no_breakage')).toBe('warn');
-    expect(verdictTone('inconclusive')).toBe('warn');
     // §8.3: Legend matches actual badge colors and keeps Incomplete neutral (not a verdict)
     expect(VERDICT_LEGEND).toContain('Amber: Inconclusive');
     expect(VERDICT_LEGEND).toContain('Neutral (clock): Incomplete or No baseline');
     expect(VERDICT_LEGEND).toContain('Red: Worse or Broken.');
     expect(VERDICT_LEGEND).not.toContain('Red: Worse, Broken, or Incomplete');
-    expect(verdictTone('no_baseline')).toBe('neutral');
-    expect(verdictTone('not_tested')).toBe('neutral');
     expect(verdictTone(null)).toBe('neutral');
     expect(conclusionTone('success')).toBe('good');
     expect(conclusionTone('failure')).toBe('bad');

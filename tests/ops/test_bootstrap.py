@@ -612,6 +612,7 @@ def test_the_notebook_is_databricks_notebook_source_and_installs_the_sdk_these_t
     pins = re.findall(r"databricks-sdk==[0-9.]+", text)
     assert set(pins) == {f"databricks-sdk=={databricks.sdk.version.__version__}"} and len(pins) == 2  # the %pip cell and SDK_PIN
     assert pins[0] in (REPO / ".github/workflows/ops-tests.yml").read_text()
+    assert re.findall(r"^# MAGIC %pip install -q (databricks-sdk==[0-9.]+)$", text, re.M) == [bootstrap.SDK_PIN]
 
 
 def last_cell(back: int = 1) -> str:
@@ -705,6 +706,7 @@ def test_check_only_reads(ws):
     assert ws.writes == [] and not ws.root.exists()
     assert results == {"you": "OK", "catalog": "OK", "schema": "TODO"}
     assert out["catalog"] == CATALOG  # the workspace's default catalog, filled in
+    assert "type its anchor, then set mode = install (or upgrade, on an installed environment)" in out["banner"]
 
 
 def test_prepare_makes_the_volume_and_asks_for_the_anchor(ws):
@@ -2705,6 +2707,7 @@ def test_prepare_and_check_write_no_developer_page_and_keep_it_out_of_their_outp
 def test_install_makes_the_deploy_job_from_the_stored_release(ws, kit):
     out, results = installed_job(ws, kit)
 
+    assert ws.run_now_params == [bootstrap.BOOTSTRAP_RUN]
     assert results["deploy job"] == "DONE" and results["deploy job access"] == "OK"
     assert [w for w in ws.writes if w[0].startswith("job")] == [("job create", 1000)]
     settings = ws.deploy_jobs[1000]["settings"]
@@ -2820,11 +2823,6 @@ def test_holds_takes_the_apis_defaults_and_nothing_less():
     assert bootstrap.holds({"a": 1, "x": 0, "b": {"c": [1, {"d": 2, "e": 3}], "y": 1}}, spec)
     assert not bootstrap.holds({"a": 1, "b": {"c": [1]}}, spec) and not bootstrap.holds({"b": {"c": [1, {"d": 2}]}}, spec)
     assert not bootstrap.holds({"a": "1", "b": {"c": [1, {"d": 2}]}}, spec)
-
-
-def test_the_jobs_sdk_pin_is_the_notebooks():
-    text = (OPS / "bootstrap.py").read_text()
-    assert re.findall(r"^# MAGIC %pip install -q (databricks-sdk==[0-9.]+)$", text, re.M) == [bootstrap.SDK_PIN]
 
 
 # install, part two (PR-4b-2): start the Job, or watch the run already going, and show cap-deploy's steps.
@@ -3299,11 +3297,6 @@ def the_word(out) -> str:
 RECORD = "/.cap-deploy/install.json"
 
 
-def test_install_starts_its_run_as_a_bootstrap_explicitly(ws, kit):
-    installed_job(ws, kit)
-    assert ws.run_now_params == [bootstrap.BOOTSTRAP_RUN]
-
-
 # ---- the nightly drift check: the Job's schedule, shipped paused, and its mode default ----
 
 def test_a_reset_keeps_the_admins_choice_for_the_nightly_check(ws, kit):
@@ -3444,6 +3437,7 @@ def test_a_failed_removal_stops_and_says_so(ws, kit):
     ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": DONE_LOGS}
     out, results = remove_run(ws, kit, the_word(out))
     assert results["stopped"] == "STOP" and "the removal" in out["rows"][-1]["detail"] and "didn't succeed" in out["rows"][-1]["detail"]
+    assert any(f.endswith(RECORD) for f in ws.files) and "a dry run first" in out["rows"][-1]["detail"]
 
 
 def test_remove_reattaches_to_a_removal_going(ws, kit):
@@ -3597,15 +3591,6 @@ def test_a_failed_removal_whose_record_went_another_way_doesnt_claim_it_deleted_
     detail = out["rows"][-1]["detail"]
     assert results["stopped"] == "STOP" and out["deploy_run"] == failed and ws.run_now_params == runs
     assert "but its steps don't show this run deleting it" in detail and "had deleted" not in detail and "dry run" not in detail
-
-
-def test_a_removal_that_failed_with_its_record_left_asks_for_a_dry_run(ws, kit):
-    """The usual failure, in a stage, before the record goes: remove again with a dry run first."""
-    installed_for_removal(ws, kit)
-    out, _ = remove_run(ws, kit)
-    ws.next_run = {"states": [("RUNNING", None), ("TERMINATED", "RUN_EXECUTION_ERROR")], "logs": DONE_LOGS}
-    out, results = remove_run(ws, kit, the_word(out))
-    assert any(f.endswith(RECORD) for f in ws.files) and "a dry run first" in out["rows"][-1]["detail"]
 
 
 @pytest.mark.parametrize("latest", ["a dry run", "another release's removal", "a bootstrap", "a removal with no start step",
@@ -4573,11 +4558,6 @@ def test_the_banner_says_what_to_set_by_what_is_installed(ws, kit, scene, says):
         record_for(ws, "started" if scene == "started" else "finished", kit["anchor"] if scene == "same" else FROM)
     out, _ = run(ws, mode="check", release=kit["anchor"], source=notebook(kit), warehouse="wh1")
     assert out["banner"] == "READ ONLY: mode = check stores nothing and changes nothing. " + says.format(a=kit["anchor"][:12], old=FROM[:12])
-
-
-def test_the_banner_without_an_anchor_says_to_type_one(ws):
-    out, _ = run(ws, mode="check")
-    assert "type its anchor, then set mode = install (or upgrade, on an installed environment)" in out["banner"]
 
 
 def test_the_banner_never_raises_whatever_it_cant_read(ws):
