@@ -1507,10 +1507,6 @@ def _evaluate_uploaded_proof(
       `good >= 1.0`, `nop == 0.0`, optional `weak < 1.0`, zero `script_errors`, and `integrity >= 1.0` whenever
       an `integrity` key is reported.
     """
-    # Diagnostic zeros can look like successful negative controls. Reject
-    # incomplete grading for every verifier, including hand-built uploads.
-    if any(isinstance(row, dict) and "studio_incomplete" in row for row in (good, nop, weak)):
-        return False, ["studio_incomplete invalidates the proof"]
     # Only a staged weak fixture can provide the counterexample for a lookup.
     if not _studio_lookup_metric_passes(task_dir, metrics, good, weak if require_weak else None):
         return False, [
@@ -1526,6 +1522,10 @@ def _evaluate_uploaded_proof(
 
     errors: list[str] = []
     for case, row in (("good", good), ("nop", nop), ("weak", weak)):
+        # Match the template evaluator. A diagnostic zero cannot prove
+        # rejection. Keep the case identity and all other grading errors.
+        if isinstance(row, dict) and "studio_incomplete" in row:
+            errors.append(f"{case}: studio_incomplete marker invalidates the proof")
         if isinstance(row, dict) and any(key.partition(".")[0] == "missing_observation" for key in row):
             errors.append(f"{case}: missing_observation markers require the trusted Studio verifier pair")
     if "good" in script_errors:
