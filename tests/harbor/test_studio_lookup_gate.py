@@ -13,11 +13,38 @@ from harbor.models.task.task import Task
 import harbor_job as job
 from cap_harbor import native_study, ontology_lookup, results
 from test_native_study import ONTOLOGY, TASK, optional_parser as optional_parser, parse
+from test_ontology_lookup import CODEX_HEADER, HITS, _codex
 from test_results_rows import result, write
 
 CONTRACT = {"rule": "Eligible lines at month close", "source": "Network policy v3",
             "metric": "scope", "alternative": "All accounts"}
 STAMP = hashlib.sha256(json.dumps(CONTRACT, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+@pytest.mark.parametrize("data,expected", [
+    (HITS, True),
+    ({**HITS, "pages": []}, False),
+    ({"message": "No response", "isError": True}, False),
+])
+def test_codex_first_round_uses_the_paired_native_reply_and_preserves_the_score(tmp_path, data, expected):
+    _, candidate = parse(ONTOLOGY)
+    trial = tmp_path / "round-01" / "test-1"
+    task = result(trial.name, "work", "aa", reward=0)
+    task.config.environment.kwargs = {
+        **candidate.native_settings(), "trial_arm": candidate.name, "trial_run_id": candidate.run_id,
+    }
+    write(trial, task)
+    (trial / "runtime-evidence.json").write_text(json.dumps({
+        "arm": candidate.name, "trial": trial.name, "mcp_servers": list(candidate.mcp_servers),
+        "mcp_tools": candidate.mcp_tools, "tools_list_verified": True,
+    }))
+    _, source, _ = _codex(trial, output=CODEX_HEADER + json.dumps(data), namespace="mcp__system_ai_genie_one_mcp")
+    before = (trial / "result.json").read_bytes()
+    assert native_study.observed_lookup(tmp_path, candidate, "codex", {"work": "aa"}) is expected
+    assert not native_study.observed_lookup(tmp_path, candidate, "codex", {"other": "aa"})
+    source.unlink()
+    assert not native_study.observed_lookup(tmp_path, candidate, "codex", {"work": "aa"})
+    assert (trial / "result.json").read_bytes() == before
 
 
 def test_only_sealed_noncanary_lookup_cases_are_eligible(tmp_path):
