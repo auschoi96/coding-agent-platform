@@ -268,7 +268,9 @@ export function compileStudyTaskFiles(
       throw new LookupDraftError();
     }
   }
-  const expected = [...new Set(Object.values(byMetric).flat())].sort();
+  // A duplicate metric name must not hide an ID from screening and send a
+  // rejected test module back to the author for a mapping-only correction.
+  const expected = [...new Set(draft.metricTests.flatMap((m) => m.tests))].sort();
   const observes = /\b(?:MissingObservation|cap_observation)\b/.test(draft.tests);
   if (
     observes &&
@@ -396,7 +398,7 @@ const metricLinks = z.strictObject({
 
 // Apply the same narrow preflight to checksum-verified packages saved by
 // earlier releases. Nothing from a test module is imported or executed here.
-export function unobservableDraft({ files }: StudyTaskFilesProposal) {
+export function unobservableDraft({ files }: Pick<StudyTaskFilesProposal, 'files'>) {
   const tests = files.find((f) => f.path === 'tests/hidden/checks/test_task.py')?.content;
   if (!tests?.includes('MissingObservation')) return false;
   const mapping = files.find((f) => f.path === 'tests/metrics.json')?.content;

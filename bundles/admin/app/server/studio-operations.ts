@@ -81,6 +81,7 @@ export interface StudioOperationsDeps {
   ) => Promise<StudioDraftPreview | null>;
   checkFailedStudioProof?: import('./studio-proof').CheckFailedStudioProof;
   findStudioProof?: import('./studio-proof').FindStudioProof;
+  unsubmittedForStudio?: import('./studio-proof').UnsubmittedForStudio;
   execute: (context: StudioOperationContext) => Promise<StudioOperationResult>;
   review?: (
     context: AuthorizedStudy & {
@@ -590,7 +591,13 @@ export function registerStudioOperations(
         proposal.taskSlug !== taskSlug
       )
         throw stale();
-      return unobservableDraft(proposal) ? { ...proposal, unobservable: true } : proposal;
+      if (!unobservableDraft(proposal)) return proposal;
+      const canRedraft =
+        !journal.operations().some((o) => o.command === 'prove' || o.status === 'running') &&
+        journal.previousTasks().some((t) => sameStudioTask(t, reference)) &&
+        !(await journal.priorProofUploads()).has(reference.stagingId) &&
+        (await deps.unsubmittedForStudio?.(req, reference)) === true;
+      return { ...proposal, unobservable: true, canRedraft };
     })
   );
 
@@ -686,7 +693,11 @@ export function registerStudioOperations(
         const needsRefresh = legacy.size > 0;
         if (!resumingLegacy && refresh !== needsRefresh)
           throw new JournalError(409, 'Review the current task names before continuing.');
-        if (command.kind === 'prepare' && command.replaceUnobservable) await checkCurrent();
+        if (command.kind === 'prepare' && command.replaceUnobservable) {
+          if ((await deps.unsubmittedForStudio?.(req, command.replaceUnobservable)) !== true)
+            throw new JournalError(409, 'Could not rule out prior verification. Review this upload’s run history.');
+          await checkCurrent();
+        }
         if (command.kind === 'prove') await reconcileDispatches(context, true);
       };
       if (!(await journal.claim(command, resumeFrom, checkNames, checkpoint))) {

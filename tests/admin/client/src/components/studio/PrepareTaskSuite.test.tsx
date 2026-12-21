@@ -1545,7 +1545,7 @@ it('redrafts just one reviewed case, waits out stale activity and keeps thirteen
         ...drafts[0],
         taskSlug,
         files: [{ path: 'solution/solve.sh', content: (changed ? 'New ' : 'Original ') + taskSlug }],
-        ...(taskSlug === ref.taskSlug && !changed && { unobservable: true }),
+        ...(taskSlug === ref.taskSlug && !changed && { unobservable: true, canRedraft: true }),
       };
       if (taskSlug === names[13] && !posts.length)
         return new Promise<Response>((resolve) => {
@@ -1600,7 +1600,7 @@ it('allows a full-length case name to wrap inside the redraft button on narrow s
   const operation = { ...saved, tasks: [{ ...prepared[0], taskSlug }] };
   respond = (path, value) => {
     if (path === experience) return { study: current, operations: [operation] };
-    if (path.endsWith('/tasks/' + taskSlug)) return { ...drafts[0], taskSlug, unobservable: true };
+    if (path.endsWith('/tasks/' + taskSlug)) return { ...drafts[0], taskSlug, unobservable: true, canRedraft: true };
     return value;
   };
   await settle(() => app.rerender(agentView('long-name', current)));
@@ -1628,7 +1628,7 @@ it('uses only the latest retry permission per affected case and the newest prepa
   let visible = false;
   respond = (path, value) => {
     if (path === experience) return { study, operations: [...(visible ? [refusal] : []), last, second, first, saved] };
-    if (path.includes('/tasks/')) return { ...value, unobservable: true };
+    if (path.includes('/tasks/')) return { ...value, unobservable: true, canRedraft: true };
     if (path === operations) return { operation: refusal, replayed: true };
     return value;
   };
@@ -1656,7 +1656,7 @@ it.each(['refusal', 'wrong case', 'old receipt'])(
   'keeps the original review after a redraft response with %s',
   async (issue) => {
     respond = (path, value) => {
-      if (path.endsWith('/tasks/north')) return { ...value, unobservable: true };
+      if (path.endsWith('/tasks/north')) return { ...value, unobservable: true, canRedraft: true };
       if (path === operations) {
         if (issue === 'refusal') return Response.json({ error: 'internal detail' }, { status: 409 });
         const operationId = issue === 'old receipt' ? saved.operationId : 'd'.repeat(64);
@@ -1674,6 +1674,18 @@ it.each(['refusal', 'wrong case', 'old receipt'])(
     expect(find('redraft-case-north')).toBeUndefined();
     expect(find('suite-prepare')).toBeUndefined();
     expect(writes()).toEqual([operations]);
+  }
+);
+
+it.each([undefined, false])(
+  'awaits confirmation that no manual proof exists when permission is %s',
+  async (canRedraft) => {
+    respond = (path, value) => (path.endsWith('/tasks/north') ? { ...value, unobservable: true, canRedraft } : value);
+    await settle(() => app.rerender(agentView('no-confirmation')));
+    expect(dom.container.textContent).toContain('earlier verification');
+    expect(find('redraft-case-north')).toBeUndefined();
+    expect(find('suite-prepare')).toBeUndefined();
+    expect(writes()).toEqual([]);
   }
 );
 

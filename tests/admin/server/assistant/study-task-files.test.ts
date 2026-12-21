@@ -281,7 +281,8 @@ describe('compileStudyTaskFiles', () => {
     const checks = 'from cap_observation import MissingObservation\n' + reportChecks;
     const tests = checks + '\n        raise MissingObservation("no evidence")\n';
     const wrongMapping = [draft.metricTests[0], { name: 'unknown', tests: [countId] }];
-    for (const metricTests of [draft.metricTests, wrongMapping]) {
+    const overwritten = [...draft.metricTests, { name: count.name, tests: [totalId] }];
+    for (const metricTests of [draft.metricTests, wrongMapping, overwritten]) {
       const candidate = { ...draft, tests, metricTests };
       expect(() => compileStudyTaskFiles(linked, slug, candidate)).toThrow(ObservationDraftError);
     }

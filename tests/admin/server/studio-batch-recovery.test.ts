@@ -1070,6 +1070,7 @@ async function savedObservation(names = [slugs[0]]) {
 // Simulate a case saved before Studio screened unconditional missing evidence.
 async function neverObserved(names = [slugs[0]]) {
   const f = await savedObservation(names);
+  f.deps.unsubmittedForStudio = vi.fn().mockResolvedValue(true);
   const broken = structuredClone(f.expected);
   const checks = broken.files.find((file) => file.path === 'tests/hidden/checks/test_task.py')!;
   checks.content =
@@ -1110,7 +1111,7 @@ it('rejects an unobservable suite before a proof claim and replaces exactly one 
   const original = new Map([...f.staged].map(([p, bytes]) => [p, Buffer.from(bytes)]));
   const review = (taskSlug: string, op = previous.operationId) =>
     f.register()('operations/:op/tasks/:taskSlug', undefined, { op, taskSlug });
-  expect((await review(source.taskSlug)).body).toMatchObject({ unobservable: true });
+  expect((await review(source.taskSlug)).body).toMatchObject({ unobservable: true, canRedraft: true });
   expect((await review(siblings[0].taskSlug)).body).not.toHaveProperty('unobservable');
   for (const tasks of [siblings, [source, ...siblings]]) {
     expect(await f.send(prove(tasks))).toMatchObject({ code: 422, body: { reason: 'unobservable' } });
@@ -1133,6 +1134,35 @@ it('rejects an unobservable suite before a proof claim and replaces exactly one 
   expect(f.submitProof).not.toHaveBeenCalled();
   expect((await f.send(prove([saved, ...siblings]))).body.operation.status).toBe('submitted');
   expect(f.submitProof.mock.calls.map(([, t]) => t.stagingId)).toEqual([saved, ...siblings].map((t) => t.stagingId));
+});
+
+it('checks for a manual proof again at dispatch even after a clear preview', async () => {
+  const f = await neverObserved();
+  const view = () =>
+    f.register()('operations/:op/tasks/:taskSlug', undefined, {
+      op: f.previous.operationId,
+      taskSlug: f.source.taskSlug,
+    });
+  expect((await view()).body).toMatchObject({ unobservable: true, canRedraft: true });
+  f.deps.unsubmittedForStudio = vi.fn().mockResolvedValue(false);
+  expect((await f.send()).code).toBe(409);
+  expect((await view()).body).toMatchObject({ unobservable: true, canRedraft: false });
+  delete f.deps.unsubmittedForStudio;
+  expect((await f.send()).code).toBe(409);
+  expect(f.draft).not.toHaveBeenCalled();
+  expect(f.put).not.toHaveBeenCalled();
+});
+
+it('refuses a replacement whose saved receipt differs from the upload checkpoint', async () => {
+  const f = await neverObserved();
+  const done = await f.send();
+  expect(done.body.operation.status).toBe('ready');
+  const [key, bytes] = [...f.files.entries()][f.files.size - 1];
+  const invalid = bytes.toString().replace(done.body.operation.tasks[0].taskChecksum, 'e'.repeat(64));
+  f.files.set(key, Buffer.from(invalid));
+  expect((await f.register()('experience')).code).toBe(503);
+  expect((await f.send(prove(done.body.operation.tasks))).code).toBe(503);
+  expect(f.submitProof).not.toHaveBeenCalled();
 });
 
 it('requires the exact latest rejected package, current checkpoint and no conflicting options', async () => {

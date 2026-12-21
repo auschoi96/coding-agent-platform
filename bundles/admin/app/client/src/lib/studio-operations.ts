@@ -234,7 +234,7 @@ export async function reviewTask(
   signal: AbortSignal
 ) {
   if (!matchesStudy(study, op)) throw new Error(uncertain);
-  const draft = await request<StudyTaskFilesProposal & { unobservable?: true }>(
+  const draft = await request<StudyTaskFilesProposal & { unobservable?: true; canRedraft?: boolean }>(
     `/api/cc/studies/${encodeURIComponent(study.study_id)}/operations/${op.operationId}/tasks/${encodeURIComponent(task.taskSlug)}`,
     signal
   );

@@ -1,5 +1,5 @@
 import type { Application, Request, Response } from 'express';
-import { it, expect, vi } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { registerBenchmarks, type TaskVolumeReader } from '@app/server/benchmarks';
 import { normalizeUploadedTaskFiles, StagedTaskStore } from '@app/server/tasks-staging';
 import { studioDispatch } from '@app/server/studio-proof';
@@ -23,8 +23,13 @@ const env = {
 const stagingId = 'stg-' + 'a'.repeat(24);
 const root = '/Volumes/example_cat/cap_evals/upload_inbox/_tasks_staging/' + stagingUserHashOf(who) + '/' + stagingId;
 const taskSlug = 'example';
+const legacyRepo = 'study-' + 'a'.repeat(32);
+const taskToml = (repo: string) => ({
+  path: 'task.toml',
+  bytes: Buffer.from('[task]\nname = "' + repo + '/example"\n'),
+});
 const files = [
-  { path: 'task.toml', bytes: Buffer.from('[task]\nname = "study-' + 'a'.repeat(32) + '/example"\n') },
+  taskToml(legacyRepo),
   ...['instruction.md', 'environment/Dockerfile', 'solution/solve.sh', 'tests/test.sh'].map((path) => ({
     path,
     bytes: Buffer.from(path),
@@ -42,11 +47,9 @@ type Dispatch = {
   job_parameters: Record<string, string>;
   idempotency_token: string;
 };
-function fixture(repo?: string) {
+function fixture(repo = legacyRepo, extraFiles: typeof files = []) {
   let obo = false;
-  const initial = repo
-    ? [{ path: 'task.toml', bytes: Buffer.from('[task]\nname = "' + repo + '/example"\n') }, ...files.slice(1)]
-    : files;
+  const initial = [taskToml(repo), ...files.slice(1), ...extraFiles];
   const state = {
     user: who,
     allowed: true,
@@ -62,6 +65,20 @@ function fixture(repo?: string) {
   const sent: Dispatch[] = [];
   const runs = new Map<string, number>();
   const outputs = vi.fn();
+  const listRuns = vi.fn((_query: Record<string, string>): unknown => {
+    if (!sent.length) return { runs: [] };
+    const params = { ...sent[0].job_parameters };
+    if (state.wrong) params.task_dir += '/other';
+    return {
+      runs: [
+        {
+          job_id: 7,
+          run_id: 100,
+          job_parameters: Object.entries(params).map(([name, value]) => ({ name, value })),
+        },
+      ],
+    };
+  });
   request.mockImplementation(
     ({
       path,
@@ -91,19 +108,7 @@ function fixture(repo?: string) {
         if (state.lose) throw new Error('lost response');
         return state.empty ? {} : { run_id: runs.get(payload.idempotency_token) };
       }
-      if (path.endsWith('/runs/list')) {
-        const params = { ...sent[0].job_parameters };
-        if (state.wrong) params.task_dir += '/other';
-        return {
-          runs: [
-            {
-              job_id: 7,
-              run_id: 100,
-              job_parameters: Object.entries(params).map(([name, value]) => ({ name, value })),
-            },
-          ],
-        };
-      }
+      if (path.endsWith('/runs/list')) return listRuns(query);
       if (path.endsWith('/runs/get')) {
         const params = { ...sent[0].job_parameters };
         if (state.wrong) params.task_dir += '/other';
@@ -219,9 +224,79 @@ function fixture(repo?: string) {
     await proveManual(request as Request, res as Response);
     return status;
   }
-  return { register, check, sent, runs, state, outputs, services, manual };
+  const ref = { stagingId, taskSlug, taskChecksum: cached.taskChecksum };
+  return { register, check, sent, runs, state, outputs, services, manual, ref, listRuns };
 }
 const req = {} as Request;
+
+function mappedFixture(repo: string, observation: 'always missing' | 'conditional') {
+  const id = 'checks.test_task.Suite.test_optional';
+  const metrics = {
+    schema_version: 2,
+    metrics: {
+      optional: {
+        description: 'The reported count is correct.',
+        kind: 'side',
+        direction: 'higher_is_better',
+        range: [0, 1],
+        source: 'tests',
+        tests: [id],
+      },
+    },
+  };
+  const checks = [
+    'import unittest',
+    'from pathlib import Path',
+    'from cap_observation import MissingObservation',
+    '',
+    'class Suite(unittest.TestCase):',
+    '    def test_optional(self):',
+    ...(observation === 'always missing'
+      ? ['        raise MissingObservation("no count")']
+      : [
+          '        count = Path("count.txt")',
+          '        if not count.exists():',
+          '            raise MissingObservation("no count")',
+          '        self.assertEqual(count.read_text().strip(), "3")',
+        ]),
+    '',
+  ];
+  return fixture(repo, [
+    { path: 'tests/metrics.json', bytes: Buffer.from(JSON.stringify(metrics)) },
+    { path: 'tests/expected_tests.json', bytes: Buffer.from(JSON.stringify({ tests: [id] })) },
+    { path: 'tests/hidden/checks/test_task.py', bytes: Buffer.from(checks.join('\n')) },
+  ]);
+}
+
+describe.each(['studio-example', 'studyref-123', legacyRepo])('mapped proof for %s/example', (repo) => {
+  it('refuses an unconditional MissingObservation before manual dispatch', async () => {
+    const { manual, sent } = mappedFixture(repo, 'always missing');
+    expect(await manual()).toBe(422);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('refuses an unconditional MissingObservation before Studio dispatch', async () => {
+    const { register, ref, sent } = mappedFixture(repo, 'always missing');
+    await expect(register()(req, { ...input, ...ref })).rejects.toMatchObject({ status: 422 });
+    expect(sent).toHaveLength(0);
+  });
+
+  it('allows both dispatch paths when only missing evidence raises MissingObservation', async () => {
+    const { manual, register, ref, sent } = mappedFixture(repo, 'conditional');
+    expect(await manual()).toBe(200);
+    expect(sent).toHaveLength(1);
+    await expect(register()(req, { ...input, ...ref })).resolves.toMatchObject({ taskSlug });
+    expect(sent).toHaveLength(2);
+  });
+});
+
+it('checks staged bytes against the reviewed checksum before diagnosing a missing observation', async () => {
+  const { state, manual, register, ref, sent } = mappedFixture('studio-example', 'always missing');
+  state.body = state.body.map((f) => (f.path === 'instruction.md' ? { ...f, bytes: Buffer.from('changed') } : f));
+  expect(await manual()).toBe(409);
+  await expect(register()(req, { ...input, ...ref })).rejects.toMatchObject({ status: 409 });
+  expect(sent).toHaveLength(0);
+});
 
 it.each(['studio-sample', 'studyref-12345'])(
   'uses one Job identity after a lost manual proof response for %s',
@@ -250,10 +325,7 @@ it.each(['studio-handoff-eight-k72', 'studyref-123456789123456789123456789123456
   'submits and verifies %s using the same freshly read package',
   async (repo) => {
     const { register, state, sent, check } = fixture();
-    state.body = [
-      { path: 'task.toml', bytes: Buffer.from('[task]\nname = "' + repo + '/example"\n') },
-      ...files.slice(1),
-    ];
+    state.body = [taskToml(repo), ...files.slice(1)];
     const taskChecksum = normalizeUploadedTaskFiles(state.body).taskChecksum;
     const receipt = await register()(req, { ...input, taskChecksum });
     expect(sent).toHaveLength(1);
@@ -271,10 +343,7 @@ it.each([
   'other',
 ])('refuses an unrecognized task namespace %s before proof', async (repo) => {
   const { register, state, sent } = fixture();
-  state.body = [
-    { path: 'task.toml', bytes: Buffer.from('[task]\nname = "' + repo + '/example"\n') },
-    ...files.slice(1),
-  ];
+  state.body = [taskToml(repo), ...files.slice(1)];
   const taskChecksum = normalizeUploadedTaskFiles(state.body).taskChecksum;
   await expect(register()(req, { ...input, taskChecksum })).rejects.toMatchObject({ status: 409 });
   expect(sent).toHaveLength(0);
@@ -368,6 +437,163 @@ it('finds an interrupted proof by exact caller files and dispatch identity witho
   state.wrong = true;
   expect(await lookup(req, input)).toBeNull();
   expect(sent).toHaveLength(1);
+});
+
+describe('unsubmittedForStudio', () => {
+  const otherDir = root.replace(stagingId, 'stg-' + 'b'.repeat(24));
+  const otherProof = {
+    job_id: 7,
+    run_id: 99,
+    job_parameters: [
+      { name: 'mode', value: 'prove_uploaded' },
+      { name: 'task_dir', value: otherDir },
+      { name: 'task_slug', value: taskSlug },
+      { name: 'proof_id', value: studioDispatch(input, otherDir, env.target).proofId },
+    ],
+  };
+  const query = { job_id: '7', limit: '25', expand_tasks: 'true' };
+
+  it('accepts an unrelated proof with empty Jobs defaults and a separately generated task', async () => {
+    const { services, ref, listRuns, sent } = fixture('studyref-123');
+    const { unsubmittedForStudio } = services();
+    const proof = {
+      ...otherProof,
+      job_parameters: otherProof.job_parameters.map((p) => ({ ...p, default: '' })),
+    };
+    const generated = {
+      job_id: 7,
+      run_id: 98,
+      job_parameters: [
+        { name: 'mode', value: '', default: '' },
+        { name: 'gen_id', value: 'gen-example-12345678', default: '' },
+        { name: 'task_dir', value: '', default: '' },
+        { name: 'task_slug', value: taskSlug, default: '' },
+        { name: 'proof_id', value: '', default: '' },
+      ],
+    };
+    listRuns.mockReturnValueOnce({ runs: [proof, generated] });
+    expect(await unsubmittedForStudio(req, ref)).toBe(true);
+    for (const change of [
+      { name: 'gen_id', value: '' },
+      { name: 'task_dir', value: otherDir },
+    ]) {
+      const job_parameters = generated.job_parameters.map((p) => (p.name === change.name ? { ...p, ...change } : p));
+      listRuns.mockReturnValueOnce({ runs: [{ ...generated, job_parameters }] });
+      expect(await unsubmittedForStudio(req, ref), change.name).toBe(false);
+    }
+    expect(listRuns).toHaveBeenCalledTimes(3);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('confirms an unobservable package is unsubmitted only after checking the caller, bytes and Jobs', async () => {
+    const { services, ref, listRuns, state, sent, outputs } = mappedFixture('studio-example', 'always missing');
+    const { unsubmittedForStudio } = services();
+    state.allowed = false;
+    expect(await unsubmittedForStudio(req, ref)).toBe(false);
+    state.allowed = true;
+    state.user = 'other@example.invalid';
+    expect(await unsubmittedForStudio(req, ref)).toBe(false);
+    state.user = who;
+    expect(await unsubmittedForStudio(req, { ...ref, taskSlug: 'other' })).toBe(false);
+    expect(await unsubmittedForStudio(req, { ...ref, taskChecksum: 'f'.repeat(64) })).toBe(false);
+    const saved = state.body;
+    state.body = saved.map((f) => (f.path === 'instruction.md' ? { ...f, bytes: Buffer.from('changed') } : f));
+    expect(await unsubmittedForStudio(req, ref)).toBe(false);
+    expect(listRuns).not.toHaveBeenCalled();
+    state.body = saved;
+    expect(await unsubmittedForStudio(req, ref)).toBe(true);
+    expect(listRuns.mock.calls).toEqual([[query]]);
+    expect(outputs).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(0);
+  });
+
+  it.each(['manual', 'Studio'])('finds a prior %s proof after a lost response without retrying', async (route) => {
+    const { state, manual, services, ref, listRuns, sent, outputs } = mappedFixture('studyref-123', 'conditional');
+    state.lose = true;
+    if (route === 'manual') expect(await manual()).toBe(502);
+    else await expect(services().proveForStudio(req, { ...input, ...ref })).rejects.toThrow('lost response');
+    state.lose = false;
+    listRuns.mockReturnValueOnce({ runs: [otherProof], next_page_token: 'older' });
+    expect(await services().unsubmittedForStudio(req, ref)).toBe(false);
+    expect(listRuns.mock.calls).toEqual([[query], [{ ...query, page_token: 'older' }]]);
+    expect(sent).toHaveLength(1);
+    expect(outputs).not.toHaveBeenCalled();
+  });
+
+  it('checks the staging folder even when a prior proof has a different slug and proof ID', async () => {
+    const { services, ref, listRuns } = mappedFixture('studio-example', 'always missing');
+    const job_parameters = [
+      { name: 'mode', default: 'prove_uploaded' },
+      { name: 'task_dir', default: root },
+      { name: 'task_slug', default: 'other' },
+      { name: 'proof_id', default: studioDispatch({ ...input, taskSlug: 'other' }, root, env.target).proofId },
+    ];
+    listRuns.mockReturnValueOnce({ runs: [otherProof, { job_id: 7, run_id: 98, job_parameters }] });
+    expect(await services().unsubmittedForStudio(req, ref)).toBe(false);
+    expect(listRuns).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('requires complete history by page four (more pages remaining = %s)', async (more) => {
+    const { services, ref, listRuns, sent } = fixture('studio-example');
+    const defaults = otherProof.job_parameters.map(({ name, value }) => ({ name, default: value }));
+    for (let page = 1; page <= 4; page++) {
+      listRuns.mockReturnValueOnce({
+        runs: [
+          { ...otherProof, run_id: 100 - page, job_parameters: page === 4 ? defaults : otherProof.job_parameters },
+        ],
+        ...((page < 4 || more) && { next_page_token: String(page + 1) }),
+      });
+    }
+    expect(await services().unsubmittedForStudio(req, ref)).toBe(!more);
+    expect(listRuns.mock.calls).toEqual([
+      [query],
+      [{ ...query, page_token: '2' }],
+      [{ ...query, page_token: '3' }],
+      [{ ...query, page_token: '4' }],
+    ]);
+    expect(sent).toHaveLength(0);
+  });
+
+  it('cannot establish absence from unavailable, malformed or partial Jobs history', async () => {
+    const { services, ref, listRuns, sent } = fixture('studyref-123');
+    const { unsubmittedForStudio } = services();
+    for (const listing of [
+      {},
+      { runs: {} },
+      { runs: [null] },
+      { runs: [], has_more: true },
+      { runs: [], next_page_token: 42 },
+      { runs: [{ ...otherProof, next_page_token: 'partial' }] },
+      { runs: [{ ...otherProof, job_id: 8 }] },
+      { runs: [{ ...otherProof, job_parameters: undefined }] },
+    ]) {
+      listRuns.mockReturnValueOnce(listing);
+      expect(await unsubmittedForStudio(req, ref), JSON.stringify(listing)).toBe(false);
+    }
+    listRuns.mockReturnValueOnce({ runs: [otherProof], next_page_token: 'older' }).mockImplementationOnce(() => {
+      throw new Error('Jobs unavailable');
+    });
+    expect(await unsubmittedForStudio(req, ref)).toBe(false);
+    expect(listRuns).toHaveBeenLastCalledWith({ ...query, page_token: 'older' });
+    expect(sent).toHaveLength(0);
+  });
+
+  it.each(otherProof.job_parameters)('requires one unambiguous string for $name on prior proofs', async (param) => {
+    const { services, ref, listRuns, sent } = fixture('studio-example');
+    const { unsubmittedForStudio } = services();
+    const rest = otherProof.job_parameters.filter((p) => p.name !== param.name);
+    for (const [issue, job_parameters] of Object.entries({
+      missing: rest,
+      duplicate: [...rest, param, param],
+      numeric: [...rest, { ...param, value: 42 }],
+      empty: [...rest, { ...param, value: '' }],
+      conflicting: [...rest, { ...param, default: 'different' }],
+    })) {
+      listRuns.mockReturnValueOnce({ runs: [{ ...otherProof, job_parameters }] });
+      expect.soft(await unsubmittedForStudio(req, ref), issue).toBe(false);
+    }
+    expect(sent).toHaveLength(0);
+  });
 });
 
 const jobStatus = (state: string, code: string | null) => ({

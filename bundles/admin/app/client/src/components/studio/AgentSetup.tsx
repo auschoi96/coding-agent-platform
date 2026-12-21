@@ -948,7 +948,9 @@ function ReviewedTests({
   if (!user) return null;
   // Reviews are collected in entry order. Bind a paid redraft to the exact
   // files reviewed, even if the latest preparation was for a different case.
-  const affected = entries.filter((_, i) => drafts[i].unobservable);
+  const affected = entries.flatMap(({ ref }, i) =>
+    drafts[i].unobservable ? [{ ref, canRedraft: drafts[i].canRedraft === true }] : []
+  );
   const blocked = affected.length > 0;
   const suite = (
     <PrepareTaskSuite
@@ -968,10 +970,10 @@ function ReviewedTests({
       <h3 className="font-semibold">Verification is paused</h3>
       <p>A check in each case below always reports missing evidence. Even the reference answer can’t pass.</p>
       {proofRequested && <p>Verification was already requested. Check Activity for details.</p>}
-      {affected.map(({ ref }) => {
+      {affected.map(({ ref, canRedraft }) => {
         const { taskSlug } = ref;
         const attempt = operations.find((op) => op.replacingUnobservable === taskSlug);
-        const allowed = onReplace && (!attempt || attempt.canRetryReplacement === true);
+        const allowed = canRedraft && onReplace && (!attempt || attempt.canRetryReplacement === true);
         const goal = study.claims_matrix?.rows.find((r) => r.task_slug === taskSlug)?.prompt_goal;
         return (
           <div key={taskSlug} className="space-y-2 break-words rounded border p-3">
@@ -979,6 +981,11 @@ function ReviewedTests({
               <strong>{taskSlug}</strong>
               {goal && goal !== taskSlug && ' · ' + goal}
             </p>
+            {!canRedraft && !proofRequested && (
+              <p role="alert">
+                I couldn’t rule out an earlier verification. Check this upload’s run history before continuing.
+              </p>
+            )}
             {attempt && (
               <p role="alert">
                 Redrafting stopped. Your original files are saved.{' '}

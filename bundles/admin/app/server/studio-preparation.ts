@@ -77,6 +77,7 @@ interface Dependencies {
   proveForStudio: ProveForStudio;
   findStudioProof?: StudioOperationsDeps['findStudioProof'];
   checkFailedStudioProof?: StudioOperationsDeps['checkFailedStudioProof'];
+  unsubmittedForStudio?: StudioOperationsDeps['unsubmittedForStudio'];
   reader?: TaskVolumeReader;
   put?: ReturnType<typeof makeDefaultTaskVolumePutter>;
 }
@@ -360,6 +361,7 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
     review,
     findStudioProof: deps.findStudioProof,
     checkFailedStudioProof: deps.checkFailedStudioProof,
+    unsubmittedForStudio: deps.unsubmittedForStudio,
     async execute(context) {
       const { command, signal, emit, study, actor, req, previousTasks, operationId } = context;
       if (command.kind === 'prove') {

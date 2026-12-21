@@ -57,6 +57,7 @@ import {
   type FindStudioProof,
   type ProveForStudio,
   type StudioProofInput,
+  type UnsubmittedForStudio,
 } from './studio-proof';
 import { runParams, runState } from './change-binding';
 import {
@@ -1001,6 +1002,7 @@ export function registerBenchmarks(
   proveForStudio: ProveForStudio;
   findStudioProof: FindStudioProof;
   checkFailedStudioProof: CheckFailedStudioProof;
+  unsubmittedForStudio: UnsubmittedForStudio;
 } {
   const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.warehouse !== '';
   const examplesTable = `${env.catalog}.cap_evals.benchmark_examples`;
@@ -1504,12 +1506,17 @@ export function registerBenchmarks(
 
   // Always read the caller's actual bytes for Studio. getOrRehydrateForUser
   // checks only directory existence when its process-local record is warm.
-  async function freshTask(who: string, task: Pick<StudioProofInput, 'stagingId' | 'taskSlug' | 'taskChecksum'>) {
+  async function freshTask(
+    who: string,
+    task: Pick<StudioProofInput, 'stagingId' | 'taskSlug' | 'taskChecksum'>,
+    dispatch = false
+  ) {
     const store = deps?.stagedTaskStore;
     if (!store) throw new Refused('staged task store is unavailable on this server', 503);
     const cached = store.getForUser(task.stagingId, who);
     if (!cached.ok && cached.status !== 404) throw new Refused(cached.error, cached.status);
     const { rehydrateStagedTaskFromVolume } = await import('./tasks-staging');
+    const files: { path: string; content: string }[] = [];
     const rec = await rehydrateStagedTaskFromVolume({
       catalog: env.catalog,
       target: env.target,
@@ -1519,6 +1526,13 @@ export function registerBenchmarks(
         deps.taskVolumeReader ??
         makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog, undefined, { requireComplete: true }),
       strictStudio: true,
+      onValidatedFiles: (entries) => {
+        if (!dispatch) return;
+        for (const f of entries) {
+          if (f.relPath === 'tests/metrics.json' || f.relPath === 'tests/hidden/checks/test_task.py')
+            files.push({ path: f.relPath, content: f.bytes.toString('utf8') });
+        }
+      },
     }).catch(() => {
       throw new Refused('Could not verify the saved test files. Review them again.', 409);
     });
@@ -1530,6 +1544,13 @@ export function registerBenchmarks(
       !isStudioTaskRepo(rec.suggestedRepo)
     )
       throw new Refused('The saved test no longer matches the reviewed files. Review it again.', 409);
+    // Manual and guided Studio dispatch share the same preflight. Never
+    // block read-only access to a receipt from an older version.
+    if (dispatch) {
+      const { unobservableDraft } = await import('./assistant/study-task-files');
+      if (unobservableDraft({ files }))
+        throw new Refused('The reference cannot demonstrate every metric. Review this case in Studio.', 422);
+    }
     return rec;
   }
 
@@ -1540,7 +1561,7 @@ export function registerBenchmarks(
       if (!who) throw new Refused('cannot determine signed-in user identity for proving task', 401);
       await assertBenchmarkApproverObo();
       if (studio) {
-        const rec = await freshTask(who, studio);
+        const rec = await freshTask(who, studio, true);
         return {
           taskDir: rec.volumePrefix,
           taskSlug: rec.suggestedSlug,
@@ -1559,17 +1580,19 @@ export function registerBenchmarks(
       });
       if (!found.ok) throw new Refused(found.error, found.status);
       const rec = found.record;
-      if (isStudioTaskRepo(rec.suggestedRepo) && !rec.suggestedRepo.startsWith('study-')) {
+      if (isStudioTaskRepo(rec.suggestedRepo)) {
         const task = {
           stagingId: v.stagingId,
           taskSlug: v.taskSlug || rec.suggestedSlug,
           taskChecksum: rec.taskChecksum,
         };
-        const verified = await freshTask(who, task);
+        const verified = await freshTask(who, task, true);
         return {
           taskDir: verified.volumePrefix,
           taskSlug: verified.suggestedSlug,
-          packageDispatch: stagedDispatch(task, verified.volumePrefix, env.target),
+          packageDispatch: rec.suggestedRepo.startsWith('study-')
+            ? undefined
+            : stagedDispatch(task, verified.volumePrefix, env.target),
         };
       }
       return {
@@ -1611,6 +1634,69 @@ export function registerBenchmarks(
     } catch (error) {
       if (started) throw error;
       throw new ProofNotStarted(error instanceof Refused || error instanceof ActionRefused ? error.status : 503);
+    }
+  };
+
+  // A manual proof can predate the journal or lose its response. Check the
+  // authenticated package against Jobs before allowing a paid replacement.
+  // An incomplete listing cannot establish that the upload was never used.
+  const unsubmittedForStudio: UnsubmittedForStudio = async (req, task) => {
+    try {
+      const record = await asUser(req, async () => {
+        const who = await currentUser(req);
+        if (!who) throw new Refused('Sign in to check verification.', 401);
+        await assertBenchmarkApproverObo();
+        return freshTask(who, task);
+      });
+      const jobId = await findJobId(GENERATE_JOB_NAME);
+      let token = '';
+      for (let page = 0; page < PROOF_RUNS_MAX_PAGES; page++) {
+        const listing = (await call('GET', '/api/2.2/jobs/runs/list', {
+          job_id: String(jobId),
+          limit: String(PROOF_RUNS_PAGE_LIMIT),
+          expand_tasks: 'true',
+          ...(token && { page_token: token }),
+        })) as Json;
+        if (!Array.isArray(listing.runs)) return false;
+        for (const run of listing.runs) {
+          if (!isObj(run) || run.job_id !== jobId || !Array.isArray(run.job_parameters) || run.next_page_token)
+            return false;
+          // The Jobs API supplies both a value and a possibly empty
+          // default. Avoid silently accepting duplicate or conflicting keys.
+          const parameters = run.job_parameters;
+          const params = runParams(run);
+          const single = (name: string) => {
+            const matches = parameters.filter((p) => isObj(p) && p.name === name);
+            const item: unknown = matches[0];
+            return (
+              matches.length === 1 &&
+              isObj(item) &&
+              typeof params[name] === 'string' &&
+              (!item.default || item.default === params[name])
+            );
+          };
+          if (!single('mode') || !single('task_dir')) return false;
+          // A separately generated task has no upload directory.
+          if (params.mode === '' && !params.task_dir && single('gen_id') && params.gen_id) continue;
+          if (
+            params.mode !== 'prove_uploaded' ||
+            !params.task_dir ||
+            !single('task_slug') ||
+            !params.task_slug ||
+            !single('proof_id') ||
+            !params.proof_id ||
+            params.task_dir.split('/').includes(task.stagingId) ||
+            params.proof_id === stagedDispatch(task, record.volumePrefix, env.target).proofId
+          )
+            return false;
+        }
+        if (!listing.next_page_token) return !listing.has_more;
+        if (typeof listing.next_page_token !== 'string') return false;
+        token = listing.next_page_token;
+      }
+      return false;
+    } catch {
+      return false;
     }
   };
 
@@ -2087,5 +2173,5 @@ export function registerBenchmarks(
       });
     })
   );
-  return { proveForStudio, findStudioProof, checkFailedStudioProof };
+  return { proveForStudio, findStudioProof, checkFailedStudioProof, unsubmittedForStudio };
 }

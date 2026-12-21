@@ -43,9 +43,25 @@ ${method}  # optional
     `${imported}; ${absent}`,
     'import cap_observation; raise cap_observation.MissingObservation()',
     'pass; raise MissingObservation',
+    'raise MissingObservation("unavailable") from None',
+    'raise (MissingObservation("no evidence"))',
+    'raise (MissingObservation)("no evidence") from err',
+    'reason: str = "missing"; raise MissingObservation(reason)',
+    'raise (\n            # no branch\n            MissingObservation("missing")\n        )',
   ])('handles a one-line method with %s', (body) => {
     const tests = `class  Report ( TestCase ) :\r\n\tdef  test_detail ( self ) -> None :  ${body}  # reason`;
     expect(hasUnobservableCheck(tests, [id])).toBe(true);
+  });
+
+  it('handles a typed local and unconditional raise in a multiline method', () => {
+    expect(
+      hasUnobservableCheck(
+        [imported, suite, method, '        reason: str = "missing"', '        raise MissingObservation(reason)'].join(
+          '\n'
+        ),
+        [id]
+      )
+    ).toBe(true);
   });
 
   it('allows common indentation and continued imports in a snippet', () => {
@@ -70,6 +86,8 @@ ${method}  # optional
     `def observe():\n    ${absent}\nself.check()`,
     'raise MissingObservation() if missing else AssertionError()',
     'raise MissingObservationError()',
+    'raise ValueError() from MissingObservation()',
+    'raise Other(MissingObservation())',
     `# ${absent}\nself.assertTrue(result)`,
     `example = '${absent}'\nself.assertEqual(example, result)`,
     String.raw`example = 'don\'t; raise MissingObservation() #'`,
@@ -77,6 +95,14 @@ ${method}  # optional
   ])('leaves conditional, ambiguous or quoted code to proof for %s', (body) => {
     const tests = [imported, suite, method, ...body.split('\n').map((line) => '        ' + line)].join('\n');
     expect(hasUnobservableCheck(tests, [id])).toBe(false);
+  });
+
+  it('checks the last definition of the method and class, including decorated members', () => {
+    const unavailable = suite + '\n' + method + ' ' + absent;
+    const valid = '\n' + method + ' self.assertTrue(self.detail)';
+    expect(hasUnobservableCheck(unavailable + valid, [id])).toBe(false);
+    expect(hasUnobservableCheck(unavailable + '\n' + suite + valid, [id])).toBe(false);
+    expect(hasUnobservableCheck(suite + valid + '\n    @example\n' + method + ' ' + absent, [id])).toBe(true);
   });
 
   it('ignores entire example classes in strings and methods in nested or unmapped classes', () => {

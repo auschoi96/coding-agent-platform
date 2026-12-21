@@ -394,8 +394,19 @@ export class StudioJournal {
         if (change.phase === 'proving' && entry.command.kind !== 'prove') throw unavailable();
         if (change.phase === 'ready' && 'taskSlug' in change) {
           if (entry.command.kind !== 'prepare' || receipts.has(change.taskSlug)) throw unavailable();
-          if (replacing && (replacing.stagingId === change.stagingId || replacing.taskChecksum === change.taskChecksum))
-            throw unavailable();
+          if (replacing) {
+            // An in-flight upload may finish just after a cancellation. As
+            // on write, only the exact recorded destination can become ready.
+            const prior = entry.log[index - 1]?.change;
+            const stage = prior?.phase === 'cancelled' ? entry.log[index - 2]?.change : prior;
+            if (
+              stage?.phase !== 'staging' ||
+              !sameStudioTask(stage, change) ||
+              replacing.stagingId === change.stagingId ||
+              replacing.taskChecksum === change.taskChecksum
+            )
+              throw unavailable();
+          }
           receipts.add(change.taskSlug);
         }
         if (change.phase === 'repairing') {

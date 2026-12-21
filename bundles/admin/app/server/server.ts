@@ -145,12 +145,7 @@ createApp({
       const stagedTaskStore = new StagedTaskStore();
       registerChanges(app, asUser, { ...env, warehouse }); // M7: plan, approve, apply
       registerWorkspaceStatus(app, asUser, { ...env, warehouse }, { spApiCall: (_m, path, query) => get(path, query) }); // Clean Room 4a: workspace-mode deploy visibility
-      const { proveForStudio, findStudioProof, checkFailedStudioProof } = registerBenchmarks(
-        app,
-        asUser,
-        { ...env, warehouse },
-        { stagedTaskStore }
-      );
+      const proofServices = registerBenchmarks(app, asUser, { ...env, warehouse }, { stagedTaskStore });
       registerSkillStagingRoutes(app, asUser, { ...env, warehouse }, { stagedSkillStore }); // Family C: OBO skill overlay staging
       registerTaskStagingRoutes(app, asUser, { ...env, warehouse }, { stagedTaskStore }); // Governed bring-your-own-benchmark task staging + suites list
       registerDraftRoutes(
@@ -170,7 +165,7 @@ createApp({
         app,
         asUser,
         { ...env, warehouse },
-        studioPreparation(asUser, env, { draftStudioTask, proveForStudio, findStudioProof, checkFailedStudioProof })
+        studioPreparation(asUser, env, { draftStudioTask, ...proofServices })
       );
       registerStudioLaunchHistory(app, asUser, { ...env, warehouse });
       registerStudioSuites(app, asUser, { ...env, warehouse });
