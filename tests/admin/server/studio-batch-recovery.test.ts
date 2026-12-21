@@ -971,10 +971,10 @@ const observed = [
   '            raise MissingObservation("missing evidence")',
 ].join('\n');
 
-async function savedObservation() {
+async function savedObservation(names = [slugs[0]]) {
   const f = await savedCases([]);
   const [taskSlug] = slugs;
-  f.state.slugs = [taskSlug];
+  f.state.slugs = names;
   const design = compileStudyDesign(
     {
       mode: 'current',
@@ -996,7 +996,12 @@ async function savedObservation() {
           fail: 'A reported count omits a row.',
         },
       ],
-      tasks: [{ slug: taskSlug, work: 'report', goal: f.state.goal, checks: ['passes', 'count'] }],
+      tasks: names.map((slug) => ({
+        slug,
+        work: 'report',
+        goal: f.state.goal,
+        checks: slug === taskSlug ? ['passes', 'count'] : ['passes'],
+      })),
     },
     { example_ids: [], subject_ref: 'Summarize synthetic transactions.' }
   );
@@ -1061,6 +1066,170 @@ async function savedObservation() {
   }
   return { ...f, original, legacy, checks, expected, input, copy, save };
 }
+
+// Simulate a case saved before Studio screened unconditional missing evidence.
+async function neverObserved(names = [slugs[0]]) {
+  const f = await savedObservation(names);
+  f.deps.unsubmittedForStudio = vi.fn().mockResolvedValue(true);
+  const broken = structuredClone(f.expected);
+  const checks = broken.files.find((file) => file.path === 'tests/hidden/checks/test_task.py')!;
+  checks.content =
+    checks.content.split('    def test_count')[0] +
+    '    def test_count(self):\n        from cap_observation import MissingObservation\n        raise MissingObservation("missing evidence")\n';
+  const source = f.seed(broken.taskSlug, user, broken);
+  const siblings = names.slice(1).map((slug) => f.seed(slug));
+  const before = await f.preview(source);
+  expect(before).toMatchObject({ code: 422, body: { reason: 'unobservable' } });
+  expect((await f.post(attach([source], names))).code).toBe(409);
+  f.expectNoWrites();
+  const previous = await f.seedOperation(
+    [
+      { phase: 'preparing', taskSlug: source.taskSlug },
+      { phase: 'repairing', taskSlug: source.taskSlug },
+      { phase: 'ready', ...source },
+      ...siblings.flatMap((t) => [
+        { phase: 'preparing' as const, taskSlug: t.taskSlug },
+        { phase: 'ready' as const, ...t },
+      ]),
+    ],
+    'ready'
+  );
+  const body = {
+    revision: prepare.revision,
+    resumeFrom: previous.operationId,
+    checkpoint: 1,
+    command: { kind: 'prepare' as const, taskSlugs: [source.taskSlug], replaceUnobservable: source },
+  };
+  const send = (request: unknown = body) => f.register()('operations', request, checkpoint);
+  f.draft.mockResolvedValue(f.expected);
+  return { ...f, source, siblings, previous, body, send };
+}
+
+it('rejects an unobservable suite before a proof claim and replaces exactly one of 14 saved cases once', async () => {
+  const f = await neverObserved(slugs);
+  const { source, siblings, previous } = f;
+  const original = new Map([...f.staged].map(([p, bytes]) => [p, Buffer.from(bytes)]));
+  const review = (taskSlug: string, op = previous.operationId) =>
+    f.register()('operations/:op/tasks/:taskSlug', undefined, { op, taskSlug });
+  expect((await review(source.taskSlug)).body).toMatchObject({ unobservable: true, canRedraft: true });
+  expect((await review(siblings[0].taskSlug)).body).not.toHaveProperty('unobservable');
+  for (const tasks of [siblings, [source, ...siblings]]) {
+    expect(await f.send(prove(tasks))).toMatchObject({ code: 422, body: { reason: 'unobservable' } });
+  }
+  expect((await f.view()).operations).toEqual([previous]);
+  const results = await Promise.all([f.send(), f.send()]);
+  expect(results.map((result) => result.body.replayed).sort()).toEqual([false, true]);
+  const current = (await f.view()).operations[0];
+  expect(current).toMatchObject({ status: 'ready', replacingUnobservable: source.taskSlug });
+  const [saved] = current.tasks;
+  expect(current.tasks).toHaveLength(1);
+  expect(saved.taskChecksum).toBe(packageFiles(f.expected).taskChecksum);
+  expect(saved.stagingId).not.toBe(source.stagingId);
+  expect((await review(source.taskSlug, current.operationId)).body).not.toHaveProperty('unobservable');
+  for (const [path, bytes] of original) expect(f.staged.get(path)).toEqual(bytes);
+  expect((await f.send()).body).toEqual({ replayed: true, operation: current });
+  expect((await f.send({ ...f.body, resumeFrom: current.operationId })).code).toBe(409);
+  expect((await f.send(prove([source]))).code).toBe(409);
+  expect(f.drafted()).toEqual([source.taskSlug]);
+  expect(f.submitProof).not.toHaveBeenCalled();
+  expect((await f.send(prove([saved, ...siblings]))).body.operation.status).toBe('submitted');
+  expect(f.submitProof.mock.calls.map(([, t]) => t.stagingId)).toEqual([saved, ...siblings].map((t) => t.stagingId));
+});
+
+it('checks for a manual proof again at dispatch even after a clear preview', async () => {
+  const f = await neverObserved();
+  const view = () =>
+    f.register()('operations/:op/tasks/:taskSlug', undefined, {
+      op: f.previous.operationId,
+      taskSlug: f.source.taskSlug,
+    });
+  expect((await view()).body).toMatchObject({ unobservable: true, canRedraft: true });
+  f.deps.unsubmittedForStudio = vi.fn().mockResolvedValue(false);
+  expect((await f.send()).code).toBe(409);
+  expect((await view()).body).toMatchObject({ unobservable: true, canRedraft: false });
+  delete f.deps.unsubmittedForStudio;
+  expect((await f.send()).code).toBe(409);
+  expect(f.draft).not.toHaveBeenCalled();
+  expect(f.put).not.toHaveBeenCalled();
+});
+
+it('refuses a replacement whose saved receipt differs from the upload checkpoint', async () => {
+  const f = await neverObserved();
+  const done = await f.send();
+  expect(done.body.operation.status).toBe('ready');
+  const [key, bytes] = [...f.files.entries()][f.files.size - 1];
+  const invalid = bytes.toString().replace(done.body.operation.tasks[0].taskChecksum, 'e'.repeat(64));
+  f.files.set(key, Buffer.from(invalid));
+  expect((await f.register()('experience')).code).toBe(503);
+  expect((await f.send(prove(done.body.operation.tasks))).code).toBe(503);
+  expect(f.submitProof).not.toHaveBeenCalled();
+});
+
+it('requires the exact latest rejected package, current checkpoint and no conflicting options', async () => {
+  const f = await neverObserved(slugs.slice(0, 2));
+  const { source, siblings, body } = f;
+  const { command } = body;
+  for (const request of [
+    { ...body, resumeFrom: undefined },
+    { ...body, checkpoint: undefined },
+    { ...body, resumeFrom: 'c'.repeat(64) },
+    ...[
+      { replaceUnobservable: { ...source, taskChecksum: 'b'.repeat(64) } },
+      { replaceUnobservable: { ...source, stagingId: siblings[0].stagingId } },
+      { taskSlugs: [siblings[0].taskSlug], replaceUnobservable: siblings[0] },
+      { taskSlugs: [source.taskSlug, siblings[0].taskSlug] },
+      { reuse: [source] },
+      { replaceUnconfirmed: true },
+      { refreshTaskNames: true },
+    ].map((extra) => ({ ...body, command: { ...command, ...extra } })),
+  ])
+    expect((await f.send(request)).code).toBe(409);
+  f.staged.set(savedPath(source.stagingId, 'instruction.md'), Buffer.from('Changed.'));
+  expect((await f.send()).code).toBe(409);
+  expect(f.draft).not.toHaveBeenCalled();
+  expect(f.submitProof).not.toHaveBeenCalled();
+  expect(f.put).not.toHaveBeenCalled();
+});
+
+it.each(['expired', 'failed'] as const)('never replaces a case once proof was requested (%s)', async (outcome) => {
+  const f = await neverObserved();
+  await f.seedOperation([{ phase: 'proving', taskSlug: f.source.taskSlug }], outcome, {
+    command: { kind: 'prove', tasks: [f.source] },
+  });
+  expect((await f.send()).code).toBe(409);
+  expect(f.draft).not.toHaveBeenCalled();
+  expect(f.put).not.toHaveBeenCalled();
+});
+
+it('requires a new explicit request to retry a stopped replacement and preserves a fresh single repair', async () => {
+  const f = await neverObserved();
+  const retryable = Object.assign(new Error('No proposal'), { noTaskProposal: true });
+  const repairable = Object.assign(new Error('Validation rejected'), { repairableDraft: true });
+  f.draft.mockRejectedValueOnce(retryable).mockRejectedValueOnce(repairable);
+  const first = (await f.send()).body.operation;
+  expect(first).toMatchObject({ status: 'failed', canRetryReplacement: true, tasks: [] });
+  expect((await f.send()).body).toEqual({ operation: first, replayed: true });
+  expect(f.draft).toHaveBeenCalledTimes(1);
+  expect(f.put).not.toHaveBeenCalled();
+  const next = (await f.send({ ...f.body, resumeFrom: first.operationId })).body.operation;
+  expect(next.status).toBe('ready');
+  expect((await f.view()).operations[0]).toEqual(next);
+  expect(f.draft.mock.calls.map((call) => call[5])).toEqual([false, false, true]);
+  expect(f.submitProof).not.toHaveBeenCalled();
+});
+
+it.each(['repair', 'upload'] as const)('protects the original and refuses to replay an uncertain %s', async (stop) => {
+  const f = await neverObserved();
+  if (stop === 'repair') f.draft.mockRejectedValue(Object.assign(new Error('Needs repair'), { repairableDraft: true }));
+  else f.put.mockRejectedValueOnce(new Error('write outcome unknown'));
+  const attempt = (await f.send()).body.operation;
+  expect(attempt.status).toBe('failed');
+  expect(attempt.canRetryReplacement).toBeUndefined();
+  expect((await f.send({ ...f.body, resumeFrom: attempt.operationId })).code).toBe(409);
+  expect((await f.view()).operations[1].tasks).toEqual([f.source]);
+  expect(f.draft).toHaveBeenCalledTimes(stop === 'repair' ? 2 : 1);
+  expect(f.submitProof).not.toHaveBeenCalled();
+});
 
 it('previews a conditional skip as a separate report-only observation without accepting the original', async () => {
   const f = await savedObservation();

@@ -110,10 +110,10 @@ before committing to a comparison.
 
 Review the proposed outcome, checks, evidence and cases together. Ask for changes, edit the proposal or
 save an editable draft. **Approve design and prepare tests** locks the success criteria and starts
-preparing eligible cases on the default Ubuntu environment. Drafting uses model credits. You can leave
-the page once the workspace has accepted preparation. Open **Activity** to check progress. Studio can
-correct a test mapping or regenerate an unsupported starter format once. A fresh draft uses the locked
-brief and discards the rejected file contents. Completed cases remain available. If preparation
+preparing eligible cases on the default Ubuntu environment. Drafting uses model credits. Keep Studio open
+to advance through the batch. If you leave, an accepted case can finish and you can resume the rest later.
+Open **Activity** to check progress. Studio can correct a test mapping or regenerate a rejected draft once.
+A fresh draft uses the locked brief and discards the rejected file contents. Completed cases remain available. If preparation
 stops before saving a draft, choose **Resume preparation** to retry unfinished cases. The new drafting turn
 uses model credits. Studio keeps completed cases and checks for earlier operations before starting more work.
 If a file upload or verification is still unconfirmed, check **Activity** before retrying. A new sign-in can be necessary after interruption.
@@ -122,6 +122,16 @@ Studio gives each test a name based on the study and case. If you reopen an olde
 **Update test names** creates new copies of the packages. Only the generated name in `task.toml` changes.
 The original files remain available and the new checksums need fresh verification. **Update names and
 resume** also drafts any missing cases. An existing proof run stays bound to the original files.
+
+Before verification, Studio checks for tests that always report missing evidence. Even a report-only
+metric needs a reference example that demonstrates how it can pass. For an affected saved case, choose
+**Review and redraft** and confirm the case name. This uses model credits and creates a new draft.
+The original files and the other cases stay saved. Review the new checks before starting verification.
+If verification was already requested, check the existing runs in **Activity**.
+
+For example, a report can include a small request identifying its input and filters. An independent check
+can recompute the result and compare the input to the approved source. This tests whether the data
+supports the report. Establishing which live tool the agent used requires separate run evidence.
 
 **Verify tests** uses compute to check the examples and grading rules. A failed check blocks installation.
 Review the proposed additions and choose **Prepare installation plan**. After reviewing the exact plan,

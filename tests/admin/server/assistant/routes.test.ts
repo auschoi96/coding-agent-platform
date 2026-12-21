@@ -31,6 +31,7 @@ import {
   ASSISTANT_DRAFT_TOOL_NAMES,
   createAssistantMcpServer,
   createAssistantTools,
+  defaultWrapOutput,
   type AssistantToolDeps,
 } from '@app/server/assistant/tools';
 import {
@@ -332,6 +333,7 @@ describe('Study Studio task files via chat and background preparation', () => {
     onDraft,
     noProposal,
     lookup = false,
+    reportCount = false,
   }: {
     member?: boolean;
     goal?: string;
@@ -343,8 +345,16 @@ describe('Study Studio task files via chat and background preparation', () => {
     onDraft?: () => void;
     noProposal?: 'turn_limit' | 'completed';
     lookup?: boolean;
+    reportCount?: boolean;
   } = {}) {
     const subject = { subject_ref: 'Repair weekly reports.', example_ids: [] };
+    const count = {
+      name: 'row_count',
+      description: 'The reported count includes every amount.',
+      required: false,
+      verify: 'Count the input rows independently.',
+      fail: 'The count omits a row.',
+    };
     const plan = compileStudyDesign(
       {
         mode: lookup ? 'compare' : 'current',
@@ -359,13 +369,14 @@ describe('Study Studio task files via chat and background preparation', () => {
             verify: 'Sum the original amounts independently.',
             fail: 'A refund is missing.',
           },
+          ...(reportCount ? [count] : []),
         ],
         tasks: [
           {
             slug,
             work: 'bug fix',
             goal,
-            checks: ['correct_totals'],
+            checks: reportCount ? ['correct_totals', count.name] : ['correct_totals'],
             ...(lookup && {
               lookup: {
                 metric: 'correct_totals',
@@ -396,6 +407,7 @@ describe('Study Studio task files via chat and background preparation', () => {
     const unexpected = vi.fn(() => Promise.reject(new Error('Unexpected write or API call')));
     const runTurn = vi.fn(runAssistantTurn);
     const toolResult = vi.fn<(result: { isError?: boolean }) => void>();
+    const taskTurns: AssistantToolDeps[] = [];
     let tools: ReturnType<typeof createAssistantTools> = [];
     const app = makeTestApp(
       {
@@ -430,6 +442,8 @@ describe('Study Studio task files via chat and background preparation', () => {
           return Promise.resolve(['private-marker']);
         },
         createMcpServer: (deps) => {
+          if (deps.onTaskRejected) vi.spyOn(deps, 'onTaskRejected');
+          taskTurns.push(deps);
           tools = createAssistantTools(deps);
           return createAssistantMcpServer(deps);
         },
@@ -485,7 +499,7 @@ describe('Study Studio task files via chat and background preparation', () => {
       task = slug,
       repair = false,
     } = {}) => app.draftStudioTask(req, studio.studyId, revision, task, signal, repair);
-    return { send, prepare, reads, runTurn, toolResult, unexpected, rateLimiter, caller };
+    return { send, prepare, reads, runTurn, taskTurns, toolResult, unexpected, rateLimiter, caller };
   }
 
   it('drafts the identical validated files from the locked plan without chat history, uploads or writes', async () => {
@@ -570,6 +584,56 @@ describe('Study Studio task files via chat and background preparation', () => {
     expect(runTurn.mock.calls[1][0].systemPrompt).toContain('forbidden skip');
     await expect(prepare({ signal, repair: true })).rejects.toMatchObject({ status: 409 });
     expect(runTurn).toHaveBeenCalledTimes(2);
+  });
+
+  it('regenerates an always-missing check once from the locked brief on the original signal', async () => {
+    const countId = 'checks.test_task.Totals.test_count';
+    const checks = `from cap_observation import MissingObservation
+${draft.tests}
+    def test_count(self):`;
+    const args = {
+      ...draft,
+      instruction: draft.instruction + ' Optionally report the row count in count.txt.',
+      tests: checks + '\n        # rejected-check-marker\n        raise MissingObservation("no evidence")',
+      metricTests: [...draft.metricTests, { name: 'row_count', tests: [countId] }],
+    };
+    const { prepare, runTurn, taskTurns, toolResult, unexpected } = taskApp({ args, reportCount: true });
+    const signal = new AbortController().signal;
+    await expect(prepare({ signal })).rejects.toMatchObject({ repairableDraft: true, validationRejected: false });
+    expect(taskTurns[0].onTaskRejected).toHaveBeenCalledWith(undefined, 'observation');
+    expect(JSON.stringify(toolResult.mock.calls)).not.toContain('rejected-check-marker');
+    await expect(prepare({ repair: true })).rejects.toMatchObject({ status: 409 });
+
+    args.solution += 'wc -l < amounts.txt > count.txt\n';
+    args.tests = `${checks}
+        if not Path("count.txt").exists():
+            raise MissingObservation("no evidence")
+        self.assertEqual(int(Path("count.txt").read_text()), 2)`;
+    const proposal = await prepare({ signal, repair: true });
+    const [turn] = runTurn.mock.calls[1];
+    expect(taskTurns[1].taskDraft?.original).toBeUndefined();
+    expect(turn.sessionId).not.toBe(runTurn.mock.calls[0][0].sessionId);
+    expect(turn.priorMessages ?? []).toEqual([]);
+    expect(turn.userPrompt).toBe(runTurn.mock.calls[0][0].userPrompt);
+    expect(turn.userPrompt).toContain('Count the input rows independently.');
+    expect(turn.systemPrompt).toContain('always reported missing evidence');
+    expect(turn.systemPrompt + turn.userPrompt).not.toContain('rejected-check-marker');
+    expect(turn.allowedMcpTools).toEqual(['mcp__cap-kit__' + toolName]);
+    const files = Object.fromEntries(proposal.files.map(({ path, content }) => [path, content]));
+    expect(files['tests/hidden/checks/test_task.py']).toBe(args.tests);
+    expect(files['solution/solve.sh']).toBe(args.solution);
+    expect(JSON.parse(files['tests/metrics.json'])).toMatchObject({
+      metrics: {
+        correct_totals: { kind: 'gating', tests: [testId] },
+        row_count: { kind: 'side', tests: [countId] },
+      },
+    });
+    expect(toolResult.mock.calls[1][0]).toEqual({
+      content: [{ type: 'text', text: defaultWrapOutput(toolName, { taskSlug: slug, staged: false }) }],
+    });
+    await expect(prepare({ signal, repair: true })).rejects.toMatchObject({ status: 409 });
+    expect(runTurn).toHaveBeenCalledTimes(2);
+    expect(unexpected).not.toHaveBeenCalled();
   });
 
   it('rebuilds an unsupported layout once from the locked brief without reusing the rejected content', async () => {

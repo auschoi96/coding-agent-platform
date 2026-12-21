@@ -933,6 +933,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'value_work_type_chips',
       'value_table_presence',
       'value_adoption_7d',
+      'home_adoption_7d',
       'harness_session_reporting_7d',
     ];
     for (const q of valueQueries) {
@@ -1028,7 +1029,26 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     // M30 & cost honesty: value_adoption_7d filters requester_type = 'USER' in human_daily AND harness_reporting_7d,
     // excludes current UTC day, and counts priced rows / unpriced rows accurately.
     const adoptionSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'value_adoption_7d.obo.sql'), 'utf8'));
-    const { ctes: adoptionCtes } = parseTopLevelCtes(adoptionSql, schemas);
+    const { ctes: adoptionCtes, mainRawSql } = parseTopLevelCtes(adoptionSql, schemas);
+    const homeSql = stripSqlComments(fs.readFileSync(path.join(QUERIES_DIR, 'home_adoption_7d.obo.sql'), 'utf8'));
+    const home = parseTopLevelCtes(homeSql, schemas);
+    expect(homeSql).not.toMatch(/agent_sessions/i);
+    expect(adoptionCtes.has('skill_use')).toBe(true);
+    expect(adoptionCtes.has('mcp_use')).toBe(true);
+    expect([...home.ctes.keys()]).toEqual([
+      'human_daily',
+      'human_cost',
+      'human_unpriced',
+      'summary_7d',
+      'harness_reporting_7d',
+    ]);
+    for (const [name, cte] of home.ctes) {
+      expect(collapseWs(cte.bodyRaw)).toBe(collapseWs(adoptionCtes.get(name)!.bodyRaw));
+    }
+    const branches = (sql: string) => sql.split(/\bUNION ALL\b/i).map((part) => collapseWs(part.trim()));
+    expect(branches(home.mainRawSql)).toEqual(
+      branches(mainRawSql).filter((part) => /FROM (summary_7d|harness_reporting_7d)$/i.test(part))
+    );
     expect(adoptionCtes.get('human_daily')?.bodyRaw ?? '').toMatch(/\brequester_type\s*=\s*'USER'/i);
     expect(adoptionCtes.get('harness_reporting_7d')?.bodyRaw ?? '').toMatch(/\brequester_type\s*=\s*'USER'/i);
     expect(adoptionCtes.get('human_cost')?.bodyRaw ?? '').toMatch(/\bc\.usage_date\s*<\s*current_date\(\)/i);

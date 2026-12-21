@@ -157,6 +157,7 @@ function DraftSelection({
   const [items, setItems] = useState(new Map<Candidate, StudioDraftPreview>());
   const [checked, setChecked] = useState(0);
   const [incompatible, setIncompatible] = useState<string[]>([]);
+  const [unobservable, setUnobservable] = useState<string[]>([]);
   // A null choice explicitly requests a new draft. An undecided review never does.
   const [choice, setChoice] = useState(new Map<string, string | null>());
   const [retry, setRetry] = useState(0);
@@ -183,8 +184,10 @@ function DraftSelection({
         if (canReview(item) && paths.every((p) => p.trim()) && new Set(paths).size === paths.length)
           setItems((all) => new Map(all).set(hint, item));
       } catch (error) {
-        if (!controller.signal.aborted && error instanceof IncompatibleTestError)
-          setIncompatible((current) => [...current, hint.taskSlug]);
+        if (!controller.signal.aborted && error instanceof IncompatibleTestError) {
+          const record = error.reason === 'unobservable' ? setUnobservable : setIncompatible;
+          record((current) => [...current, hint.taskSlug]);
+        }
         // An unreadable draft never becomes a reference.
       } finally {
         if (!controller.signal.aborted) setChecked((n) => n + 1);
@@ -234,7 +237,7 @@ function DraftSelection({
   const copyCount = `${copies} of ${proposals} ${proposals === 1 ? 'copy' : 'copies'} selected`;
   const fresh = cases.filter((c) => !c.selected && !c.pending).map((c) => c.name);
   const unavailable = queue.length - items.size;
-  const unreadable = unavailable - incompatible.length;
+  const unreadable = unavailable - incompatible.length - unobservable.length;
   const busy = disabled || typeof progress === 'number';
   const copyLabel = copies === 1 ? 'copy' : 'copies';
 
@@ -292,6 +295,12 @@ function DraftSelection({
           </p>
           {incomplete && (
             <p>The search was incomplete. Other drafts may exist.{!!items.size && ' Choose which tests to reuse.'}</p>
+          )}
+          {unobservable.length > 0 && (
+            <p role="alert">
+              I can’t reuse a saved draft for {Array.from(new Set(unobservable)).join(', ')}. A check can’t measure the
+              expected result, so even the reference answer can’t pass. The original files stay saved.
+            </p>
           )}
           {incompatible.length > 0 && (
             <p role="alert">
@@ -477,6 +486,7 @@ function DraftSelection({
                 setProgress(undefined);
                 setChecked(0);
                 setIncompatible([]);
+                setUnobservable([]);
                 setItems(new Map());
                 setChoice(new Map());
                 setRetry((n) => n + 1);

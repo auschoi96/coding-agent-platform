@@ -19,7 +19,7 @@ import type {
 import { STUDY_ID_RE, STUDY_TASK_SLUG_RE, studyTaskDraftMetrics, type StudySpecRevision } from '../shared/study-types';
 import { ActionRefused, resolveCurrentUserObo } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
-import { taskPlanContext, TaskHookError } from './assistant/study-task-files';
+import { ObservationDraftError, taskPlanContext, TaskHookError, unobservableDraft } from './assistant/study-task-files';
 import { readProposalSnapshot } from './assistant/study-tools';
 import { makeDefaultOboVolumeReader, Refused, type TaskVolumeReader } from './benchmarks';
 import { mapWithConcurrency } from './changes';
@@ -81,6 +81,7 @@ export interface StudioOperationsDeps {
   ) => Promise<StudioDraftPreview | null>;
   checkFailedStudioProof?: import('./studio-proof').CheckFailedStudioProof;
   findStudioProof?: import('./studio-proof').FindStudioProof;
+  unsubmittedForStudio?: import('./studio-proof').UnsubmittedForStudio;
   execute: (context: StudioOperationContext) => Promise<StudioOperationResult>;
   review?: (
     context: AuthorizedStudy & {
@@ -133,6 +134,7 @@ function normalize(study: StudySpecRevision, input: StudioOperationCommand): Stu
           ...(input.refreshTaskNames && { refreshTaskNames: true }),
           ...(input.reuse && { reuse: [...input.reuse].sort((a, b) => a.taskSlug.localeCompare(b.taskSlug)) }),
           ...(input.replaceUnconfirmed && { replaceUnconfirmed: true }),
+          ...(input.replaceUnobservable && { replaceUnobservable: input.replaceUnobservable }),
           taskSlugs: [
             ...(input.taskSlugs ??
               study.claims_matrix.rows
@@ -187,8 +189,9 @@ export function registerStudioOperations(
 
   // Use the newest receipt per slug. A GET is only a hint. A fresh claim
   // must independently check every saved package before mixing in new work.
-  async function legacyTasks(context: AuthorizedJournal, hint = false) {
+  async function legacyTasks(context: AuthorizedJournal, command?: StudioOperationCommand) {
     const { journal, study, req, actor } = context;
+    const hint = !command;
     const previous = journal.previousTasks();
     const matches = async (reference: StudioTaskReference, metadataOnly: boolean) => {
       try {
@@ -200,8 +203,18 @@ export function registerStudioOperations(
           proposal.taskSlug !== reference.taskSlug
         )
           throw conflict();
+        // Refuse before a proof claim can consume the pre-proof repair path.
+        // A stale client or a partial proof request must not strand a case.
+        if (command?.kind === 'prove' && unobservableDraft(proposal)) throw new ObservationDraftError();
+        if (
+          command?.kind === 'prepare' &&
+          command.replaceUnobservable?.taskSlug === reference.taskSlug &&
+          (!sameStudioTask(command.replaceUnobservable, reference) || !unobservableDraft(proposal))
+        )
+          throw conflict();
         return isLegacyStudioTask(proposal, study.study_id, reference.taskSlug);
-      } catch {
+      } catch (error) {
+        if (error instanceof ObservationDraftError) throw error;
         if (!hint) throw conflict();
         return false;
       }
@@ -273,6 +286,10 @@ export function registerStudioOperations(
       if (!res.destroyed) res.json(result);
     } catch (error) {
       if (res.destroyed) return;
+      if (error instanceof ObservationDraftError) {
+        res.status(422).json({ error: error.message, reason: 'unobservable' });
+        return;
+      }
       const status =
         error instanceof JournalError || error instanceof ActionRefused || error instanceof Refused
           ? error.status
@@ -421,7 +438,7 @@ export function registerStudioOperations(
       const refreshTaskNames =
         study.status === 'card_locked' &&
         !operations.some((op) => op.command === 'prove' || op.status === 'running') &&
-        (await legacyTasks(context, true)).size > 0;
+        (await legacyTasks(context)).size > 0;
       const unstartedDrafts = journal.unstartedDrafts();
       const replaceableDrafts = journal.replaceableDrafts();
       const pendingUploads = journal.pendingUploads();
@@ -473,6 +490,7 @@ export function registerStudioOperations(
       try {
         return await deps.preview(context, taskSlug, stagingId);
       } catch (error) {
+        if (error instanceof ObservationDraftError) throw error;
         if (error instanceof TaskHookError)
           throw new JournalError(422, 'Harbor cannot verify a draft with skipped tests or test framework overrides.');
         throw new JournalError(409, 'These files could not be verified against this study. Check the saved case.');
@@ -573,7 +591,13 @@ export function registerStudioOperations(
         proposal.taskSlug !== taskSlug
       )
         throw stale();
-      return proposal;
+      if (!unobservableDraft(proposal)) return proposal;
+      const canRedraft =
+        !journal.operations().some((o) => o.command === 'prove' || o.status === 'running') &&
+        journal.previousTasks().some((t) => sameStudioTask(t, reference)) &&
+        !(await journal.priorProofUploads()).has(reference.stagingId) &&
+        (await deps.unsubmittedForStudio?.(req, reference)) === true;
+      return { ...proposal, unobservable: true, canRedraft };
     })
   );
 
@@ -649,7 +673,14 @@ export function registerStudioOperations(
             }
           }
         }
-        legacy = await legacyTasks(context);
+        if (command.kind === 'prepare' && command.replaceUnobservable) {
+          if (
+            input.data.checkpoint !== 1 ||
+            (await journal.priorProofUploads()).has(command.replaceUnobservable.stagingId)
+          )
+            throw conflict();
+        }
+        legacy = await legacyTasks(context, command);
         // claim() checks the exact prior proof inputs and excludes every
         // submitted or possibly dispatched task, even across older attempts.
         const resumingLegacy =
@@ -662,6 +693,11 @@ export function registerStudioOperations(
         const needsRefresh = legacy.size > 0;
         if (!resumingLegacy && refresh !== needsRefresh)
           throw new JournalError(409, 'Review the current task names before continuing.');
+        if (command.kind === 'prepare' && command.replaceUnobservable) {
+          if ((await deps.unsubmittedForStudio?.(req, command.replaceUnobservable)) !== true)
+            throw new JournalError(409, 'Could not rule out prior verification. Review this upload’s run history.');
+          await checkCurrent();
+        }
         if (command.kind === 'prove') await reconcileDispatches(context, true);
       };
       if (!(await journal.claim(command, resumeFrom, checkNames, checkpoint))) {
@@ -733,7 +769,7 @@ export function registerStudioOperations(
             },
           });
           const completed = new Set(journal.operation(operationId).tasks.map((t) => t.taskSlug));
-          if (command.kind === 'prepare')
+          if (command.kind === 'prepare' && !command.replaceUnobservable)
             for (const task of previousTasks) if (!legacy.has(task.taskSlug)) completed.add(task.taskSlug);
           if (result.status === 'failed' || result.status === 'reconcile') outcome = result.status;
           else if (

@@ -871,6 +871,39 @@ declare module "@databricks/appkit-ui/react" {
           last_seen_at: string;
         }>;
       };
+    home_adoption_7d: {
+        name: "home_adoption_7d";
+        parameters: {
+          /** STRING - use sql.string() */
+          catalog: SQLStringMarker;
+        };
+        result: Array<{
+          /** @sqlType STRING */
+          kind: string;
+          /** @sqlType STRING */
+          component: string;
+          /** @sqlType BIGINT */
+          active_devs_7d: number;
+          /** @sqlType BIGINT */
+          active_dev_days_7d: number;
+          /** @sqlType BIGINT */
+          priced_dev_days_7d: number;
+          /** @sqlType BIGINT */
+          unpriced_cost_rows_7d: number;
+          /** @sqlType BIGINT */
+          requests_7d: number;
+          /** @sqlType BIGINT */
+          tokens_7d: number;
+          /** @sqlType DOUBLE */
+          list_cost_7d: number | null;
+          /** @sqlType DOUBLE */
+          cost_per_active_dev_day: number | null;
+          /** @sqlType BIGINT */
+          sessions_30d: number;
+          /** @sqlType BIGINT */
+          null_session_requests_7d: number;
+        }>;
+      };
     integrity_run_flags: {
         name: "integrity_run_flags";
         parameters: {

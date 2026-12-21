@@ -43,6 +43,7 @@ const commands = z.discriminatedUnion('kind', [
     refreshTaskNames: z.literal(true).optional(),
     reuse: z.array(task).min(1).max(MAX_STAGED_TASKS_PER_USER).optional(),
     replaceUnconfirmed: z.literal(true).optional(),
+    replaceUnobservable: task.optional(),
   }),
   z.strictObject({ kind: z.literal('prove'), tasks: z.array(task).min(1).max(MAX_STAGED_TASKS_PER_USER) }),
 ]);
@@ -103,6 +104,15 @@ const expired = (entry: Entry, now: number) => Date.parse(entry.log[entry.log.le
 function taskRef({ taskSlug, stagingId, taskChecksum }: StudioTaskReference): StudioTaskReference {
   return { taskSlug, stagingId, taskChecksum };
 }
+
+function replacementOf(command: StudioOperationCommand) {
+  return command.kind === 'prepare' ? command.replaceUnobservable : undefined;
+}
+
+// A reviewed, saved case may have needed a repair of its own. A fresh
+// replacement has its own single repair, bound to that exact prior upload.
+const repairKey = (command: StudioOperationCommand, slug: string) =>
+  slug + ':' + (replacementOf(command)?.stagingId ?? '');
 
 export function eventsOf(entry: Entry): StudioOperationEvent[] {
   return entry.log.map(({ at, change }, index) => ({
@@ -186,6 +196,14 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
       [...log].reverse().find(({ change }) => 'taskSlug' in change)?.change.phase === 'preparing';
     failures.push({ taskSlug: pendingDraft, category: beforeUpload ? 'draft_interrupted' : 'uncertain' });
   }
+  const replacing = replacementOf(entry.command);
+  const retryReplacement =
+    replacing &&
+    (status === 'failed' || status === 'cancelled' || status === 'reconcile') &&
+    !tasks.length &&
+    !repaired.size &&
+    !log.some(({ change }) => change.phase === 'staging') &&
+    failures.every(({ category }) => canResumeStudioDraft(category));
   return {
     operationId: entry.operationId,
     studyId: study.study_id,
@@ -203,8 +221,39 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
     ...(status === 'paused' && { remainingTaskSlugs: remaining() }),
     ...(entry.command.kind === 'prepare' &&
       entry.command.replaceUnconfirmed && { replacedDraft: slugsOf(entry.command)[0] }),
+    ...(replacing && { replacingUnobservable: replacing.taskSlug }),
+    ...(retryReplacement && { canRetryReplacement: true }),
     latestEvent: { operationId: entry.operationId, version: log.length, at: latest.at, ...latest.change },
   };
+}
+
+// Never use a failed replacement as a reason to forget an existing receipt.
+// A retry needs a fresh click on the latest operation, no possible upload,
+// and no spent repair or proof intent. Actual file contents are re-read
+// separately when claiming work.
+function canReplaceSaved(
+  command: StudioOperationCommand,
+  resumeFrom: string | undefined,
+  checkpoint: boolean,
+  operations: StudioOperation[]
+) {
+  if (command.kind !== 'prepare' || !command.replaceUnobservable) return false;
+  const source = command.replaceUnobservable;
+  const saved = operations.flatMap((op) => op.tasks).find((t) => t.taskSlug === source.taskSlug);
+  const prior = operations.find((op) => op.replacingUnobservable === source.taskSlug);
+  return (
+    checkpoint &&
+    !command.refreshTaskNames &&
+    !command.replaceUnconfirmed &&
+    !command.reuse &&
+    command.taskSlugs?.length === 1 &&
+    command.taskSlugs[0] === source.taskSlug &&
+    operations[0]?.operationId === resumeFrom &&
+    !operations.some((op) => op.command === 'prove' || op.status === 'running') &&
+    (!prior || prior.canRetryReplacement === true) &&
+    !!saved &&
+    sameStudioTask(saved, source)
+  );
 }
 
 // A proof in the dispatch window may already exist. A missing response or
@@ -299,6 +348,14 @@ export class StudioJournal {
         throw unavailable();
       seen.add(entry.operationId);
       const names = slugsOf(entry.command);
+      const replacing = replacementOf(entry.command);
+      if (replacing) {
+        const before = saved.records
+          .slice(0, seen.size - 1)
+          .map((r) => summarize(r, this.study, this.now()))
+          .reverse();
+        if (!canReplaceSaved(entry.command, entry.resumeFrom, !!entry.checkpoint, before)) throw unavailable();
+      }
       if (entry.corrects) {
         const ref = entry.command.kind === 'prepare' && entry.command.reuse?.[0];
         const before = saved.records.slice(0, seen.size - 1);
@@ -337,6 +394,19 @@ export class StudioJournal {
         if (change.phase === 'proving' && entry.command.kind !== 'prove') throw unavailable();
         if (change.phase === 'ready' && 'taskSlug' in change) {
           if (entry.command.kind !== 'prepare' || receipts.has(change.taskSlug)) throw unavailable();
+          if (replacing) {
+            // An in-flight upload may finish just after a cancellation. As
+            // on write, only the exact recorded destination can become ready.
+            const prior = entry.log[index - 1]?.change;
+            const stage = prior?.phase === 'cancelled' ? entry.log[index - 2]?.change : prior;
+            if (
+              stage?.phase !== 'staging' ||
+              !sameStudioTask(stage, change) ||
+              replacing.stagingId === change.stagingId ||
+              replacing.taskChecksum === change.taskChecksum
+            )
+              throw unavailable();
+          }
           receipts.add(change.taskSlug);
         }
         if (change.phase === 'repairing') {
@@ -345,10 +415,10 @@ export class StudioJournal {
             entry.command.kind !== 'prepare' ||
             prior?.phase !== 'preparing' ||
             prior.taskSlug !== change.taskSlug ||
-            repaired.has(change.taskSlug)
+            repaired.has(repairKey(entry.command, change.taskSlug))
           )
             throw unavailable();
-          repaired.add(change.taskSlug);
+          repaired.add(repairKey(entry.command, change.taskSlug));
         }
         if (change.phase === 'submitted' && 'taskSlug' in change) {
           if (
@@ -603,6 +673,9 @@ export class StudioJournal {
       throw new JournalError(409, 'This study is already busy. Check its activity.');
     const previous = operations.find((op) => op.command === command.kind);
     const requested = slugsOf(command);
+    const replacing = replacementOf(command);
+    if (replacing && !canReplaceSaved(command, resumeFrom, checkpoint, operations))
+      throw new JournalError(409, 'This saved case cannot be replaced. Check its latest activity.');
     const replace = command.kind === 'prepare' && command.replaceUnconfirmed;
     if (
       replace &&
@@ -626,7 +699,7 @@ export class StudioJournal {
         throw new JournalError(409, 'The work changed. Refresh before continuing.');
       const prior = this.entry(resumeFrom).command;
       const eligible = new Set(interrupted && command.kind === 'prove' ? slugsOf(prior) : []);
-      if (replace || reconcile) eligible.add(requested[0]);
+      if (replace || reconcile || replacing) eligible.add(requested[0]);
       if (command.kind === 'prove' && prior.kind === 'prove') {
         for (const task of command.tasks) {
           // A confirmation can cover a corrected case and the untouched
@@ -652,7 +725,7 @@ export class StudioJournal {
         // check, not the complete list of failures on this revision.
         const saved = new Set(this.previousTasks().map((t) => t.taskSlug));
         const blocked = this.blockedDrafts();
-        if (checkpoint && !replace && !reconcile && requested.some((s) => blocked.has(s) || saved.has(s)))
+        if (checkpoint && !replace && !reconcile && !replacing && requested.some((s) => blocked.has(s) || saved.has(s)))
           throw new JournalError(409, 'Review the saved cases before requesting more work.');
         for (const slug of this.unstartedDrafts()) eligible.add(slug);
         for (const op of operations) {
@@ -732,9 +805,11 @@ export class StudioJournal {
     const isDispatch = change.phase === 'preparing' || change.phase === 'repairing' || change.phase === 'proving';
     const start = command.kind === 'prepare' ? 'preparing' : 'proving';
     if (change.phase === 'staging') {
+      const replacing = replacementOf(command);
       if (
         !checkpoint ||
         command.kind !== 'prepare' ||
+        (replacing && (replacing.stagingId === change.stagingId || replacing.taskChecksum === change.taskChecksum)) ||
         (last.phase !== 'preparing' && last.phase !== 'repairing') ||
         last.taskSlug !== change.taskSlug
       )
@@ -745,7 +820,11 @@ export class StudioJournal {
         last.phase !== 'preparing' ||
         last.taskSlug !== change.taskSlug ||
         this.records.some((r) =>
-          r.log.some((e) => e.change.phase === 'repairing' && e.change.taskSlug === change.taskSlug)
+          r.log.some(
+            (e) =>
+              e.change.phase === 'repairing' &&
+              repairKey(r.command, e.change.taskSlug) === repairKey(command, change.taskSlug)
+          )
         )
       )
         throw unavailable();

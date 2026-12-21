@@ -65,6 +65,7 @@ import {
   studyTaskDraftSchema,
   correctMapping,
   type StudioTaskDraft,
+  ObservationDraftError,
   TaskLayoutError,
   TaskHookError,
   TaskScreeningError,
@@ -162,7 +163,7 @@ export interface StudyToolDeps {
   taskDraft?: { study: StudySpecRevision; slug: string; denylist: string[]; original?: StudioTaskDraft };
   onTaskRejected?: (
     draft?: StudioTaskDraft,
-    reason?: 'layout' | 'test_hook' | 'lookup' | 'screening' | 'invalid'
+    reason?: 'layout' | 'test_hook' | 'lookup' | 'observation' | 'screening' | 'invalid'
   ) => void;
   onStudyTaskProposal?: (proposal: StudyTaskFilesProposal) => void;
   proposeDraft?: (
@@ -381,6 +382,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
       } catch (error) {
         if (screened && error instanceof TaskMappingError) deps.onTaskRejected?.(args);
         else if (screened && error instanceof LookupDraftError) deps.onTaskRejected?.(undefined, 'lookup');
+        else if (screened && error instanceof ObservationDraftError) deps.onTaskRejected?.(undefined, 'observation');
         else
           deps.onTaskRejected?.(
             undefined,
@@ -397,7 +399,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             {
               type: 'text',
               text:
-                screened && error instanceof LookupDraftError
+                screened && (error instanceof LookupDraftError || error instanceof ObservationDraftError)
                   ? error.message
                   : 'Task files did not pass validation. Use the exact saved metric names and allowed file layout, with synthetic details only.',
             },

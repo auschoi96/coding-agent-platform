@@ -1,10 +1,10 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { StudyTaskFilesProposal } from '../shared/assistant-types';
-import { editableCaseFile } from '../shared/studio-operations';
+import { editableCaseFile, sameStudioTask } from '../shared/studio-operations';
 import type { StudioFailureCategory, StudioTaskReference } from '../shared/studio-operations';
 import { legacyStudioTaskRepo, studioTaskRepo } from '../shared/studio-task-repo';
 import type { DraftStudioTask } from './assistant/routes';
-import { taskPlanContext, validateReusableDraft, TaskHookError } from './assistant/study-task-files';
+import { taskPlanContext, validateReusableDraft, TaskHookError, unobservableDraft } from './assistant/study-task-files';
 import { proposeObservationCopy } from './assistant/study-observation-copy';
 import { STUDY_CONFIG_VOLUME_SUBPATH } from '../shared/study-types';
 import { createDefaultReadDenylistObo, type ReadDenylistObo } from './studies';
@@ -77,6 +77,7 @@ interface Dependencies {
   proveForStudio: ProveForStudio;
   findStudioProof?: StudioOperationsDeps['findStudioProof'];
   checkFailedStudioProof?: StudioOperationsDeps['checkFailedStudioProof'];
+  unsubmittedForStudio?: StudioOperationsDeps['unsubmittedForStudio'];
   reader?: TaskVolumeReader;
   put?: ReturnType<typeof makeDefaultTaskVolumePutter>;
 }
@@ -360,6 +361,7 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
     review,
     findStudioProof: deps.findStudioProof,
     checkFailedStudioProof: deps.checkFailedStudioProof,
+    unsubmittedForStudio: deps.unsubmittedForStudio,
     async execute(context) {
       const { command, signal, emit, study, actor, req, previousTasks, operationId } = context;
       if (command.kind === 'prove') {
@@ -371,6 +373,7 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
           if (!known || known.stagingId !== reference.stagingId || known.taskChecksum !== reference.taskChecksum)
             return false;
           const proposal = await review({ ...context, reference });
+          if (unobservableDraft(proposal)) return false;
           return isLegacyStudioTask(proposal, study.study_id, reference.taskSlug) === !!context.resumeLegacyProof;
         });
         if (!checked.every(Boolean)) return { status: 'failed' };
@@ -401,7 +404,14 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
         // preparation request under current caller authorization.
         if (command.refreshTaskNames && !saved) continue;
         let replacement: StudyTaskFilesProposal | undefined;
-        if (saved) {
+        if (command.replaceUnobservable) {
+          if (!saved || !sameStudioTask(command.replaceUnobservable, saved)) return { status: 'failed' };
+          const original = await review({ ...context, reference: saved });
+          if (!unobservableDraft(original) || isLegacyStudioTask(original, study.study_id, taskSlug))
+            return { status: 'failed' };
+          // Fresh generation uses the locked design. Never pass the rejected
+          // files to the model or modify the original upload.
+        } else if (saved) {
           const original = await review({ ...context, reference: saved });
           if (!isLegacyStudioTask(original, study.study_id, taskSlug)) continue;
           if (!command.refreshTaskNames) return { status: 'failed' };
@@ -431,6 +441,10 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
         }
         await context.checkCurrent?.();
         const { draft } = result;
+        if (!replacement && unobservableDraft(draft)) {
+          await emit({ phase: 'failed', taskSlug, category: 'validation' });
+          return { status: 'failed' };
+        }
         let reference: StudioTaskReference;
         let category: StudioFailureCategory = 'identity';
         try {

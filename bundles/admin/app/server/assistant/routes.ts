@@ -630,7 +630,7 @@ export function registerAssistantRoutes(
       studyId: string;
       revision: number;
       slug: string;
-      draft: StudioTaskDraft | 'layout' | 'test_hook' | 'lookup';
+      draft: StudioTaskDraft | 'layout' | 'test_hook' | 'lookup' | 'observation';
     }
   >();
   const draftStudioTask: DraftStudioTask = async (req, studyId, revision, slug, signal, repair = false) => {
@@ -676,7 +676,7 @@ export function registerAssistantRoutes(
       // A refused layout never returns to the model. Only a screened mapping
       // error can carry forward source files, and those bytes remain locked.
       const original = typeof repairSource === 'string' ? undefined : repairSource;
-      let correction: StudioTaskDraft | 'layout' | 'test_hook' | 'lookup' | undefined;
+      let correction: StudioTaskDraft | 'layout' | 'test_hook' | 'lookup' | 'observation' | undefined;
       let hardRefusal: 'screening' | 'invalid' | undefined;
       const mcpServer = (deps.createMcpServer ?? createAssistantMcpServer)({
         ...env,
@@ -690,7 +690,8 @@ export function registerAssistantRoutes(
         },
         onTaskRejected: (draft, reason) => {
           if (draft) correction = structuredClone(draft);
-          else if (reason === 'layout' || reason === 'test_hook' || reason === 'lookup') correction = reason;
+          else if (reason === 'layout' || reason === 'test_hook' || reason === 'lookup' || reason === 'observation')
+            correction = reason;
           else hardRefusal = reason ?? 'invalid';
         },
         onStudyTaskProposal: (value) => {
@@ -722,6 +723,11 @@ export function registerAssistantRoutes(
           'Use propose_study_task_files as your first and only tool. The saved brief below contains the scope and checks. Do not look up tools, ask a follow-up, or send an outline. Where the brief allows synthetic data, choose a small fixture and explicitly label invented values or dates as synthetic.',
           STUDY_TASK_DRAFT_GUIDE,
           taskInstructions(taskDraft.study, slug),
+          ...(repairSource === 'observation'
+            ? [
+                'A check always reported missing evidence. Regenerate from the locked brief. Make the reference demonstrate every metric with concrete evidence and a passing assertion. Check a plausible error against the same evidence. Use MissingObservation only when a submission actually lacks optional evidence. Keep every business rule and scoring role.',
+              ]
+            : []),
           ...(repairSource === 'lookup'
             ? [
                 'The proposed case gave away the governing rule, discouraged retrieval or shared lookup assertions. Regenerate from the locked brief. Keep the rule out of all agent-visible files. Permit read-only lookup. Put competing interpretations only in proof scripts and the verifier. Use test IDs exclusive to the required lookup metric.',

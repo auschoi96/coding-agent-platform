@@ -5,6 +5,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
+const retryActions = new Map<string, () => void>();
 const queryState = new Map<string, Record<string, unknown>>();
 const jsonState = new Map<string, Record<string, unknown>>();
 const autoStartCalls = new Map<string, Array<boolean | undefined>>();
@@ -38,17 +39,22 @@ vi.mock('@databricks/appkit-ui/react', () => {
     AlertDescription: passthrough('div'),
     AlertTitle: passthrough('div'),
     Badge: passthrough('span'),
-    Button: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => (
-      <button
-        type="button"
-        disabled={Boolean(rest.disabled)}
-        data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}
-        data-variant={typeof rest.variant === 'string' ? rest.variant : undefined}
-        title={typeof rest.title === 'string' ? rest.title : undefined}
-      >
-        {children}
-      </button>
-    ),
+    Button: ({ children, ...rest }: { children?: ReactNode; [k: string]: unknown }) => {
+      if (typeof children === 'string' && children.startsWith('Retry') && typeof rest.onClick === 'function') {
+        retryActions.set(children, rest.onClick as () => void);
+      }
+      return (
+        <button
+          type="button"
+          disabled={Boolean(rest.disabled)}
+          data-testid={typeof rest['data-testid'] === 'string' ? rest['data-testid'] : undefined}
+          data-variant={typeof rest.variant === 'string' ? rest.variant : undefined}
+          title={typeof rest.title === 'string' ? rest.title : undefined}
+        >
+          {children}
+        </button>
+      );
+    },
     Card: passthrough('div'),
     CardContent: passthrough('div'),
     CardDescription: passthrough('div'),
@@ -80,6 +86,7 @@ vi.mock('@databricks/appkit-ui/react', () => {
 
 vi.mock('@/lib/kit', () => ({
   NO_PARAMS: {},
+  useKit: () => ({ catalog: 'test_cat', user: 'admin@example.com' }),
   useCatalogParams: () => ({ catalog: { __sqlType: 'STRING', value: 'test_cat' } }),
   useCatalogAndEnvParams: () => ({
     catalog: { __sqlType: 'STRING', value: 'test_cat' },
@@ -174,7 +181,8 @@ vi.mock('@/lib/swr-query', async () => {
   };
 });
 
-import { SWR_ALLOWED_QUERY_KEYS } from '@/lib/swr-cache';
+import { SWR_ALLOWED_QUERY_KEYS, writeSwrCache } from '@/lib/swr-cache';
+import { MemoryStorage } from '../lib/test-dom';
 import { ValuePage } from '@/pages/Value';
 
 function ok<T>(data: T[]) {
@@ -184,9 +192,11 @@ function ok<T>(data: T[]) {
 describe('ValuePage', () => {
   beforeEach(() => {
     queryState.clear();
+    queryState.set('home_adoption_7d', ok([{ kind: 'summary', active_devs_7d: '0', requests_7d: '0' }]));
     jsonState.clear();
     autoStartCalls.clear();
     retainedSnapshots.clear();
+    retryActions.clear();
   });
 
   it('renders populated state across all 4 panels with causal vs observed labels and unknown for unpriced costs', () => {
@@ -366,7 +376,7 @@ describe('ValuePage', () => {
       ])
     );
     queryState.set(
-      'value_adoption_7d',
+      'home_adoption_7d',
       ok([
         {
           kind: 'summary',
@@ -544,7 +554,7 @@ describe('ValuePage', () => {
     expect(html).toMatch(/coding_unpriced[\s\S]*?>Unknown</);
     expect(html).toContain('List price. Billing lags about a day.');
     // Silent harness surfaces in Sessions partial note (and in Needs attention when ranked in top 3)
-    expect(html).toContain('Partial: antigravity doesn&#x27;t report session IDs');
+    expect(html).toContain('Partial coverage because antigravity doesn&#x27;t report session IDs');
     expect(html).not.toContain('Sessions not reported by claude-code');
     expect(html).toContain('>88<');
     // Both unlinked and mismatched (gate_run_id !== verdict_id) changes count as unmeasured in Needs attention
@@ -777,7 +787,7 @@ describe('ValuePage', () => {
       ])
     );
     queryState.set(
-      'value_adoption_7d',
+      'home_adoption_7d',
       ok([
         {
           kind: 'summary',
@@ -1590,7 +1600,7 @@ describe('ValuePage', () => {
       'value_table_presence',
       ok([{ table_name: 'harbor_gate_results' }, { table_name: 'ci_runs_change_id' }])
     );
-    queryState.set('value_adoption_7d', ok([]));
+    queryState.set('home_adoption_7d', ok([]));
     queryState.set('value_session_outcomes', ok([]));
     queryState.set('session_failure_clusters', ok([]));
     queryState.set('eval_run_metrics', ok([]));
@@ -2239,7 +2249,7 @@ describe('ValuePage', () => {
       ])
     );
     queryState.set(
-      'value_adoption_7d',
+      'home_adoption_7d',
       ok([
         {
           kind: 'summary',
@@ -2407,7 +2417,7 @@ describe('ValuePage', () => {
 
   it('repro control: sums real JSON_ARRAY string wire rows from sessions_7d to 14 (excluding SERVICE_PRINCIPAL rows)', () => {
     queryState.set(
-      'value_adoption_7d',
+      'home_adoption_7d',
       ok([
         {
           kind: 'summary',
@@ -2502,9 +2512,116 @@ describe('ValuePage', () => {
     expect(html).toContain('Agents touched credentials in 2 sessions');
   });
 
+  it.each([null, 'Trace view failed'])(
+    'uses Gateway IDs only as a provisional count when traces are missing (%s)',
+    (error) => {
+      queryState.set(
+        'home_adoption_7d',
+        ok([
+          {
+            kind: 'summary',
+            active_devs_7d: '4',
+            active_dev_days_7d: '7',
+            priced_dev_days_7d: '6',
+            cost_per_active_dev_day: '8.25',
+          },
+          { kind: 'harness_reporting', component: 'silent', requests_7d: '11', null_session_requests_7d: '11' },
+        ])
+      );
+      const revalidate = vi.fn();
+      queryState.set('sessions_7d', { ...ok([]), data: error ? null : [], error, revalidate });
+      queryState.set(
+        'fleet_sessions_fast',
+        ok([
+          { requester_type: 'USER', sessions: '10' },
+          { requester_type: 'USER', sessions: '3' },
+          { requester_type: 'SERVICE_PRINCIPAL', sessions: '41' },
+        ])
+      );
+      const html = renderToStaticMarkup(
+        <MemoryRouter>
+          <ValuePage />
+        </MemoryRouter>
+      );
+      expect(autoStartCalls.has('value_adoption_7d')).toBe(false);
+      expect(autoStartCalls.get('sessions_7d')).toHaveLength(1);
+      expect(autoStartCalls.get('fleet_sessions_fast')).toEqual([true]);
+      expect(SWR_ALLOWED_QUERY_KEYS.has('home_adoption_7d')).toBe(true);
+      const stat = html.slice(html.indexOf('home-stat-sessions'), html.indexOf('home-stat-spend-per-dev-day'));
+      expect(stat).toContain('>13<');
+      expect(stat).toContain('Provisional count from Gateway session IDs');
+      expect(stat).toContain('Trace checks unavailable');
+      expect(stat).toContain('Partial coverage because silent');
+      expect(html).toContain('$8.25');
+      expect(html).toContain('some developer-days unpriced');
+      expect(html).toContain('Setup progress unavailable');
+      expect(html).not.toContain('Nothing needs you right now.');
+      expect(revalidate).not.toHaveBeenCalled();
+      retryActions.get(error ? 'Retry traces' : 'Retry')?.();
+      expect(revalidate).toHaveBeenCalledTimes(1);
+      if (error) {
+        expect(html).toContain('Retry traces');
+        expect(html).toMatch(/<details data-testid="home-error-details"[^>]*>[^]*Trace view failed[^]*<\/details>/);
+      }
+    }
+  );
+
+  it.each([null, 'Timeout', 'PERMISSION_DENIED'])(
+    'never resurrects hidden trace counts from browser storage (%s)',
+    (error) => {
+      vi.stubGlobal('sessionStorage', new MemoryStorage());
+      try {
+        writeSwrCache({
+          catalog: 'test_cat',
+          user: 'admin@example.com',
+          queryKey: 'sessions_7d',
+          params: { catalog: { __sqlType: 'STRING', value: 'test_cat' } },
+          data: [{ requester_type: 'USER', sessions: '32', touched_credentials: '1' }],
+          now: Date.now() - 180000,
+        });
+        queryState.set('sessions_7d', { ...ok([]), data: error ? null : [], error });
+        queryState.set('fleet_sessions_fast', ok([{ requester_type: 'USER', sessions: '9' }]));
+        const html = renderToStaticMarkup(
+          <MemoryRouter>
+            <ValuePage />
+          </MemoryRouter>
+        );
+        expect(autoStartCalls.get('fleet_sessions_fast')).toEqual([true]);
+        expect(html).toContain('Provisional count');
+        expect(html).toContain('>9<');
+        expect(html).not.toContain('>32<');
+        expect(html).not.toContain('Agents touched credentials');
+        expect(html).toContain('Setup progress unavailable');
+        expect(html).not.toContain('Nothing needs you right now.');
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    }
+  );
+
+  it('keeps unrelated failures and both session diagnostics visible without fabricating counts', () => {
+    queryState.set('home_adoption_7d', ok([]));
+    queryState.set('sessions_7d', { ...ok([]), data: null, error: 'Trace failed' });
+    queryState.set('fleet_sessions_fast', { ...ok([]), data: null, error: 'Gateway IDs failed' });
+    queryState.set('gateway_24h', { ...ok([]), data: null, error: 'Gateway activity failed' });
+    queryState.set('service_usage_7d', ok([{ service_name: 'coding_default', requests: '12' }]));
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    const strip = html.slice(html.indexOf('home-stat-active-devs'), html.indexOf('home-stat-gateway-success'));
+    expect(strip.match(/>Unknown</g)).toHaveLength(3);
+    expect(strip).not.toContain('>0<');
+    for (const failure of ['Trace failed', 'Gateway IDs failed', 'Gateway activity failed'])
+      expect(html).toContain(failure);
+    expect(html).toContain('Show technical details');
+    expect(html).not.toContain('Provisional count');
+  });
+
   it('keeps gateway usage and spend when session evidence is missing', () => {
     queryState.set(
-      'value_adoption_7d',
+      'home_adoption_7d',
       ok([
         { kind: 'summary', active_devs_7d: '4', requests_7d: '250', cost_per_active_dev_day: '18.50' },
         { kind: 'total_30d', sessions_30d: '0' },
@@ -2528,7 +2645,7 @@ describe('ValuePage', () => {
     expect(html).not.toContain('0 of 3 steps done');
     expect(html).not.toContain('Nothing needs you right now.');
     expect(html).toContain('sessions (trace data unavailable)');
-    expect(html.slice(html.indexOf('attention-unchecked'))).not.toContain('Retry');
+    expect(html.slice(html.indexOf('attention-unchecked'))).toContain('Retry');
     expect(html).not.toContain('as of 5m ago');
     expect(html).not.toContain('Agents looped');
     expect(html).not.toContain('sessions flagged in review');
@@ -2540,7 +2657,7 @@ describe('ValuePage', () => {
 
   it('shows gateway activity before any completed developer-days or session traces are available', () => {
     queryState.set('gateway_24h', ok([{ requests: '17', succeeded: '16' }]));
-    queryState.set('value_adoption_7d', ok([{ kind: 'summary', active_devs_7d: '0', requests_7d: '0' }]));
+    queryState.set('home_adoption_7d', ok([{ kind: 'summary', active_devs_7d: '0', requests_7d: '0' }]));
     const html = renderToStaticMarkup(
       <MemoryRouter>
         <ValuePage />
@@ -2553,7 +2670,7 @@ describe('ValuePage', () => {
 
   it('keeps a measured zero for human sessions when traces cover only service principals', () => {
     queryState.set('sessions_7d', ok([{ requester_type: 'SERVICE_PRINCIPAL', sessions: '3' }]));
-    queryState.set('value_adoption_7d', ok([{ kind: 'summary', active_devs_7d: '1', requests_7d: '10' }]));
+    queryState.set('home_adoption_7d', ok([{ kind: 'summary', active_devs_7d: '1', requests_7d: '10' }]));
     const html = renderToStaticMarkup(
       <MemoryRouter>
         <ValuePage />
@@ -2561,13 +2678,14 @@ describe('ValuePage', () => {
     );
     const stat = html.slice(html.indexOf('home-stat-sessions'), html.indexOf('home-stat-spend-per-dev-day'));
     expect(stat).toContain('>0<');
+    expect(autoStartCalls.get('fleet_sessions_fast')).toEqual([false]);
     expect(html).toContain('0 of 3 steps done');
     expect(html).toContain('Nothing needs you right now.');
   });
 
   it('sessions_7d loading race: shows loading state (never 0) in Sessions stat and setup progress while sessions_7d is in flight', () => {
     queryState.set(
-      'value_adoption_7d',
+      'home_adoption_7d',
       ok([
         {
           kind: 'summary',
@@ -2597,6 +2715,7 @@ describe('ValuePage', () => {
       </MemoryRouter>
     );
 
+    expect(autoStartCalls.get('fleet_sessions_fast')).toEqual([false]);
     // Must never fabricate "0" while sessions_7d has not finished yet.
     const sessionsIdx = html.indexOf('>Sessions<');
     const spendIdx = html.indexOf('>Spend per developer-day<');
@@ -2607,7 +2726,7 @@ describe('ValuePage', () => {
 
   it('sessions_7d error honesty: renders Unknown (never 0) in Sessions stat when sessions_7d fails', () => {
     queryState.set(
-      'value_adoption_7d',
+      'home_adoption_7d',
       ok([
         {
           kind: 'summary',
@@ -2644,11 +2763,12 @@ describe('ValuePage', () => {
     expect(sessionsSlice).not.toContain('>0<');
     expect(sessionsSlice).toContain('>Unknown<');
     expect(sessionsSlice).toContain('Sessions query unavailable');
+    expect(autoStartCalls.get('fleet_sessions_fast')).toEqual([true]);
   });
 
-  it('sessions_7d error with SWR cache: Sessions stat and setup progress agree on cached count with as-of freshness', () => {
+  it('uses cached traces for the session count only and keeps setup unavailable after refresh failure', () => {
     queryState.set(
-      'value_adoption_7d',
+      'home_adoption_7d',
       ok([
         {
           kind: 'summary',
@@ -2690,13 +2810,15 @@ describe('ValuePage', () => {
     expect(sessionsSlice).toContain('>14<');
     expect(sessionsSlice).toContain('Showing cached sessions (refresh failed)');
     expect(sessionsSlice).not.toContain('>Unknown<');
-    expect(html).toContain('14 in the last 7 days');
+    expect(html).toContain('Setup progress unavailable');
+    expect(html).not.toContain('1 of 3 steps done');
+    expect(autoStartCalls.get('fleet_sessions_fast')).toEqual([false]);
   });
 
   it('Step 3/4 R1 & N1: ranks silent harnesses by request count without undercounting total/overflow at page level, keeps Adoption and spend chip Observed always, and shows Partial caution dot + "some models unpriced" under the spend stat only when partly priced', () => {
     // Branch 1: fully priced (unpriced_cost_rows_7d = 0) + 5 silent harnesses out of order
     queryState.set(
-      'value_adoption_7d',
+      'home_adoption_7d',
       ok([
         {
           kind: 'summary',
@@ -2746,7 +2868,7 @@ describe('ValuePage', () => {
     // Branch 2: partly priced (unpriced_cost_rows_7d > 0) -> section chip STAYS Observed;
     // Partial caution dot + "some models unpriced" renders under the Spend stat only.
     queryState.set(
-      'value_adoption_7d',
+      'home_adoption_7d',
       ok([
         {
           kind: 'summary',
@@ -2863,7 +2985,7 @@ describe('ValuePage', () => {
       error: 'Warehouse 503 unavailable',
     };
     queryState.set('value_table_presence', err);
-    queryState.set('value_adoption_7d', err);
+    queryState.set('home_adoption_7d', err);
     queryState.set('service_usage_7d', err);
     queryState.set('service_usage_daily_7d', err);
     queryState.set('gateway_24h', err);
@@ -2903,7 +3025,7 @@ describe('ValuePage', () => {
     // 4c S4: populated Adoption and spend section has exactly ONE info popover (on the section header, not one per stat)
     queryState.clear();
     queryState.set(
-      'value_adoption_7d',
+      'home_adoption_7d',
       ok([
         {
           kind: 'summary',
@@ -3249,7 +3371,7 @@ describe('ValuePage', () => {
       'value_non_value_counts',
       ok([{ unlabelled_runs: 3, guard_or_diagnostic_runs: 1, other_role_runs: 0 }])
     );
-    queryState.set('value_adoption_7d', ok([]));
+    queryState.set('home_adoption_7d', ok([]));
     queryState.set('service_usage_7d', ok([]));
     queryState.set('service_usage_daily_7d', ok([]));
     queryState.set('gateway_24h', ok([]));
@@ -3586,7 +3708,7 @@ describe('ValuePage', () => {
       ])
     );
     queryState.set('value_non_value_counts', ok([]));
-    queryState.set('value_adoption_7d', ok([]));
+    queryState.set('home_adoption_7d', ok([]));
     queryState.set('service_usage_7d', ok([]));
     queryState.set('service_usage_daily_7d', ok([]));
     queryState.set('gateway_24h', ok([]));
@@ -3648,7 +3770,7 @@ describe('ValuePage', () => {
   it('Kit §9.1: Home uses KitStatStrip with 4 KitStat items and renders zero tables', () => {
     queryState.set('value_table_presence', ok([{ table_name: 'harbor_gate_results' }]));
     queryState.set(
-      'value_adoption_7d',
+      'home_adoption_7d',
       ok([
         {
           kind: 'summary',
