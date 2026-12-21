@@ -966,6 +966,9 @@ function uploadedProofOutput(
 // or arbitrary text copied from the test's files.
 function studioVerdict(summary: ParsedGenerateSummary): ParsedGenerateSummary {
   const { genId, taskSlug, status, proofPassed, advisories, proofPoints } = summary;
+  const proofErrors = ['studio_incomplete', 'studio_lookup_metric'].filter((marker) =>
+    summary.proofErrors?.some((reason) => reason.includes(marker))
+  );
   const point = ({ status, reward, integrity }: ProofPointResult) => ({ status, reward, integrity });
   return {
     genId,
@@ -973,9 +976,7 @@ function studioVerdict(summary: ParsedGenerateSummary): ParsedGenerateSummary {
     advisories,
     proofPassed,
     status: ['passed', 'failed_proof', 'failed_lint'].includes(status) ? status : 'unconfirmed',
-    ...(summary.proofErrors?.some((reason) => reason.includes('studio_incomplete')) && {
-      proofErrors: ['studio_incomplete'],
-    }),
+    ...(proofErrors.length && { proofErrors }),
     ...(proofPoints && {
       proofPoints: {
         good: point(proofPoints.good),

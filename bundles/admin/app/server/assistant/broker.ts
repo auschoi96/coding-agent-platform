@@ -5,7 +5,7 @@
 // - Per-turn random 256-bit hex brokerKey mapped in memory to { oboToken, host, model, expiresAt }; wiped in finally.
 // - Constant-time authentication using crypto.timingSafeEqual over Authorization: Bearer or x-api-key.
 // - Accepts ONLY POST /ai-gateway/anthropic/v1/messages and POST /ai-gateway/anthropic/v1/messages/count_tokens (all else 404).
-// - Force-overwrites body.model = session.model. Only the server can choose a different per-call token cap.
+// - Pins the session model and enforces adaptive thinking, high effort and the server token cap on generation.
 // - Attaches the real oboToken ONLY on the outbound HTTPS hop to Databricks Unity Gateway. Zero tokens ever logged.
 
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
@@ -13,6 +13,7 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import { redactSecrets } from './hooks';
 
 export const BROKER_MAX_TOKENS = 4096;
+export const ASSISTANT_EFFORT = 'high';
 // A full case includes starter files, two solutions, all tests and their metric mapping.
 // Two calls keep the total output ceiling equal to a six-call chat turn.
 export const BACKGROUND_TASK_LIMITS = { maxTokens: 12_288, maxTurns: 2, turnTimeoutMs: 480_000 } as const;
@@ -365,6 +366,18 @@ export class LoopbackBroker {
       model: session.model,
     };
     if (pathname === MESSAGES_PATH) {
+      // Every generation (including streams, subagents and retries) passes here.
+      // Keep adaptive-compatible settings, never a fixed thinking budget.
+      const thinking = isPlainObject(parsed.thinking) ? parsed.thinking : {};
+      outboundBody.thinking = {
+        type: 'adaptive',
+        display: thinking.display,
+        block_binding: thinking.block_binding,
+      };
+      outboundBody.output_config = {
+        ...(isPlainObject(parsed.output_config) ? parsed.output_config : {}),
+        effort: ASSISTANT_EFFORT,
+      };
       const requestedMax = parsed.max_tokens;
       if (typeof requestedMax === 'number' && Number.isFinite(requestedMax) && requestedMax > 0) {
         outboundBody.max_tokens = Math.min(Math.floor(requestedMax), this.maxTokens);

@@ -329,7 +329,9 @@ def verify_uploaded_proof_report(
         raise ValueError("uploaded task proof did not pass cleanly")
 
     has_weak = "solution/weak.sh" in expected_files_manifest
-    if benchmark_gen._uses_studio_observation_pair(task_dir, code_dir):
+    observation_pair = benchmark_gen._uses_studio_observation_pair(task_dir, code_dir)
+    metadata = tomllib.loads((task_dir / "task.toml").read_text(encoding="utf-8")).get("metadata", {})
+    if observation_pair or "studio_lookup_metric" in metadata:
         # Only the scanned bytes select the observation contract. A report cannot
         # change test ownership, drop a required metric or choose evaluator code.
         tests = task_dir / "tests"
@@ -339,12 +341,16 @@ def verify_uploaded_proof_report(
             raise ValueError("Studio proof identity or metrics do not match the staged task")
         if (proof.get("weak") is not None) != has_weak:
             raise ValueError("Studio proof weak control does not match the staged task")
-        passed, errors = benchmark_gen._load_evaluate_three_point(code_dir)(
-            proof.get("good"), proof.get("nop"), proof.get("weak"),
-            require_weak=has_weak, metrics=metrics, allow_missing_observations=True,
+        # Recheck the approved gate against the task's own mappings. A report
+        # from an earlier verifier may have failed only an unrelated assertion.
+        passed, errors = benchmark_gen._evaluate_uploaded_proof(
+            code_dir, task_dir=task_dir, good=proof.get("good"), nop=proof.get("nop"), weak=proof.get("weak"),
+            require_weak=has_weak, metrics=metrics, script_errors={},
         )
         if not passed or errors:
             raise ValueError("Studio proof failed revalidation against the staged task")
+        if not observation_pair:
+            return report
         # The evaluator knows the metric map but not the unclaimed required IDs.
         # Shared gates count once, and exclusively report-only IDs never count.
         specs = metrics["metrics"].values()

@@ -680,6 +680,130 @@ describe('Isolated study launches', () => {
       expect(() => validate(patch), JSON.stringify(patch)).toThrow();
   });
 
+  it.each(['calibration', 'measurement'] as const)('binds Codex effort to %s review and dispatch', async (phase) => {
+    const calibration = phase === 'calibration';
+    const { study, request } = fixture(
+      calibration ? tools : { name: 'with-mcp', mcp_servers: 'test_cat.tools.sql' },
+      'cap_harbor_codex'
+    );
+    const inheritedDigest = study.study_lock_digest;
+    study.arms_plan.reasoning_effort = 'high';
+    study.study_lock_digest = computeStudyLockDigest(study);
+    expect(study.study_lock_digest).not.toBe(inheritedDigest);
+    const h = createStudyHarness({ getStudy: () => study, getCalibration });
+    const review = (reasoning_effort?: string) =>
+      h.callRoute(
+        prepare,
+        request({ reasoning_effort, ...(calibration && { arms: controls, calibration_mode: true, attempts: 1 }) })
+      );
+    for (const effort of [undefined, 'medium']) {
+      const refused = await review(effort);
+      expect(refused.status).toBe(409);
+      expect(refused.body.error).toMatch(/reasoning_effort/);
+    }
+    const prep = await review('high');
+    expect(prep.status).toBe(200);
+    expect((prep.body.card as Record<string, string>).params_summary).toContain('effort=high');
+    expect((prep.body.card as Record<string, string>).spend_counting_note).toContain('Codex reasoning effort is high');
+    const body = { confirm_token: prep.body.confirm_token, acknowledge_unknown_cost: true };
+    expect((await h.callRoute(confirm, { ...body, reasoning_effort: 'medium' })).status).toBe(400);
+    expect(h.runNowCalls).toHaveLength(0);
+    expect((await h.callRoute(confirm, body)).status).toBe(200);
+    expect(h.runNowCalls[0]).toMatchObject({
+      job_id: 4002,
+      job_parameters: { model: CODEX_MODEL, reasoning_effort: 'high', study_run_kind: phase },
+    });
+    const next = await review('high');
+    delete study.arms_plan.reasoning_effort;
+    study.study_lock_digest = computeStudyLockDigest(study);
+    const drift = await h.callRoute(confirm, { ...body, confirm_token: next.body.confirm_token });
+    expect(drift.status).toBe(409);
+    expect(drift.body.code).toBe('STUDY_PLAN_DRIFT');
+    expect(h.runNowCalls).toHaveLength(1);
+  });
+
+  it('checks the signed effort against review and lock even with inherited components', async () => {
+    const job_key = 'cap_harbor_codex';
+    const study = makeSealedStudy({ job_key, current_model: CODEX_MODEL, baselineOnly: true });
+    study.arms_plan.reasoning_effort = 'high';
+    study.study_lock_digest = computeStudyLockDigest(study);
+    const h = createStudyHarness({ getStudy: () => study, getCalibration });
+    const sign = vi.spyOn(h.confirmStore, 'sign');
+    const prep = await h.callRoute(prepare, {
+      action_name: 'launch_eval_run',
+      params: {
+        job_key,
+        model: CODEX_MODEL,
+        reasoning_effort: 'high',
+        attempts: 3,
+        n_concurrent: 2,
+        arms: [],
+        study_id: study.study_id,
+        suite: DEFAULT_SUITE,
+      },
+    });
+    expect(prep.status).toBe(200);
+    const signed = sign.mock.calls[0][0];
+    for (const patch of [
+      { study_binding: undefined },
+      { validated_params: { ...signed.validated_params!, reasoning_effort: undefined } },
+      { params_summary: signed.params_summary.replace('effort=high', 'effort=medium') },
+      { params_sha256: 'a'.repeat(64) },
+    ]) {
+      const changed = h.confirmStore.sign({ ...signed, ...patch });
+      const refused = await h.callRoute(confirm, {
+        confirm_token: changed.confirmToken,
+        acknowledge_unknown_cost: true,
+      });
+      expect([400, 409]).toContain(refused.status);
+    }
+    expect(h.runNowCalls).toHaveLength(0);
+    expect(h.auditInserts).toHaveLength(0);
+    const result = await h.callRoute(confirm, {
+      confirm_token: prep.body.confirm_token,
+      acknowledge_unknown_cost: true,
+    });
+    expect(result.status).toBe(200);
+    expect(h.runNowCalls[0].job_parameters).toHaveProperty('reasoning_effort', 'high');
+    expect(h.runNowCalls[0].job_parameters).not.toHaveProperty('shipped_components');
+  });
+
+  it('accepts only locked high effort through isolated Codex Ontology confirmation', async () => {
+    const { study, request } = fixture(tools, 'cap_harbor_codex');
+    const h = createStudyHarness({ getStudy: () => study, getCalibration });
+    const high = request({ reasoning_effort: 'high' });
+    expect((await h.callRoute(prepare, high)).status).toBe(409);
+    study.arms_plan.reasoning_effort = 'high';
+    study.arms_plan.ontology_domain = domain;
+    study.study_lock_digest = computeStudyLockDigest(study);
+    expect((await h.callRoute(prepare, request())).status).toBe(409);
+    expect((await h.callRoute(prepare, request({ reasoning_effort: 'medium' }))).status).toBe(400);
+    const sign = vi.spyOn(h.confirmStore, 'sign');
+    const prep = await h.callRoute(prepare, high);
+    expect(prep.status).toBe(200);
+    const signed = sign.mock.calls[0][0];
+    expect(signed.validated_params).toMatchObject({ reasoning_effort: 'high', arms: [tools] });
+    for (const reasoning_effort of [undefined, 'medium'] as const) {
+      const changed = h.confirmStore.sign({
+        ...signed,
+        validated_params: { ...signed.validated_params!, reasoning_effort },
+      });
+      const refused = await h.callRoute(confirm, { confirm_token: changed.confirmToken });
+      expect([400, 409]).toContain(refused.status);
+    }
+    expect(h.runNowCalls).toHaveLength(0);
+    expect((await h.callRoute(confirm, { confirm_token: prep.body.confirm_token })).status).toBe(200);
+    expect(h.runNowCalls[0]).toMatchObject({
+      job_id: 4002,
+      job_parameters: {
+        model: CODEX_MODEL,
+        reasoning_effort: 'high',
+        ontology_access: domainDigest,
+        arms: JSON.stringify([tools]),
+      },
+    });
+  });
+
   it('keeps the isolated setup out of calibration on the same sealed plan', async () => {
     const { study, request } = fixture(sdk);
     const h = createStudyHarness({ getStudy: () => study });

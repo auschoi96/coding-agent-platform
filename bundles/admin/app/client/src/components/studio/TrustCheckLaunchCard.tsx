@@ -243,6 +243,7 @@ export function StudyLaunchPlan({
     </>
   );
   const access = card.study_binding?.ontology_access;
+  const guidedLookup = measurement && access && study?.claims_matrix?.rows.some((r) => r.lookup);
   const check = access && (
     <p className="rounded-md border border-info-line bg-info-subtle p-2 text-sm" data-testid="trial-access-review">
       Before starting, I’ll use a temporary sandbox to check the three Unity Ontology tools as the trial identity
@@ -252,6 +253,19 @@ export function StudyLaunchPlan({
           (study?.arms_plan?.ontology_domain ?? 'selected in the study') +
           '”.'}{' '}
       If the check fails, the run stops before model calls. Compute charges may apply. Source data access is separate.
+      {guidedLookup && (
+        <span className="mt-2 block">
+          Guided Ontology comparison. Both setups receive the same directions to search and inspect the published
+          definition where available. The first scored round must show a search or asset response on a lookup case
+          before more rounds run. Calls earn no points. The first round can incur charges even if the comparison stops.
+        </span>
+      )}
+      {measurement && !guidedLookup && (
+        <span className="mt-2 block">
+          This study has no declared lookup cases. Review whether local files already supply the definitions. Access
+          alone cannot establish tool use.
+        </span>
+      )}
     </p>
   );
   if (guided) {
@@ -288,6 +302,7 @@ export function StudyLaunchPlan({
               <p>
                 Current · {agent}
                 {current && ' · ' + escapeInvisibleChars(current)}
+                {study?.arms_plan?.reasoning_effort === 'high' && ' · High reasoning on all setups'}
               </p>
               {measurement ? (
                 card.arms.map((a) => (

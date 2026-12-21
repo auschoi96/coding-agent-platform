@@ -886,8 +886,9 @@ describe('StudyReadoutView customer metrics', () => {
     }
   });
 
-  async function downloadReport(runs: StudyReadoutRun[]) {
-    captureReport.mockClear();
+  async function downloadReport(runs: StudyReadoutRun[], json = false) {
+    const capture = json ? captureDownload : captureReport;
+    capture.mockClear();
     renderToStaticMarkup(<StudyReadoutView guided study={study} loadState={{ kind: 'partial', runs }} />);
     const link = { click: vi.fn(), download: '', href: '' };
     const createObjectURL = vi.fn<(blob: Blob) => string>().mockReturnValue('blob:report');
@@ -896,15 +897,132 @@ describe('StudyReadoutView customer metrics', () => {
     vi.stubGlobal('window', { setTimeout: (fn: () => void) => fn() });
     vi.stubGlobal('URL', { createObjectURL, revokeObjectURL });
     try {
-      captureReport.mock.calls[0][0]();
+      capture.mock.calls[0][0]();
       const report = await createObjectURL.mock.calls[0][0].text();
-      expect(link.download).toBe('study-results-r6-v1.txt');
+      expect(link.download).toBe(json ? 'study-results-r6-v1.json' : 'study-results-r6-v1.txt');
       expect(revokeObjectURL).toHaveBeenCalledWith('blob:report');
       return report;
     } finally {
       vi.unstubAllGlobals();
     }
   }
+
+  function ontologyComparison() {
+    const usage = { knownTrials: 70, usedTrials: 0, services: [] };
+    const tasks = Array.from({ length: 14 }, (_, i) => ({
+      name: `case-${i}`,
+      checksum: i.toString(16).repeat(64),
+      metrics: [],
+      pairedOutcome: { currentTrials: 5, trials: 5, currentPassed: i < 13 ? 5 : 0, passed: i < 13 ? 5 : 0 },
+    }));
+    return [
+      {
+        ...control,
+        observedSetup: {
+          ...isolated,
+          harness: scoped.harness,
+          trials: 70,
+          noPriorBaseline: true as const,
+          mcpUsage: usage,
+        },
+      },
+      {
+        ...candidate,
+        verdict: 'inconclusive',
+        observedSetup: { ...scoped, trials: 70, mcpUsage: usage },
+        evidence: { ...candidate.evidence, tasks, passRate: 65 / 70, baselineRate: 65 / 70, delta: 0, low: 0, high: 0 },
+      },
+    ] as const;
+  }
+
+  it('flags the unused capability beside the tied scores and in both downloads', async () => {
+    const runs = [...ontologyComparison()];
+    const views = [true, false].map((guided) =>
+      renderToStaticMarkup(<StudyReadoutView guided={guided} study={study} loadState={{ kind: 'partial', runs }} />)
+    );
+    const summary = 'Unity Ontology was configured but unused (0 of 70 candidate trials).';
+    const report = await downloadReport(runs);
+    for (const view of views) {
+      expect(view.match(/role="status" aria-label="Candidate MCP use"/g)).toHaveLength(1);
+      expect(view.indexOf(summary)).toBeLessThan(view.indexOf('Your metrics compared with current'));
+    }
+    for (const output of [...views, report]) {
+      expect(output).toContain('Current passed 65/70 trials and the candidate passed 65/70');
+      expect(output).toContain(summary);
+      expect(output).toContain('Tool records are complete');
+      expect(output).toContain('cannot show whether using this tool helps');
+      expect(output).toContain('locally supplied definitions or offline-only instructions');
+      expect(output).toContain('Retest both setups on tasks that need a lookup and verify the calls');
+    }
+    expect(report).toContain('Both setups averaged 92.9%. The comparison is inconclusive. ' + summary);
+    const json: unknown = JSON.parse(await downloadReport(runs, true));
+    const results = studyResultsV1(study, { kind: 'partial', runs });
+    expect(json).toEqual(results);
+    expect(results?.runs[1].mcpInterpretation?.guidance).toContain('offline-only');
+    expect(json).toMatchObject({
+      runs: [
+        { verdict: 'incomplete' },
+        {
+          verdict: 'inconclusive',
+          evidence: { passRate: 65 / 70, baselineRate: 65 / 70, delta: 0, low: 0, high: 0 },
+          mcpInterpretation: { status: 'unused', summary },
+        },
+      ],
+    });
+  });
+
+  it('keeps a regression and metric trade-off visible and never promotes an old warning to a pending result', async () => {
+    const [base, arm] = ontologyComparison();
+    const runs = [
+      base,
+      {
+        ...arm,
+        verdict: 'worse',
+        evidence: { ...arm.evidence, tasks: [], passRate: 58 / 70, delta: -0.1, low: -0.16, high: -0.04 },
+        comparisonMetrics: [orders],
+      },
+    ];
+    const show = (focusRun?: string) =>
+      renderToStaticMarkup(
+        <StudyReadoutView guided focusRun={focusRun} study={study} loadState={{ kind: 'partial', runs }} />
+      );
+    const html = show();
+    expect(html).toContain('Check the trade-off');
+    for (const output of [html, await downloadReport(runs)]) {
+      expect(output).toContain('10.0 percentage points lower');
+      expect(output).toContain('worse');
+      expect(output).toContain('configured but unused');
+    }
+    const pending = show('job-2').split('Another measurement')[0];
+    expect(pending).toContain('No matching measurement');
+    expect(pending).not.toMatch(/configured but unused|Candidate MCP use/);
+  });
+
+  it('distinguishes partial records and domain discovery from verified lookup in the UI and report', async () => {
+    const [base, arm] = ontologyComparison();
+    for (const [knownTrials, tool, expected] of [
+      [35, 'genie_ask', 'use of Unity Ontology is unverified'],
+      [35, 'ontology_list_domains', 'Search and asset lookup remain unverified'],
+      [70, 'ontology_list_domains', 'No search or asset lookup was recorded'],
+      [70, 'ontology_search', 'Unity Ontology search or asset lookup was recorded'],
+    ] as const) {
+      const services = [{ ...service, tools: [{ name: tool, trials: 2 }] }];
+      const observedSetup = { ...arm.observedSetup, mcpUsage: { knownTrials, usedTrials: 2, services } };
+      const runs = [base, { ...arm, observedSetup }];
+      const html = renderToStaticMarkup(
+        <StudyReadoutView guided study={study} loadState={{ kind: 'partial', runs }} />
+      );
+      for (const output of [html, await downloadReport(runs)]) {
+        expect(output).toContain(expected);
+        expect(output).not.toContain('configured but unused');
+        if (knownTrials === 35) expect(output).toContain('Tool records cover 35 of 70');
+        if (tool === 'ontology_search') {
+          expect(output).toContain('does not confirm a successful answer');
+          expect(output).not.toContain('offline-only');
+        }
+      }
+    }
+  });
 
   it('explains an all-attempt setup failure in the UI and downloads without reporting zero performance', async () => {
     const failure = {

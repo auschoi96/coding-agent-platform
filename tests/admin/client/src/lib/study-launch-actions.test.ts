@@ -5,6 +5,7 @@ import {
   validatePreparedStudyBinding,
 } from '@/lib/study-launch-actions';
 import type { PrepareActionResponse } from '@app/shared/action-types';
+import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
 import {
   projectStudyArmToBrokerSpec,
   type StudyCalibrationReceipt,
@@ -150,6 +151,41 @@ function makePreparedResponse(
 }
 
 describe('study-launch-actions', () => {
+  it('forwards only the sealed Codex effort for the entire Ontology comparison', () => {
+    const study = makeCalibratedStudy({
+      arms_plan: {
+        job_key: 'cap_harbor_codex',
+        current_model: VALID_CODEX_MODEL,
+        attempts: 5,
+        shipped_components: 'none',
+        arms: [{ name: 'ontology', mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS }],
+      },
+    });
+    const resolve = () => resolveStep9LaunchContext(study, [makeReceipt()], true);
+    const request = () => {
+      const result = resolve();
+      if (!result.ok) throw new Error(result.reason);
+      return buildStep9MeasurementRequest(result.context);
+    };
+    const inherited = request();
+    expect(inherited).not.toHaveProperty('reasoning_effort');
+    study.arms_plan!.reasoning_effort = 'high';
+    expect(request()).toStrictEqual({ ...inherited, reasoning_effort: 'high' });
+    const locked = resolve();
+    if (!locked.ok) throw new Error(locked.reason);
+    const prepared = makePreparedResponse();
+    prepared.card.job_key = 'cap_harbor_codex';
+    expect(validatePreparedStudyBinding(prepared, locked.context).ok).toBe(false);
+    prepared.card.params_summary += ' effort=high';
+    expect(validatePreparedStudyBinding(prepared, locked.context).ok).toBe(true);
+    prepared.card.params_summary += ' effort=medium';
+    expect(validatePreparedStudyBinding(prepared, locked.context).ok).toBe(false);
+    study.arms_plan!.job_key = 'cap_harbor_regression';
+    const refused = resolve();
+    expect(refused.ok).toBe(false);
+    if (!refused.ok) expect(refused.reason).toMatch(/reasoning_effort/);
+  });
+
   it('blocks read-only caller, unsealed/archived study, missing/failing/drifted calibration, or invalid suite_digest', () => {
     const study = makeCalibratedStudy();
     const receipt = makeReceipt();

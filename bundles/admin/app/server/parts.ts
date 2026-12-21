@@ -101,7 +101,7 @@ export const BASE_REPO_MODEL_SERVICES: Readonly<
   },
   cap_assistant: {
     destinations: ['system.ai.databricks-gpt-6-3-astra'],
-    fallbacks: ['system.ai.databricks-claude-sonnet-5-5', 'system.ai.databricks-claude-sonnet-5'],
+    fallbacks: [],
   },
   cap_judge: {
     destinations: ['system.ai.databricks-claude-sonnet-5-5'],

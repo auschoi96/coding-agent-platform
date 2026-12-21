@@ -435,7 +435,12 @@ def test_invalid_or_unbound_harbor_scope_refused_before_workspace(env, kind, can
 @pytest.mark.parametrize("kind", ["measurement", "calibration"])
 @pytest.mark.parametrize("success", [False, True])
 def test_harbor_uses_existing_verified_trial_once_before_paid_work(env, monkeypatch, capsys, agent, kind, success):
+    from cap_harbor import native_study
+
     args = _harbor_args(env, kind, agent=agent)
+    args += ["--results-table=kit.cap_evals.harbor_trials"]
+    verify = Mock(return_value={})
+    monkeypatch.setattr(native_study, "sealed_lookups", verify)
     # The optional Dockerfile parser is unrelated to the preflight. Keep the
     # shipped study, native arm and suite checksum validation on the real path.
     replay = SimpleNamespace(base_image="ubuntu:24.04", env={}, entrypoint=None, user=None, steps=[])
@@ -458,6 +463,13 @@ def test_harbor_uses_existing_verified_trial_once_before_paid_work(env, monkeypa
         env.w.config.authenticate.assert_not_called()
         routes.assert_not_called()
     assert continuation.call_count == int(success)
+    if success and kind == "measurement":
+        verify.assert_called_once()
+        table, labels, suite, targets = verify.call_args.args
+        assert table == "kit.cap_evals.harbor_trials" and labels["study_id"] == "demo"
+        assert suite == "suites/smoke.yaml" and not targets
+    else:
+        verify.assert_not_called()
     assert capsys.readouterr() == (_markers(DIGEST, "verified" if success else "unavailable"), "")
     env.w.secrets_uc.get_secret.assert_called_once_with(REFERENCE, include_value=True)
     env.client.assert_called_once()

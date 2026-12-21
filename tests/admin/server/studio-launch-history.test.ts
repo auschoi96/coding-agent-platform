@@ -526,6 +526,35 @@ const noReads = (result: Awaited<ReturnType<typeof request>>) => {
 describe('Live calibration in verified Studio launch history', () => {
   const running = { kind: 'calibration', status: 'running', runId: '99' };
   const basic = { jobId: '42', phase: 'running', startedAtMs, cases: 14, attempts: 5, setups: 3, concurrency: 2 };
+
+  it.each([undefined, 'high'] as const)('checks Codex calibration effort (%s) and audit', async (effort) => {
+    const arms_plan = validateArmsPlan({
+      ...plan,
+      arms: [],
+      job_key: 'cap_harbor_codex',
+      ...(effort && { reasoning_effort: effort }),
+      shipped_components: 'none',
+    });
+    const study_lock_digest = computeStudyLockDigest({ ...sealed, arms_plan });
+    const row = [...spec];
+    row[15] = JSON.stringify(arms_plan);
+    row[16] = study_lock_digest;
+    const item = launch('calibration', 'succeeded', '99', {
+      job_key: arms_plan.job_key,
+      reasoning_effort: arms_plan.reasoning_effort,
+      study_lock_digest,
+      ...EXPLICIT_COMPONENTS,
+    });
+    const read = () => request(item, { ...live, specs: [row] });
+    expect((await read()).body).toHaveProperty('launches', [{ ...running, calibration: basic }]);
+    item.params.reasoning_effort = effort ? 'medium' : 'high';
+    const drift = await read();
+    expect(drift.body).toEqual({ error: 'Could not verify recent study activity.' });
+    noReads(drift);
+    item.params.reasoning_effort = effort ?? 'medium';
+    for (const audit of item.rows) audit[4] = 'a'.repeat(64);
+    expect((await read()).body).toEqual({ error: 'Could not verify recent study activity.' });
+  });
   const usage = () => Promise.resolve([['17', '61', '2', String(lastRequestMs)]]);
   const fullRound = (round: number) => ['known-bad', 'current', 'aa-null'].map((name) => marker(name, round)).join('');
   const output = { metadata, logs_truncated: false, logs: fullRound(1) };
@@ -786,6 +815,7 @@ describe('Live measurement in verified Studio launch history', () => {
   function measure({
     baseline = false,
     codex = false,
+    effort,
     domain,
     estimate = 1,
     params,
@@ -793,12 +823,14 @@ describe('Live measurement in verified Studio launch history', () => {
   }: Parameters<typeof request>[1] & {
     baseline?: boolean;
     codex?: boolean;
+    effort?: 'high';
     domain?: string;
     estimate?: number | null;
     params?: Record<string, string>;
   } = {}) {
     const inputs = {
       job_key: codex ? ('cap_harbor_codex' as const) : plan.job_key,
+      ...(effort && { reasoning_effort: effort }),
       attempts: 5,
       n_concurrent: 2,
       arms: baseline ? [] : [tools],
@@ -925,6 +957,25 @@ describe('Live measurement in verified Studio launch history', () => {
     expect(result.body).toHaveProperty('launches.0.access', { scope: 'tools', state: 'verified' });
   });
 
+  it('distinguishes missing lookup evidence from discovery or a different failed run', async () => {
+    for (const id of ['99', '98']) {
+      const response = await measure({
+        params: { ontology_access: 'tools' },
+        life: 'TERMINATED',
+        result: 'FAILED',
+        tasks: [deploy, { ...task('harbor', 102), state: { life_cycle_state: 'TERMINATED', result_state: 'FAILED' } }],
+        output: output(
+          'CAP_ONTOLOGY_ACCESS_V1 tools started\nCAP_ONTOLOGY_ACCESS_V1 tools verified\n' +
+            'CAP_ONTOLOGY_LOOKUP_V1 job-' +
+            id +
+            ' unverified\n'
+        ),
+      });
+      expect(response.body).toHaveProperty('launches.0.stopped.reason', id === '99' ? 'lookup_unverified' : 'failed');
+      expect(JSON.stringify(response.body)).not.toContain('CAP_ONTOLOGY_LOOKUP');
+    }
+  });
+
   it.each(['', undefined])('accepts plain Harbor reports for a baseline with arms=%j', async (arms) => {
     const result = await measure({ baseline: true, params: arms === undefined ? {} : { arms }, output: output(plain) });
     const setups = [{ ...current, rounds: [reported] }];
@@ -934,6 +985,16 @@ describe('Live measurement in verified Studio launch history', () => {
   it('matches an unpriced Codex launch with the recorded model and reasoning defaults', async () => {
     const result = await measure({ codex: true, estimate: null });
     expect(result.body).toHaveProperty('launches', [{ ...running, measurement: basic }]);
+  });
+
+  it('matches explicit high effort for Codex Ontology and withholds activity after effort drift', async () => {
+    const result = await measure({ codex: true, effort: 'high' });
+    expect(result.body).toHaveProperty('launches', [{ ...running, measurement: basic }]);
+    for (const reasoning_effort of ['medium', '']) {
+      const drift = await measure({ codex: true, effort: 'high', params: { reasoning_effort } });
+      expect(drift.body).toHaveProperty('launches', [running]);
+      noReads(drift);
+    }
   });
 
   it('updates the same round through a Sandbox retry and reports a nonzero exit separately', async () => {

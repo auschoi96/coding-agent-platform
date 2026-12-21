@@ -91,8 +91,62 @@ describe('StudyDesignPreview', () => {
     expect(summary).not.toMatch(/shipments|fixture|June export/);
     expect(html.match(/<details/g)).toHaveLength(1);
     expect(review).toContain('Review criteria, tasks and setup');
+    expect(html).not.toMatch(/lookup case|control case|frozen reference/i);
     expect(html).not.toMatch(/<button|<a |<input|<select|<textarea|<form|<pre|<code|locked|approved|launched/i);
     expect(html).not.toMatch(/\w_\w|==|\bC[12]\b/);
+  });
+
+  it('shows the proposed reference before approval and links only explicit lookups to their metric', () => {
+    const row = { ...draft.claims_matrix.rows[0], report_only_metrics: [] };
+    const html = render({
+      metrics: [required, { ...optional, kind: 'gating' }],
+      claims_matrix: {
+        rows: [
+          { ...row, task_slug: 'local_export', prompt_goal: 'Sort the local lookup table.' },
+          {
+            ...row,
+            required_metrics: ['sorted_dates', 'unique_orders'],
+            lookup: {
+              metric: 'unique_orders',
+              source: 'Export policy v3',
+              rule: 'Count each order ID once.',
+              alternative: 'Count each shipment separately.',
+            },
+          },
+        ],
+      },
+    });
+    const [summary, review] = html.split('<details>');
+    expect(summary).toContain('1 lookup case · 1 control');
+    expect(summary).toMatch(/Confirm .*with the customer.*frozen reference offline.*authorized tool access/);
+    expect(summary).toMatch(/split shipments.*Required metric.*unique orders.*Proposed source.*Export policy v3/);
+    expect(summary).toMatch(
+      /Governing rule.*Count each order ID once.*Plausible wrong alternative.*Count each shipment/
+    );
+    expect(review).toMatch(/Control case · local export.*Must pass · unique orders, sorted dates/);
+    expect(review).toMatch(
+      /Lookup case · split shipments · Required metric · unique orders.*Must pass · sorted dates, unique orders/
+    );
+    expect(html.match(/<details/g)).toHaveLength(1);
+    expect(html).not.toMatch(/<button|<input|<form|<a /);
+  });
+
+  it('renders lookup text literally and exposes hidden characters even without control cases', () => {
+    const row = draft.claims_matrix.rows[0];
+    const lookup = {
+      metric: 'unique_orders',
+      source: '[policy](https://example.test)\u202e',
+      rule: '<script>one & two</script>',
+      alternative: '<img src=x>\u200b',
+    };
+    const html = render({
+      claims_matrix: { rows: [{ ...row, required_metrics: [lookup.metric], lookup }] },
+    });
+    expect(html).toContain('1 lookup case · 0 controls');
+    expect(html).toContain('[policy](https://example.test)&lt;U+202E&gt;');
+    expect(html).toContain('&lt;script&gt;one &amp; two&lt;/script&gt;');
+    expect(html).toContain('&lt;img src=x&gt;&lt;U+200B&gt;');
+    expect(html).not.toMatch(/<script|<img|<a |\u202e|\u200b|Control case/);
   });
 
   it('keeps each criterion with its failure case and independent check, plus defaults and evidence', () => {

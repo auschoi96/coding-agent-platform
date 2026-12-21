@@ -91,7 +91,12 @@ import {
   type StudyMetricTemplateSpec,
   type StudyValueCard,
 } from '../../shared/study-types';
-import { defaultStudioEnvironment, hasStudioArmPins, studioArmPinError } from '../../shared/studio-arm-pins';
+import {
+  defaultStudioEnvironment,
+  hasStudioArmPins,
+  studioArmPinError,
+  studioEffortError,
+} from '../../shared/studio-arm-pins';
 import { assertRegistryImage } from '../assistant/studio-registry';
 import { lookupPrice } from '../assistant/runtime';
 import { loadPricesAsUser } from '../benchmarks';
@@ -1314,18 +1319,13 @@ export function validatePrepareRequest(
       {
         job_key,
         current_model: p.model,
+        reasoning_effort: p.reasoning_effort,
         arms: p.arms,
         shipped_components: p.shipped_components,
       },
       catalog
     );
-    if (
-      error ||
-      !p.study_id ||
-      p.calibration_mode ||
-      p.reasoning_effort !== undefined ||
-      p.pre_registered_claim !== undefined
-    )
+    if (error || !p.study_id || p.calibration_mode || p.pre_registered_claim !== undefined)
       throw new ActionRefused(
         error ?? 'Isolated candidates require a locked study measurement without other overrides.',
         400,
@@ -2084,7 +2084,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
       'Review and seal the study setup again.',
       driftCode
     );
-  if (Array.isArray(armsPlan?.arms)) {
+  if (Array.isArray(armsPlan?.arms) || armsPlan?.reasoning_effort !== undefined) {
     const pinError = studioArmPinError(armsPlan, opts.catalog);
     if (pinError || (armsPlan.arms.some(hasStudioArmPins) && !defaultStudioEnvironment(environment)))
       throw new ActionRefused(
@@ -2130,7 +2130,15 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
         driftCode
       );
     }
-    for (const key of ['skills', 'mcp_servers', 'subagents_dir', 'reasoning_effort', 'pre_registered_claim'] as const) {
+    if (opts.evalParams.reasoning_effort !== armsPlan.reasoning_effort || studioEffortError(opts.evalParams)) {
+      throw new ActionRefused(
+        'Changed study plan: reasoning_effort must match the sealed arms_plan and apply only to Codex.',
+        409,
+        'Use the reasoning effort locked in Step 7 or omit it if the study uses the Job default.',
+        driftCode
+      );
+    }
+    for (const key of ['skills', 'mcp_servers', 'subagents_dir', 'pre_registered_claim'] as const) {
       if (opts.evalParams[key] !== undefined) {
         throw new ActionRefused(
           `Changed study plan: top-level ${key} is not part of the sealed arms_plan.`,
@@ -4894,9 +4902,10 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       estimated_cost_usd: estimatedCostUsd,
       cost_basis_note: costBasisNote,
       spend_counting_note:
-        params.shipped_components === 'none'
+        (params.shipped_components === 'none'
           ? `${SPEND_COUNTING_NOTE} This run excludes published skills and MCP servers. Only explicitly configured arm components apply.`
-          : SPEND_COUNTING_NOTE,
+          : SPEND_COUNTING_NOTE) +
+        (studyBinding && params.reasoning_effort ? ` Codex reasoning effort is ${params.reasoning_effort}.` : ''),
       requires_unknown_cost_ack: estimatedCostUsd === null,
       unknown_cost_warning:
         estimatedCostUsd === null
@@ -5027,6 +5036,18 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         }
       }
       const gateway = checks ? await verifyGatewayLaunch(checks, payload.gateway_binding) : undefined;
+      if (
+        payload.study_binding &&
+        evalParams?.reasoning_effort &&
+        (computeParamsSha256(evalParams, payload.estimated_cost_usd) !== payload.params_sha256 ||
+          buildParamsSummary(evalParams, payload.estimated_cost_usd).summary !== payload.params_summary)
+      )
+        throw new ActionRefused(
+          'Invalid study effort confirmation.',
+          409,
+          'Review the sealed study again.',
+          'STUDY_PLAN_DRIFT'
+        );
       // A component exclusion and its distinct baseline slot must travel together.
       if (evalParams?.variant === EXPLICIT_COMPONENTS.variant || evalParams?.shipped_components === 'none') {
         if (

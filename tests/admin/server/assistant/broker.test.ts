@@ -178,6 +178,56 @@ describe('LoopbackBroker', () => {
     expect(broker.activeSessionCount()).toBe(0);
   });
 
+  it('pins reasoning on every message while preserving format, display, streaming and the token cap', async () => {
+    const config = { oboToken: 'synthetic', host: 'example.invalid', model: 'kit.cap_gateway.coding_astra' };
+    const turn = broker.registerTurn(config);
+    const messages = [{ role: 'user', content: 'Check this case.' }];
+    const format = { type: 'json_schema', schema: { type: 'object' } };
+    const request = {
+      model: 'other',
+      messages,
+      stream: true,
+      max_tokens: 8192,
+      thinking: { type: 'enabled', budget_tokens: 6000, display: 'updates', block_binding: {} },
+      output_config: { effort: 'low', format },
+    };
+    async function post(body: unknown) {
+      const response = await fetch(turn.baseUrl + '/v1/messages', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'x-api-key': turn.brokerKey },
+        body: JSON.stringify(body),
+      });
+      expect(response.status).toBe(200);
+      const forwarded = capturedCalls[capturedCalls.length - 1].init.body;
+      if (typeof forwarded !== 'string') throw new Error('Expected a JSON request');
+      return JSON.parse(forwarded) as Record<string, unknown>;
+    }
+
+    expect(await post(request)).toEqual({
+      ...request,
+      model: config.model,
+      max_tokens: BROKER_MAX_TOKENS,
+      thinking: { type: 'adaptive', display: 'updates', block_binding: {} },
+      output_config: { effort: 'high', format },
+    });
+
+    // Later calls on this turn can be subagents or SDK retries with different settings.
+    for (const overrides of [
+      { thinking: { type: 'disabled' }, output_config: { effort: 'low' } },
+      { thinking: null, output_config: ['low'] },
+      {},
+    ]) {
+      expect(await post({ messages, ...overrides })).toEqual({
+        messages,
+        model: config.model,
+        max_tokens: BROKER_MAX_TOKENS,
+        thinking: { type: 'adaptive' },
+        output_config: { effort: 'high' },
+      });
+    }
+    turn.revoke();
+  });
+
   it('preserves valid max_tokens <= 4096 and supports count_tokens route via Bearer auth', async () => {
     await broker.withTurn(
       {
@@ -221,7 +271,10 @@ describe('LoopbackBroker', () => {
         );
         const rawBody2 = capturedCalls[1].init.body;
         const body2 = JSON.parse(typeof rawBody2 === 'string' ? rawBody2 : '') as Record<string, unknown>;
-        expect(body2.model).toBe('prod_cat.cap_gateway.cap_assistant');
+        expect(body2).toEqual({
+          model: 'prod_cat.cap_gateway.cap_assistant',
+          messages: [{ role: 'user', content: 'count me' }],
+        });
       }
     );
   });

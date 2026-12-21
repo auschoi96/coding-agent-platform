@@ -15,6 +15,8 @@ import type { Application, Request, Response } from 'express';
 import type { SkillOverlayFilePreview } from '../shared/assistant-types';
 import { defaultStudioEnvironment, hasStudioArmPins, studioArmPinError } from '../shared/studio-arm-pins';
 import { assertRegistryImage } from './assistant/studio-registry';
+import { lookupPlanError, lookupSpec } from './assistant/study-lookup';
+import { verifyInstalledLookups } from './assistant/studio-discovery';
 import { parseStudioExecution, studioSetupError } from '../shared/studio-readiness';
 import {
   BYO_BUNDLE_SLUG_RE,
@@ -386,6 +388,8 @@ function initialWorkflowDesign(raw: unknown, subject: StudySubjectInput, studyId
   )
     throw new StudyRefused('Check the measurement type. Configure custom environments and candidates separately.', 400);
   assertStudyPlan(card.value, plan, brief);
+  const issue = lookupPlanError(brief, matrix.rows, !plan);
+  if (issue) throw new StudyRefused(issue);
   return {
     purpose_brief: brief,
     value_card: card.value,
@@ -450,6 +454,17 @@ export function validateClaimsMatrix(
         400
       );
     }
+    const lookup = lookupSpec.optional().safeParse(item.lookup);
+    if (item.lookup !== undefined && origin !== 'uploaded') {
+      throw new StudyRefused(
+        'Lookup cases need the saved-plan generator. Use examples as context and create the lookup cases from a reviewed brief without attaching sessions.'
+      );
+    }
+    if (!lookup.success || (lookup.data && !required?.includes(lookup.data.metric))) {
+      throw new StudyRefused(
+        `claims_matrix.rows[${i}] needs a required lookup metric, reference source, rule and distinct plausible alternative.`
+      );
+    }
     // A linked row's saved rule follows its current catalog, including threshold-only edits.
     const gatingRule =
       required !== undefined && catalog
@@ -486,6 +501,7 @@ export function validateClaimsMatrix(
       prompt_goal: promptGoal,
       gating_reward_rule: gatingRule,
       ...(required !== undefined ? { required_metrics: [...required] } : {}),
+      ...(lookup.data && { lookup: lookup.data }),
       report_only_metrics: reportOnly,
       ...(isPlainObject(item.proof_status)
         ? {
@@ -767,6 +783,7 @@ export function validateArmsPlan(raw: unknown, catalog?: string): StudyArmsPlan 
     attempts,
     ...(nConcurrent !== undefined ? { n_concurrent: nConcurrent } : {}),
     ...(typeof raw.current_model === 'string' ? { current_model: raw.current_model.trim() } : {}),
+    ...(raw.reasoning_effort === 'high' ? { reasoning_effort: raw.reasoning_effort } : {}),
     arms,
     ...(typeof raw.estimated_cost_usd === 'number' && Number.isFinite(raw.estimated_cost_usd)
       ? { estimated_cost_usd: raw.estimated_cost_usd }
@@ -1900,6 +1917,7 @@ export function registerStudyRoutes(
               attempts: armsPlan.attempts,
               n_concurrent: armsPlan.n_concurrent ?? 2,
               ...(armsPlan.current_model ? { model: armsPlan.current_model } : {}),
+              ...(armsPlan.reasoning_effort ? { reasoning_effort: armsPlan.reasoning_effort } : {}),
               arms: projectStudyArmsPlanToBrokerArms(armsPlan),
             },
           },
@@ -1907,6 +1925,31 @@ export function registerStudyRoutes(
           env.target
         );
 
+        const issue = lookupPlanError(latest.purpose_brief, claimsMatrix.rows, !armsPlan.baseline_only);
+        if (issue) throw new StudyRefused(issue);
+        if (latest.claims_matrix?.rows.some((row) => row.lookup) && !claimsMatrix.rows.some((row) => row.lookup)) {
+          throw new StudyRefused(
+            'The saved plan contains lookup cases. Review a revised plan before removing all of them.'
+          );
+        }
+        if (claimsMatrix.rows.some((row) => row.lookup)) {
+          try {
+            await verifyInstalledLookups(
+              {
+                ...env,
+                apiCall: (method, path, query, body) => asUser(req, () => databricksRequest(method, path, query, body)),
+                readVolumeFileBytesObo: (path, limit) => asUser(req, () => readVolumeStreamBounded(path, limit)),
+              },
+              claimsMatrix,
+              Boolean(armsPlan.arms[0]?.mcp_tools)
+            );
+          } catch {
+            throw new StudyRefused(
+              'I could not match the installed lookup cases to the reviewed rules. Check the suite and installation before locking.',
+              409
+            );
+          }
+        }
         const image = armsPlan.arms[0]?.runtime_image;
         if (image) {
           // Run outside asUser, after OBO approver, study and scrub checks.

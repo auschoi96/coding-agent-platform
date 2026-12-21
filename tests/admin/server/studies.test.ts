@@ -216,6 +216,33 @@ describe('Isolated candidate study plans', () => {
   };
   const plan = { ...makeValidArms(), shipped_components: 'none' as const, arms: [sdk] };
 
+  it('keeps explicit high effort on Codex plans only, including native Ontology', () => {
+    for (const arms of [[tools], makeValidArms().arms, []]) {
+      const codex = {
+        ...plan,
+        job_key: 'cap_harbor_codex',
+        current_model: 'openai/test_cat.cap_gateway.coding_codex',
+        ...(arms.length ? {} : { baseline_only: true }),
+        arms,
+      };
+      expect(validateArmsPlan(codex)).toStrictEqual(codex);
+      const high = { ...codex, reasoning_effort: 'high' };
+      expect(validateArmsPlan(high)).toStrictEqual(high);
+      expect(() => validateArmsPlan({ ...high, job_key: 'cap_harbor_regression' })).toThrow(/reasoning_effort/);
+      for (const reasoning_effort of ['low', 'medium', 'high ', '', null, false])
+        expect(() => validateArmsPlan({ ...codex, reasoning_effort })).toThrow(/reasoning_effort/);
+    }
+    expect(() => validateArmsPlan({ ...plan, arms: [{ ...tools, reasoning_effort: 'high' }] })).toThrow();
+    expect(() =>
+      validateArmsPlan({
+        job_key: 'cap_harbor_codex',
+        attempts: 1,
+        reasoning_effort: 'high',
+        arms: [{ name: 'driver', agent: 'command', command_argv_json: '["python","driver.py"]' }],
+      })
+    ).toThrow(/reasoning_effort/);
+  });
+
   it('preserves the exact pins and refuses mixed or malformed input before projection', () => {
     for (const arm of [sdk, tools]) {
       const checked = validateArmsPlan({ ...plan, arms: [{ ...arm, kind: 'harness' }] }, BASE_ENV.catalog);

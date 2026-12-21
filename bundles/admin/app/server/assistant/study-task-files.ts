@@ -4,7 +4,7 @@ import { isAlias, isMap, isScalar, parseDocument, visit, type Node } from 'yaml'
 import { z } from 'zod';
 import { defaultStudioEnvironment } from '../../shared/studio-arm-pins';
 import { offlineBlocker } from '../../shared/studio-readiness';
-import { optionalBuildPackage } from '../../shared/studio-provision';
+import { ontologyRequested, optionalBuildPackage } from '../../shared/studio-provision';
 import type { StudyTaskFilesProposal } from '../../shared/assistant-types';
 import {
   scanTextForSensitiveTerms,
@@ -19,6 +19,7 @@ import { redactSecrets } from '../redact';
 import { MAX_TASK_FILES, normalizeUploadedTaskFiles } from '../tasks-staging';
 import verifierFiles from './study-task-verifier.json';
 import observationVerifier from './study-observation-verifier.json';
+import { checkLookupDraft, LookupDraftError, lookupNotice, lookupMetadata, lookupPlanError } from './study-lookup';
 
 const MAX_DRAFT_BYTES = 96 * 1024;
 const PACKAGE_NOTICE_START = '\n\nCheck whether the Python distribution `';
@@ -149,7 +150,7 @@ function validateStarterYaml(text: string, denylist: readonly string[]): void {
 }
 
 export const STUDY_TASK_DRAFT_GUIDE = [
-  'Draft one self-contained offline Python/unittest Harbor task, not a session.',
+  'Draft one Harbor task with a separate offline Python/unittest grader. For a lookup case the working agent may consult authorized tools. The offline restriction applies to grading and proof scripts.',
   'Use the saved task and metric definitions unchanged. Synthetic fixture values are allowed when explicitly labelled synthetic.',
   'Return instruction, starterFiles [{path,content}] relative to /app, solution and weakSolution (bash scripts), tests (Python unittest module checks.test_task), and metricTests [{name,tests}] with complete unittest IDs.',
   'The instruction must specify the deliverable, how to run it and output format, without giving expected answers.',
@@ -157,7 +158,7 @@ export const STUDY_TASK_DRAFT_GUIDE = [
   'The tests must independently compute/check correct outputs from fixtures, not compare prose or trust the reference implementation. Use relative paths from /app. Do not fetch data or use network, credentials, pip or external libraries.',
   'Check every fixture against its schema, including excluded rows used by privacy or integrity checks. Match CSV field counts and order to the header. If malformed rows are intentional, specify how to handle them and verify that the checks grade them without crashing.',
   `Use small local starters only (${starterFormats}). Bundle YAML must be plain, with no Compose files. Other formats can be outputs.`,
-  'Use python3 and the standard library offline. Both bash scripts run from /app and must write all requested outputs themselves. The reference must be correct and weakSolution plausibly wrong. Hidden tests grade the existing outputs independently.',
+  'Both bash scripts run from /app offline with python3 and the standard library and must write all requested outputs themselves. The reference must be correct and weakSolution plausibly wrong. Hidden tests grade the existing outputs independently.',
   'Define unittest classes and test_ methods, with IDs checks.test_task.ClassName.test_method. Map every saved metric used by this task to one or more tests. Do not rename metrics or turn missing evidence into zero.',
   'Never use skips, xfail, runner customization or test hooks. Harbor scans both solutions and tests, including comments and strings.',
   'Fail required checks when required outputs are missing or incorrect. If report-only evidence is unavailable, flag it as missing. Never count it as a pass or failure. If the checks cannot express that distinction, stop and explain the limitation.',
@@ -202,7 +203,19 @@ export function compileStudyTaskFiles(
   denylist: readonly string[] = []
 ): StudyTaskFilesProposal {
   const draft = z.strictObject(studyTaskDraftSchema).parse(raw);
-  const { metrics, optionalBuildPackage: pkg } = taskPlanContext(study, taskSlug);
+  const { task, metrics, optionalBuildPackage: pkg } = taskPlanContext(study, taskSlug);
+  const issue = lookupPlanError(
+    study.purpose_brief,
+    study.claims_matrix!.rows,
+    !!study.value_card?.claims.some((c) => c.pre_registered_claim !== 'baseline')
+  );
+  if (issue) throw new Error(issue);
+  if (task.lookup) {
+    checkLookupDraft(task.lookup, draft.instruction, draft.starterFiles);
+    draft.instruction = studyTaskDraftSchema.instruction.parse(
+      draft.instruction + lookupNotice(ontologyRequested(study))
+    );
+  }
   if (pkg) {
     // Draft and review this once, before proof. Never change an installed task
     // or alter the instructions for one arm at launch.
@@ -241,6 +254,13 @@ export function compileStudyTaskFiles(
     !duplicate &&
     Object.keys(byMetric).length === metrics.length &&
     metrics.every((metric) => Object.prototype.hasOwnProperty.call(byMetric, metric.name));
+  if (mappingValid && task.lookup) {
+    const name = task.lookup.metric;
+    const ids = new Set(byMetric[name]);
+    if (!ids.size || draft.metricTests.some((entry) => entry.name !== name && entry.tests.some((id) => ids.has(id)))) {
+      throw new LookupDraftError();
+    }
+  }
   const expected = [...new Set(Object.values(byMetric).flat())].sort();
   const observes = /\b(?:MissingObservation|cap_observation)\b/.test(draft.tests);
   if (
@@ -273,6 +293,7 @@ export function compileStudyTaskFiles(
         'category = "programming"',
         'tags = ["study-plan", "synthetic"]',
         'source_kind = "study-plan"',
+        ...(task.lookup ? lookupMetadata(task.lookup) : []),
         'license = "MIT"',
         '',
         '[verifier]',
@@ -418,7 +439,10 @@ export function validateReusableDraft(
     const { metrics } = metricLinks.parse(parseJsonStrict(rawMetrics, 'metrics'));
     const draft = {
       // The compiler must reproduce the entire suffix exactly once, if applicable.
-      instruction: byPath.get('instruction.md')?.split(PACKAGE_NOTICE_START, 1)[0],
+      instruction: byPath
+        .get('instruction.md')
+        ?.split(PACKAGE_NOTICE_START, 1)[0]
+        .split(lookupNotice(ontologyRequested(study)), 1)[0],
       starterFiles: files
         .filter(({ path }) => path.startsWith(STARTER_ROOT))
         .map(({ path, content }) => ({ path: path.slice(STARTER_ROOT.length), content })),

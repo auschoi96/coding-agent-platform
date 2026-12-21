@@ -1,5 +1,8 @@
 import { clearStudySubmissions, syncStudySubmissions } from '@/lib/study-submission';
 import { KitContext } from '@/lib/kit';
+import { StudyLaunchPlan } from '@/components/studio/TrustCheckLaunchCard';
+import { renderToStaticMarkup } from 'react-dom/server';
+import type { ActionConfirmCardData } from '@app/shared/action-types';
 // @vitest-environment node
 import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -218,6 +221,34 @@ function prepareResponse() {
 }
 
 describe('Step9LaunchPanel', () => {
+  it.each([true, false])(
+    'discloses guided Ontology instructions and first-round stop only on measurement, guided=%s',
+    async (guided) => {
+      const { card } = (await prepareResponse().json()) as { card: ActionConfirmCardData };
+      card.study_binding!.ontology_access = 'tools';
+      const study = makeStudy();
+      study.claims_matrix!.rows.push({
+        task_slug: 'eligibility',
+        origin: 'uploaded',
+        claim_id: 'C1',
+        claims_covered: ['C1'],
+        prompt_goal: 'Calculate the rate.',
+        work_type: 'report',
+        gating_reward_rule: 'correct == 1',
+        required_metrics: ['correct'],
+        report_only_metrics: [],
+        lookup: { metric: 'correct', source: 'Policy v3', rule: 'Active subscribers', alternative: 'All accounts' },
+      });
+      const html = (measurement: boolean) =>
+        renderToStaticMarkup(<StudyLaunchPlan guided={guided} card={card} study={study} measurement={measurement} />);
+      expect(html(true)).toContain('Guided Ontology comparison');
+      expect(html(true)).toContain('Calls earn no points');
+      expect(html(false)).not.toContain('Guided Ontology comparison');
+      study.claims_matrix!.rows = [];
+      expect(html(true)).toContain('no declared lookup cases');
+    }
+  );
+
   let dom: ReturnType<typeof installTestDom>;
 
   beforeEach(() => {

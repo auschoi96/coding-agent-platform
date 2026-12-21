@@ -3,6 +3,7 @@ import type { StudioReadiness, StudyScope } from '../../../../shared/studio-read
 import { isBaselineCard } from '../../../../shared/study-types';
 import { setupDescription } from '../../../../shared/studio-provision';
 import type { StudyClaimSpec, StudyDesign, StudyMetricTemplateSpec } from '../../../../shared/study-types';
+import { LookupCounts, LookupGuidance, LookupReference } from './LookupReview';
 
 function label(name: string) {
   return escapeInvisibleChars(name.replaceAll('_', ' '));
@@ -91,6 +92,7 @@ export function StudyDesignPreview({ design, readiness }: { design: StudyDesign;
   const { purpose_brief: brief, value_card: card, claims_matrix: matrix, metrics, arms_plan: plan } = design;
   const goal = escapeInvisibleChars(brief.summary);
   const tasks = matrix.rows;
+  const lookups = tasks.flatMap(({ task_slug, lookup }) => (lookup ? [{ task_slug, lookup }] : []));
   const required = metrics.filter((metric) => metric.kind === 'gating');
   const workTypes = new Set(tasks.map((task) => label(task.work_type)));
   const scopes = new Set(card.claims.map(scope));
@@ -131,10 +133,38 @@ export function StudyDesignPreview({ design, readiness }: { design: StudyDesign;
         {' · '}
         {scopes.size === 1 ? scope(card.claims[0]) : 'Scope varies by check'}
       </p>
+      {lookups.length > 0 && (
+        <section className="space-y-2 rounded-lg border border-border bg-card px-3 py-2">
+          <h4 className="font-semibold">
+            <LookupCounts lookups={lookups.length} total={tasks.length} />
+          </h4>
+          <LookupGuidance />
+          {lookups.slice(0, 1).map(({ task_slug, lookup }) => (
+            <div key={task_slug} className="space-y-1 border-t border-border pt-2">
+              <p className="font-medium">{label(task_slug)}</p>
+              <LookupReference lookup={lookup} />
+            </div>
+          ))}
+          {lookups.length > 1 && (
+            <details className="border-t border-border pt-2">
+              <summary className="cursor-pointer font-medium text-link">
+                Review {lookups.length - 1} more {lookups.length === 2 ? 'rule' : 'rules'}
+              </summary>
+              {lookups.slice(1).map(({ task_slug, lookup }) => (
+                <div key={task_slug} className="space-y-1 border-t border-border py-2">
+                  <p className="font-medium">{label(task_slug)}</p>
+                  <LookupReference lookup={lookup} />
+                </div>
+              ))}
+            </details>
+          )}
+        </section>
+      )}
       {plan && (
         <p>
           {plan.job_key === 'cap_harbor_codex' ? 'Codex' : 'Claude Code'}
           {plan.current_model && ` · ${escapeInvisibleChars(plan.current_model)}`}
+          {plan.reasoning_effort === 'high' && ' · High reasoning'}
           {plan.arms.length > 0 && ` compared with ${plan.arms.map((arm) => label(arm.name)).join(', ')}`}
           {' · '}
           {plan.attempts} {plan.attempts === 1 ? 'attempt' : 'attempts'} per task per setup
@@ -186,6 +216,12 @@ export function StudyDesignPreview({ design, readiness }: { design: StudyDesign;
               const covered = checks.filter(({ claim }) => task.claims_covered.includes(claim.claim_id));
               return (
                 <div key={task.task_slug} className="border-l-2 border-border pl-3">
+                  {lookups.length > 0 && (
+                    <p className="text-xs text-muted-foreground">
+                      {task.lookup ? 'Lookup case' : 'Control case'} · {label(task.task_slug)}
+                      {task.lookup && ` · Required metric · ${label(task.lookup.metric)}`}
+                    </p>
+                  )}
                   <p className="font-medium">
                     {label(task.work_type)} · {escapeInvisibleChars(task.prompt_goal)}
                   </p>

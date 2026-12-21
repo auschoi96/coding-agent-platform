@@ -12,6 +12,7 @@ import {
   type StudySubjectInput,
 } from '../../shared/study-types';
 import { validateMetricTemplates } from '../metric-template';
+import { lookupPlanError, lookupSpec } from './study-lookup';
 import {
   assertStudyAttemptText,
   validateArmsPlan,
@@ -29,6 +30,7 @@ export const STUDY_DESIGN_GUIDE =
   'Cite the user’s input or authorized examples in evidence. Give 1–5 binary checks with unique lower_snake_case names (letter first, max 64 characters), an observable pass condition (1–200 characters), an independent test and a concrete failure case. ' +
   'Use unique task slugs (lowercase letters, digits, underscores or hyphens, alphanumeric first, max 64 characters). List applicable check names once per task. Cover every check. Each task needs at least one required check. All required checks must pass. Others are report-only. ' +
   'Use a short work type (letters, digits, spaces, underscores or hyphens, alphanumeric first, max 64 characters). Keep the goal and generated acceptance check together within 500 characters. ' +
+  'For knowledge tool comparisons, attach lookup to each source-dependent task, with exactly metric (a required check name), source (published reference with revision or effective date), rule (the withheld business definition) and alternative (a plausible competing interpretation). Use 6–240 characters for each description. Other tasks are controls and omit lookup. Unity Ontology and Genie comparisons need at least one lookup. Use only customer-supported references, ask if missing. Keep the rule out of the goal. ' +
   'Propose a draft only. Leave suite selection, proof, candidate setup, saves, locks, launch and approvals to their separate steps.';
 
 const nonempty = z.string().trim().min(1);
@@ -44,6 +46,7 @@ const taskSpec = z.strictObject({
   slug: nonempty,
   work: nonempty,
   goal: nonempty,
+  lookup: lookupSpec.optional(),
   checks: z.array(checkName).min(1).max(MAX_REQUESTED_METRICS),
 });
 const remainingTasks = z
@@ -122,16 +125,19 @@ export function compileStudyDesign(raw: unknown, subject: StudySubjectInput): St
   });
   if (!card.ok) throw new Error(card.errors.join(' '));
 
+  const matrix = compileMatrix(
+    tasks,
+    metrics.value,
+    subject,
+    card.value.claims.map((claim) => claim.claim_id)
+  );
+  const issue = lookupPlanError(purpose, matrix.rows, !current);
+  if (issue) throw new Error(issue);
   return {
     purpose_brief: purpose,
     value_card: card.value,
     metrics: metrics.value,
-    claims_matrix: compileMatrix(
-      tasks,
-      metrics.value,
-      subject,
-      card.value.claims.map((claim) => claim.claim_id)
-    ),
+    claims_matrix: matrix,
     environment: validateEnvironmentSpec({ mode: 'default_ubuntu' }),
     arms_plan: current
       ? validateArmsPlan({
@@ -173,7 +179,14 @@ export function compileRemainingDesign(
     subjectAllowedExecutables: study.environment?.allowed_cli_executables,
   });
   if (!checked.ok) throw new Error(checked.errors.join(' '));
-  return compileMatrix(tasks.data, checked.value, study.subject, claimIds);
+  const matrix = compileMatrix(tasks.data, checked.value, study.subject, claimIds);
+  const issue = lookupPlanError(
+    study.purpose_brief,
+    matrix.rows,
+    claims.some((c) => c.pre_registered_claim !== 'baseline')
+  );
+  if (issue) throw new Error(issue);
+  return matrix;
 }
 
 function compileMatrix(
@@ -211,6 +224,7 @@ function compileMatrix(
       work_type: task.work,
       claims_covered: covered,
       prompt_goal: task.goal,
+      ...(task.lookup && { lookup: task.lookup }),
       required_metrics: required.map((check) => check.name),
       report_only_metrics: linked.filter((check) => check.kind !== 'gating').map((check) => check.name),
     };

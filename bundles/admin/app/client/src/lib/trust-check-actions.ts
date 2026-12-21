@@ -22,6 +22,7 @@ import {
   type LaunchKnownAnswerInput,
   type PrepareActionResponse,
 } from '../../../shared/action-types';
+import { matchesStudioEffort, studioEffortError } from '../../../shared/studio-arm-pins';
 import { BYO_COMBINED_SLUG_RE, STUDY_ID_RE, type StudySpecRevision } from '../../../shared/study-types';
 
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
@@ -53,6 +54,7 @@ export interface StudyTrustLaunchContext {
   defaultAttempts: number;
   defaultConcurrency: number;
   currentModel: string | null;
+  reasoningEffort?: 'high';
 }
 
 export type StudyTrustLaunchReadiness = { ok: true; context: StudyTrustLaunchContext } | { ok: false; reason: string };
@@ -129,6 +131,8 @@ export function resolveStudyTrustLaunchContext(study: StudySpecRevision): StudyT
   // Calibration has its own review. Keep an explicitly serial plan serial by default.
   const defaultConcurrency = study.arms_plan?.n_concurrent === 1 ? 1 : CALIBRATION_WORKERS;
   const currentModel = study.arms_plan?.current_model?.trim() || null;
+  const effortError = study.arms_plan && studioEffortError(study.arms_plan);
+  if (effortError) return { ok: false, reason: effortError };
 
   return {
     ok: true,
@@ -142,6 +146,7 @@ export function resolveStudyTrustLaunchContext(study: StudySpecRevision): StudyT
       defaultAttempts,
       defaultConcurrency,
       currentModel,
+      ...(study.arms_plan?.reasoning_effort ? { reasoningEffort: study.arms_plan.reasoning_effort } : {}),
     },
   };
 }
@@ -300,6 +305,7 @@ export function buildCalibrationPrepareRequest(
       attempts,
       n_concurrent: nConcurrent,
       ...(ctx.currentModel ? { model: ctx.currentModel } : {}),
+      ...(ctx.reasoningEffort ? { reasoning_effort: ctx.reasoningEffort } : {}),
       ...(study.arms_plan?.shipped_components === 'none' ? { shipped_components: 'none' } : {}),
       calibration_mode: true,
       study_id: ctx.studyId,
@@ -330,6 +336,7 @@ export async function prepareCalibrationForStudy(
   guided = false
 ): Promise<PrepareActionResponse> {
   const request = buildCalibrationPrepareRequest(study, options);
+  const effort = study.arms_plan?.reasoning_effort;
   const prepared = await prepareAppAction({
     ...request,
     ...(guided ? { studio_once: true } : {}),
@@ -337,6 +344,11 @@ export async function prepareCalibrationForStudy(
   if (prepared.card?.n_concurrent !== request.params.n_concurrent) {
     throw new Error('The number of workers changed. Review the consistency check again.');
   }
+  if (
+    (effort && prepared.card.job_key !== 'cap_harbor_codex') ||
+    !matchesStudioEffort(prepared.card.params_summary, effort)
+  )
+    throw new Error('The reasoning effort changed. Review the consistency check again.');
   return prepared;
 }
 

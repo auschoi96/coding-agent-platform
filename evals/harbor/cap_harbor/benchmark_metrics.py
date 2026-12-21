@@ -25,6 +25,12 @@ _REQUESTED_V2_KEYS = frozenset({"name", "description", "kind", "direction", "ran
 _FORBIDDEN_UNICODE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 
 
+def incomplete_required_grading(rewards: Mapping[str, Any]) -> bool:
+    """Diagnostic zeros after an incomplete grader cannot authorize further rounds or a score."""
+    return ("studio_incomplete" in rewards and "required_failures" not in rewards
+            and rewards.get("integrity") != 0)
+
+
 def complete_studio_control(
     row: Mapping[str, Any], *, require_evidence: bool = False, reference: bool = False,
 ) -> bool:

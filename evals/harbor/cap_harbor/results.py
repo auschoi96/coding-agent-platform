@@ -585,7 +585,7 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
     are excluded from `suite_digest` so per-run canary secret rotation never invalidates rolling or named baselines."""
     # Imported here, so append() works in environments without Harbor (the quality task).
     from harbor.models.trial.result import TrialResult
-    from cap_harbor.benchmark_metrics import complete_studio_control
+    from cap_harbor.benchmark_metrics import complete_studio_control, incomplete_required_grading
 
     # <run>/<job>/<trial>/result.json; harbor_job.py keeps trials that a resume replaced under <run>/excluded/<trial>/, which this glob also finds.
     # Harbor's own model, so a field that changes in a Harbor upgrade fails here instead of landing as NULL.
@@ -634,17 +634,20 @@ def trial_rows(run_dir: Path, run_id: str, suite: str | None, kit_commit: str | 
         # assertion count means required checks did not finish. Preserve
         # integrity failures and completed gates, including an actual
         # agent failure and a report-only measurement that could not run.
-        required_error = (
-            "studio_incomplete" in rewards
-            and "required_failures" not in rewards
-            and rewards.get("integrity") != 0
-        )
+        required_error = incomplete_required_grading(rewards)
         # Controls must additionally demonstrate the declared evidence
         # before they can be used for installation or quarantine lifts.
         control_error = r.agent_info.name in ("oracle", "nop") and not complete_studio_control(
             rewards, reference=r.agent_info.name == "oracle",
         )
-        tools_used = format_tools_used(trajectory_tools(trial_dir, read_trajectory=read_trajectory))
+        tool_names = trajectory_tools(trial_dir, read_trajectory=read_trajectory)
+        if base_labels.get("mcp_tools") and r.agent_info.name == "codex" and tool_names:
+            # The ATIF conversion can omit the MCP namespace. Only restore it
+            # when this trial's matching native record identifies the service.
+            from cap_harbor.ontology_lookup import codex_call_names
+            named = codex_call_names(trial_dir, read_trajectory(trial_dir / "agent" / "trajectory.json"))
+            tool_names = [*tool_names, *named] if named is not None else []
+        tools_used = format_tools_used(tool_names)
         trial_labels = {**base_labels, **({"tools_used": tools_used} if tools_used else {})} or None
         return {
             "run_id": run_id,

@@ -331,6 +331,7 @@ describe('Study Studio task files via chat and background preparation', () => {
     rateLimiter = new AssistantRateLimiter({ maxTurnsPerMinute: 10 }),
     onDraft,
     noProposal,
+    lookup = false,
   }: {
     member?: boolean;
     goal?: string;
@@ -341,11 +342,13 @@ describe('Study Studio task files via chat and background preparation', () => {
     rateLimiter?: AssistantRateLimiter;
     onDraft?: () => void;
     noProposal?: 'turn_limit' | 'completed';
+    lookup?: boolean;
   } = {}) {
     const subject = { subject_ref: 'Repair weekly reports.', example_ids: [] };
     const plan = compileStudyDesign(
       {
-        mode: 'current',
+        mode: lookup ? 'compare' : 'current',
+        ...(lookup && { execution: { kind: 'tool', target: 'Unity Ontology', verification: 'offline' } }),
         harness: 'codex',
         evidence: 'The weekly report missed refunds.',
         checks: [
@@ -357,7 +360,22 @@ describe('Study Studio task files via chat and background preparation', () => {
             fail: 'A refund is missing.',
           },
         ],
-        tasks: [{ slug, work: 'bug fix', goal, checks: ['correct_totals'] }],
+        tasks: [
+          {
+            slug,
+            work: 'bug fix',
+            goal,
+            checks: ['correct_totals'],
+            ...(lookup && {
+              lookup: {
+                metric: 'correct_totals',
+                source: 'Ledger revision 9',
+                rule: 'Apply the signed refund once',
+                alternative: 'Count only charges',
+              },
+            }),
+          },
+        ],
       },
       subject
     );
@@ -521,6 +539,23 @@ describe('Study Studio task files via chat and background preparation', () => {
     expect(result.files.find((f) => f.path.endsWith('test_task.py'))?.content).toBe(draft.tests);
     expect(result.files.find((f) => f.path.endsWith('solve.sh'))?.content).toBe(draft.solution);
     expect(toolResult.mock.calls[3][0].isError).toBe(true);
+  });
+
+  it('rebuilds a local-only lookup case from the approved reference once before any upload', async () => {
+    const args = { ...draft, instruction: 'Work offline. Follow rejected-file-marker.' };
+    const { prepare, runTurn, unexpected } = taskApp({ args, lookup: true });
+    const signal = new AbortController().signal;
+    await expect(prepare({ signal })).rejects.toMatchObject({ repairableDraft: true, validationRejected: false });
+    expect(runTurn.mock.calls[0][0].systemPrompt).toContain('competing rules');
+    args.instruction = draft.instruction;
+    const result = await prepare({ signal, repair: true });
+    expect(result.files.find((f) => f.path === 'instruction.md')?.content).toContain('ontology_search');
+    const turn = runTurn.mock.calls[1][0];
+    expect(turn.systemPrompt).toContain('discouraged retrieval');
+    expect(turn.userPrompt).toContain('Apply the signed refund once');
+    expect(turn.userPrompt).not.toContain('rejected-file-marker');
+    await expect(prepare({ signal, repair: true })).rejects.toMatchObject({ status: 409 });
+    expect(unexpected).not.toHaveBeenCalled();
   });
 
   it('refuses skipped checks and allows one clean proposal without sending the rejected code back', async () => {

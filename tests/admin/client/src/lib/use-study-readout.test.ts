@@ -6,6 +6,7 @@ import {
   COST_UNAVAILABLE_LABEL,
   formatReadoutRunCost,
   mapReadoutResponseToLoadState,
+  measurementSummary,
   parseStudyReadoutResponse,
   studyResultsV1,
   summarizePartialReadoutCosts,
@@ -277,6 +278,93 @@ describe('optional observed setup in the readout and JSON v1', () => {
   const control = { ...isolated, absentSdkPackage: sdkPackage };
   const ontology = { ...isolated, ontologyReadOnly: true as const, mcpServers: [service.name] };
   const current = { ...run, runId: run.comparison, evidence: undefined };
+
+  const base = { ...current, verdict: 'incomplete', observedSetup: { ...isolated, noPriorBaseline: true as const } };
+  const unused = { ...ontology, mcpUsage: { knownTrials: 4, usedTrials: 0, services: [] } };
+  const candidate = { ...run, observedSetup: unused };
+
+  it('checks the configured service and tool scope independently of total MCP traffic', () => {
+    function interpret(observedSetup: StudyObservedSetup) {
+      const runs = parse(base, { ...run, observedSetup });
+      const [control, result] = download(...runs);
+      expect(control).not.toHaveProperty('mcpInterpretation');
+      return result.mcpInterpretation;
+    }
+    const other = { name: 'other', trials: 2, tools: [{ name: 'ontology_search', trials: 2 }] };
+    const traffic = { ...usage, knownTrials: 4, services: [service, other] };
+    const generic = { ...isolated, mcpServers: ['lookup'], mcpUsage: traffic };
+    const result = interpret(generic);
+    expect(result?.status).toBe('unused');
+    expect(result?.summary).toContain('lookup');
+    expect(interpret({ ...generic, mcpServers: ['other'] })?.status).toBe('called');
+    expect(interpret({ ...ontology, mcpUsage: traffic })?.status).toBe('unused');
+    expect(interpret({ ...generic, mcpServers: ['system-ai-genie_one_mcp'] })?.status).toBe('called');
+    for (const name of ['ontology_get_asset_info', 'ontology_search']) {
+      const tools = [
+        { name, trials: 2 },
+        { name: 'ontology_list_domains', trials: 2 },
+      ];
+      const calls = { ...service, name: 'system_ai_genie_one_mcp', tools };
+      const result = interpret({ ...ontology, mcpUsage: { ...usage, services: [calls] } });
+      expect(result?.status).toBe('called');
+      expect(result?.guidance).toContain('3 of 4');
+      expect(result?.guidance).toContain('does not confirm a successful answer');
+    }
+  });
+
+  it('keeps missing or partial records unverified even with zero calls observed', () => {
+    for (const mcpUsage of [null, { ...unused.mcpUsage, knownTrials: 3 }]) {
+      const runs = [base, { ...candidate, observedSetup: { ...unused, mcpUsage } }];
+      const summary = measurementSummary(study, runs);
+      expect(summary).toContain('use of Unity Ontology is unverified');
+      expect(summary).not.toMatch(/unused|0 of 4/);
+      expect(download(...runs)[1].mcpInterpretation?.status).toBe('unverified');
+    }
+  });
+
+  it('withholds the interpretation outside a single matched, isolated candidate', () => {
+    const generic = { ...unused, ontologyReadOnly: undefined };
+    const cases: StudyReadoutRun[][] = [
+      [base],
+      [candidate],
+      [base, candidate, { ...candidate, runId: 'job-other' }],
+      [base, { ...candidate, runId: 'job-wrong' }],
+      [base, { ...candidate, comparison: 'another' }],
+      [base, { ...candidate, verdict: 'broken' }],
+      [base, { ...candidate, verdict: 'incomplete' }],
+      [base, { ...candidate, evidence: { ...run.evidence, baselineRate: null } }],
+      [base, { ...candidate, observedSetup: { ...generic, mcpServers: ['one', 'two'] } }],
+      [base, { ...candidate, observedSetup: { ...generic, skills: ['extra'] } }],
+      [base, { ...candidate, observedSetup: { ...generic, mcpServers: null } }],
+      [base, { ...candidate, observedSetup: { ...unused, mcpUsage: { ...usage, knownTrials: 5 } } }],
+      [{ ...base, observedSetup: isolated }, candidate],
+      [{ ...base, observedSetup: { ...base.observedSetup, mcpServers: ['other'] } }, candidate],
+      [{ ...base, observedSetup: { ...base.observedSetup, harness: 'codex' } }, candidate],
+      [
+        base,
+        {
+          ...candidate,
+          evidence: undefined,
+          verdict: 'incomplete',
+          observedSetup: { ...unused, startupFailure: 'sandbox' },
+        },
+      ],
+    ];
+    for (const runs of cases) {
+      expect(download(...runs).some((r) => r.mcpInterpretation)).toBe(false);
+      expect(measurementSummary(study, runs)).not.toMatch(/configured but unused|use of Unity Ontology/);
+    }
+    const plan = { job_key: 'cap_harbor_regression' as const, attempts: 4, arms: [] };
+    for (const arms_plan of [
+      { ...plan, baseline_only: true as const },
+      { ...plan, report_pair: { reference: 'first', candidate: 'new' } },
+    ]) {
+      const spec = { ...study, arms_plan };
+      const runs = [base, candidate];
+      expect(studyResultsV1(spec, { kind: 'partial', runs })?.runs[1].mcpInterpretation).toBeUndefined();
+      expect(measurementSummary(spec, runs)).not.toContain('configured but unused');
+    }
+  });
 
   it('projects isolated pins for the correct side without passing through image names or raw tool scopes', () => {
     for (const [side, observedSetup] of [

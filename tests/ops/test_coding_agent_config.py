@@ -602,7 +602,7 @@ def test_source_drift_pins_v1_through_v5() -> None:
     assert any("doesn't create" in e for e in _validate(_valid_cfg(), extra_model_services=["not_defined_in_core"]))
 
 
-def test_kit_assistant_routes_to_astra_with_ordered_fallbacks_and_its_own_limit() -> None:
+def test_kit_assistant_routes_only_to_astra_with_no_fallback_and_its_own_limit() -> None:
     services = cac._load_yaml_file(REPO / "bundles/core/resources/model_services.yml")["resources"]["model_services"]
     assistant = services["cap_assistant"]
     assert assistant["model_service_id"] == "cap_assistant"
@@ -611,10 +611,7 @@ def test_kit_assistant_routes_to_astra_with_ordered_fallbacks_and_its_own_limit(
     assert [d["pay_per_token_config"]["model"] for d in routing["destinations"]] == [
         "models/system.ai.databricks-gpt-6-3-astra",
     ]
-    assert [d["pay_per_token_config"]["model"] for d in routing["fallback"]["destinations"]] == [
-        "models/system.ai.databricks-claude-sonnet-5-5",
-        "models/system.ai.databricks-claude-sonnet-5",
-    ]
+    assert "fallback" not in routing
     assert config["rate_limits"] == [{
         "key": "RATE_LIMIT_KEY_USER_DEFAULT",
         "renewal_period": "RATE_LIMIT_RENEWAL_PERIOD_MINUTE",

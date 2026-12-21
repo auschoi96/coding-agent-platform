@@ -252,8 +252,17 @@ export interface StudyClaimsMatrixRow {
   gating_reward_rule: string;
   /** Legacy tasks omit this field and use every gating metric in the catalog. */
   required_metrics?: string[];
+  /** Reviewer context for a case that depends on a published rule. Never part of the trial brief. */
+  lookup?: StudyLookup;
   report_only_metrics: string[];
   proof_status?: StudyTaskProofStatus | null;
+}
+
+export interface StudyLookup {
+  metric: string;
+  source: string;
+  rule: string;
+  alternative: string;
 }
 
 export interface StudyClaimsMatrix {
@@ -394,6 +403,8 @@ export interface StudyArmsPlan {
   attempts: number;
   n_concurrent?: number;
   current_model?: string | null;
+  /** Codex only. Omit to inherit the Job default for calibration and measurement. */
+  reasoning_effort?: 'high';
   arms: StudyArmDraft[];
   estimated_cost_usd?: number | null;
   mde_note?: string | null;

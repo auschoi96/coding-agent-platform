@@ -87,7 +87,7 @@ function Details({ run }: { run: StudyReadoutRun }) {
               ? s.mcpServers.map(displayService).join(', ')
               : list(s.mcpServers)}
         </dd>
-        <dt>MCP use</dt>
+        <dt>MCP use across all servers</dt>
         <dd>
           {calls ? (
             <>
@@ -130,6 +130,20 @@ function Details({ run }: { run: StudyReadoutRun }) {
 }
 
 type Comparison = ReturnType<typeof setupComparisons>[number];
+
+export function McpNotice({ mcp, inHeadline = false }: { mcp: Comparison['mcp']; inHeadline?: boolean }) {
+  if (!mcp || mcp.status === 'called') return null;
+  return (
+    <div
+      role="status"
+      aria-label="Candidate MCP use"
+      className="space-y-1 rounded-md border border-warning-line bg-warning-subtle p-3 text-sm text-warning-foreground [overflow-wrap:anywhere]"
+    >
+      <p className="font-semibold">{inHeadline ? 'What to check before retesting' : mcp.summary}</p>
+      <p>{mcp.guidance}</p>
+    </div>
+  );
+}
 
 function MatchedExamples({
   matched,
@@ -210,12 +224,21 @@ function MatchedExamples({
   );
 }
 
-export function RunSetups({ comparisons, guided = false }: { comparisons: Comparison[]; guided?: boolean }) {
+export function RunSetups({
+  comparisons,
+  guided = false,
+  focusRun,
+}: {
+  comparisons: Comparison[];
+  guided?: boolean;
+  focusRun?: string;
+}) {
   if (!comparisons.some(({ group }) => group.some((r) => r.observedSetup)))
     return guided ? <p>Recorded setup details are unavailable.</p> : null;
   return (
     <div className="space-y-4" data-testid="observed-setups">
-      {comparisons.map(({ id, group, current, others, comparison, paired, matched, tieNote }, index) => {
+      {comparisons.map(({ id, group, current, others, comparison, paired, matched, tieNote, mcp }, index) => {
+        const active = focusRun ? id === focusRun : index === 0;
         const currentTitle = comparison?.observedSetup?.ontologyReadOnly ? 'Current · control' : 'Current';
         const hasGenie = group.some(
           (r) => !r.observedSetup?.ontologyReadOnly && r.observedSetup?.mcpServers?.some(isGenieService)
@@ -223,6 +246,7 @@ export function RunSetups({ comparisons, guided = false }: { comparisons: Compar
         const ordered = current ? [current, ...others] : others;
         const content = (
           <>
+            {!active && <McpNotice mcp={mcp} />}
             {paired && (
               <p className="text-sm" data-testid="observed-paired-rates">
                 {paired.delta === 0
@@ -264,9 +288,14 @@ export function RunSetups({ comparisons, guided = false }: { comparisons: Compar
                         {startupFailureNote(r.observedSetup)}
                       </p>
                     )}
+                    {r === comparison && mcp?.status === 'called' && (
+                      <p className="text-sm">
+                        {mcp.summary} {mcp.guidance}
+                      </p>
+                    )}
                     {r.observedSetup?.ontologyReadOnly && !r.observedSetup.startupFailure && (
                       <p className="text-sm">
-                        {ontologyUsage(r.observedSetup)} These records do not confirm a Genie answer.
+                        {ontologyUsage(r.observedSetup)} {!mcp && 'These records do not confirm a Genie answer.'}
                       </p>
                     )}
                     {guided && r.observedSetup ? (
@@ -281,7 +310,7 @@ export function RunSetups({ comparisons, guided = false }: { comparisons: Compar
                         )}
                         {!r.observedSetup.ontologyReadOnly && r.observedSetup.mcpUsage && (
                           <p className="text-sm">
-                            MCP calls recorded in {r.observedSetup.mcpUsage.usedTrials} of{' '}
+                            Across all servers, MCP calls recorded in {r.observedSetup.mcpUsage.usedTrials} of{' '}
                             {r.observedSetup.mcpUsage.knownTrials} trials with tool records.
                           </p>
                         )}
@@ -315,7 +344,7 @@ export function RunSetups({ comparisons, guided = false }: { comparisons: Compar
             )}
           </>
         );
-        return index === 0 ? (
+        return active ? (
           <section className="space-y-3" key={id}>
             <h3 className="font-semibold">What ran</h3>
             {content}

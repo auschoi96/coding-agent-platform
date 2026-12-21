@@ -1,4 +1,5 @@
 import { act } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { expect, it } from 'vitest';
 import { BusinessBenchmark } from '@/components/studio/BusinessBenchmark';
 import type { StudySpecRevision } from '@app/shared/study-types';
@@ -119,6 +120,7 @@ it('links the customer’s metric to exactly its cases, including legacy rules a
   try {
     const content = () => dom.container.textContent;
     expect(content()).toContain('3 cases · 2 required · 2 report only');
+    expect(content()).not.toMatch(/lookup case|control case|frozen reference/i);
     expect(content()).toContain('At most 0 bp');
     expect(content()).toContain('Report only · Lower is better · seconds');
     expect(content()).toContain('Criteria without a planned case');
@@ -140,4 +142,35 @@ it('links the customer’s metric to exactly its cases, including legacy rules a
     app.unmount();
     dom.cleanup();
   }
+});
+
+it('counts lookups in the compact summary and keeps each reference with its case', () => {
+  const [weights, headlines, legacy] = study.claims_matrix!.rows;
+  const lookup = {
+    metric: 'weights',
+    source: 'Attribution guide <v2>\u2066',
+    rule: 'Use opening weights.',
+    alternative: 'Use closing weights.',
+  };
+  const rows = [
+    { ...weights, lookup },
+    {
+      ...headlines,
+      lookup: { metric: 'gap', source: 'Reporting guide', rule: 'Use points.', alternative: 'Use percent.' },
+    },
+    legacy,
+  ];
+  const html = renderToStaticMarkup(<BusinessBenchmark study={{ ...study, claims_matrix: { rows } }} compact />);
+  const [wrapper, summary, first, second, control] = html.split('<summary');
+  expect(wrapper).not.toContain('open=');
+  expect(summary.split('</summary>')[0]).toContain('2 lookup cases · 1 control');
+  expect(summary).toMatch(/frozen reference offline.*authorized tool access/);
+  expect(first).toMatch(
+    /weights-only.*Lookup case.*Required metric.*weights.*Attribution guide &lt;v2&gt;&lt;U\+2066&gt;/
+  );
+  expect(first).toMatch(/Use opening weights.*Use closing weights/);
+  expect(first).not.toMatch(/Reporting guide|<v2>|\u2066/);
+  expect(second).toMatch(/headlines-only.*Lookup case.*Required metric.*gap.*Reporting guide/);
+  expect(control).toMatch(/legacy.*Control case.*Required · gap, weights/);
+  expect(html.match(/Proposed source/g)).toHaveLength(2);
 });

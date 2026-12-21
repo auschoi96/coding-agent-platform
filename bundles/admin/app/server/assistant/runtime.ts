@@ -37,7 +37,7 @@ import type {
   PendingDraftProposal,
 } from '../../shared/assistant-types';
 import { expandModelLookupKeys, type PriceEntry } from '../../shared/cost-preview';
-import { LoopbackBroker } from './broker';
+import { ASSISTANT_EFFORT, LoopbackBroker } from './broker';
 import { classifyToolKind, createPostToolUseHook, redactSecrets } from './hooks';
 import { formatReplayedHistory } from './sessions';
 
@@ -165,9 +165,9 @@ export function createCanUseToolGate(
           )
         );
       }
-      return Promise.resolve(
-        record(toolName, 'allow', `Allowlisted subagent "${subagentType}"`, subagentType, agentID)
-      );
+      // Agent/Task input can override the effort on an agent definition.
+      const decision = record(toolName, 'allow', `Allowlisted subagent "${subagentType}"`, subagentType, agentID);
+      return Promise.resolve({ ...decision, updatedInput: { ...input, effort: ASSISTANT_EFFORT } });
     }
 
     if (toolName.startsWith(MCP_CAP_KIT_PREFIX)) {
@@ -254,6 +254,7 @@ function validateAndFreezeSubagents(
     }
     out[name] = {
       ...def,
+      effort: ASSISTANT_EFFORT,
       tools: [...def.tools],
       disallowedTools: [...BLOCKED_BUILTIN_TOOLS, AGENT_BUILT_IN_NAME, LEGACY_AGENT_TOOL_NAME],
       maxTurns: Math.min(def.maxTurns ?? 4, 4),
@@ -302,6 +303,8 @@ export function buildAssistantQueryOptions(params: BuildAssistantQueryOptionsPar
 
   return {
     model: params.model,
+    thinking: { type: 'adaptive' },
+    effort: ASSISTANT_EFFORT,
     systemPrompt: params.systemPrompt,
     // Condition 1: allowedTools NEVER contains 'Agent' or 'Task' (kept empty so every tool goes through canUseTool).
     allowedTools: [],

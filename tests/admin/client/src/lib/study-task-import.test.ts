@@ -34,6 +34,15 @@ const study = {
 };
 
 describe('Saved plan to generation draft', () => {
+  it('rejects lookup cases before paying for session-based generation', () => {
+    const task = {
+      ...row,
+      lookup: { source: 'Report v3', metric: 'scope', rule: 'Count once per day', alternative: 'Count every row' },
+    };
+    expect(() =>
+      prepareStudyTask({ ...study, claims_matrix: { ...study.claims_matrix, rows: [task] } }, ref, 0)
+    ).toThrow(/Session generation/);
+  });
   const gate: StudyMetricTemplateSpec = { ...metric, name: 'schema', template_id: 'schema', kind: 'gating' };
   const collector: StudyMetricTemplateSpec = {
     ...gate,

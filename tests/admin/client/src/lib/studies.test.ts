@@ -462,6 +462,11 @@ describe('client/src/lib/studies — guided setup & reuse helpers', () => {
     expect(validated.arms.map((a) => a.name)).toEqual(['candidate']);
     expect(validated.current_model).toBe('anthropic/prod_cat.cap_gateway.claude-sonnet');
 
+    const misplaced = { name: 'current', reasoning_effort: 'high' };
+    const withEffort = sanitizeArmsPlanForServer({ ...sanitized, arms: [misplaced, ...sanitized.arms] });
+    expect(withEffort.arms[0]).toStrictEqual(misplaced);
+    expect(() => validateArmsPlan(withEffort)).toThrow(/reasoning_effort/);
+
     // Configured 'current' arm (including variant-only!) must NOT be silently stripped
     const planWithVariantCurrent: StudyArmsPlan = {
       job_key: 'cap_harbor_regression',
