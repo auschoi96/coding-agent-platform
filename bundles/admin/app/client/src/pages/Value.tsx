@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Badge, Button } from '@databricks/appkit-ui/react';
 import { SourceInfoPopover, SwrBadge } from '@/components/ui';
 import { AttentionList } from '@/components/kit/AttentionList';
@@ -18,7 +18,7 @@ import {
 import { useCatalogAndEnvParams, useCatalogParams } from '@/lib/kit';
 import { isAuthFailure } from '@/lib/swr-cache';
 import { formatMetricCiSummary, metricToneClass, type GateMetricCiRow } from '@/lib/metric-cis';
-import { useSwrAnalyticsQuery, useSwrJson, type SwrResult } from '@/lib/swr-query';
+import { useSwrAnalyticsQuery, useSwrJson, type SwrAnalyticsQueryResult, type SwrResult } from '@/lib/swr-query';
 import {
   buildValueHeadlineModel,
   splitValueAttempts,
@@ -80,6 +80,34 @@ function humanSessionCount(rows: SwrResult<'fleet_sessions_fast'> | null) {
   return total;
 }
 
+function readable<T>(query: SwrAnalyticsQueryResult<T>) {
+  if (isAuthFailure(query.error, query.errorCode)) {
+    return {
+      ...query,
+      data: null,
+      asOf: null,
+      isStale: false,
+      loading: false,
+      warming: false,
+      error: query.error || 'Access denied.',
+    };
+  }
+  return query;
+}
+
+// Remember only whether this mount has revealed the strip. Never keep a
+// second copy of query results across retries or access changes.
+function useInitialStatsLoading(pending: boolean) {
+  const [open, setOpen] = useState(!pending);
+  useEffect(() => {
+    if (open) return;
+    const timer = setTimeout(() => setOpen(true), 12_000);
+    return () => clearTimeout(timer);
+  }, [open]);
+  if (!pending && !open) setOpen(true);
+  return pending && !open;
+}
+
 export function ValuePage() {
   const params = useCatalogParams();
   const catalogAndEnvParams = useCatalogAndEnvParams();
@@ -106,29 +134,33 @@ export function ValuePage() {
   const workTypes = useSwrAnalyticsQuery('value_work_types', params, { autoStart: hasGateResults });
   const nonValueCountsQuery = useSwrAnalyticsQuery('value_non_value_counts', params, { autoStart: hasGateResults });
   const workTypeChips = useSwrAnalyticsQuery('value_work_type_chips', params, { autoStart: hasBenchmarkExamples });
-  const adoption = useSwrAnalyticsQuery('home_adoption_7d', params);
+  const adoption = readable(useSwrAnalyticsQuery('home_adoption_7d', params));
   const serviceUsage = useSwrAnalyticsQuery('service_usage_7d', params);
   const serviceUsageDaily = useSwrAnalyticsQuery('service_usage_daily_7d', params);
   const changeMarkersDaily = useSwrAnalyticsQuery('change_markers_daily', params);
-  const gateway24h = useSwrAnalyticsQuery('gateway_24h', params);
-  const sessions7d = useSwrAnalyticsQuery('sessions_7d', params);
-  const denied =
-    isAuthFailure(sessions7d.error, sessions7d.errorCode) ||
-    classifyCheckError(sessions7d.error, sessions7d.errorCode) === 'not_permitted';
-  const tracePending =
-    sessions7d.loading || sessions7d.isStale || (!sessions7d.error && !denied && sessions7d.data === null);
-  const traceCount = denied ? null : humanSessionCount(sessions7d.data);
+  const gateway24h = readable(useSwrAnalyticsQuery('gateway_24h', params));
+  const sessions7d = readable(useSwrAnalyticsQuery('sessions_7d', params));
+  const tracePending = sessions7d.loading || sessions7d.isStale || (!sessions7d.error && sessions7d.data === null);
+  const traceCount = humanSessionCount(sessions7d.data);
   const tracesMissing = !tracePending && (Boolean(sessions7d.error) || traceCount === null);
 
   // Only use rows the scoped query hook still exposes. A failed trace read
   // never authorizes recovering old data directly from browser storage.
   const needGateway = tracesMissing && traceCount === null;
-  const fastSessions = useSwrAnalyticsQuery('fleet_sessions_fast', params, { autoStart: needGateway });
+  const fastSessions = readable(useSwrAnalyticsQuery('fleet_sessions_fast', params, { autoStart: needGateway }));
   const gatewayCount = needGateway && !fastSessions.error ? humanSessionCount(fastSessions.data) : null;
   const provisional = gatewayCount !== null && gatewayCount > 0;
   const displayedSessions = traceCount ?? (provisional ? gatewayCount : null);
   const sessionSource = provisional ? fastSessions : sessions7d;
-  const sessionLoading = tracePending || (needGateway && fastSessions.loading);
+  // AppKit's idle frame has neither rows nor a loading flag. Include it
+  // when the fallback first becomes eligible, without restarting the wait.
+  const adoptionPending = adoption.data === null && !adoption.error;
+  const gatewayPending = gateway24h.data === null && !gateway24h.error;
+  const sessionLoading = tracePending || (needGateway && fastSessions.data === null && !fastSessions.error);
+  const sessionsPending = displayedSessions === null && sessionLoading;
+  const statsPending = adoptionPending || gatewayPending || sessionsPending;
+  const waiting = useInitialStatsLoading(statsPending);
+  const warming = adoption.warming || gateway24h.warming || sessions7d.warming || (needGateway && fastSessions.warming);
   const traceChecksUnavailable = tracesMissing || tracePending;
   const verifiedSessions = traceChecksUnavailable ? null : traceCount;
   const failureClusters = useSwrAnalyticsQuery('session_failure_clusters', params, { autoStart: hasSessionReview });
@@ -825,15 +857,32 @@ export function ValuePage() {
             'cap_obs.gateway_daily, cap_obs.gateway_cost_daily, cap_obs.gateway_requests' +
             (provisional ? '' : ', cap_obs.agent_sessions')
           }
-          updatedAt={adoptionStats.lastRequestAt}
-          freshness={adoption.asOf ?? sessions7d.asOf}
+          updatedAt={waiting ? null : adoptionStats.lastRequestAt}
+          freshness={waiting ? null : (adoption.asOf ?? gateway24h.asOf ?? sessionSource.asOf)}
+          action={
+            statsPending && (
+              <span className="text-xs text-muted-foreground" role="status">
+                {waiting
+                  ? warming
+                    ? 'Warming the SQL warehouse…'
+                    : 'Loading adoption and spend…'
+                  : 'Some metrics are still loading…'}
+              </span>
+            )
+          }
         />
 
-        {coreAdoptionError && !adoptionStats.hasAnyActivity ? (
+        {!statsPending &&
+        coreAdoptionError &&
+        !adoptionStats.hasAnyActivity &&
+        adoptionStats.activeDevs7d === null &&
+        displayedSessions === null ? (
           <p className="text-sm text-muted-foreground" data-testid="home-adoption-unavailable">
             Adoption and spend data is unavailable. Retry above to reload.
           </p>
-        ) : !coreAdoptionLoading &&
+        ) : !statsPending &&
+          !coreAdoptionLoading &&
+          !coreAdoptionError &&
           !sessionLoading &&
           !sessions7d.error &&
           adoptionStats.activeDevs7d === 0 &&
@@ -848,7 +897,7 @@ export function ValuePage() {
               testId="home-stat-active-devs"
               label="Active developers"
               value={adoptionStats.activeDevs7d !== null ? count(adoptionStats.activeDevs7d) : null}
-              loading={adoption.loading && adoption.data === null}
+              loading={waiting || adoptionPending}
               unknown={adoptionStats.activeDevs7d === null && !adoption.loading}
               unknownReason="Adoption summary unavailable"
               comparison="Human developers, last 7 completed UTC days"
@@ -857,8 +906,7 @@ export function ValuePage() {
               testId="home-stat-sessions"
               label="Sessions"
               value={displayedSessions !== null ? count(displayedSessions) : null}
-              loading={displayedSessions === null && sessionLoading}
-              loadingNote={sessions7d.warming ? 'Warming the SQL warehouse…' : 'Loading sessions…'}
+              loading={waiting || sessionsPending}
               unknown={displayedSessions === null && !sessionLoading}
               unknownReason={
                 sessions7d.error
@@ -868,14 +916,14 @@ export function ValuePage() {
               partial={Boolean(sessionNote) && displayedSessions !== null}
               caveat={sessionNote || undefined}
               comparison="Human sessions, last 7 days"
-              asOf={sessionSource.asOf}
+              asOf={waiting ? null : sessionSource.asOf}
               refreshing={sessionSource.refreshing}
             />
             <KitStat
               testId="home-stat-spend-per-dev-day"
               label="Spend per developer-day"
               value={adoptionStats.costPerActiveDevDay !== null ? money(adoptionStats.costPerActiveDevDay) : null}
-              loading={adoption.loading && adoption.data === null}
+              loading={waiting || adoptionPending}
               partial={adoptionStats.partlyPriced}
               unknown={adoptionStats.costPerActiveDevDay === null && !adoption.loading}
               unknownReason={spendUnknownReason}
@@ -885,7 +933,7 @@ export function ValuePage() {
               testId="home-stat-gateway-success"
               label="Gateway success"
               value={adoptionStats.gwSuccessRate !== null ? pct(adoptionStats.gwSuccessRate) : null}
-              loading={gateway24h.loading && gateway24h.data === null}
+              loading={waiting || gatewayPending}
               unknown={adoptionStats.gwSuccessRate === null && !gateway24h.loading}
               unknownReason={
                 gateway24h.error

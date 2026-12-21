@@ -12,6 +12,7 @@ import {
   formatAsOf,
   isAuthFailure,
   readSwrCacheByHash,
+  scopedSwrParams,
   stableParamsHash,
   WARMING_THRESHOLD_MS,
   writeSwrCacheByHash,
@@ -73,7 +74,11 @@ function parseAnalyticsPayloadObject(parsed: unknown): ParsedAnalyticsResponse |
   if (rec.type === 'warehouse_status') {
     return null;
   }
-  const hasExplicitError = rec.type === 'error' || (typeof rec.error === 'string' && rec.error.trim().length > 0);
+  const errorCode = typeof rec.errorCode === 'string' ? rec.errorCode : typeof rec.code === 'string' ? rec.code : null;
+  const hasExplicitError =
+    rec.type === 'error' ||
+    (typeof rec.error === 'string' && rec.error.trim().length > 0) ||
+    isAuthFailure(null, errorCode);
   const hasCodeOrMessageError =
     rec.type !== 'result' &&
     !Array.isArray(rec.data) &&
@@ -88,8 +93,6 @@ function parseAnalyticsPayloadObject(parsed: unknown): ParsedAnalyticsResponse |
           : typeof rec.code === 'string' && rec.code.trim()
             ? rec.code.trim()
             : 'Query failed';
-    const errorCode =
-      typeof rec.errorCode === 'string' ? rec.errorCode : typeof rec.code === 'string' ? rec.code : null;
     return { ok: false, error, errorCode };
   }
   if ((rec.type === 'result' || rec.type === undefined) && Array.isArray(rec.data)) {
@@ -134,6 +137,7 @@ export function parseAnalyticsQueryBody(bodyText: string): ParsedAnalyticsRespon
       if (outcome.ok) {
         resultData = outcome.data;
       } else {
+        if (isAuthFailure(outcome.error, outcome.errorCode)) return outcome;
         sseError = { error: outcome.error, errorCode: outcome.errorCode };
       }
     } catch {
@@ -167,6 +171,10 @@ export function useWarmingDelay(active: boolean, delayMs: number = WARMING_THRES
   return active && elapsed;
 }
 
+// AppKit can reuse the same result object across subscriptions or after a
+// direct retry loses access. Track its original scope without retaining it.
+const liveRowOwners = new WeakMap<object, string | null>(); // null means access was revoked
+
 /**
  * Stale-while-revalidate wrapper around AppKit's `useAnalyticsQuery`.
  * - Caches ONLY allowlisted aggregate query results in `sessionStorage` (never `localStorage`).
@@ -181,9 +189,10 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
 ): SwrAnalyticsQueryResult<SwrResult<K>> {
   type TResult = SwrResult<K>;
 
-  const { catalog, user } = useKit();
+  const kit = useKit();
+  const { catalog, user } = kit;
   const autoStart = options?.autoStart ?? true;
-  const paramsHash = stableParamsHash(parameters);
+  const paramsHash = stableParamsHash(scopedSwrParams(kit, parameters));
   const live = useAnalyticsQuery<TResult, K, 'JSON_ARRAY'>(
     queryKey,
     parameters as Parameters<typeof useAnalyticsQuery<TResult, K, 'JSON_ARRAY'>>[1],
@@ -217,7 +226,11 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
 
   const activeReval = revalState.scopeKey === scopeKey ? revalState : null;
   const revalAuthFailed = activeReval ? isAuthFailure(activeReval.error, activeReval.errorCode) : false;
-  const authFailed = revalAuthFailed || (liveAuthFailed && activeReval?.data == null);
+  const owner = JSON.stringify([catalog, user, kit.workspaceUrl, kit.workspaceId, kit.target]);
+  const previousOwner = live.data ? liveRowOwners.get(live.data) : undefined;
+  const revoked = previousOwner === null;
+  const foreign = previousOwner != null && previousOwner !== owner;
+  const authFailed = revalAuthFailed || ((liveAuthFailed || revoked) && activeReval?.data == null);
 
   const revalControllerRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(true);
@@ -231,12 +244,12 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
   }, [scopeKey]);
 
   useEffect(() => {
-    if (authFailed) {
-      clearSwrCache();
-    }
-  }, [authFailed]);
+    if (live.data && !foreign && !revoked) liveRowOwners.set(live.data, authFailed ? null : owner);
+    if (authFailed) clearSwrCache();
+  }, [authFailed, foreign, live.data, owner, revoked]);
 
-  const liveData = useMemo(() => coerceAnalyticsRows(queryKey, live.data), [live.data, queryKey]);
+  const rows = authFailed || revoked || foreign ? null : live.data;
+  const liveData = useMemo(() => coerceAnalyticsRows(queryKey, rows), [rows, queryKey]);
 
   const [liveMeta, setLiveMeta] = useState<{
     scopeKey: typeof scopeKey | null;
@@ -312,6 +325,24 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
       }));
     }
 
+    function fail(message: string, code: string | null) {
+      if (controller.signal.aborted || !mountedRef.current) return false;
+      const denied = isAuthFailure(message, code);
+      if (denied) {
+        if (live.data) liveRowOwners.set(live.data, null);
+        clearSwrCache();
+      }
+      setRevalState((prev) => ({
+        scopeKey,
+        data: !denied && prev.scopeKey === scopeKey ? prev.data : null,
+        error: message,
+        errorCode: code,
+        succeededAt: !denied && prev.scopeKey === scopeKey ? prev.succeededAt : null,
+        inFlight: false,
+      }));
+      return false;
+    }
+
     try {
       const response = await fetch(`/api/analytics/query/${encodeURIComponent(String(queryKey))}`, {
         method: 'POST',
@@ -333,44 +364,25 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
         let code: string | null = null;
         try {
           const text = await response.text();
-          const parsed = JSON.parse(text) as { error?: unknown; errorCode?: unknown };
-          if (typeof parsed.error === 'string' && parsed.error.trim()) message = parsed.error;
-          if (typeof parsed.errorCode === 'string') code = parsed.errorCode;
+          if (isAuthFailure(text)) message = 'Access denied.';
+          const parsed = parseAnalyticsPayloadObject(JSON.parse(text));
+          if (parsed && !parsed.ok) {
+            message = parsed.error;
+            code = parsed.errorCode;
+          }
         } catch {
           // Keep HTTP status message
         }
         if (response.status === 401) code = 'UNAUTHENTICATED';
         if (response.status === 403) code = 'FORBIDDEN';
-        const failedAuth = isAuthFailure(message, code);
-        if (failedAuth) clearSwrCache();
-        setRevalState((prev) => ({
-          scopeKey,
-          data: failedAuth ? null : prev.scopeKey === scopeKey ? prev.data : null,
-          error: message,
-          errorCode: code,
-          succeededAt: failedAuth ? null : prev.scopeKey === scopeKey ? prev.succeededAt : null,
-          inFlight: false,
-        }));
-        return false;
+        return fail(message, code);
       }
 
       const bodyText = await response.text();
       if (controller.signal.aborted || !mountedRef.current) return false;
 
       const parsed = parseAnalyticsQueryBody(bodyText);
-      if (!parsed.ok) {
-        const failedAuth = isAuthFailure(parsed.error, parsed.errorCode);
-        if (failedAuth) clearSwrCache();
-        setRevalState((prev) => ({
-          scopeKey,
-          data: failedAuth ? null : prev.scopeKey === scopeKey ? prev.data : null,
-          error: parsed.error,
-          errorCode: parsed.errorCode,
-          succeededAt: failedAuth ? null : prev.scopeKey === scopeKey ? prev.succeededAt : null,
-          inFlight: false,
-        }));
-        return false;
-      }
+      if (!parsed.ok) return fail(parsed.error, parsed.errorCode);
 
       const coerced = coerceAnalyticsRows(queryKey, parsed.data as TResult) as TResult;
       const now = Date.now();
@@ -392,19 +404,9 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
       });
       return true;
     } catch (err) {
-      if (controller.signal.aborted || !mountedRef.current) return false;
-      const message = err instanceof Error ? err.message : 'Refresh failed';
-      setRevalState((prev) => ({
-        scopeKey,
-        data: prev.scopeKey === scopeKey ? prev.data : null,
-        error: message,
-        errorCode: null,
-        succeededAt: prev.scopeKey === scopeKey ? prev.succeededAt : null,
-        inFlight: false,
-      }));
-      return false;
+      return fail(err instanceof Error ? err.message : 'Refresh failed', null);
     }
-  }, [autoStart, catalog, paramsHash, queryKey, scopeKey, user]);
+  }, [autoStart, catalog, live.data, paramsHash, queryKey, scopeKey, user]);
 
   const revalData = activeReval?.data ?? null;
   const effectiveLiveData = revalData !== null ? revalData : liveData;
@@ -449,7 +451,7 @@ export function useSwrAnalyticsQuery<K extends SwrQueryKey>(
   const refreshing = autoStart && ((live.loading && data !== null) || Boolean(activeReval?.inFlight));
   const warming = useWarmingDelay(loading, WARMING_THRESHOLD_MS);
 
-  const liveSucceededAt = liveMeta.scopeKey === scopeKey ? liveMeta.succeededAt : null;
+  const liveSucceededAt = !authFailed && !revoked && liveMeta.scopeKey === scopeKey ? liveMeta.succeededAt : null;
   const revalSucceededAt = activeReval?.succeededAt ?? null;
   const lastSucceededAt =
     liveSucceededAt !== null && revalSucceededAt !== null
@@ -555,11 +557,12 @@ export interface SwrJsonResult<T> {
  * Reuses `swr-cache.ts` allowlist, per-user isolation, `sessionStorage` cache, and 401/403 clearing.
  */
 export function useSwrJson<T>(url: string | null, cacheKey: string): SwrJsonResult<T> {
-  const { catalog, user } = useKit();
+  const kit = useKit();
+  const { catalog, user } = kit;
   const enabled = url !== null;
-  const paramsHash = stableParamsHash(url);
+  const paramsHash = stableParamsHash(scopedSwrParams(kit, url));
   const live = useJson<T>(url);
-  const authFailed = isAuthFailure(live.error);
+  const authFailed = live.errorStatus === 401 || live.errorStatus === 403 || isAuthFailure(live.error);
 
   useEffect(() => {
     if (authFailed) {
@@ -590,7 +593,7 @@ export function useSwrJson<T>(url: string | null, cacheKey: string): SwrJsonResu
 
   const hasLiveData = live.data !== null;
   const usableCache = !authFailed && !live.error && !hasLiveData ? cached : null;
-  const data = hasLiveData ? live.data : (usableCache?.data ?? null);
+  const data = authFailed ? null : hasLiveData ? live.data : (usableCache?.data ?? null);
   const isStale = !hasLiveData && usableCache !== null;
   const loading = enabled && live.loading && data === null;
   const refreshing = enabled && live.loading && data !== null;

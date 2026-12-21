@@ -69,14 +69,12 @@ export const AUTH_FAILURE_EVENT = 'cap-admin:auth-failure';
 // For the app's own read-only routes (/api/cc/*); warehouse queries go through useAnalyticsQuery instead.
 export function useJson<T>(path: string | null): Fetched<T> & { reload: () => void } {
   const [nonce, setNonce] = useState(0);
-  const [state, setState] = useState<Fetched<T>>({
-    data: null,
-    loading: path !== null,
-    error: null,
-    nextAction: null,
-  });
+  // The provider remounts consumers on a scope change. Within one scope,
+  // never expose the previous URL's rows under a new cache key.
+  const request = useMemo(() => ({ path }), [path]);
+  const [state, setState] = useState<(Fetched<T> & { request: typeof request }) | null>(null);
   const reload = useCallback(() => {
-    setState((prev) => (prev.loading ? prev : { ...prev, loading: true, error: null, nextAction: null }));
+    setState((prev) => (!prev || prev.loading ? prev : { ...prev, loading: true, error: null, nextAction: null }));
     setNonce((n) => n + 1);
   }, []);
   useEffect(() => {
@@ -85,6 +83,7 @@ export function useJson<T>(path: string | null): Fetched<T> & { reload: () => vo
     fetch(path)
       .then(async (r) => {
         const body: unknown = await r.json().catch(() => null);
+        if (!live) return;
         if (!r.ok) {
           if ((r.status === 401 || r.status === 403) && typeof window !== 'undefined') {
             const evt =
@@ -98,13 +97,13 @@ export function useJson<T>(path: string | null): Fetched<T> & { reload: () => vo
           const nextAction = obj && typeof obj.nextAction === 'string' && obj.nextAction ? obj.nextAction : null;
           throw new FetchError(msg, nextAction, r.status);
         }
-        return body as T;
+        setState({ request, data: body as T, loading: false, error: null, nextAction: null });
       })
-      .then((data) => live && setState({ data, loading: false, error: null, nextAction: null }))
       .catch(
         (e: unknown) =>
           live &&
           setState({
+            request,
             data: null,
             loading: false,
             error: e instanceof Error ? e.message : String(e),
@@ -115,11 +114,12 @@ export function useJson<T>(path: string | null): Fetched<T> & { reload: () => vo
     return () => {
       live = false;
     };
-  }, [path, nonce]);
-  if (path === null) {
-    return { data: null, loading: false, error: null, nextAction: null, reload };
+  }, [path, nonce, request]);
+  if (path === null || state?.request !== request) {
+    return { data: null, loading: path !== null, error: null, nextAction: null, reload };
   }
-  return { ...state, reload };
+  const { data, loading, error, nextAction, errorStatus } = state;
+  return { data, loading, error, nextAction, errorStatus, reload };
 }
 
 export const workspaceLink = (kit: Kit, path: string) => `${kit.workspaceUrl}${path}`;

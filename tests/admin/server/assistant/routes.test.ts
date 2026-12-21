@@ -921,6 +921,8 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
             expect(await check('mcp__cap-kit__propose_study_step')).toMatchObject({ behavior: 'allow' });
             expect(await check('mcp__cap-kit__read_workspace_file_obo')).toMatchObject({ behavior: 'deny' });
             expect(await check('mcp__cap-kit__inspect_volume_artifact_obo')).toMatchObject({ behavior: 'deny' });
+            expect(await check('mcp__cap-kit__get_study_case')).toMatchObject({ behavior: 'deny' });
+            expect(await check('mcp__cap-kit__list_study_cases')).toMatchObject({ behavior: 'deny' });
             yield makeSuccessResult({}, 'Which report should be checked first?');
           }
           return stream();
@@ -978,14 +980,137 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
     }
   });
 
-  it('explains a saved case using the open study without asking for all cases or inventing scores', () => {
-    const prompt = buildAssistantSystemPrompt(ENV, { studyId: 'reports', revision: 3, step: 8 });
-    expect(prompt).toContain('{"step":5,"caseListOffset":0}');
-    expect(prompt).toContain('{"step":5,"caseSlug"');
+  it('offers single-purpose case reads to the open study without asking for all cases or inventing scores', async () => {
+    const studio = { studyId: 'reports', revision: 3, step: 8 };
+    const prompt = buildAssistantSystemPrompt(ENV, studio);
+    expect(prompt).toContain('list_study_cases with {"caseListOffset":0}');
+    expect(prompt).toContain('get_study_case with {"caseSlug"');
     expect(prompt).toContain('If several cases fit, ask which one');
     expect(prompt).toContain('Separate required checks from report-only observations');
     expect(prompt).toContain('Only claim proof or scores with separate evidence');
     expect(buildAssistantSystemPrompt(ENV, 'new')).not.toContain('caseListOffset');
+    expect(buildAssistantSystemPrompt(ENV, studio, true)).not.toContain('caseListOffset');
+    const allowed: string[] = [];
+    const app = makeTestApp({
+      getOboToken: () => Promise.resolve('synthetic'),
+      loadPrices: () => Promise.resolve({}),
+      runSql: () => Promise.resolve([]),
+      queryFn: ({ options }) => {
+        async function* stream(): AsyncGenerator<SDKMessage> {
+          for (const name of ['list_study_cases', 'get_study_case', 'get_study_state']) {
+            const ctx = { signal: new AbortController().signal, toolUseID: name, requestId: 'explain' };
+            const decision = await options.canUseTool!(`mcp__cap-kit__${name}`, {}, ctx);
+            if (decision?.behavior === 'allow') allowed.push(name);
+          }
+          yield makeSuccessResult({}, 'Which of the saved cases should I explain?');
+        }
+        return stream();
+      },
+    });
+    await app.invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'reviewer@example.com' },
+      body: { message: 'Explain the refund case.', pageContext: { pathname: '/evals', studio } },
+    });
+    expect(allowed).toEqual(['list_study_cases', 'get_study_case', 'get_study_state']);
+  });
+
+  it('grounds a clearly named case in one signed-in read and withholds ambiguous, stale and restricted evidence', async () => {
+    const metric = {
+      schema_version: 1,
+      template_id: 'scope',
+      name: 'scope',
+      description: 'Use the actual covered units.',
+      kind: 'gating',
+      direction: 'higher_is_better',
+      range: [0, 1],
+      unit: null,
+      source: 'tests',
+    };
+    const task = {
+      task_slug: '11-finance-rate',
+      claim_id: 'C1',
+      claims_covered: ['C1'],
+      origin: 'uploaded',
+      work_type: 'brief',
+      prompt_goal: 'Compute the finance rate.',
+      gating_reward_rule: 'scope == 1',
+      required_metrics: ['scope'],
+      report_only_metrics: [],
+      lookup: {
+        metric: 'scope',
+        source: 'Finance manual',
+        rule: 'Count line months.',
+        alternative: 'Count distinct people.',
+      },
+    };
+    const snapshot: Record<string, string> = {
+      study_id: 'reports',
+      revision_num: '3',
+      current_step: '8',
+      status: 'study_locked',
+      metrics_json: JSON.stringify([metric]),
+      claims_matrix_json: JSON.stringify({
+        rows: [task, { ...task, task_slug: '12-team-rate', prompt_goal: 'Another case.' }],
+      }),
+    };
+    const received: string[] = [];
+    const history: string[] = [];
+    let restricted = false;
+    let reads = 0;
+    const app = makeTestApp(
+      {
+        getOboToken: () => Promise.resolve('synthetic'),
+        loadPrices: () => Promise.resolve({}),
+        readDenylistObo: () => Promise.resolve(restricted ? ['Finance manual'] : []),
+        runSql: (sql, params) => {
+          expect(app.isInAsUser()).toBe(true);
+          if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
+          if (params?.tbl === 'cap_cat.cap_evals.study_specs_v1') {
+            expect(params.study_id).toBe('reports');
+            reads++;
+            return Promise.resolve([STUDY_SPECS_EXPLICIT_COLUMNS.map((k) => snapshot[k] ?? '')]);
+          }
+          if (sql.includes('MERGE INTO')) history.push(JSON.stringify(params));
+          return Promise.resolve([]);
+        },
+        queryFn: ({ prompt, options }) => {
+          received.push(String(prompt));
+          const system = typeof options.systemPrompt === 'string' ? options.systemPrompt : '';
+          expect(system.includes('already read the named case')).toBe(String(prompt).includes('Finance manual'));
+          async function* stream(): AsyncGenerator<SDKMessage> {
+            yield await Promise.resolve(makeSuccessResult({}, 'Review the population used.'));
+          }
+          return stream();
+        },
+      },
+      { workspaceId: '123456' }
+    );
+    async function ask(message: string, revision = 3) {
+      const res = await app.invoke('POST', '/api/cc/assistant/chat', {
+        headers: { 'x-forwarded-email': 'reviewer@example.com' },
+        body: { message, pageContext: { pathname: '/evals', studio: { studyId: 'reports', revision, step: 8 } } },
+      });
+      expect(res.sseEvents[res.sseEvents.length - 1]?.type).toBe('done');
+      return received[received.length - 1];
+    }
+    const answer = await ask('Explain the finance rate case.');
+    expect(reads).toBe(1);
+    expect(answer).toContain('<untrusted_data');
+    expect(answer).toContain('Count line months.');
+    expect(answer).toContain('Count distinct people.');
+    expect(answer).not.toContain('Another case.');
+    expect(await ask('Explain case 11-finance-rate')).toContain('Finance manual');
+    expect(await ask('Explain the rate case.')).not.toContain('Finance manual');
+    expect(await ask('Explain case 11-finance-rate or 12-team-rate')).not.toContain('Finance manual');
+    expect(await ask('I understand 11-finance-rate. What does the missing-sku case check?')).not.toContain(
+      'Finance manual'
+    );
+    expect(await ask('Do not read case 11-finance-rate. How many cases are saved?')).not.toContain('Finance manual');
+    expect(await ask('Explain case 11-finance-rate', 2)).not.toContain('Finance manual');
+    restricted = true;
+    expect(await ask('Explain case 11-finance-rate')).not.toContain('Finance manual');
+    expect(history).toHaveLength(8);
+    expect(history.join('')).not.toContain('Finance manual');
   });
 
   it('guides a metrics proposal from saved criteria and attached evidence without a second interview', async () => {

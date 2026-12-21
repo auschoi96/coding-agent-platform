@@ -1,3 +1,5 @@
+import type { ContextView } from './types';
+
 export const SWR_KEY_PREFIX = 'cap-admin:swr:';
 export const SWR_ENTRY_PREFIX = 'cap-admin:swr:v1:';
 export const SWR_ACTIVE_USER_KEY = 'cap-admin:swr:active-user';
@@ -130,7 +132,16 @@ export function formatAsOf(savedAt: number, now: number = Date.now()): string {
   return `as of ${days}d ago`;
 }
 
-const AUTH_ERROR_RE = /\b(401|403|unauthorized|forbidden|unauthenticated)\b/i;
+// This is part of the local cache identity only, never the request payload.
+export function scopedSwrParams(
+  { workspaceUrl, workspaceId, target }: Pick<ContextView, 'workspaceUrl' | 'workspaceId' | 'target'>,
+  params: unknown
+) {
+  return { workspaceUrl, workspaceId, target, params };
+}
+
+const AUTH_ERROR_RE =
+  /\b(401|403|unauthorized|forbidden|unauthenticated|permission_denied)\b|not permitted|not authorized|permission denied|access denied|not allowed/i;
 
 export function isAuthFailure(error: string | null | undefined, errorCode?: string | null): boolean {
   if (errorCode && AUTH_ERROR_RE.test(errorCode)) return true;

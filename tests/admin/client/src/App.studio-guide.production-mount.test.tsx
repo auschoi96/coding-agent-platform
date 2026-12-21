@@ -2345,6 +2345,9 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         });
         await flush();
         expect(context).toHaveBeenCalledOnce();
+        expect(app.container.textContent).not.toContain('東京');
+        // KitProvider releases the previous viewer's AppKit subscriptions before remounting Studio.
+        await act(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
       } else {
         await clickNode(node(mode === 'stage' ? 'stage-study-task' : 'guided-draft-task'));
       }

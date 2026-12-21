@@ -193,7 +193,7 @@ import {
   resetAssistantAvailabilityCache,
   seedAssistantAvailabilityCache,
 } from '@/lib/assistant-availability';
-import { SWR_KEY_PREFIX, writeSwrCache } from '@/lib/swr-cache';
+import { scopedSwrParams, SWR_KEY_PREFIX, writeSwrCache } from '@/lib/swr-cache';
 vi.mock('@/pages/Changes', () => ({
   ChangesPage: ({ embedded }: { embedded?: boolean }) => (
     <div data-testid="embedded-history-view" data-embedded={String(Boolean(embedded))}>
@@ -310,7 +310,7 @@ describe('ChangeSetsPage SWR caching', () => {
       catalog: 'prod_cat',
       user: 'alice@example.com',
       queryKey: 'cc_change_sets',
-      params: '/api/cc/change-sets',
+      params: scopedSwrParams({ workspaceUrl: 'https://ws.example.com', target: 'prod' }, '/api/cc/change-sets'),
       data: cached,
       storage: store,
     });
@@ -369,7 +369,7 @@ describe('ChangeSetsPage SWR caching', () => {
       catalog: 'prod_cat',
       user: 'alice@example.com',
       queryKey: 'cc_change_sets',
-      params: '/api/cc/change-sets',
+      params: scopedSwrParams({ workspaceUrl: 'https://ws.example.com', target: 'prod' }, '/api/cc/change-sets'),
       data: makeChangeList('chg-secret', 'Secret note'),
       storage: store,
     });

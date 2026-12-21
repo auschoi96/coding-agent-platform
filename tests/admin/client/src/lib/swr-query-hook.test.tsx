@@ -1,6 +1,11 @@
 import { act, useEffect } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, MemoryStorage, mountReact } from './test-dom';
+import { scopedSwrParams } from '@/lib/swr-cache';
+
+const originalScope = { workspaceUrl: 'https://ws.example.com', workspaceId: '1', target: 'prod' };
+let scope = originalScope;
+const gatewayParams = scopedSwrParams(originalScope, { catalog: 'prod_cat' });
 
 interface MockLiveState {
   data: unknown;
@@ -26,9 +31,8 @@ vi.mock('@/lib/kit', () => ({
   useKit: () => ({
     catalog: 'prod_cat',
     kitFolder: '/Workspace/kit',
-    target: 'prod',
+    ...scope,
     probeAppId: 'probe-1',
-    workspaceUrl: 'https://ws.example.com',
     user: 'alice@example.com',
   }),
   useCatalogParams: () => ({ catalog: { __sqlType: 'STRING', value: 'prod_cat' } }),
@@ -51,6 +55,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
   let dom: ReturnType<typeof installTestDom>;
 
   beforeEach(() => {
+    scope = originalScope;
     store = new MemoryStorage();
     vi.stubGlobal('sessionStorage', store);
     dom = installTestDom();
@@ -98,7 +103,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
       catalog: 'prod_cat',
       user: 'alice@example.com',
       queryKey: 'gateway_24h',
-      params: { catalog: 'prod_cat' },
+      params: gatewayParams,
       data: [{ requests: 42 }],
       storage: store,
     });
@@ -124,7 +129,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
       catalog: 'prod_cat',
       user: 'alice@example.com',
       queryKey: 'gateway_24h',
-      params: { catalog: 'prod_cat' },
+      params: gatewayParams,
       data: [{ requests: 42 }],
       storage: store,
     });
@@ -162,7 +167,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
       catalog: 'prod_cat',
       user: 'alice@example.com',
       queryKey: 'gateway_24h',
-      params: { catalog: 'prod_cat' },
+      params: gatewayParams,
       data: [{ requests: 99 }],
       storage: store,
     });
@@ -177,6 +182,74 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
     expect(hook.current.data).toBeNull();
     expect(store.keys().filter((k) => k.startsWith(SWR_KEY_PREFIX))).toEqual([]);
     hook.unmount();
+  });
+
+  it.each([{ workspaceUrl: 'https://other.example.com' }, { workspaceId: '2' }, { target: 'dev' }])(
+    'isolates cached Home results on remount after a scope change %j',
+    (change) => {
+      const cold = liveState;
+      const previous = { ...cold, loading: false, data: [{ requests: 42 }] };
+      liveState = previous;
+      renderSwrHook().unmount();
+      liveState = cold;
+      const same = renderSwrHook();
+      expect(same.current).toMatchObject({ data: [{ requests: 42 }], isStale: true });
+      same.unmount();
+      scope = { ...scope, ...change };
+      const other = renderSwrHook();
+      expect(other.current).toMatchObject({ data: null, isStale: false, loading: true });
+      liveState = previous;
+      other.rerender();
+      expect(other.current.data).toBeNull();
+      liveState = { ...previous, data: [{ requests: 7 }] };
+      other.rerender();
+      expect(other.current.data).toEqual([{ requests: 7 }]);
+      other.unmount();
+    }
+  );
+
+  it('evicts a live PERMISSION_DENIED result even with retained rows, including on a cold remount', () => {
+    const cold = liveState;
+    liveState = { ...cold, loading: false, data: [{ requests: 42 }] };
+    const hook = renderSwrHook();
+    liveState = { ...liveState, errorCode: 'PERMISSION_DENIED' };
+    hook.rerender();
+    expect(hook.current.data).toBeNull();
+    expect(store.keys().filter((k) => k.startsWith(SWR_KEY_PREFIX))).toEqual([]);
+    hook.unmount();
+    liveState = cold;
+    const next = renderSwrHook();
+    expect(next.current).toMatchObject({ data: null, isStale: false });
+    next.unmount();
+  });
+
+  it('keeps a denied retry hidden after another failure and remount until access returns', async () => {
+    liveState = { ...liveState, loading: false, data: [{ requests: 99 }] };
+    const request = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ error: 'Not authorized to read this table' }))
+      .mockResolvedValueOnce(Response.json({ error: 'Query failed' }, { status: 500 }))
+      .mockResolvedValueOnce(Response.json([{ requests: '8' }]));
+    vi.stubGlobal('fetch', request);
+    const hook = renderSwrHook();
+    expect(hook.current.data).toEqual([{ requests: 99 }]);
+    for (const reason of ['Not authorized', 'Query failed']) {
+      await act(async () => {
+        expect(await hook.current.revalidate?.()).toBe(false);
+      });
+      expect(hook.current.error).toContain(reason);
+      expect(hook.current.data).toBeNull();
+      expect(store.keys().filter((k) => k.startsWith(SWR_ENTRY_PREFIX))).toEqual([]);
+    }
+    hook.unmount();
+    const next = renderSwrHook();
+    expect(next.current.data).toBeNull();
+    await act(async () => {
+      expect(await next.current.revalidate?.()).toBe(true);
+    });
+    expect(next.current.data).toEqual([{ requests: 8 }]);
+    expect(request).toHaveBeenCalledTimes(3);
+    next.unmount();
   });
 
   it.each([401, 403])('shows a successful retry after access returns and hides it again on HTTP %i', async (status) => {
@@ -241,7 +314,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
     };
 
     const hook = renderSwrHook();
-    const cacheKey = buildSwrCacheKey('prod_cat', 'alice@example.com', 'gateway_24h', { catalog: 'prod_cat' });
+    const cacheKey = buildSwrCacheKey('prod_cat', 'alice@example.com', 'gateway_24h', gatewayParams);
     expect(store.getItem(cacheKey)).toBeNull();
     expect(store.keys().filter((k) => k.startsWith(SWR_ENTRY_PREFIX))).toEqual([]);
     hook.unmount();
@@ -253,7 +326,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
       catalog: 'prod_cat',
       user: 'alice@example.com',
       queryKey: 'gateway_24h',
-      params: { catalog: 'prod_cat' },
+      params: gatewayParams,
       data: cachedRows,
       storage: store,
     });
@@ -337,7 +410,7 @@ describe('useSwrAnalyticsQuery behavioural tests (H1-H6)', () => {
       catalog: 'prod_cat',
       user: 'alice@example.com',
       queryKey: 'gateway_24h',
-      params: { catalog: 'prod_cat' },
+      params: gatewayParams,
       data: [{ requests: '120', succeeded: '115', denied: '2', throttled: '1', server_errors: '2', failed: '5' }],
       storage: store,
     });
