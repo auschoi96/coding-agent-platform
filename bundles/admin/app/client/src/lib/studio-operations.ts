@@ -15,7 +15,14 @@ import type {
 
 export const studioApi = (study: StudySpecRevision) => '/api/cc/studies/' + encodeURIComponent(study.study_id);
 const uncertain = 'I couldn’t confirm the request. Check saved activity before continuing.';
-export class IncompatibleTestError extends Error {}
+export class IncompatibleTestError extends Error {
+  readonly reason?: 'unobservable';
+
+  constructor(reason?: 'unobservable') {
+    super();
+    this.reason = reason;
+  }
+}
 export class CorrectionInputError extends Error {}
 
 async function request<T>(
@@ -41,7 +48,10 @@ async function request<T>(
       : {}),
   });
   if (response.status === 401 || response.status === 403) window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
-  if (!body && response.status === 422 && url.includes('/saved-tests/')) throw new IncompatibleTestError();
+  if (!body && response.status === 422 && url.includes('/saved-tests/')) {
+    const detail = (await response.json().catch(() => null)) as { reason?: unknown } | null;
+    throw new IncompatibleTestError(detail?.reason === 'unobservable' ? detail.reason : undefined);
+  }
   if (body && [400, 422].includes(response.status) && url.endsWith('/corrections'))
     throw new CorrectionInputError(
       'The copy was not saved. Check the example files for unsupported edits or sensitive data.'
@@ -76,8 +86,14 @@ export async function startOperation(
     command.kind
   );
   if (!matchesStudy(study, operation) || operation.command !== command.kind) throw new Error(uncertain);
+  if (
+    command.kind === 'prepare' &&
+    command.replaceUnobservable &&
+    (operation.replacingUnobservable !== command.replaceUnobservable.taskSlug || operation.operationId === resumeFrom)
+  )
+    throw new Error(uncertain);
   const selection =
-    replayed === false && command.kind === 'prepare' && !command.refreshTaskNames
+    replayed === false && command.kind === 'prepare' && !command.refreshTaskNames && !command.replaceUnobservable
       ? {
           names: command.taskSlugs ?? study.claims_matrix?.rows.map((r) => r.task_slug) ?? [],
           reuse: command.reuse ?? [],
@@ -218,7 +234,7 @@ export async function reviewTask(
   signal: AbortSignal
 ) {
   if (!matchesStudy(study, op)) throw new Error(uncertain);
-  const draft = await request<StudyTaskFilesProposal>(
+  const draft = await request<StudyTaskFilesProposal & { unobservable?: true }>(
     `/api/cc/studies/${encodeURIComponent(study.study_id)}/operations/${op.operationId}/tasks/${encodeURIComponent(task.taskSlug)}`,
     signal
   );

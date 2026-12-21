@@ -19,6 +19,7 @@ import { redactSecrets } from '../redact';
 import { MAX_TASK_FILES, normalizeUploadedTaskFiles } from '../tasks-staging';
 import verifierFiles from './study-task-verifier.json';
 import observationVerifier from './study-observation-verifier.json';
+import { hasUnobservableCheck } from './observable-checks';
 import { checkLookupDraft, LookupDraftError, lookupNotice, lookupMetadata, lookupPlanError } from './study-lookup';
 
 const MAX_DRAFT_BYTES = 96 * 1024;
@@ -64,6 +65,12 @@ export function correctMapping(
 
 export class TaskMappingError extends Error {}
 export class TaskScreeningError extends Error {}
+
+export class ObservationDraftError extends Error {
+  constructor() {
+    super('A check always reports missing evidence. The reference answer must demonstrate every metric.');
+  }
+}
 
 export class TaskHookError extends Error {
   constructor() {
@@ -163,7 +170,7 @@ export const STUDY_TASK_DRAFT_GUIDE = [
   'Never use skips, xfail, runner customization or test hooks. Harbor scans both solutions and tests, including comments and strings.',
   'Fail required checks when required outputs are missing or incorrect. If report-only evidence is unavailable, flag it as missing. Never count it as a pass or failure. If the checks cannot express that distinction, stop and explain the limitation.',
   'Test empty and weak outputs in your design. Each must fail a required assertion, never crash the grader. Check that an output file exists before reading it and assert its structure before accessing fields. Do not read deliverables at import time or in setUpClass.',
-  'For a report-only check with its own test ID, use from cap_observation import MissingObservation and raise MissingObservation("no evidence") if the evidence needed to measure it is absent. A measured error must fail its assertion. Required checks must use assertions, including for absent required output. The reference solution must demonstrate every metric. Never share a missing-observation test ID with another metric.',
+  'For each report-only metric, first write the observable assertion and make the reference solution supply the evidence that passes it. A measured error must fail. Only inside a conditional branch for genuinely absent evidence may its dedicated test use from cap_observation import MissingObservation and raise MissingObservation("no evidence"). Never leave a test that can only report missing evidence. Required checks must use assertions, including for absent required output. Never share a missing-observation test ID with another metric.',
   'The application supplies the fixed Dockerfile, task metadata, hardened verifier and metric files. Do not supply those through starterFiles. Do not use path traversal, absolute paths, symlinks, shell execution in tests or repository tests/ packages.',
   'Do not claim files have been executed or proven. Call propose_study_task_files once the draft is complete. A human must review and stage it before Sandbox proof or adoption.',
 ].join(' ');
@@ -356,6 +363,7 @@ export function compileStudyTaskFiles(
     if (taskHook.test(bytes.toString('utf8'))) throw new TaskHookError();
   }
   if (unsupportedFormat) throw new TaskLayoutError();
+  if (observes && hasUnobservableCheck(draft.tests, expected)) throw new ObservationDraftError();
   // Only lock the files for a mapping-only correction after all files,
   // paths, the task identity and the starter layout have passed validation.
   if (!compiled)
@@ -385,6 +393,21 @@ const metricLinks = z.strictObject({
   schema_version: z.literal(2),
   metrics: z.record(z.string(), z.object({ tests: mappedTests })),
 });
+
+// Apply the same narrow preflight to checksum-verified packages saved by
+// earlier releases. Nothing from a test module is imported or executed here.
+export function unobservableDraft({ files }: StudyTaskFilesProposal) {
+  const tests = files.find((f) => f.path === 'tests/hidden/checks/test_task.py')?.content;
+  if (!tests?.includes('MissingObservation')) return false;
+  const mapping = files.find((f) => f.path === 'tests/metrics.json')?.content;
+  if (!mapping || Buffer.byteLength(mapping, 'utf8') > MAX_DRAFT_BYTES || tests.length > 24000)
+    throw new Error('Could not verify the saved checks.');
+  const { metrics } = metricLinks.parse(parseJsonStrict(mapping, 'metrics'));
+  return hasUnobservableCheck(
+    tests,
+    Object.values(metrics).flatMap((m) => m.tests)
+  );
+}
 
 /** Match the scorer. Only a whole report-only metric with no shared IDs
  * can report missing evidence. Recompilation still checks every file. */
@@ -460,7 +483,7 @@ export function validateReusableDraft(
     )
       throw refusal;
   } catch (error) {
-    if (error instanceof TaskHookError) throw error;
+    if (error instanceof TaskHookError || error instanceof ObservationDraftError) throw error;
     // Parser, schema and staging errors can contain the untrusted file text.
     throw refusal;
   }

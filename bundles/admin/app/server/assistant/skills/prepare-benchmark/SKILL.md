@@ -19,6 +19,8 @@ Read existing deliverables inside independent unittest methods. Never regenerate
 
 Harbor forbids skips, expected failures, runner overrides and test hooks anywhere in tests or solutions, including comments. Never disable checks. Use a dedicated test ID per report-only observation. Only when the evidence needed for an optional measure is genuinely absent, use `from cap_observation import MissingObservation` and `raise MissingObservation("no evidence")` inside the test. A measured zero or incorrect result needs a normal assertion. Never use this signal for required checks, invalid fixtures or IDs shared with another metric.
 
+For every report-only measure, trace three submissions through the check. What concrete artifact lets the correct reference earn 1? What plausible error earns 0? What absence makes the observation unavailable? The reference must never take the unavailable branch. If evidence depends on a source, ask for a small declarative request with the selected input and filters. Recompute from the selected fixture using trusted verifier logic. Compare both the selected source and the delivered result against the approved definition. Never execute submitted code or accept a source label alone.
+
 Use fresh inputs for held-out work. Check record identities and multiplicity before totals. Include offsetting errors where relevant. For rates test both counts, units, rounding and the empty denominator. For decisions check withheld and returned items. Exercise replay and alternate inputs within the locked contract.
 
 ## Check a handoff

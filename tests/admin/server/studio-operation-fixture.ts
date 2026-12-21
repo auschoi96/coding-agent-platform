@@ -263,7 +263,9 @@ export function fixture(defaultCheckpoint = false) {
       command = { kind: 'prepare', taskSlugs: [...state.slugs].sort() },
     }: { resumeFrom?: string; command?: StudioOperationCommand } = {}
   ) {
-    const { study } = (await dispatch<StudioExperienceResponse>('experience')).body;
+    // Read the same current study as subsequent requests, including a
+    // case-specific metric catalog supplied by the test's SQL reader.
+    const { study } = (await register()<StudioExperienceResponse>('experience')).body;
     const owner = digest([env.workspaceId, env.target, env.catalog, user]);
     const root = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_studio_operations/${owner}/${digest(id)}/${study.revision_num}`;
     const journal = new StudioJournal(

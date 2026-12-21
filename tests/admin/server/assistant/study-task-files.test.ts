@@ -3,9 +3,11 @@ import { describe, expect, it } from 'vitest';
 import { compileStudyDesign } from '@app/server/assistant/study-design';
 import {
   compileStudyTaskFiles,
+  ObservationDraftError,
   TaskLayoutError,
   TaskScreeningError,
   taskPlanContext,
+  validateReusableDraft,
 } from '@app/server/assistant/study-task-files';
 import { studioInstructions } from '@app/server/assistant/studio-skills';
 import { computeValueCardDigest } from '@app/server/studies';
@@ -74,13 +76,7 @@ python3 report.py
 `;
 const totalId = 'checks.test_task.Report.test_total';
 const countId = 'checks.test_task.Report.test_count';
-const draft = {
-  instruction:
-    'Read synthetic signed amounts from data/amounts.json. Write and run python3 report.py to produce report.json with integer fields total and count, including refunds.',
-  starterFiles: [{ path: 'data/amounts.json', content: '[8, -3, 2]\n' }],
-  solution,
-  weakSolution: solution.replace('sum(rows)', 'sum(x for x in rows if x > 0)'),
-  tests: `import json
+const reportChecks = `import json
 import unittest
 from pathlib import Path
 
@@ -88,9 +84,14 @@ class Report(unittest.TestCase):
     def test_total(self):
         self.assertEqual(json.loads(Path("report.json").read_text())["total"], 8 - 3 + 2)
 
-    def test_count(self):
-        self.assertEqual(json.loads(Path("report.json").read_text())["count"], 3)
-`,
+    def test_count(self):`;
+const draft = {
+  instruction:
+    'Read synthetic signed amounts from data/amounts.json. Write and run python3 report.py to produce report.json with integer fields total and count, including refunds.',
+  starterFiles: [{ path: 'data/amounts.json', content: '[8, -3, 2]\n' }],
+  solution,
+  weakSolution: solution.replace('sum(rows)', 'sum(x for x in rows if x > 0)'),
+  tests: reportChecks + '\n        self.assertEqual(json.loads(Path("report.json").read_text())["count"], 3)\n',
   metricTests: [
     { name: total.name, tests: [totalId] },
     { name: count.name, tests: [countId] },
@@ -246,9 +247,9 @@ describe('compileStudyTaskFiles', () => {
     expect(taskPlanContext(withTask({ required_metrics: undefined }), slug).metrics).toEqual(design.metrics);
   });
 
-  it.each(['explicit', 'legacy'])('preserves linked side tests and ignores an unlinked collector (%s)', (mode) => {
-    const side = { ...design.metrics[1], kind: 'side' as const };
-    const linked: StudySpecRevision = {
+  const side = { ...design.metrics[1], kind: 'side' as const };
+  function linkedCountStudy(mode = 'explicit'): StudySpecRevision {
+    return {
       ...withTask({
         required_metrics: mode === 'explicit' ? [total.name] : undefined,
         report_only_metrics: [count.name],
@@ -256,6 +257,10 @@ describe('compileStudyTaskFiles', () => {
       }),
       metrics: [design.metrics[0], side, { ...side, name: 'other', template_id: 'other', source: 'collector' }],
     };
+  }
+
+  it.each(['explicit', 'legacy'])('preserves linked side tests and ignores an unlinked collector (%s)', (mode) => {
+    const linked = linkedCountStudy(mode);
     expect(taskPlanContext(linked, slug).metrics).toEqual([design.metrics[0], side]);
     const { files } = compileStudyTaskFiles(linked, slug, draft);
     const output = files.find((file) => file.path === 'tests/metrics.json');
@@ -269,6 +274,30 @@ describe('compileStudyTaskFiles', () => {
     });
     const missingSide = { ...draft, metricTests: [draft.metricTests[0]] };
     expect(() => compileStudyTaskFiles(linked, slug, missingSide)).toThrow(/Map exactly/);
+  });
+
+  it('requires a path to measured evidence before compilation, mapping repair or reuse', () => {
+    const linked = linkedCountStudy();
+    const checks = 'from cap_observation import MissingObservation\n' + reportChecks;
+    const tests = checks + '\n        raise MissingObservation("no evidence")\n';
+    const wrongMapping = [draft.metricTests[0], { name: 'unknown', tests: [countId] }];
+    for (const metricTests of [draft.metricTests, wrongMapping]) {
+      const candidate = { ...draft, tests, metricTests };
+      expect(() => compileStudyTaskFiles(linked, slug, candidate)).toThrow(ObservationDraftError);
+    }
+
+    const conditional = `${checks}
+        report = json.loads(Path("report.json").read_text())
+        if "count" not in report:
+            raise MissingObservation("no evidence")
+        self.assertEqual(report["count"], 3)
+`;
+    const proposal = compileStudyTaskFiles(linked, slug, { ...draft, tests: conditional });
+    expect(validateReusableDraft(linked, proposal, [])).toBeUndefined();
+    const file = proposal.files.find((f) => f.path === 'tests/hidden/checks/test_task.py')!;
+    expect(file.content).toBe(conditional);
+    file.content = tests;
+    expect(() => validateReusableDraft(linked, proposal, [])).toThrow(ObservationDraftError);
   });
 
   it('refuses a linked metric scored from 0 to 2', () => {

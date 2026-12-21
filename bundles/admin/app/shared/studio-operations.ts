@@ -38,6 +38,8 @@ export type StudioOperationCommand =
       refreshTaskNames?: true;
       reuse?: StudioTaskReference[];
       replaceUnconfirmed?: true;
+      /** Redraft only this checked package, before any proof request. */
+      replaceUnobservable?: StudioTaskReference;
     }
   | { kind: 'prove'; tasks: StudioTaskReference[] };
 
@@ -122,6 +124,8 @@ export interface StudioOperation {
   /** Untouched portion of this exact request after a successful checkpoint. */
   remainingTaskSlugs?: string[];
   replacedDraft?: string;
+  replacingUnobservable?: string;
+  canRetryReplacement?: true;
   /** The exact failed submission superseded by this single reviewed copy. */
   corrects?: StudioProofReference;
   latestEvent: StudioOperationEvent;

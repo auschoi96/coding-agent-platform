@@ -20,7 +20,6 @@ import {
   type AcceptedOperation,
 } from '@/lib/studio-operations';
 import { validateStep7ArmsPlanClient } from '@/lib/studies';
-import type { StudyTaskFilesProposal } from '../../../../shared/assistant-types';
 import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
 import {
   canResumeStudioDraft,
@@ -33,7 +32,7 @@ import { studyTaskDraftMetrics, type StudyArmsPlan, type StudySpecRevision } fro
 import { taskReadiness } from './GuidedSetup';
 import { OntologyDomainField } from './Step7ArmsEditor';
 import { StudioTaskAdoption, recoverInstallation } from './StudioTaskAdoption';
-import { PrepareTaskSuite } from './PrepareTaskSuite';
+import { PrepareTaskSuite, TaskFilePreview } from './PrepareTaskSuite';
 import { useGuidedPlan } from './useGuidedPlan';
 import { RecoverDrafts } from './RecoverDrafts';
 
@@ -469,7 +468,8 @@ function Preparation({
     );
   }
   const { prepared, submitted } = receipts;
-  const refreshNames = data.refreshTaskNames === true && submitted.size === 0;
+  const proofRequested = data.operations.some((op) => op.command === 'prove');
+  const refreshNames = data.refreshTaskNames === true && !proofRequested;
   const pending = names.filter((name) => !prepared.has(name));
   const previous = data.operations.find((op) => op.command === 'prepare');
   const failures = new Map<string, StudioFailureCategory>();
@@ -493,9 +493,7 @@ function Preparation({
   const replaceable = new Set(
     (data.replaceableDrafts ?? []).filter(
       (s) =>
-        (failures.get(s) === 'uncertain' || failures.get(s) === 'staging') &&
-        pending.includes(s) &&
-        !data.operations.some((o) => o.command === 'prove')
+        (failures.get(s) === 'uncertain' || failures.get(s) === 'staging') && pending.includes(s) && !proofRequested
     )
   );
   const repeatFailures = new Set(
@@ -532,25 +530,34 @@ function Preparation({
         ['failed', 'cancelled', 'reconcile', 'ready', 'paused'].includes(previous.status) &&
         (repeatFailures.has(name) || replaceable.has(name))
     );
-  async function command(cancel?: StudioOperation, retry?: string, selected?: string[], reuse?: StudioTaskReference[]) {
-    const recoverUpload = previous && reuse?.length === 1 && data?.pendingUploads?.includes(reuse[0]);
-    if (
-      guard.current ||
-      disabled ||
-      (!cancel && !(retry ? canRetry(retry) : recoverUpload ? canPrepare && !working && !loading : canResume))
-    )
-      return;
+  async function submit(request: () => Promise<AcceptedOperation | null>, failure: string) {
+    if (guard.current || disabled) return;
     guard.current = true;
     interrupted.current = false;
     setNotice('');
     setPosting(true);
     setAccepted(null);
     try {
-      if (cancel) {
-        await cancelOperation(study, cancel);
-        setAccepted(null);
-      } else {
-        const operation = await startOperation(
+      const operation = await request();
+      setAccepted(operation && interrupted.current ? { ...operation, selection: undefined } : operation);
+    } catch {
+      setNotice(failure);
+    } finally {
+      guard.current = false;
+      setPosting(false);
+      reload();
+    }
+  }
+  function command(cancel?: StudioOperation, retry?: string, selected?: string[], reuse?: StudioTaskReference[]) {
+    const recoverUpload = previous && reuse?.length === 1 && data?.pendingUploads?.includes(reuse[0]);
+    if (!cancel && !(retry ? canRetry(retry) : recoverUpload ? canPrepare && !working && !loading : canResume)) return;
+    return submit(
+      async () => {
+        if (cancel) {
+          await cancelOperation(study, cancel);
+          return null;
+        }
+        return startOperation(
           study,
           refreshNames
             ? { kind: 'prepare', taskSlugs: names, refreshTaskNames: true }
@@ -562,21 +569,13 @@ function Preparation({
               },
           retry || selected ? previous?.operationId : resume
         );
-        setAccepted(interrupted.current ? { ...operation, selection: undefined } : operation);
-      }
-    } catch {
-      setNotice(
-        recoverUpload
-          ? 'I couldn’t verify the whole upload. Check again after signing in. A new draft requires a separate confirmation.'
-          : reuse?.length
-            ? 'I couldn’t confirm the saved files. Refresh and review them again before continuing.'
-            : 'I couldn’t confirm the request. Check the latest activity before continuing.'
-      );
-    } finally {
-      guard.current = false;
-      setPosting(false);
-      reload();
-    }
+      },
+      recoverUpload
+        ? 'I couldn’t verify the whole upload. Check again after signing in. A new draft requires a separate confirmation.'
+        : reuse?.length
+          ? 'I couldn’t confirm the saved files. Refresh and review them again before continuing.'
+          : 'I couldn’t confirm the request. Check the latest activity before continuing.'
+    );
   }
   const next = nextApprovedCases(study, accepted, data);
   if (next && !working && !loading && !disabled && canResume && next.every((slug) => remaining.includes(slug)))
@@ -609,40 +608,65 @@ function Preparation({
   }
   if (!pending.length && !working && !refreshNames) {
     const entries = names.map((n) => prepared.get(n)!);
+    const replace =
+      canPrepare && !proofRequested && previous && !notice && !loading
+        ? (ref: StudioTaskReference) =>
+            void submit(
+              () =>
+                startOperation(
+                  study,
+                  { kind: 'prepare', taskSlugs: [ref.taskSlug], replaceUnobservable: ref },
+                  previous.operationId
+                ),
+              'I couldn’t confirm the new draft. Check Activity and reopen the study before trying again.'
+            )
+        : undefined;
     return (
-      <ReviewedTests
-        key={JSON.stringify(entries.map((e) => [e.ref.stagingId, e.ref.taskChecksum]))}
-        entries={entries}
-        submitted={submitted}
-        study={study}
-        disabled={disabled || loading}
-        onApplied={onApplied}
-        onCorrected={(op) => {
-          if (op) setAccepted(op);
-          reload();
-        }}
-      />
+      <>
+        {notice && <p role="alert">{notice}</p>}
+        <ReviewedTests
+          key={JSON.stringify(entries.map((e) => [e.ref.stagingId, e.ref.taskChecksum]))}
+          entries={entries}
+          operations={data.operations}
+          proofRequested={proofRequested}
+          onReplace={replace}
+          submitted={submitted}
+          study={study}
+          disabled={disabled || loading}
+          onApplied={onApplied}
+          onCorrected={(op) => {
+            if (op) setAccepted(op);
+            reload();
+          }}
+        />
+      </>
     );
   }
+  const replacing = running?.replacingUnobservable;
   return (
     <section className="space-y-3 text-sm" data-testid="studio-guided-setup">
       <p role="status" data-testid="guided-draft-summary">
-        {running?.command === 'prove'
-          ? 'Requesting verification'
-          : pendingReceipt && !running
-            ? 'Checking saved work'
-            : working
-              ? 'Preparing tests'
-              : resume || repeatFailures.size || failures.size
-                ? 'Preparation paused'
-                : 'Success criteria locked'}{' '}
+        {replacing
+          ? 'Redrafting ' + replacing
+          : running?.command === 'prove'
+            ? 'Requesting verification'
+            : pendingReceipt && !running
+              ? 'Checking saved work'
+              : working
+                ? 'Preparing tests'
+                : resume || repeatFailures.size || failures.size
+                  ? 'Preparation paused'
+                  : 'Success criteria locked'}{' '}
         ·{' '}
         {running?.command === 'prove'
           ? submitted.size + ' of ' + names.length + ' requests recorded'
           : names.length - pending.length + ' of ' + names.length + ' cases saved'}
       </p>
       {running?.command === 'prove' && (
-        <p>Verification continues in the workspace. Reopening this study will check the same runs.</p>
+        <p>
+          Verification continues in the workspace. Check Activity for progress. Reopening this study will check the same
+          runs.
+        </p>
       )}
       {notice && <p role="alert">{notice}</p>}
       {canReviewSaved && startFresh && (
@@ -663,7 +687,7 @@ function Preparation({
           </Button>
         </div>
       )}
-      {running?.command === 'prepare' && running.latestEvent?.taskSlug && (
+      {running?.command === 'prepare' && !replacing && running.latestEvent?.taskSlug && (
         <p className="break-words">
           {running.latestEvent.phase === 'staging'
             ? 'Saving'
@@ -813,20 +837,26 @@ function ContinueBatch({ onContinue, saved, total }: { onContinue: () => void; s
 type Receipts = ReturnType<typeof taskReceipts>;
 function ReviewedTests({
   entries,
+  operations,
+  proofRequested,
+  onReplace,
   submitted,
   study,
   disabled,
   onApplied,
   onCorrected,
 }: {
-  entries: Array<{ op: StudioOperation; ref: StudioOperation['tasks'][number] }>;
+  entries: Array<{ op: StudioOperation; ref: StudioTaskReference }>;
+  operations: StudioOperation[];
+  proofRequested: boolean;
+  onReplace?: (ref: StudioTaskReference) => void;
   submitted: Receipts['submitted'];
   study: StudySpecRevision;
   disabled: boolean;
   onApplied: () => void;
   onCorrected: (op?: StudioOperation) => void;
 }) {
-  const [drafts, setDrafts] = useState<StudyTaskFilesProposal[]>();
+  const [drafts, setDrafts] = useState<Awaited<ReturnType<typeof reviewTask>>[]>();
   const [checked, setChecked] = useState(0);
   const [failed, setFailed] = useState(false);
   const [retry, setRetry] = useState(0);
@@ -915,16 +945,80 @@ function ReviewedTests({
         {checked} of {entries.length} cases checked.
       </p>
     );
-  return (
+  if (!user) return null;
+  // Reviews are collected in entry order. Bind a paid redraft to the exact
+  // files reviewed, even if the latest preparation was for a different case.
+  const affected = entries.filter((_, i) => drafts[i].unobservable);
+  const blocked = affected.length > 0;
+  const suite = (
     <PrepareTaskSuite
       study={study}
       drafts={drafts}
       prepared={entries.map((e) => e.ref)}
       recovered={[...submitted.values()]}
       corrected={entries.filter(({ op }) => op.corrects).map(({ ref }) => ref.taskSlug)}
-      onCorrected={onCorrected}
-      disabled={disabled}
+      onCorrected={blocked ? undefined : onCorrected}
+      disabled={disabled || blocked}
       onApplied={onApplied}
     />
+  );
+  if (!blocked) return suite;
+  return (
+    <section className="min-w-0 space-y-3 text-sm">
+      <h3 className="font-semibold">Verification is paused</h3>
+      <p>A check in each case below always reports missing evidence. Even the reference answer can’t pass.</p>
+      {proofRequested && <p>Verification was already requested. Check Activity for details.</p>}
+      {affected.map(({ ref }) => {
+        const { taskSlug } = ref;
+        const attempt = operations.find((op) => op.replacingUnobservable === taskSlug);
+        const allowed = onReplace && (!attempt || attempt.canRetryReplacement === true);
+        const goal = study.claims_matrix?.rows.find((r) => r.task_slug === taskSlug)?.prompt_goal;
+        return (
+          <div key={taskSlug} className="space-y-2 break-words rounded border p-3">
+            <p>
+              <strong>{taskSlug}</strong>
+              {goal && goal !== taskSlug && ' · ' + goal}
+            </p>
+            {attempt && (
+              <p role="alert">
+                Redrafting stopped. Your original files are saved.{' '}
+                {!allowed && !proofRequested && 'Check Activity before continuing.'}
+              </p>
+            )}
+            {allowed && (
+              <details>
+                <summary className="cursor-pointer font-medium text-link">Review and redraft {taskSlug}</summary>
+                <p className="my-2">
+                  Redrafting uses model credits. I’ll keep the original files and leave all other cases unchanged.
+                  You’ll review the new test before verification.
+                </p>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  className="h-auto min-h-10 max-w-full whitespace-normal break-all"
+                  data-testid={'redraft-case-' + taskSlug}
+                  disabled={disabled}
+                  onClick={() => onReplace(ref)}
+                >
+                  {attempt ? 'Retry redrafting ' : 'Redraft '}
+                  {taskSlug}
+                </Button>
+              </details>
+            )}
+          </div>
+        );
+      })}
+      {submitted.size
+        ? suite
+        : drafts.map(({ taskSlug, files }) => (
+            <details key={taskSlug} className="rounded border p-2">
+              <summary className="cursor-pointer break-words">{taskSlug} · Saved files</summary>
+              {files.map(({ path, content }) => (
+                <TaskFilePreview key={path} path={path} content={content} />
+              ))}
+            </details>
+          ))}
+    </section>
   );
 }

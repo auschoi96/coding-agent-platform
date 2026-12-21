@@ -1513,13 +1513,188 @@ async function settle(action: () => void) {
   });
 }
 
-function agentView(key: string) {
+function agentView(key: string, current = study) {
   return (
     <MemoryRouter key={key}>
-      <AgentSetup study={study} disabled={false} onSeal={vi.fn()} />
+      <AgentSetup study={current} disabled={false} onSeal={vi.fn()} />
     </MemoryRouter>
   );
 }
+
+it('redrafts just one reviewed case, waits out stale activity and keeps thirteen originals for explicit proof', async () => {
+  const { names, previous, accepted, snapshot } = pausedCases(14);
+  const tasks = names.map((taskSlug, i) => ({
+    taskSlug,
+    stagingId: 'stg-' + (i + 1).toString(16).repeat(24),
+    taskChecksum: digest,
+  }));
+  const original: StudioOperation = { ...previous, status: 'ready', failures: [], tasks: tasks.slice(0, 13) };
+  const latest = { ...original, operationId: 'e'.repeat(64), tasks: tasks.slice(13) };
+  const ref = tasks[5];
+  const running = { ...accepted, replacingUnobservable: ref.taskSlug };
+  const replacement = { ...ref, stagingId: 'stg-' + 'f'.repeat(24), taskChecksum: release };
+  let visible: StudioOperation[] = [];
+  let finishReview!: () => void;
+  respond = (path, value) => {
+    if (path === experience) return snapshot(...visible, latest, original);
+    if (path === operations) return Response.json({ operation: running, replayed: false }, { status: 202 });
+    if (path.includes('/tasks/')) {
+      const taskSlug = path.split('/').pop()!;
+      const changed = path.includes(running.operationId);
+      const review = {
+        ...drafts[0],
+        taskSlug,
+        files: [{ path: 'solution/solve.sh', content: (changed ? 'New ' : 'Original ') + taskSlug }],
+        ...(taskSlug === ref.taskSlug && !changed && { unobservable: true }),
+      };
+      if (taskSlug === names[13] && !posts.length)
+        return new Promise<Response>((resolve) => {
+          finishReview = () => resolve(Response.json(review));
+        });
+      return review;
+    }
+    return value;
+  };
+  await settle(() => app.rerender(agentView('redraft', snapshot().study)));
+  const action = 'redraft-case-' + ref.taskSlug;
+  expect(calls.filter((p) => p.includes('/tasks/'))).toHaveLength(14);
+  expect(find(action)).toBeUndefined();
+  expect(find('suite-prepare')).toBeUndefined();
+  await settle(finishReview);
+  expect(dom.container.textContent).toContain(
+    'A check in each case below always reports missing evidence. Even the reference answer can’t pass.'
+  );
+  expect(dom.container.textContent).toContain('uses model credits');
+  expect(dom.container.textContent).toContain('Original case-6');
+  expect(find('suite-prepare')).toBeUndefined();
+  expect(find('redraft-case-case-1')).toBeUndefined();
+  expect(writes()).toEqual([]);
+  await click(action, true);
+  expect(posts[0].body).toEqual({
+    command: { kind: 'prepare', taskSlugs: [ref.taskSlug], replaceUnobservable: ref },
+    revision: study.revision_num,
+    checkpoint: 1,
+    resumeFrom: latest.operationId,
+  });
+  expect(find('guided-draft-summary')?.textContent).toContain('Redrafting case-6');
+  expect(find(action)).toBeUndefined();
+  visible = [running];
+  await advance(3500);
+  expect(find(action)).toBeUndefined();
+  expect(find('suite-prepare')).toBeUndefined();
+  visible = [{ ...running, version: 4, status: 'ready', tasks: [replacement] }];
+  await advance(3500);
+  expect(find(action)).toBeUndefined();
+  expect(dom.container.textContent).toContain('New case-6');
+  expect(dom.container.textContent.match(/Original case-/g)).toHaveLength(13);
+  expect(find('suite-prepare')?.textContent).toBe('Verify tests');
+  expect(button('suite-prepare').disabled).toBe(false);
+  await advance(60000);
+  expect(writes()).toEqual([operations]);
+});
+
+it('allows a full-length case name to wrap inside the redraft button on narrow screens', async () => {
+  const taskSlug = 'a'.repeat(64);
+  const row = { ...study.claims_matrix!.rows[0], task_slug: taskSlug };
+  const current = { ...study, claims_matrix: { suite_name: suitePath, rows: [row] } };
+  const operation = { ...saved, tasks: [{ ...prepared[0], taskSlug }] };
+  respond = (path, value) => {
+    if (path === experience) return { study: current, operations: [operation] };
+    if (path.endsWith('/tasks/' + taskSlug)) return { ...drafts[0], taskSlug, unobservable: true };
+    return value;
+  };
+  await settle(() => app.rerender(agentView('long-name', current)));
+  const action = 'redraft-case-' + taskSlug;
+  expect(find(action)?.textContent).toBe('Redraft ' + taskSlug);
+  expect(controlProps<{ className: string }>(action).className.split(' ')).toEqual(
+    expect.arrayContaining(['h-auto', 'max-w-full', 'whitespace-normal', 'break-all'])
+  );
+  expect(writes()).toEqual([]);
+});
+
+it('uses only the latest retry permission per affected case and the newest preparation for the request', async () => {
+  vi.useFakeTimers();
+  const first = {
+    ...saved,
+    tasks: [],
+    status: 'failed',
+    operationId: '1'.repeat(64),
+    replacingUnobservable: 'north',
+    canRetryReplacement: true,
+  };
+  const second = { ...first, operationId: '2'.repeat(64), replacingUnobservable: 'south' };
+  const last = { ...first, operationId: '3'.repeat(64), canRetryReplacement: undefined, status: 'reconcile' };
+  const refusal = { ...second, operationId: '4'.repeat(64), canRetryReplacement: undefined, version: 3 };
+  let visible = false;
+  respond = (path, value) => {
+    if (path === experience) return { study, operations: [...(visible ? [refusal] : []), last, second, first, saved] };
+    if (path.includes('/tasks/')) return { ...value, unobservable: true };
+    if (path === operations) return { operation: refusal, replayed: true };
+    return value;
+  };
+  await settle(() => app.rerender(agentView('retry')));
+  expect(find('redraft-case-north')).toBeUndefined();
+  expect(find('redraft-case-south')?.textContent).toContain('Retry');
+  expect(dom.container.textContent).toContain('Redrafting stopped');
+  expect(writes()).toEqual([]);
+  await click('redraft-case-south', true);
+  expect(posts[0].body).toMatchObject({
+    command: { kind: 'prepare', taskSlugs: ['south'], replaceUnobservable: prepared[1] },
+    resumeFrom: last.operationId,
+  });
+  expect(find('redraft-case-south')).toBeUndefined();
+  expect(find('guided-draft-summary')?.textContent).toContain('Checking saved work');
+  visible = true;
+  await advance(60000);
+  expect(find('redraft-case-south')).toBeUndefined();
+  expect(find('suite-prepare')).toBeUndefined();
+  expect(dom.container.textContent).toContain('south café');
+  expect(writes()).toEqual([operations]);
+});
+
+it.each(['refusal', 'wrong case', 'old receipt'])(
+  'keeps the original review after a redraft response with %s',
+  async (issue) => {
+    respond = (path, value) => {
+      if (path.endsWith('/tasks/north')) return { ...value, unobservable: true };
+      if (path === operations) {
+        if (issue === 'refusal') return Response.json({ error: 'internal detail' }, { status: 409 });
+        const operationId = issue === 'old receipt' ? saved.operationId : 'd'.repeat(64);
+        return {
+          operation: { ...saved, operationId, replacingUnobservable: issue === 'wrong case' ? 'south' : 'north' },
+        };
+      }
+      return value;
+    };
+    await settle(() => app.rerender(agentView('conflict')));
+    await click('redraft-case-north', true);
+    expect(dom.container.textContent).toContain('I couldn’t confirm the new draft');
+    expect(dom.container.textContent).not.toContain('internal detail');
+    expect(dom.container.textContent).toContain('north café');
+    expect(find('redraft-case-north')).toBeUndefined();
+    expect(find('suite-prepare')).toBeUndefined();
+    expect(writes()).toEqual([operations]);
+  }
+);
+
+it.each([0, 1])('keeps unobservable files read-only after a proof request with %i submissions', async (count) => {
+  const proof = { ...submitted, status: 'failed', tasks: recovered.slice(0, count) };
+  respond = (path, value) => {
+    if (path === experience) return { study, operations: [proof, saved] };
+    if (path.endsWith('/tasks/south')) return { ...value, unobservable: true };
+    return value;
+  };
+  await settle(() => app.rerender(agentView('proof')));
+  expect(dom.container.textContent).toContain('Activity');
+  expect(dom.container.textContent).toContain('south café');
+  expect(find('redraft-case-south')).toBeUndefined();
+  if (count) {
+    expect(dom.container.textContent).toContain('1 of 2 tests verified');
+    expect(button('suite-prepare').disabled).toBe(true);
+    await settle(button('suite-prepare').onClick);
+  } else expect(find('suite-prepare')).toBeUndefined();
+  expect(writes()).toEqual([]);
+});
 
 it('restores a running proof across navigation, keeps another pass visible, and never requests new work', async () => {
   vi.useFakeTimers();

@@ -567,6 +567,18 @@ it('does not offer rejected checks or treat a malformed copy as an ordinary save
   expect(elements('STRONG')[0].textContent).toBe('north, south, west');
 });
 
+it('keeps thirteen reusable drafts and explains why a check cannot pass for the remaining case', async () => {
+  const rejected = Response.json({ error: 'internal detail', reason: 'unobservable' }, { status: 422 });
+  await show([...saved, { hint: draft('west', 'e').hint, preview: rejected }], false, allCases);
+  expect(dom.container.textContent).toContain('saved draft for west');
+  expect(dom.container.textContent).toContain('even the reference answer can’t pass');
+  expect(dom.container.textContent).not.toMatch(/internal detail|skipped checks|could not be verified/);
+  expect(savedInputs()).toHaveLength(13);
+  expect(reuse()?.textContent).toBe('Reuse 13 saved tests and draft 1');
+  control(reuse()!).onClick();
+  expect(onReuse).toHaveBeenCalledExactlyOnceWith(saved.map((item) => item.ref));
+});
+
 it('checks every version, lets the user switch, and attaches only the chosen reference', async () => {
   const read = await show([north, other]);
   expect(read).toHaveBeenCalledTimes(2);
