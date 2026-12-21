@@ -1927,6 +1927,11 @@ export function registerStudyRoutes(
 
         const issue = lookupPlanError(latest.purpose_brief, claimsMatrix.rows, !armsPlan.baseline_only);
         if (issue) throw new StudyRefused(issue);
+        if (latest.claims_matrix?.rows.some((row) => row.lookup) && !claimsMatrix.rows.some((row) => row.lookup)) {
+          throw new StudyRefused(
+            'The saved plan contains lookup cases. Review a revised plan before removing all of them.'
+          );
+        }
         if (claimsMatrix.rows.some((row) => row.lookup)) {
           try {
             await verifyInstalledLookups(

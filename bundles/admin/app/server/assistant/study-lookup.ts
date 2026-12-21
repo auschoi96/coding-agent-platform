@@ -1,7 +1,6 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { METRIC_NAME_RE } from '../../shared/metric-spec-contract';
-import { STUDIO_MCP_SERVER } from '../../shared/studio-arm-pins';
 import { ontologyRequested } from '../../shared/studio-provision';
 import {
   canonicalJsonStringify,
@@ -74,10 +73,7 @@ export function lookupPlanError(brief: StudyPurposeBrief | null, rows: StudyClai
   if (targeted.length && (!compare || intent?.kind !== 'tool' || !intent.target))
     return 'Use a named tool comparison for lookup cases.';
   if (!compare || intent?.kind !== 'tool') return;
-  if (
-    !targeted.length &&
-    (ontologyRequested({ purpose_brief: brief }) || intent.target?.toLowerCase() === STUDIO_MCP_SERVER)
-  )
+  if (!targeted.length && ontologyRequested({ purpose_brief: brief, claims_matrix: { rows } }))
     return 'This comparison needs a lookup case with a required business metric, a source, the approved rule and a plausible alternative. Ask for the missing reference if necessary. Other cases can be controls.';
   if (targeted.some((row) => conflicts(row.prompt_goal, row.lookup!)))
     return 'Leave the approved rule out of the lookup question and allow the agent to consult the source. Only grading is offline.';

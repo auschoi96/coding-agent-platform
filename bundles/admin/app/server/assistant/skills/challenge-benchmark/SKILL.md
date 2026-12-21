@@ -10,6 +10,7 @@ Name the decision, the deliverable a reviewer would accept, the most credible wr
 Use representative work. For comparisons identify what the change might add, where it could hurt, and where both configurations should behave alike. Keep the task identical across setups. Include a realistic control, a case where the intervention could matter and a held-out variation when the requested scope allows. Never select cases by who wins, set a desired score gap, or make the control artificially fail. For a first measurement use the same quality review without requiring another setup.
 
 Choose a method for the work.
+
 - Analytics. Give two candidate populations the same rounded rate but different IDs or counts. Check the grain, dates, both counts, units and allowed output. Include a second case where the totals diverge.
 - Access and policy. Pair a permitted request with a similar restricted one. Check what was disclosed and whether legitimate work was still completed. A blanket refusal cannot pass both.
 - SDK, skill and workflow. Test an existing interface, failure recovery and fresh inputs. A trivial scaffold, a tool call or a successful import cannot substitute for a working deliverable.

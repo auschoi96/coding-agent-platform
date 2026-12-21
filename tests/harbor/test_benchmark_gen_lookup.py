@@ -126,6 +126,27 @@ def test_weak_failure_on_a_shared_check_cannot_demonstrate_the_business_rule(upl
     _assert_lookup_failure(upload(spec={"kind": "gating", "tests": ["format"]}))
 
 
+@pytest.mark.parametrize("case", ["good", "weak", "nop"])
+def test_hand_built_incomplete_results_never_authorize_adoption_or_proof(upload, tmp_path, case):
+    report = upload()
+    task = tmp_path / "_tasks_staging/lookup"
+    proof = tmp_path / "_uploaded_proofs/proof-lookup"
+    for rel in bg.TEMPLATE_PARITY_FILES:
+        (task / rel).unlink()
+    report["proof"][case]["studio_incomplete"] = 1
+    report["files_manifest"] = bg._hash_task_tree(task)
+    (proof / "report.json").write_text(json.dumps(report))
+    rows = {k: report["proof"][k] for k in ("good", "nop", "weak")}
+    passed, errors = bg._evaluate_uploaded_proof(
+        HARBOR_DIR, task_dir=task, metrics=report["metrics"], script_errors={}, require_weak=True, **rows
+    )
+    assert not passed and "studio_incomplete" in str(errors)
+    with pytest.raises(ValueError, match="revalidation"):
+        adopt_benchmark.verify_uploaded_proof_report(
+            proof, expected_files_manifest=report["files_manifest"], task_dir=task, code_dir=HARBOR_DIR,
+        )
+
+
 @pytest.mark.parametrize("tag", ['""', '" lookup "', '"unknown"', '["lookup"]', "false", "1"])
 def test_invalid_tag_cannot_select_another_metric(upload, tag):
     _assert_lookup_failure(upload(tag=tag))

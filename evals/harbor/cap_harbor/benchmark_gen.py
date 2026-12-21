@@ -1507,6 +1507,10 @@ def _evaluate_uploaded_proof(
       `good >= 1.0`, `nop == 0.0`, optional `weak < 1.0`, zero `script_errors`, and `integrity >= 1.0` whenever
       an `integrity` key is reported.
     """
+    # Diagnostic zeros can look like successful negative controls. Reject
+    # incomplete grading for every verifier, including hand-built uploads.
+    if any(isinstance(row, dict) and "studio_incomplete" in row for row in (good, nop, weak)):
+        return False, ["studio_incomplete invalidates the proof"]
     # Only a staged weak fixture can provide the counterexample for a lookup.
     if not _studio_lookup_metric_passes(task_dir, metrics, good, weak if require_weak else None):
         return False, [

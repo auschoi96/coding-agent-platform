@@ -92,6 +92,13 @@ describe('Source-dependent benchmarks', () => {
       )
     ).toMatch(/needs a lookup/);
     expect(lookupPlanError(brief, controls, false)).toBeUndefined();
+    const ordinary = {
+      ...brief,
+      summary: 'Compare a general assistant with the full Genie One service.',
+      execution: { ...brief.execution!, target: 'system.ai.genie_one_mcp' },
+    };
+    expect(lookupPlanError(ordinary, controls, true)).toBeUndefined();
+    expect(lookupPlanError(ordinary, rows, true)).toBeUndefined();
     expect(lookupPlanError(brief, rows, false)).toMatch(/tool comparison/);
     expect(lookupPlanError(brief, rows, true)).toBeUndefined();
     const demo = sample.design as { tasks: unknown[] };
