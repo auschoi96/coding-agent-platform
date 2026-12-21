@@ -166,8 +166,13 @@ def arms_run(monkeypatch, capsys, logged=("job-2", "job-2-fast"), argv=("--print
 
 
 def test_an_arms_run_judges_each_candidate_against_current_and_prints_the_table(monkeypatch, capsys):
+    aa, aa_writes = arms_run(monkeypatch, capsys, candidate_model="anthropic/c.cap_gateway.coding_default")
+    assert aa_writes == []
+    assert "| fast (A/A) |" in aa and "never counts toward the validation's A/A row" in aa
+
     out, writes = arms_run(monkeypatch, capsys)
     assert writes == []
+    assert "(A/A)" not in out
     assert "print-only: job-2 would read" in out and "print-only: job-2-fast would read" in out
     assert '"baseline_run_ids": [\n    "job-2"\n  ]' in out  # the candidate is judged against current
     assert "| Arm | Model | PASS / FAIL / ERR |" in out and "| current | anthropic/c.cap_gateway.coding_default | 18 / 0 / 0 |" in out
@@ -202,13 +207,6 @@ def test_a_candidate_error_other_than_not_judged_fails_the_task(monkeypatch, cap
     with pytest.raises(RuntimeError, match="the candidate's write failed"):
         arms_run(monkeypatch, capsys, argv=("--results-table", "r"))
     assert issubclass(gate.NotJudged, RuntimeError)
-
-
-def test_an_arm_that_changes_nothing_under_test_is_labelled_aa(monkeypatch, capsys):
-    out, _ = arms_run(monkeypatch, capsys, candidate_model="anthropic/c.cap_gateway.coding_default")
-    assert "| fast (A/A) |" in out and "never counts toward the validation's A/A row" in out
-    out, _ = arms_run(monkeypatch, capsys)
-    assert "(A/A)" not in out
 
 
 def test_a_candidate_without_an_mlflow_run_is_listed_and_current_stands(monkeypatch, capsys):

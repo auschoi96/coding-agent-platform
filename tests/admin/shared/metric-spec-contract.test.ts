@@ -316,9 +316,10 @@ describe('metric-spec-contract (A2b requested metrics v1 + v2 wire shape)', () =
       provenance: 'in-container',
     });
     expect(validateRequestedMetricsSpec([wireRmsd]).ok).toBe(true);
-    expect(formatMetricDeclarationSummary(wireRmsd)).toContain('lower is better');
-    expect(formatMetricDeclarationSummary(wireRmsd)).toContain('[0, 20] Å');
-    expect(formatMetricDeclarationSummary(wireRmsd)).toContain('in-container');
+    const summary = formatMetricDeclarationSummary(wireRmsd);
+    expect(summary).toContain('lower is better');
+    expect(summary).toContain('[0, 20] Å');
+    expect(summary).toContain('in-container');
 
     // Draft validation catches inverted range, >16 unit, and gating+collector
     expect(metricDraftRowError({ ...rmsd, rangeMin: '20', rangeMax: '10' }, 0, [rmsd])).toContain('must be less than');

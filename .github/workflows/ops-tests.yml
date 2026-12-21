@@ -64,6 +64,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: hashicorp/setup-terraform@dfe3c3f87815947d99a8997f908cb6525fc44e9e # v4.0.1
         with:
           terraform_version: 1.17.1
@@ -87,8 +88,24 @@ jobs:
         run: df -h
       # A passed test's tmp_path is deleted when the test ends (policy failed; `none` keeps every one until the session ends). Kept,
       # test_bootstrap.py's release trees alone leave 15 GB, more than a hosted runner has free: both jobs ended "No space left on device".
-      - name: Tests
-        run: .venv/bin/python -m pytest -q -p no:cacheprovider -o tmp_path_retention_policy=failed tests/ops
+      # Always run the full 3.10 notebook suite below. Only narrow the second
+      # run when the PR merge commit and its base prove the installer is unchanged.
+      - name: Operations and installer compatibility
+        env:
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" != pull_request || -z "$PR_BASE" ]] ||
+             ! git diff --quiet "$PR_BASE" HEAD -- ops/ tests/ops/ evals/harbor/build_wheel.py .github/workflows/ops-tests.yml; then
+            exec .venv/bin/python -m pytest -q -p no:cacheprovider -o tmp_path_retention_policy=failed tests/ops
+          fi
+          .venv/bin/python -m pytest -q -p no:cacheprovider -o tmp_path_retention_policy=failed tests/ops --ignore=tests/ops/test_bootstrap.py
+          .venv/bin/python -m pytest -q -p no:cacheprovider -o tmp_path_retention_policy=failed \
+            tests/ops/test_bootstrap.py::test_the_notebook_is_databricks_notebook_source_and_installs_the_sdk_these_tests_use \
+            tests/ops/test_bootstrap.py::test_every_client_call_the_notebook_makes_is_one_the_sdk_has \
+            tests/ops/test_bootstrap.py::test_the_rendered_inputs_give_every_bundle_its_values \
+            tests/ops/test_bootstrap.py::test_unicode_15_1_pinned_table_escapes_and_refuses_0890_13439_on_py310 \
+            tests/ops/test_bootstrap.py::test_install_starts_the_job_waits_for_its_run_and_shows_cap_deploys_steps \
+            tests/ops/test_bootstrap.py::test_the_recovery_notebook_loads_the_releases_own_bootstrap_from_the_stored_zip
       - name: Disk after the tests
         if: always()
         run: df -h

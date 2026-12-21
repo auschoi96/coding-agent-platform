@@ -180,20 +180,29 @@ def _extract_code_dir_values(argv: list[str]) -> list[str]:
     return values
 
 
-@pytest.mark.parametrize("job_name,task_key,argv", _WHEEL_TASKS, ids=[f"{j}.{t}" for j, t, _ in _WHEEL_TASKS])
-def test_job_wheel_task_default_argv_parses_cleanly(job_name: str, task_key: str, argv: list[str]):
+def _default_commands():
+    # Expand every task first. Only byte-identical argument vectors (including
+    # the entry script) share a subprocess. Keep each task visible on failure.
+    commands: dict[tuple[str, ...], list[str]] = {}
+    for job, task, argv in _WHEEL_TASKS:
+        commands.setdefault(tuple(argv), []).append(f"{job}.{task}")
+    return [pytest.param(", ".join(tasks), list(argv), id="+".join(tasks)) for argv, tasks in commands.items()]
+
+
+@pytest.mark.parametrize("tasks,argv", _default_commands())
+def test_job_wheel_task_default_argv_parses_cleanly(tasks: str, argv: list[str]):
     undeclared = [arg for arg in argv if "<undeclared:" in arg]
-    assert not undeclared, f"{job_name}.{task_key} references undeclared job.parameters: {undeclared}"
+    assert not undeclared, f"{tasks} references undeclared job.parameters: {undeclared}"
     for code_dir_val in _extract_code_dir_values(argv[1:]):
         code_dir_path = Path(code_dir_val)
         assert not code_dir_val.startswith("@kit"), (
-            f"{job_name}.{task_key} has unexpanded --code-dir value {code_dir_val!r}"
+            f"{tasks} has unexpanded --code-dir value {code_dir_val!r}"
         )
         assert code_dir_path.is_dir(), (
-            f"{job_name}.{task_key} --code-dir does not resolve to an existing directory: {code_dir_val!r}"
+            f"{tasks} --code-dir does not resolve to an existing directory: {code_dir_val!r}"
         )
     script = REPO / argv[0]
-    assert script.is_file(), f"{job_name}.{task_key} entry script not found: {script}"
+    assert script.is_file(), f"{tasks} entry script not found: {script}"
     proc = subprocess.run(
         [sys.executable, "-I", "-c", _HARNESS, str(script), *argv[1:]],
         capture_output=True,
@@ -203,7 +212,7 @@ def test_job_wheel_task_default_argv_parses_cleanly(job_name: str, task_key: str
         check=False,
     )
     assert proc.returncode == 0 and "ARGV_SMOKE_PARSED" in proc.stdout, (
-        f"{job_name}.{task_key} ({argv[0]}) failed default-argv parse (rc={proc.returncode}):\n"
+        f"{tasks} ({argv[0]}) failed default-argv parse (rc={proc.returncode}):\n"
         f"stdout: {proc.stdout}\nstderr: {proc.stderr}"
     )
 

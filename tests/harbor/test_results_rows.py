@@ -228,14 +228,12 @@ CATEGORIES = {
 }
 
 
-@pytest.mark.parametrize("category,name", [(c, n) for c, names in CATEGORIES.items() for n in names])
-def test_failure_category_of_every_listed_exception(category, name):
-    assert failure_category(name) == category
-
-
-def test_the_category_table_covers_harbors_list():
-    # A name Harbor adds or drops in an upgrade shows up here, so its category is decided on purpose.
-    assert sorted(n for names in CATEGORIES.values() for n in names) == sorted(ERROR_POLICIES)
+def test_failure_categories_match_harbors_complete_exception_table():
+    # Compare full pairs so the diff names additions, removals and reclassifications.
+    # Sorting preserves duplicate entries in the expected table.
+    expected = sorted((name, category) for category, names in CATEGORIES.items() for name in names)
+    actual = sorted((name, failure_category(name)) for name in ERROR_POLICIES)
+    assert actual == expected
 
 
 def test_an_unlisted_exception_is_unclassified_and_graded_as_the_agents(tmp_path):

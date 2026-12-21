@@ -673,8 +673,9 @@ describe('StudyReadoutView customer metrics', () => {
         },
       });
     expect(calls([genie])).toContain('Unity Ontology calls recorded in 0 of 3');
-    expect(calls([genie, service.tools[1]])).toContain('ontology_get_asset_info in 1 trial');
-    expect(calls([genie, service.tools[1]])).not.toContain('Unity Ontology calls recorded in 2');
+    const mixedCalls = calls([genie, service.tools[1]]);
+    expect(mixedCalls).toContain('ontology_get_asset_info in 1 trial');
+    expect(mixedCalls).not.toContain('Unity Ontology calls recorded in 2');
   });
 
   it('labels the two measured configurations even when the standalone run has no prior baseline', () => {
@@ -1141,8 +1142,9 @@ describe('StudyReadoutView customer metrics', () => {
       expect(output).not.toContain('Pass rates matched on');
     }
     arm.evidence.tasks[6].pairedOutcome.trials = 3;
-    expect(show()).toContain('Individual task results could still differ.');
-    expect(show()).not.toMatch(/Gains on some tasks|Pass rates matched on/);
+    const unequalTrials = show();
+    expect(unequalTrials).toContain('Individual task results could still differ.');
+    expect(unequalTrials).not.toMatch(/Gains on some tasks|Pass rates matched on/);
   });
 
   it.each([
@@ -1432,11 +1434,12 @@ describe('Studio P5-1: StudyReadoutView UI states (server-backed 4-field partial
           }}
         />
       );
-    expect(render()).toContain('1 of 1 planned tasks observed');
-    expect(render()).toContain('Missing · diff_line_count');
-    expect(render()).toContain('95% interval -10.0 to +60.0 points');
-    expect(render()).toContain('/evals?run=job-1-new');
-    expect(render()).toContain('Decision unresolved');
+    const observed = render();
+    expect(observed).toContain('1 of 1 planned tasks observed');
+    expect(observed).toContain('Missing · diff_line_count');
+    expect(observed).toContain('95% interval -10.0 to +60.0 points');
+    expect(observed).toContain('/evals?run=job-1-new');
+    expect(observed).toContain('Decision unresolved');
     expect(render('incomplete')).not.toContain('claim-coverage');
     const perTask = makeStudy();
     perTask.metrics = ['checks', 'other_required'].map((name) => ({
@@ -1458,8 +1461,9 @@ describe('Studio P5-1: StudyReadoutView UI states (server-backed 4-field partial
     task.required_metrics = ['other_required'];
     expect(render('inconclusive', perTask)).toContain('Missing · other_required');
     evidence.tasks.push({ ...evidence.tasks[0], checksum: 'c'.repeat(64) });
-    expect(render()).toContain('0 of 1 planned tasks observed');
-    expect(render()).toContain('Multiple task identities');
+    const ambiguous = render();
+    expect(ambiguous).toContain('0 of 1 planned tasks observed');
+    expect(ambiguous).toContain('Multiple task identities');
     evidence.revision = 5;
     expect(render()).not.toContain('claim-coverage');
   });
