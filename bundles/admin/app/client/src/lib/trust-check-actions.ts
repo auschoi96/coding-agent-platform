@@ -27,6 +27,8 @@ import { BYO_COMBINED_SLUG_RE, STUDY_ID_RE, type StudySpecRevision } from '../..
 const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 const KNOWN_ANSWER_CHECK_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
+export const CALIBRATION_WORKERS = 4;
+
 export const PLAN_ONLY_INSTRUCTIONS =
   'Planning only. Explain the intended approach. Do not create or change any files. Do not perform the implementation. Do not access external tools or data.';
 export const REPEATABILITY_NOTICE =
@@ -124,9 +126,8 @@ export function resolveStudyTrustLaunchContext(study: StudySpecRevision): StudyT
   const rawJobKey = study.arms_plan?.job_key;
   const lockedJobKey = isAllowedEvalJobKey(rawJobKey) ? rawJobKey : null;
   const defaultAttempts = clampInt(study.arms_plan?.attempts, 3, 1, MAX_EVAL_ATTEMPTS);
-  // A higher measurement setting is not consent to use more workers for the
-  // three calibration setups. Respect a deliberately lower single-worker plan.
-  const defaultConcurrency = study.arms_plan?.n_concurrent === 1 ? 1 : 2;
+  // Calibration has its own review. Keep an explicitly serial plan serial by default.
+  const defaultConcurrency = study.arms_plan?.n_concurrent === 1 ? 1 : CALIBRATION_WORKERS;
   const currentModel = study.arms_plan?.current_model?.trim() || null;
 
   return {

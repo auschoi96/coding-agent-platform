@@ -759,12 +759,12 @@ measurement requires separate approval.
 the actual measurement. Check the planned trial count before approving. For example, 14 cases with five
 attempts and three setups means 210 calibration trials. The measurement has its own approval.
 
-Studio normally uses two workers per setup for this check. A study set to one worker keeps that
-lower default. Select **Use up to 4 workers per setup for this check** before reviewing the cost
-to run more cases in parallel. With three setups this can use up to 12 Sandboxes at once.
-Use the default if model rate limits or Sandbox capacity are tight. More workers can shorten the
-wait but can also cause throttling. The number of attempts, grading rules and worker count for
-the separately approved measurement stay the same.
+Studio defaults to four workers per setup for the consistency check. Three setups can use up to
+12 Sandboxes at once. If model rate limits or Sandbox capacity are tight, clear **Use up to 4
+workers per setup for this check** before reviewing the cost to use two workers per setup.
+Studies explicitly set to one worker keep that lower default. The review shows the selected
+worker count. The trial count, grading rules and worker count for the separately approved
+measurement stay the same.
 
 During calibration, Studio can show the Job phase, elapsed time including the queue, completed rounds
 reported by every setup, and delayed model activity. Request counts include retries and cannot establish

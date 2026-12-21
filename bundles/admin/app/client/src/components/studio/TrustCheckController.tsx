@@ -73,6 +73,9 @@ function ScopedTrustCheck({
     knownAnswerCompleted,
   });
   const { state } = launch;
+  // Guided review unmounts the panel. Retain an explicit choice through cancel
+  // and retry, scoped to this caller, revision, and lock.
+  const [workers, setWorkers] = useState<number>();
   const [stopped, setStopped] = useState(false);
   const followGuidedRun =
     state.kind === 'confirmed' && state.guided && state.launchKind === 'calibration' && !incompleteLaunch(state.result);
@@ -198,6 +201,8 @@ function ScopedTrustCheck({
       busy={busy || launch.busy || state.kind === 'reviewing'}
       onRefresh={onRefresh}
       onLaunchKnownAnswer={launch.onLaunchKnownAnswer}
+      workers={workers}
+      onWorkersChange={setWorkers}
       onLaunchCalibration={recovered ? undefined : launch.onLaunchCalibration}
       onProceedStep9={onProceedStep9}
     />
