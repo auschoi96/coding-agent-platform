@@ -2,10 +2,14 @@
 
 ## What changes
 
-The optional four-worker setting applies to one calibration. It increases the maximum number of
-cases in flight in each setup. Each attempt still covers the same tasks and controls. A 14-case
-study with five attempts and three setups still plans 210 trials. The separate measurement uses
-the worker count sealed in the study. Changing speed cannot bypass the study reservation.
+Each calibration defaults to four workers per setup unless the study explicitly uses one.
+Clearing the option selects two workers for a standard study or one for a single-worker study.
+A 14-case study with five attempts and three setups still plans 210 trials. The separate measurement
+uses the worker count sealed in the study. Changing speed cannot bypass the study reservation.
+The guided and manual tests in `TrustCheckController.test.tsx` compare the default and lower
+settings with the prepare request and review card. A mismatched worker count blocks confirmation.
+Cancelling a review keeps the selected count for that visit. Opening a different study or
+revision resets the selection.
 
 Studio checks status every 15 seconds during scoring. When the Job reports that it is finishing,
 or all known-answer checks have reported, Studio asks again after five seconds for up to six

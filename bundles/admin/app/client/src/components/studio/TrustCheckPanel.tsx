@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import {
   Alert,
   AlertDescription,
@@ -21,6 +20,7 @@ import { studioText } from '@/lib/studio-language';
 import { isStudyStatusSealed } from '@/lib/studies';
 import { KNOWN_ANSWER_HONESTY_CAVEAT, evaluateStep9Gate, formatTrustPct } from '@/lib/trust-check';
 import {
+  CALIBRATION_WORKERS,
   calibrationControl,
   PLAN_ONLY_INSTRUCTIONS,
   REPEATABILITY_NOTICE,
@@ -44,6 +44,8 @@ export interface TrustCheckPanelProps {
   busy?: boolean;
   onRefresh?: () => void;
   onLaunchKnownAnswer?: () => void;
+  workers?: number;
+  onWorkersChange?: (workers: number) => void;
   onLaunchCalibration?: (workers?: number) => void;
   onProceedStep9?: () => void;
 }
@@ -56,34 +58,38 @@ function PlannedCalibration({
 }: {
   study: StudySpecRevision;
   workers?: number;
-  onChange?: (workers: number | undefined) => void;
+  onChange?: (workers: number) => void;
   busy: boolean;
 }) {
   const launch = resolveStudyTrustLaunchContext(study);
   if (!launch.ok || !launch.context.lockedJobKey) return null;
   const { defaultAttempts: attempts, defaultConcurrency } = launch.context;
+  const concurrency = workers ?? defaultConcurrency;
+  const lowerConcurrency = defaultConcurrency === 1 ? 1 : 2;
   const cases = new Set(study.claims_matrix?.rows.map((row) => row.task_slug)).size;
   // The default calibration runs current, its identical repeat, and the control.
   const setups = 3;
   return (
     <div className="rounded-md border bg-muted/40 px-3 py-2 tabular-nums" data-testid="calibration-scope">
       <p className="font-medium">{cases ? `${cases * attempts * setups} planned trials` : 'Planned check'}</p>
-      <CalibrationScale cases={cases} attempts={attempts} setups={setups} concurrency={workers ?? defaultConcurrency} />
+      <CalibrationScale cases={cases} attempts={attempts} setups={setups} concurrency={concurrency} />
       {onChange && (
         <label className="mt-2 flex items-start gap-2">
           <input
             type="checkbox"
             className="mt-1"
             data-testid="calibration-fast"
-            checked={workers === 4}
+            checked={concurrency === CALIBRATION_WORKERS}
             disabled={busy}
-            onChange={(event) => onChange(event.target.checked ? 4 : undefined)}
+            onChange={(event) => onChange(event.target.checked ? CALIBRATION_WORKERS : lowerConcurrency)}
           />
           <span>
-            <span className="font-medium">Use up to 4 workers per setup for this check</span>
+            <span className="font-medium">Use up to {CALIBRATION_WORKERS} workers per setup for this check</span>
             <span className="block text-xs text-muted-foreground">
-              This can finish sooner but uses up to 12 Sandboxes at once and may hit model rate limits. Your trial count
-              and measurement settings stay the same.
+              {concurrency === CALIBRATION_WORKERS
+                ? `Up to ${setups * concurrency} Sandboxes can run at once. Clear this option to use ${lowerConcurrency} ${lowerConcurrency === 1 ? 'worker' : 'workers'} per setup if you hit model rate limits.`
+                : `Up to ${setups * concurrency} Sandboxes can run at once. More workers may hit model rate limits.`}{' '}
+              Your trial count and measurement settings stay the same.
             </span>
           </span>
         </label>
@@ -101,11 +107,11 @@ export function TrustCheckPanel({
   busy = false,
   onRefresh,
   onLaunchKnownAnswer,
+  workers,
+  onWorkersChange,
   onLaunchCalibration,
   onProceedStep9,
 }: TrustCheckPanelProps) {
-  // ScopedTrustCheck remounts for a different caller, study, revision or lock.
-  const [workers, setWorkers] = useState<number>();
   const isStudyLocked =
     isStudyStatusSealed(study.status) && Boolean(study.study_lock_digest) && Boolean(study.value_card_digest);
   const reviewCalibration = onLaunchCalibration ? () => onLaunchCalibration(workers) : undefined;
@@ -113,7 +119,7 @@ export function TrustCheckPanel({
     <PlannedCalibration
       study={study}
       workers={workers}
-      onChange={reviewCalibration && canEdit && isStudyLocked ? setWorkers : undefined}
+      onChange={reviewCalibration && canEdit && isStudyLocked ? onWorkersChange : undefined}
       busy={busy}
     />
   );

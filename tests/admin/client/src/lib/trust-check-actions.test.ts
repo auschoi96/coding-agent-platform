@@ -84,18 +84,20 @@ describe('trust-check-actions', () => {
 
   it.each([
     [1, 1],
-    [2, 2],
-    [3, 2],
-    [4, 2],
-  ])('defaults to at most two workers when measurement is set to %i', (n, normal) => {
+    [2, 4],
+    [3, 4],
+    [4, 4],
+    [undefined, 4],
+  ])('chooses a separate calibration default when measurement concurrency is %s', (n, normal) => {
     const study = makeSealedStudy();
     study.arms_plan!.n_concurrent = n;
     const options = { knownBadInstructionsFile: CONTROL_FILE };
     const base = buildCalibrationPrepareRequest(study, options);
     expect(base.params.n_concurrent).toBe(normal);
-    const fast = buildCalibrationPrepareRequest(study, { ...options, nConcurrent: 4 });
-    expect(fast.params).toEqual({ ...base.params, n_concurrent: 4 });
-    expect(fast.params.attempts).toBe(5);
+    const override = normal === 4 ? 2 : 4;
+    const custom = buildCalibrationPrepareRequest(study, { ...options, nConcurrent: override });
+    expect(custom.params).toEqual({ ...base.params, n_concurrent: override });
+    expect(custom.params.attempts).toBe(5);
     expect(study.arms_plan!.n_concurrent).toBe(n);
   });
 
@@ -173,7 +175,7 @@ describe('trust-check-actions', () => {
     expect(req.params.study_suite_digest).toBe(DIGEST_SUITE);
     expect(req.params.model).toBe('coding_default');
     expect(req.params.attempts).toBe(5);
-    expect(req.params.n_concurrent).toBe(2);
+    expect(req.params.n_concurrent).toBe(4);
 
     // Zero study candidate arms (`candidate` from study.arms_plan must NEVER appear)
     const armNames = req.params.arms.map((a) => a.name);
@@ -247,7 +249,7 @@ describe('trust-check-actions', () => {
                 confirm_token: 'tok-1',
                 confirm_token_id: 'tid-1',
                 expires_at: '2026-12-12T01:00:00Z',
-                card: { n_concurrent: 2 },
+                card: { n_concurrent: 4 },
               }),
               { status: 200, headers: { 'Content-Type': 'application/json' } }
             )
@@ -281,6 +283,7 @@ describe('trust-check-actions', () => {
     expect(calls[1].url).toBe('/api/cc/actions/prepare');
     expect(calls[1].body).toMatchObject({
       params: {
+        n_concurrent: 4,
         arms: [
           { name: 'aa-null', variant: 'cal:aa-null' },
           { name: 'known-bad', variant: 'cal:known-bad', instructions_file: CONTROL_FILE },
