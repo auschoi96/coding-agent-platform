@@ -20,6 +20,7 @@ PAGE = {"name": "pages/sample", "display_name": "Sample", "description": "Synthe
 HITS = {"snippets": [], "pages": [PAGE], "errors": []}
 ASSET_ARGS = {"asset_type": "knowledge_page", "asset_id": PAGE["name"]}
 INFO = {**ASSET_ARGS, "knowledge_page": {"body": "Synthetic page contents"}}
+CODEX_HEADER = "Wall time: 0.0098 seconds\nOutput:\n"
 
 
 def _blocks(data):
@@ -64,9 +65,16 @@ def _claude(tmp_path, names=(SEARCH,), *, orphan=False, side=False, error=False,
     return doc
 
 
-def _codex(tmp_path, name="ontology_search", *, orphan=False, output=..., namespace=NS, args=...):
+def _convert_codex(tmp_path, events):
     folder = tmp_path / "agent/sessions/2026/12/21"
     rollout = folder / f"rollout-2026-12-21T09-00-00-{SID}.jsonl"
+    _write(rollout, events)
+    doc = Codex(logs_dir=tmp_path / "agent")._convert_events_to_trajectory(folder).to_json_dict()
+    _save(tmp_path, doc)
+    return doc, rollout, events
+
+
+def _codex(tmp_path, name="ontology_search", *, orphan=False, output=..., namespace=NS, args=...):
     asset = name.endswith("ontology_get_asset_info")
     if args is ...:
         args = ASSET_ARGS if asset else ARGS
@@ -87,10 +95,102 @@ def _codex(tmp_path, name="ontology_search", *, orphan=False, output=..., namesp
     ]
     if orphan:
         del events[2]
-    _write(rollout, events)
-    doc = Codex(logs_dir=tmp_path / "agent")._convert_events_to_trajectory(folder).to_json_dict()
-    _save(tmp_path, doc)
-    return doc, rollout, events
+    return _convert_codex(tmp_path, events)
+
+
+def test_codex_native_mcp_outputs_survive_harbor_conversion(tmp_path):
+    # Reduced Codex 0.166.0 synthetic capture. Only the requests carry names and namespaces.
+    search = (
+        CODEX_HEADER + '{"snippets":[],"pages":[{"name":"pages/synthetic","display_name":"Sample",'
+        '"description":"Synthetic definition"}],"errors":[]}'
+    )
+    asset = (
+        'Wall time: 0.0498 seconds\nOutput:\n{"asset_id":"pages/synthetic","asset_type":"KNOWLEDGE_PAGE",'
+        '"knowledge_page":{"body":"A synthetic page."}}'
+    )
+    events = [
+        {"type": "session_meta", "payload": {"id": SID, "source": "exec", "cli_version": "0.166.0"}},
+        {"type": "response_item", "payload": {
+            "type": "message", "role": "user", "content": [{"type": "input_text", "text": "Find the sample."}],
+        }},
+    ]
+    for cid, name, args, output in [
+        ("call_0x", "ontology_search", {"user_question": "Find the sample", "search_query": "sample"}, search),
+        ("call_1x", "ontology_get_asset_info", {"asset_type": "knowledge_page", "asset_id": "pages/synthetic"}, asset),
+    ]:
+        events.append({"type": "response_item", "payload": {
+            "type": "function_call", "status": "completed", "name": name, "namespace": "mcp__system_ai_genie_one_mcp",
+            "arguments": json.dumps(args), "call_id": cid,
+        }})
+        events.append({"type": "response_item", "payload": {
+            "type": "function_call_output", "call_id": cid, "output": output,
+        }})
+    doc, _, _ = _convert_codex(tmp_path, events)
+    replies = [
+        (result["source_call_id"], result["content"])
+        for step in doc["steps"] for result in step.get("observation", {}).get("results", [])
+    ]
+    assert replies == [("call_0x", search), ("call_1x", asset)]
+    assert reader.codex_call_names(tmp_path, doc) == {SEARCH, ASSET}
+    assert reader.lookup_tools(tmp_path, "codex") == {SEARCH, ASSET}
+
+
+@pytest.mark.parametrize("change", ["missing_session", "missing_output", "different_id", "time", "spacing", "plain"])
+def test_codex_framed_output_requires_exact_native_reply_even_for_qualified_name(tmp_path, change):
+    body = json.dumps(HITS)
+    _, path, events = _codex(tmp_path, SEARCH, output=CODEX_HEADER + body)
+    assert reader.lookup_tools(tmp_path, "codex") == {SEARCH}
+    reply = events[-1]["payload"]
+    if change == "missing_output":
+        events.pop()
+    elif change == "different_id":
+        reply["call_id"] = "call_2"
+    elif change == "time":
+        reply["output"] = reply["output"].replace("0.0098", "0.0099")
+    elif change == "spacing":
+        reply["output"] = CODEX_HEADER + json.dumps(HITS, separators=(",", ":"))
+    elif change == "plain":
+        reply["output"] = body
+    _write(path, events)
+    if change == "missing_session":
+        (tmp_path / "agent/sessions").rename(tmp_path / "elsewhere")
+    assert reader.lookup_tools(tmp_path, "codex") == set()
+
+
+def test_codex_plain_json_still_works_but_cannot_replace_a_framed_native_reply(tmp_path):
+    body = json.dumps(HITS)
+    _, path, events = _codex(tmp_path, output=body)
+    assert reader.lookup_tools(tmp_path, "codex") == {SEARCH}
+    events[-1]["payload"]["output"] = CODEX_HEADER + body
+    _write(path, events)
+    assert reader.lookup_tools(tmp_path, "codex") == set()
+
+
+@pytest.mark.parametrize("body", [
+    "", "MCP error -123: unavailable", "Tool use rejected by user", "Permission denied",
+    json.dumps({**HITS, "isError": True}), json.dumps({**HITS, "pages": []}),
+    "Search results:\n" + json.dumps(HITS), json.dumps(HITS) + "\n{}",
+])
+def test_codex_header_alone_does_not_establish_success(tmp_path, body):
+    doc, _, _ = _codex(tmp_path, output=CODEX_HEADER + body)
+    assert reader.codex_call_names(tmp_path, doc) == {SEARCH}
+    assert reader.lookup_tools(tmp_path, "codex") == set()
+
+
+@pytest.mark.parametrize("output", [
+    "Summary:\n" + CODEX_HEADER + json.dumps(HITS),
+    "Wall time: 0.98 seconds\nOutput:\n" + json.dumps(HITS),
+    {"content": CODEX_HEADER + json.dumps(HITS)},
+])
+def test_codex_only_decodes_the_exact_top_level_header(tmp_path, output):
+    _codex(tmp_path, output=output)
+    assert reader.lookup_tools(tmp_path, "codex") == set()
+
+
+def test_claude_text_does_not_use_codex_framing(tmp_path):
+    blocks = [{"type": "text", "text": CODEX_HEADER + json.dumps(HITS)}]
+    _claude(tmp_path, edit=lambda e: e[-1]["message"]["content"][0].update(content=blocks))
+    assert reader.lookup_tools(tmp_path, "claude-code") == set()
 
 
 @pytest.mark.parametrize("name,output", [

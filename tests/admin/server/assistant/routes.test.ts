@@ -978,6 +978,16 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
     }
   });
 
+  it('explains a saved case using the open study without asking for all cases or inventing scores', () => {
+    const prompt = buildAssistantSystemPrompt(ENV, { studyId: 'reports', revision: 3, step: 8 });
+    expect(prompt).toContain('{"step":5,"caseListOffset":0}');
+    expect(prompt).toContain('{"step":5,"caseSlug"');
+    expect(prompt).toContain('If several cases fit, ask which one');
+    expect(prompt).toContain('Separate required checks from report-only observations');
+    expect(prompt).toContain('Only claim proof or scores with separate evidence');
+    expect(buildAssistantSystemPrompt(ENV, 'new')).not.toContain('caseListOffset');
+  });
+
   it('guides a metrics proposal from saved criteria and attached evidence without a second interview', async () => {
     let system = '';
     let user = '';

@@ -14,6 +14,9 @@ _CODEX_NS = {base + suffix for base in (_NAMESPACE, _NORMALIZED) for suffix in (
 _TOOLS = {name: f"{_NAMESPACE}__{name}" for name in ("ontology_search", "ontology_get_asset_info")}
 _CANONICAL = {tool: tool for tool in _TOOLS.values()}
 _CODEX = _CANONICAL | _TOOLS | {f"{_NORMALIZED}__{name}": tool for name, tool in _TOOLS.items()}
+# Codex 0.166.0 emits this exact prefix on a successful MCP output. Harbor
+# 0.26 retains the whole string. Never search arbitrary prose for JSON.
+_CODEX_OUTPUT = re.compile(r"\AWall time: [0-9]{1,6}\.[0-9]{4} seconds\nOutput:\n(?=[{\[])")
 _WRAPPERS = ("structuredContent", "content", "output", "result")
 _MAX_BYTES = 8 * 1024 * 1024
 _ID = re.compile(r"[A-Za-z0-9_:-]{1,256}")
@@ -203,13 +206,14 @@ def _claude_names(agent: Path, session: str, calls: dict) -> set[str]:
     return {name for name, _, _ in calls.values()} if answered == calls.keys() else set()
 
 
-def _codex_names(agent: Path, session: str, calls: dict, *, requests_only: bool = False) -> set[str]:
+def _codex_names(agent: Path, session: str, calls: dict, *, requests_only: bool = False,
+                 frames: dict[str, str] | None = None) -> set[str]:
     """Reattach the namespace dropped by Codex._convert_session_events in Harbor 0.26."""
     sessions = agent / "sessions"
     # A fully qualified ATIF name needs no reconstruction. If the native
     # session was retained, still reject contradictions in the original.
     if not sessions.exists() and not sessions.is_symlink():
-        if requests_only:
+        if requests_only or frames:
             raise ValueError
         return {name for name, _, _ in calls.values() if name in _CANONICAL}
     seen, answered = {}, set()
@@ -251,8 +255,14 @@ def _codex_names(agent: Path, session: str, calls: dict, *, requests_only: bool 
                 raise ValueError
             seen[cid] = namespace
         elif item == "function_call_output" and cid in seen and cid not in answered:
-            if (payload.get("name", name) != name or payload.get("namespace", seen[cid]) != seen[cid]
-                    or _payload(payload["output"]) != data):
+            if payload.get("name", name) != name or payload.get("namespace", seen[cid]) != seen[cid]:
+                raise ValueError
+            # Framed replies require the exact original output of the same
+            # native call. The ATIF copy was already decoded and validated.
+            if frames and cid in frames:
+                if payload["output"] != frames[cid]:
+                    raise ValueError
+            elif _payload(payload["output"]) != data:
                 raise ValueError
             answered.add(cid)
         else:
@@ -294,7 +304,7 @@ def codex_call_names(trial_dir: Path, trajectory: dict) -> set[str] | None:
         return None
 
 
-def _matched(harness, extra, call, result):
+def _matched(harness, extra, call, result, frames):
     """Both converters can synthesize a call for an orphan reply. Require request metadata."""
     if not result or not result.content or result.subagent_trajectory_ref:
         return None
@@ -316,8 +326,13 @@ def _matched(harness, extra, call, result):
         return None
     # Claude can append diagnostic metadata to the serialized block.
     content = result.content
+    frame = None
     if isinstance(content, list):
         content = [part.text if part.type == "text" else None for part in content]
+    elif harness == "codex" and isinstance(content, str) and (header := _CODEX_OUTPUT.match(content)):
+        if raw:
+            return None
+        frame, content = content, content[header.end():]
     elif raw:
         content = content.partition("\n\n[metadata] ")[0]
     data = _payload(content)
@@ -335,10 +350,11 @@ def _matched(harness, extra, call, result):
         limit = args.get("max_results")
         if "max_results" in args and (type(limit) is not int or not 1 <= limit <= 20):
             return None
-        return data
-    if "asset_id" in data and args == {"asset_type": "knowledge_page", "asset_id": data["asset_id"]}:
-        return data
-    return None
+    elif "asset_id" not in data or args != {"asset_type": "knowledge_page", "asset_id": data["asset_id"]}:
+        return None
+    if frame is not None:
+        frames[call.tool_call_id] = frame
+    return data
 
 
 def _evidence(agent: Path, harness: str) -> set[str]:
@@ -353,7 +369,7 @@ def _evidence(agent: Path, harness: str) -> set[str]:
             or doc.trajectory_id not in (None, doc.session_id) or doc.continued_trajectory_ref is not None
             or not _fresh(doc.extra or {}) or not _fresh(doc.agent.extra or {})):
         return set()
-    calls, seen = {}, set()
+    calls, seen, frames = {}, set(), {}
     allowed = _CODEX if harness == "codex" else _CANONICAL
     current = False
     for step in doc.steps:
@@ -367,6 +383,7 @@ def _evidence(agent: Path, harness: str) -> set[str]:
             # The isolated study has one current prompt. Never credit a previous turn.
             current = True
             calls.clear()
+            frames.clear()
         for call in step.tool_calls or ():
             cid, name = call.tool_call_id, call.function_name
             if not _ID.fullmatch(cid) or cid in seen:
@@ -374,12 +391,13 @@ def _evidence(agent: Path, harness: str) -> set[str]:
             seen.add(cid)
             if not current or not fresh or step.source != "agent" or step.llm_call_count != 1 or name not in allowed:
                 continue
-            if data := _matched(harness, extra, call, replies.get(cid)):
+            if data := _matched(harness, extra, call, replies.get(cid), frames):
                 calls[cid] = (name, call.arguments, data)
     if not calls:
         return set()
-    verify = _codex_names if harness == "codex" else _claude_names
-    return verify(agent, doc.session_id, calls)
+    if harness == "codex":
+        return _codex_names(agent, doc.session_id, calls, frames=frames)
+    return _claude_names(agent, doc.session_id, calls)
 
 
 def lookup_tools(trial_dir: Path, harness: str) -> set[str]:
