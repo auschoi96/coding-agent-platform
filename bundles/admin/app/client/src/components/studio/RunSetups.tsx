@@ -5,6 +5,7 @@ import {
   formatReadoutRunCost,
   isGenieService,
   ontologyUsage,
+  startupFailureNote,
   type setupComparisons,
   readoutPercent as percent,
 } from '@/lib/use-study-readout';
@@ -258,19 +259,26 @@ export function RunSetups({ comparisons, guided = false }: { comparisons: Compar
                         </div>
                       )}
                     </div>
-                    {r.observedSetup?.ontologyReadOnly && (
+                    {r.observedSetup?.startupFailure && (
+                      <p role="status" className="rounded-md border border-warning-line bg-warning-subtle p-3 text-sm">
+                        {startupFailureNote(r.observedSetup)}
+                      </p>
+                    )}
+                    {r.observedSetup?.ontologyReadOnly && !r.observedSetup.startupFailure && (
                       <p className="text-sm">
                         {ontologyUsage(r.observedSetup)} These records do not confirm a Genie answer.
                       </p>
                     )}
                     {guided && r.observedSetup ? (
                       <>
-                        <p className="text-sm">
-                          {r.observedSetup.trials} recorded trials ·{' '}
-                          {r.observedSetup.destinationModels.length
-                            ? r.observedSetup.destinationModels.map(escapeInvisibleChars).join(', ')
-                            : 'Model unverified'}
-                        </p>
+                        {!r.observedSetup.startupFailure && (
+                          <p className="text-sm">
+                            {r.observedSetup.trials} recorded trials ·{' '}
+                            {r.observedSetup.destinationModels.length
+                              ? r.observedSetup.destinationModels.map(escapeInvisibleChars).join(', ')
+                              : 'Model unverified'}
+                          </p>
+                        )}
                         {!r.observedSetup.ontologyReadOnly && r.observedSetup.mcpUsage && (
                           <p className="text-sm">
                             MCP calls recorded in {r.observedSetup.mcpUsage.usedTrials} of{' '}

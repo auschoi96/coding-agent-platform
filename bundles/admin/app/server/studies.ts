@@ -762,6 +762,7 @@ export function validateArmsPlan(raw: unknown, catalog?: string): StudyArmsPlan 
     ...(raw.baseline_only ? { baseline_only: true as const } : {}),
     ...(reportPair ? { report_pair: reportPair } : {}),
     job_key: jobKey as StudyArmsPlan['job_key'],
+    ...(typeof raw.ontology_domain === 'string' ? { ontology_domain: raw.ontology_domain } : {}),
     ...(raw.shipped_components === 'none' ? { shipped_components: 'none' as const } : {}),
     attempts,
     ...(nConcurrent !== undefined ? { n_concurrent: nConcurrent } : {}),

@@ -1,0 +1,486 @@
+"""Offline Job, trial identity and Sandbox contracts. No platform or harness calls."""
+
+import hashlib
+import json
+import shlex
+import traceback
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, call
+
+import pytest
+from databricks.sdk.service import jobs, sandbox as sb
+from harbor.models.task.task import Task
+
+import harbor_job
+from cap_harbor import arms, databricks_sandbox, known_answer, native_probe, ontology_access as access
+from cap_harbor.databricks_sandbox import SANDBOX_TOKEN_COMMAND
+from conftest import HARBOR_DIR
+
+HOST = "https://workspace.example.invalid"
+EVAL = "00000000-0000-0000-0000-000000000001"
+TRIAL = "00000000-0000-0000-0000-000000000002"
+REFERENCE = "example.cap_secrets.cap_trial_oauth"
+PRIVATE = "synthetic-private-diagnostic"
+DIGEST = "a1" * 32
+RUNNING = sb.SandboxState.SANDBOX_STATE_RUNNING
+PENDING = sb.SandboxState.SANDBOX_STATE_PENDING
+COMPLETE = sb.ExecuteCommandStatus.EXECUTE_COMMAND_STATUS_COMPLETED
+
+
+def _markers(scope, status):
+    return f"CAP_ONTOLOGY_ACCESS_V1 {scope} started\nCAP_ONTOLOGY_ACCESS_V1 {scope} {status}\n"
+
+
+def _job(w, params, name="cap-known-answer"):
+    known = name == "cap-known-answer"
+    script = "evals/harbor/cap_harbor/known_answer.py" if known else "evals/harbor/harbor_job.py"
+    wheel = jobs.PythonWheelTask(
+        package_name="cap_kit_evals", entry_point="run",
+        parameters=[script, "--trial-secret", REFERENCE, "--trial-client-id", TRIAL,
+                    "--ontology-access={{job.parameters.ontology_access}}"],
+    )
+    w.jobs.get.return_value = jobs.Job(
+        job_id=21, run_as_user_name=EVAL,
+        settings=jobs.JobSettings(name=name, run_as=jobs.JobRunAs(service_principal_name=EVAL),
+                                  tasks=[jobs.Task(task_key="known_answer_check" if known else "harbor", python_wheel_task=wheel)]),
+    )
+    w.jobs.get_run.return_value = jobs.Run(
+        run_id=42, job_run_id=42, job_id=21, run_type=jobs.RunType.JOB_RUN,
+        status=jobs.RunStatus(state=jobs.RunLifecycleStateV2State.RUNNING),
+        job_parameters=[jobs.JobParameter(name=k, value=v or None, default="") for k, v in params.items()],
+    )
+
+
+@pytest.fixture
+def env(monkeypatch, tmp_path):
+    monkeypatch.setenv("DATABRICKS_RUNTIME_VERSION", "synthetic")
+    w = Mock(config=Mock(host=HOST + "/", auth_type="runtime"))
+    w.current_user.me.return_value.user_name = EVAL
+    w.secrets_uc.get_secret.return_value.effective_value = PRIVATE
+    w.config.authenticate.return_value = {"Authorization": "Bearer " + PRIVATE}
+    trial = Mock(config=SimpleNamespace(host=HOST, client_id=TRIAL, auth_type="oauth-m2m"))
+    trial.current_user.me.return_value.user_name = TRIAL
+    runtime = Mock(return_value=w)
+    client = Mock(return_value=trial)
+    monkeypatch.setattr(access, "WorkspaceClient", runtime)
+    monkeypatch.setattr(harbor_job, "WorkspaceClient", client)
+    monkeypatch.setattr(harbor_job, "Config", SimpleNamespace)
+    monkeypatch.setattr(harbor_job.subprocess, "run", lambda *a, **k: pytest.fail("launched a process"))
+    api = trial.sandbox
+    api.create_sandbox.side_effect = lambda sandbox, sandbox_id: sb.Sandbox(name="sandboxes/" + sandbox_id)
+    api.get_sandbox.side_effect = lambda name: sb.Sandbox(name=name, status=sb.SandboxStatus(state=RUNNING))
+    api.execute_command_sync.return_value = sb.ExecuteCommandSyncResponse(
+        exit_code=0, stdout="verified\n", stderr="", status=COMPLETE,
+    )
+    known = Mock(return_value=SimpleNamespace(returncode=1, stderr=""))
+    monkeypatch.setattr(known_answer, "_default_runner", known)
+    return SimpleNamespace(w=w, runtime=runtime, trial=trial, client=client, api=api, known=known, volume=tmp_path / "volume")
+
+
+def _known_args(env, scope="tools", *, run_id="42", **over):
+    params = dict(suite="", dry_run="false", check_id="", suite_digest="", ontology_access=scope)
+    params.update(over)
+    _job(env.w, params)
+    return [
+        "--code-dir", str(HARBOR_DIR), "--volume", str(env.volume), "--trial-secret", REFERENCE,
+        "--trial-client-id", TRIAL, "--job-run-id=" + run_id,
+        *(f"--{k.replace('_', '-')}={v}" for k, v in params.items()),
+    ]
+
+
+@pytest.mark.parametrize("scope", ["tools", DIGEST])
+def test_standalone_one_disposable_trial_no_artifacts(env, scope, monkeypatch, capsys):
+    states = iter([PENDING, RUNNING])
+    env.api.get_sandbox.side_effect = lambda name: sb.Sandbox(name=name, status=sb.SandboxStatus(state=next(states)))
+    monkeypatch.setattr(access, "time", SimpleNamespace(monotonic=lambda: 0, sleep=Mock()))
+    assert known_answer.main(_known_args(env, scope)) is None
+    assert capsys.readouterr() == (_markers(scope, "verified"), "")
+    env.runtime.assert_called_once_with(auth_type="runtime")
+    env.w.jobs.get_run.assert_called_once_with(run_id=42)
+    env.w.jobs.get.assert_called_once_with(job_id=21)
+    env.w.secrets_uc.get_secret.assert_called_once_with(REFERENCE, include_value=True)
+    env.w.config.authenticate.assert_not_called()
+    env.w.sandbox.create_sandbox.assert_not_called()
+    env.client.assert_called_once()
+    cfg = env.client.call_args.kwargs["config"]
+    assert (cfg.host, cfg.client_id, cfg.auth_type, cfg.client_secret) == (HOST, TRIAL, "oauth-m2m", PRIVATE)
+    env.trial.current_user.me.assert_called_once()
+    env.api.create_sandbox.assert_called_once()
+    create = env.api.create_sandbox.call_args.kwargs
+    spec = create["sandbox"].spec
+    assert spec.environment is None and 0 < spec.compute.inactivity_timeout.seconds <= 600
+    name = "sandboxes/" + create["sandbox_id"]
+    assert create["sandbox"].display_name.startswith("ontology-access-")
+    assert create["sandbox"].display_name != create["sandbox_id"]
+    assert env.api.get_sandbox.call_args_list == [call(name), call(name)]
+    env.api.execute_command_sync.assert_called_once()
+    args, kwargs = env.api.execute_command_sync.call_args
+    assert args == (name, "/bin/bash") and set(kwargs) == {"args", "execution_timeout"}
+    assert 0 < kwargs["execution_timeout"].seconds <= 40
+    flag, script = kwargs["args"]
+    assert flag == "-c" and "set -o pipefail" in script and PRIVATE not in script and REFERENCE not in script
+    assert script.count(SANDBOX_TOKEN_COMMAND) == 1
+    assert shlex.split(script.split(SANDBOX_TOKEN_COMMAND + " | ", 1)[1]) == [
+        "/usr/bin/python3", "-I", "-S", "-c", Path(native_probe.__file__).read_text(), "access",
+        "workspace.example.invalid", "/ai-gateway/mcp-services/system.ai.genie_one_mcp",
+        "ontology_get_asset_info,ontology_list_domains,ontology_search", scope,
+    ]
+    env.api.delete_sandbox.assert_called_once_with(name)
+    env.known.assert_not_called()
+    assert not env.volume.exists()
+
+
+def test_probe_rejects_laptop_or_parent_client_even_if_called_directly(env, monkeypatch, capsys):
+    with pytest.raises(RuntimeError, match=access.ACCESS_ERROR):
+        access.require_access("tools", env.w)
+    monkeypatch.delenv("DATABRICKS_RUNTIME_VERSION")
+    with pytest.raises(RuntimeError, match=access.ACCESS_ERROR):
+        access.require_access("tools", env.trial)
+    assert capsys.readouterr() == (_markers("tools", "unavailable") * 2, "")
+    env.w.sandbox.create_sandbox.assert_not_called()
+    env.api.create_sandbox.assert_not_called()
+
+
+@pytest.mark.parametrize("scope", ["tool", "TOOLS", " tools", "tools\n", "domain name", "a" * 63, "F" * 64,
+                                   "0" * 65, "a" * 64 + "\n", "a" * 63 + "g", "--help", "tools\nverified"])
+def test_invalid_scope_never_forwarded_or_echoed(env, capsys, scope):
+    with pytest.raises(ValueError) as failure:
+        known_answer.main(_known_args(env, scope))
+    assert scope not in str(failure.value)
+    assert capsys.readouterr() == ("", "")
+    env.runtime.assert_not_called()
+    env.known.assert_not_called()
+
+
+@pytest.mark.parametrize("over", [
+    {"run_id": ""}, {"run_id": "0"}, {"run_id": "9\n"}, {"run_id": "job-42"}, {"run_id": "+42"},
+    {"check_id": "job-42"}, {"suite_digest": DIGEST}, {"dry_run": "true"}, {"dry_run": "no"}, {"suite": " "},
+    {"suite": "suites/not-present.yaml"}, {"suite": "suites/smoke.yaml", "check_id": "../bad"},
+    {"suite": "suites/smoke.yaml", "suite_digest": "unknown"}, {"suite": "suites/smoke.yaml", "run_id": "", "check_id": "job-42"},
+])
+def test_malformed_check_cannot_start(env, over):
+    with pytest.raises((ValueError, RuntimeError)):
+        known_answer.main(_known_args(env, **over))
+    env.runtime.assert_not_called()
+    env.known.assert_not_called()
+
+
+@pytest.mark.parametrize("case", [
+    "laptop", "sdk", "identity", "user", "group", "wrong-sp", "missing-sp", "trial-as-eval", "wrong-run",
+    "task-run", "submit", "no-job", "wrong-job", "wrong-name", "missing-state", "done", "legacy-done",
+    "scope", "duplicate", "suite", "wrong-secret", "wrong-trial", "wrong-wheel", "wrong-script", "host", "profile",
+])
+def test_job_provenance_before_secret_read(env, monkeypatch, capsys, case):
+    args = _known_args(env)
+    w = env.w
+    job = w.jobs.get.return_value
+    run = w.jobs.get_run.return_value
+    wheel = job.settings.tasks[0].python_wheel_task
+    if case == "laptop":
+        monkeypatch.delenv("DATABRICKS_RUNTIME_VERSION")
+    elif case == "sdk":
+        w.jobs.get_run.side_effect = RuntimeError(PRIVATE)
+    elif case == "identity":
+        w.current_user.me.return_value.user_name = "other"
+    elif case == "user":
+        job.settings.run_as = jobs.JobRunAs(user_name=EVAL)
+    elif case == "group":
+        job.settings.run_as = jobs.JobRunAs(group_name=EVAL)
+    elif case == "wrong-sp":
+        job.settings.run_as.service_principal_name = "other"
+    elif case == "missing-sp":
+        job.settings.run_as = job.run_as_user_name = None
+    elif case == "trial-as-eval":
+        job.settings.run_as.service_principal_name = job.run_as_user_name = w.current_user.me.return_value.user_name = TRIAL
+    elif case == "wrong-run":
+        run.run_id = 43
+    elif case == "task-run":
+        run.job_run_id = 43
+    elif case == "submit":
+        run.run_type = jobs.RunType.SUBMIT_RUN
+    elif case == "no-job":
+        run.job_id = None
+    elif case == "wrong-job":
+        job.job_id = 22
+    elif case == "wrong-name":
+        job.settings.name = "other"
+    elif case == "missing-state":
+        run.status = None
+    elif case == "done":
+        run.status.state = jobs.RunLifecycleStateV2State.TERMINATED
+    elif case == "legacy-done":
+        run.state = jobs.RunState(life_cycle_state=jobs.RunLifeCycleState.TERMINATED)
+    elif case in {"scope", "suite"}:
+        key = "ontology_access" if case == "scope" else "suite"
+        next(p for p in run.job_parameters if p.name == key).value = PRIVATE
+    elif case == "duplicate":
+        run.job_parameters.append(run.job_parameters[0])
+    elif case == "wrong-secret":
+        wheel.parameters[2] = PRIVATE
+    elif case == "wrong-trial":
+        wheel.parameters[4] = PRIVATE
+    elif case == "wrong-wheel":
+        wheel.package_name = "foreign"
+    elif case == "wrong-script":
+        wheel.parameters[0] = "foreign.py"
+    elif case == "host":
+        w.config.host = "https://unsafe.invalid/path"
+    elif case == "profile":
+        w.config.auth_type = "pat"
+    with pytest.raises(RuntimeError) as failure:
+        known_answer.main(args)
+    assert str(failure.value) == access.ACCESS_ERROR
+    assert PRIVATE not in "".join(traceback.format_exception(failure.value))
+    assert capsys.readouterr() == (_markers("tools", "unavailable"), "")
+    if case == "laptop":
+        env.runtime.assert_not_called()
+    w.secrets_uc.get_secret.assert_not_called()
+    env.client.assert_not_called()
+    env.known.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["empty", "secret-error", "auth-error", "wrong-identity", "wrong-host", "wrong-auth"])
+def test_trial_identity_fails_closed_before_sandbox(env, case, capsys):
+    if case == "empty":
+        env.w.secrets_uc.get_secret.return_value.effective_value = ""
+    elif case == "secret-error":
+        env.w.secrets_uc.get_secret.side_effect = RuntimeError(PRIVATE)
+    elif case == "auth-error":
+        env.client.side_effect = RuntimeError(PRIVATE)
+    elif case == "wrong-host":
+        env.trial.config.host = "https://other.example.invalid"
+    elif case == "wrong-auth":
+        env.trial.config.auth_type = "pat"
+    else:
+        env.trial.current_user.me.return_value.user_name = PRIVATE
+    with pytest.raises(RuntimeError) as failure:
+        known_answer.main(_known_args(env))
+    assert str(failure.value) == access.ACCESS_ERROR
+    assert PRIVATE not in "".join(traceback.format_exception(failure.value))
+    assert capsys.readouterr() == (_markers("tools", "unavailable"), "")
+    env.api.create_sandbox.assert_not_called()
+    env.known.assert_not_called()
+
+
+@pytest.mark.parametrize("code,stdout,stderr,expected", [
+    (1, "tools_unavailable\n", "", "tools_unavailable"),
+    (1, "domain_not_visible\n", None, "domain_not_visible"),
+    (1, "ambiguous_domain\n", "", "ambiguous_domain"),
+    (1, "unavailable\n", "", "unavailable"),
+    (1, "tools_unavailable", "", "unavailable"),
+    (0, "domain_not_visible\n", "", "unavailable"),
+    (1, "tools_unavailable\n", PRIVATE, "unavailable"),
+    (1, "verified\n", "", "unavailable"),
+    (0, "verified", "", "unavailable"),
+    (0, "verified\n\n", "", "unavailable"),
+    (0, "verified\n", " ", "unavailable"),
+    (0, "verified\n" + PRIVATE, "", "unavailable"),
+    (1, PRIVATE, "", "unavailable"),
+    (None, "verified\n", "", "unavailable"),
+    (False, "verified\n", "", "unavailable"),
+    (2, "ambiguous_domain\n", "", "unavailable"),
+])
+def test_only_exact_markers_and_no_grader_on_failure(env, capsys, code, stdout, stderr, expected):
+    env.api.execute_command_sync.return_value = sb.ExecuteCommandSyncResponse(
+        exit_code=code, stdout=stdout, stderr=stderr, status=COMPLETE,
+    )
+    with pytest.raises(RuntimeError) as failure:
+        known_answer.main(_known_args(env, DIGEST, suite="suites/smoke.yaml"))
+    assert str(failure.value) == access.ACCESS_ERROR and failure.value.__context__ is None
+    assert capsys.readouterr() == (_markers(DIGEST, expected), "")
+    env.api.execute_command_sync.assert_called_once()
+    env.api.delete_sandbox.assert_called_once()
+    env.known.assert_not_called()
+    assert not env.volume.exists()
+
+
+@pytest.mark.parametrize("case", [
+    "create", "collision", "poll", "foreign", "stopped", "timeout", "custom-image", "execute", "truncated",
+    "timed-out", "delete",
+])
+def test_owned_cleanup_and_no_raw_exceptions(env, case, capsys, monkeypatch):
+    api = env.api
+    if case == "create":
+        api.create_sandbox.side_effect = RuntimeError(PRIVATE)
+    elif case == "collision":
+        api.create_sandbox.side_effect = lambda **kw: sb.Sandbox(name="sandboxes/another")
+    elif case == "poll":
+        api.get_sandbox.side_effect = RuntimeError(PRIVATE)
+    elif case == "foreign":
+        api.get_sandbox.side_effect = lambda name: sb.Sandbox(name="sandboxes/another", status=sb.SandboxStatus(state=RUNNING))
+    elif case == "stopped":
+        api.get_sandbox.side_effect = lambda name: sb.Sandbox(
+            name=name, status=sb.SandboxStatus(state=sb.SandboxState.SANDBOX_STATE_STOPPED),
+        )
+    elif case == "timeout":
+        monkeypatch.setattr(access, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 1, 1000]), sleep=Mock()))
+        api.get_sandbox.side_effect = lambda name: sb.Sandbox(name=name, status=sb.SandboxStatus(state=PENDING))
+    elif case == "custom-image":
+        api.get_sandbox.side_effect = lambda name: sb.Sandbox(
+            name=name, status=sb.SandboxStatus(state=RUNNING), spec=sb.SandboxSpec(environment=sb.EnvironmentSpec(image_uri=PRIVATE)),
+        )
+    elif case == "execute":
+        api.execute_command_sync.side_effect = RuntimeError(PRIVATE)
+    elif case == "truncated":
+        api.execute_command_sync.return_value.truncated = True
+    elif case == "timed-out":
+        api.execute_command_sync.return_value.status = sb.ExecuteCommandStatus.EXECUTE_COMMAND_STATUS_TIMED_OUT
+    elif case == "delete":
+        api.delete_sandbox.side_effect = RuntimeError(PRIVATE)
+    with pytest.raises(RuntimeError) as failure:
+        known_answer.main(_known_args(env))
+    assert str(failure.value) == access.ACCESS_ERROR and failure.value.__context__ is None
+    assert capsys.readouterr() == (_markers("tools", "unavailable"), "")
+    api.create_sandbox.assert_called_once()
+    if case in {"create", "collision"}:
+        api.delete_sandbox.assert_not_called()
+    else:
+        api.delete_sandbox.assert_called_once_with("sandboxes/" + api.create_sandbox.call_args.kwargs["sandbox_id"])
+    if case in {"execute", "truncated", "timed-out", "delete"}:
+        api.execute_command_sync.assert_called_once()
+    else:
+        api.execute_command_sync.assert_not_called()
+    env.known.assert_not_called()
+
+
+@pytest.mark.parametrize("ours", [True, False])
+def test_lost_create_response_reconciles_only_matching_identity_and_label(env, capsys, ours):
+    env.api.create_sandbox.side_effect = TimeoutError(PRIVATE)
+    def lookup(name):
+        label = env.api.create_sandbox.call_args.kwargs["sandbox"].display_name
+        return sb.Sandbox(name=name, display_name=label if ours else "another")
+    env.api.get_sandbox.side_effect = lookup
+    with pytest.raises(RuntimeError, match=access.ACCESS_ERROR):
+        known_answer.main(_known_args(env))
+    assert env.api.delete_sandbox.call_count == int(ours)
+    env.api.create_sandbox.assert_called_once()
+    env.api.execute_command_sync.assert_not_called()
+    assert capsys.readouterr() == (_markers("tools", "unavailable"), "")
+
+
+def test_normal_check_runs_after_cleanup_and_uses_only_parent_job_id(env, capsys):
+    args = _known_args(env, suite="suites/smoke.yaml", check_id="job-777", suite_digest=DIGEST)
+    # Legacy lifecycle field and the SDK's read-only run_as_user_name are sufficient.
+    run = env.w.jobs.get_run.return_value
+    run.status = None
+    run.state = jobs.RunState(life_cycle_state=jobs.RunLifeCycleState.RUNNING)
+    env.w.jobs.get.return_value.settings.run_as = None
+
+    def grader(cmd, cwd):
+        env.api.delete_sandbox.assert_called_once()
+        assert not any(arg.startswith("--ontology-access") for arg in cmd)
+        return SimpleNamespace(returncode=1, stderr="")
+
+    env.known.side_effect = grader
+    known_answer.main(args)
+    assert env.known.call_count >= 2
+    report = json.loads((env.volume / "_known_answer" / DIGEST / "report.json").read_text())
+    assert report["check_id"] == "job-777" and report["job_run_id"] == 42 and "ontology_access" not in report
+    env.w.jobs.get_run.assert_called_once_with(run_id=42)
+    assert capsys.readouterr().out.startswith(_markers("tools", "verified"))
+
+
+@pytest.mark.parametrize("scope,dry", [("tools", "true"), ("", "false"), (None, "false")])
+def test_dry_or_unscoped_known_answer_keeps_the_existing_path(env, scope, dry, capsys):
+    args = _known_args(env, scope or "", suite="suites/smoke.yaml", dry_run=dry)
+    if scope is None:
+        args.remove("--ontology-access=")
+    known_answer.main(args)
+    env.runtime.assert_not_called()
+    assert env.known.called == (dry == "false")
+    assert "CAP_ONTOLOGY_ACCESS" not in capsys.readouterr().out
+
+
+def _harbor_args(env, kind, *, agent="codex", scope=DIGEST, candidates=None):
+    if candidates is None:
+        candidates = ([{"name": "aa-null"}, {"name": "known-bad"}] if kind == "calibration" else
+                      [{"name": "candidate", "mcp_servers": arms.ONTOLOGY_SERVER, "mcp_tools": arms.ONTOLOGY_TOOLS}])
+    params = dict(ontology_access=scope, study_id="demo" if kind else "", study_run_kind=kind, arms=json.dumps(candidates))
+    _job(env.w, params, "cap-harbor-codex" if agent == "codex" else "cap-harbor-regression")
+    args = [
+        "--code-dir", str(HARBOR_DIR), "--volume", str(env.volume), "--trial-secret", REFERENCE,
+        "--trial-client-id", TRIAL, "--run-id", "job-42", "--suite", "suites/smoke.yaml", "--agent", agent,
+        "--policy-tier", "synthetic", "--model", "test/model", "--variant", "study:explicit-components",
+        *(f"--{k.replace('_', '-')}={v}" for k, v in params.items()),
+    ]
+    if kind:
+        checksum = Task(HARBOR_DIR / "tasks/cap-fix-median").checksum
+        args.extend(["--study-revision=1", "--value-card-digest=" + "1" * 64, "--study-lock-digest=" + "2" * 64,
+                     "--study-suite-digest=" + hashlib.sha256(checksum.encode()).hexdigest()])
+    if agent == "codex":
+        args.append("--codex-model-catalog=synthetic")
+    else:
+        args.extend(["--developer-settings=synthetic", "--policy-tier-kwarg=permission_mode=dontAsk",
+                     "--policy-tier-kwarg=allowed_tools=Bash,Read"])
+    return args
+
+
+@pytest.mark.parametrize("kind,candidates,scope", [
+    ("", [{"name": "other"}], "tools"),
+    ("measurement", [{"name": "other", "mcp_servers": arms.ONTOLOGY_SERVER}], "tools"),
+    ("calibration", [{"name": "aa-null"}], "tools"),
+    ("calibration", None, "domain name"),
+    ("measurement", None, "F" * 64),
+])
+def test_invalid_or_unbound_harbor_scope_refused_before_workspace(env, kind, candidates, scope, capsys):
+    with pytest.raises(SystemExit):
+        harbor_job.main(_harbor_args(env, kind, candidates=candidates, scope=scope))
+    assert scope not in capsys.readouterr().err
+    env.runtime.assert_not_called()
+    env.client.assert_not_called()
+
+
+@pytest.mark.parametrize("agent", ["claude-code", "codex"])
+@pytest.mark.parametrize("kind", ["measurement", "calibration"])
+@pytest.mark.parametrize("success", [False, True])
+def test_harbor_uses_existing_verified_trial_once_before_paid_work(env, monkeypatch, capsys, agent, kind, success):
+    args = _harbor_args(env, kind, agent=agent)
+    # The optional Dockerfile parser is unrelated to the preflight. Keep the
+    # shipped study, native arm and suite checksum validation on the real path.
+    replay = SimpleNamespace(base_image="ubuntu:24.04", env={}, entrypoint=None, user=None, steps=[])
+    monkeypatch.setattr(databricks_sandbox, "plan_from_dockerfile", lambda path: replay)
+    routes = Mock(return_value={})
+    monkeypatch.setattr(harbor_job, "resolve_configured_routing", routes)
+    monkeypatch.setattr(harbor_job, "Path", lambda p: env.volume if str(p) == "/tmp/harbor-jobs" else Path(p))
+    if not success:
+        env.api.execute_command_sync.return_value.stdout = PRIVATE
+
+    class EndPreflight(Exception):
+        pass
+
+    continuation = Mock(side_effect=EndPreflight)
+    monkeypatch.setattr(harbor_job, "preflight_mcp_cassettes", continuation)
+    with pytest.raises(EndPreflight if success else RuntimeError) as failure:
+        harbor_job.main(args)
+    if not success:
+        assert str(failure.value) == access.ACCESS_ERROR
+        env.w.config.authenticate.assert_not_called()
+        routes.assert_not_called()
+    assert continuation.call_count == int(success)
+    assert capsys.readouterr() == (_markers(DIGEST, "verified" if success else "unavailable"), "")
+    env.w.secrets_uc.get_secret.assert_called_once_with(REFERENCE, include_value=True)
+    env.client.assert_called_once()
+    env.trial.current_user.me.assert_called_once()
+    env.api.create_sandbox.assert_called_once()
+    env.api.execute_command_sync.assert_called_once()
+    env.api.delete_sandbox.assert_called_once()
+    assert not env.volume.exists()
+
+
+@pytest.mark.parametrize("scope_arg", [None, "--ontology-access="])
+def test_unscoped_harbor_keeps_legacy_client_and_skips_probe(env, monkeypatch, scope_arg):
+    args = _harbor_args(env, "calibration", scope="")
+    if scope_arg is None:
+        args.remove("--ontology-access=")
+    monkeypatch.delenv("DATABRICKS_RUNTIME_VERSION")
+    env.client.side_effect = [env.w, env.trial]
+    monkeypatch.setattr(harbor_job, "resolve_configured_routing", lambda *a: {})
+    monkeypatch.setattr(harbor_job, "Path", lambda p: env.volume if str(p) == "/tmp/harbor-jobs" else Path(p))
+    monkeypatch.setattr(harbor_job, "preflight_mcp_cassettes", Mock(side_effect=StopIteration))
+    with pytest.raises(StopIteration):
+        harbor_job.main(args)
+    assert env.client.call_args_list[0] == call() and env.client.call_count == 2
+    env.runtime.assert_not_called()
+    env.trial.current_user.me.assert_called_once()
+    env.api.create_sandbox.assert_not_called()

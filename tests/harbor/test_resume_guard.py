@@ -314,6 +314,60 @@ def test_harbor_job_run_arm_rerun_excluded_refuses_missing_and_mismatched_finger
     assert "resume" in fresh_calls[1]
 
 
+@pytest.mark.parametrize("remaining", [0, 1, 2, None])
+def test_round_reports_persistent_exclusions_without_more_retries(tmp_path, monkeypatch, capsys, remaining):
+    local_out = tmp_path / "local"
+    plan, args = _make_plan_and_args(tmp_path, local_out, tmp_path / "volume")
+    job = local_out / "round-01"
+    calls = []
+    checks = []
+
+    def run(cmd, **_):
+        calls.append(cmd)
+        if "run" in cmd:
+            _setup_excluded_trial_job_dir(job)
+        return SimpleNamespace(returncode=0)
+
+    def excluded(job_dir):
+        checks.append(job_dir)
+        if len(checks) == 2 and remaining is None:
+            raise ValueError("private diagnostic")
+        return [(job_dir / "t__1", "SandboxBuildFailedError")] * (1 if len(checks) == 1 else remaining)
+
+    monkeypatch.setattr(harbor_job.subprocess, "run", run)
+    monkeypatch.setattr(harbor_job, "to_rerun", excluded)
+    assert harbor_job.run_arm_round(plan, 1, args, {}) == (0, 0)
+    assert checks == [job, job]
+    assert len(calls) == 2 and "resume" in calls[1]
+    out = capsys.readouterr().out
+    assert "private diagnostic" not in out and "t__1" not in out
+    assert ("[round 1] retry left 1 excluded trials" in out) is (remaining == 1)
+    assert ("retry left" in out) is (remaining == 1)
+
+
+@pytest.mark.parametrize("attempts", [1, 3])
+def test_single_setup_reports_one_round_only_for_a_single_attempt(tmp_path, monkeypatch, capsys, attempts):
+    local = tmp_path / "local"
+    local.mkdir()
+    plan, args = _make_plan_and_args(tmp_path, local, tmp_path / "volume",
+                                      study_run_kind="measurement", attempts=attempts)
+    calls = []
+
+    def fake_run(cmd, **_):
+        calls.append(cmd)
+        if "run" in cmd:
+            _setup_excluded_trial_job_dir(local / "job")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(harbor_job.subprocess, "run", fake_run)
+    monkeypatch.setattr(harbor_job, "to_rerun", lambda job: [(job / "t__1", "SandboxBuildFailedError")])
+    outcome = harbor_job.run_arm(plan, args, {}, (), lambda _: [])
+    assert outcome.returncode == 0 and len(calls) == 2
+    out = capsys.readouterr().out
+    for marker in ("harbor exit 0", "re-running 1 excluded trials", "harbor resume exit 0", "retry left 1 excluded trials"):
+        assert (f"[round 1] {marker}" in out) is (attempts == 1)
+
+
 def test_run_arm_older_killed_job_dir_without_fingerprint_fails_closed(tmp_path, monkeypatch):
     """Picking an older, killed job_dir with no resume_fingerprint.json must fail closed and never resume."""
     volume = tmp_path / "volume"

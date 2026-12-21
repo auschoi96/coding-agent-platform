@@ -6,6 +6,38 @@ import type { StudioLaunchRecord } from '../../../../shared/studio-launch-histor
 import { studioText } from '@/lib/studio-language';
 import { formatElapsedDuration } from '@/lib/measure-run-watch';
 
+export function TrialAccess({ check, domain }: { check?: StudioLaunchRecord['access']; domain?: string }) {
+  if (!check || (check.scope === 'domain') !== Boolean(domain)) return null;
+  const target = domain ? ' and the published domain “' + domain + '”' : '';
+  const message = {
+    started: 'Checking the three Unity Ontology tools' + target + ' as the trial identity…',
+    verified:
+      'The trial identity could list the three required tools' +
+      target +
+      '. ' +
+      (domain ? 'Source assets have separate permissions.' : 'Domain and source access remain unverified.'),
+    tools_unavailable:
+      'The trial identity could not list all three Unity Ontology tools. Check service access and the tool selection.',
+    domain_not_visible:
+      'The trial identity could not see “' +
+      domain +
+      '”. Check the exact name, publication and domain access with the curator.',
+    ambiguous_domain:
+      'Multiple visible domains match “' + domain + '”. Confirm the intended published domain with the curator.',
+    unavailable: 'Studio could not verify access as the trial identity. Check the sandbox and service status.',
+  }[check.state];
+  const warning = check.state !== 'started' && check.state !== 'verified';
+  return (
+    <p
+      role="status"
+      data-testid="trial-access"
+      className={`rounded-md border p-3 text-sm [overflow-wrap:anywhere] ${warning ? 'border-warning-line bg-warning-subtle' : 'border-info-line bg-info-subtle'}`}
+    >
+      {message}
+    </p>
+  );
+}
+
 const calibrationPhases = {
   queued: 'Queued',
   preflight: 'Checking the setup',
@@ -14,7 +46,7 @@ const calibrationPhases = {
   finishing: 'Waiting for final Job status',
 };
 
-function calibrationRunUrl(workspaceUrl: string | undefined, jobId: string, runId: string) {
+function studyRunUrl(workspaceUrl: string | undefined, jobId: string, runId: string) {
   if (!workspaceUrl || !/^[1-9]\d{0,17}$/.test(jobId) || !/^[1-9]\d{0,17}$/.test(runId)) return null;
   try {
     const url = new URL(workspaceUrl);
@@ -26,13 +58,39 @@ function calibrationRunUrl(workspaceUrl: string | undefined, jobId: string, runI
   }
 }
 
-function CalibrationElapsed({ start }: { start: number }) {
+export function RunElapsed({ start }: { start: number }) {
   const [now, setNow] = useState(Date.now);
   useEffect(() => {
     const tick = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(tick);
   }, []);
   return <span className="tabular-nums">{formatElapsedDuration(now - start)} elapsed · includes queue time</span>;
+}
+
+export function StudyRunLink({
+  workspaceUrl,
+  jobId,
+  runId,
+  testId,
+}: {
+  workspaceUrl?: string;
+  jobId: string;
+  runId: string;
+  testId: string;
+}) {
+  const url = studyRunUrl(workspaceUrl, jobId, runId);
+  if (!url) return null;
+  return (
+    <a
+      href={url}
+      target="_blank"
+      rel="noopener noreferrer"
+      data-testid={testId}
+      className="inline-flex items-center gap-1 text-sm underline underline-offset-4"
+    >
+      Open Job run <ExternalLink className="size-3.5" aria-hidden="true" />
+    </a>
+  );
 }
 
 export function CalibrationStatus({
@@ -48,7 +106,6 @@ export function CalibrationStatus({
   refresh: () => void;
   stopped: boolean;
 }) {
-  const url = calibrationRunUrl(workspaceUrl, details.jobId, runId);
   const { activity, roundsDone } = details;
   return (
     <section
@@ -70,7 +127,7 @@ export function CalibrationStatus({
       <div className="space-y-1.5 rounded-md bg-muted/50 px-3 py-2.5 tabular-nums">
         <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1">
           <strong>{details.cases * details.attempts * details.setups} planned trials</strong>
-          <CalibrationElapsed start={details.startedAtMs} />
+          <RunElapsed start={details.startedAtMs} />
         </div>
         <CalibrationScale {...details} />
         {(roundsDone !== undefined || activity) && (
@@ -126,17 +183,7 @@ export function CalibrationStatus({
         <Button type="button" size="sm" variant="outline" data-testid="calibration-refresh" onClick={refresh}>
           <RefreshCw className="size-3.5" aria-hidden="true" /> Refresh status
         </Button>
-        {url && (
-          <a
-            href={url}
-            target="_blank"
-            rel="noopener noreferrer"
-            data-testid="calibration-job"
-            className="inline-flex items-center gap-1 text-sm underline underline-offset-4"
-          >
-            Open Job run <ExternalLink className="size-3.5" aria-hidden="true" />
-          </a>
-        )}
+        <StudyRunLink workspaceUrl={workspaceUrl} jobId={details.jobId} runId={runId} testId="calibration-job" />
       </div>
       <p className="text-xs text-muted-foreground">
         You can leave this page and return to the study.{' '}

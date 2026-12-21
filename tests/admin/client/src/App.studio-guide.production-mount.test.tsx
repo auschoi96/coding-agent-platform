@@ -11,6 +11,7 @@ import { installTestDom, mountReact } from './lib/test-dom';
 import { validateMetricTemplates } from '@app/server/metric-template';
 import type { WorkspaceSessionOption } from '@app/shared/benchmark-types';
 import type { StudioOperation } from '@app/shared/studio-operations';
+import type { StudioLaunchRecord } from '@app/shared/studio-launch-history';
 import type {
   StudyArmsPlan,
   StudyCalibrationReceipt,
@@ -555,6 +556,7 @@ function installGuideMockServer(
   const intakes = new Map<number, string>();
   const replies: unknown[][] = [];
   const studies = makeInitialStudies();
+  const launches: StudioLaunchRecord[] = [];
   const operations: StudioOperation[] = [];
   const inventory = unavailableStudioInventory();
   const suiteData = {
@@ -717,7 +719,7 @@ function installGuideMockServer(
           revision: study.revision_num,
           studyLockDigest: study.study_lock_digest,
           valueCardDigest: study.value_card_digest,
-          launches: [],
+          launches,
         })
       );
     }
@@ -946,7 +948,7 @@ function installGuideMockServer(
   });
 
   vi.stubGlobal('fetch', fetchMock);
-  return { calls, studies, replies, detailOverrides, suiteData, operations, inventory };
+  return { calls, studies, replies, detailOverrides, suiteData, operations, inventory, launches };
 }
 
 async function mountRealApp(dom: ReturnType<typeof installTestDom>, route = '/evals?view=studio') {
@@ -1061,6 +1063,55 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       }
     }
   );
+
+  it('resumes a measurement in the conversation, explains retries and never dispatches on refresh or mode change', async () => {
+    const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
+    server.launches.push({
+      kind: 'measurement',
+      status: 'running',
+      runId: '123',
+      measurement: {
+        jobId: '42',
+        phase: 'running',
+        startedAtMs: Date.now() - 60_000,
+        cases: 1,
+        attempts: 5,
+        concurrency: 2,
+        setups: [
+          { name: 'current', rounds: [{ state: 'reported' }] },
+          { name: 'candidate', rounds: [{ state: 'retrying', excluded: 1, reason: 'sandbox' }] },
+        ],
+      },
+    });
+    const app = await mountRealApp(dom, '/evals?view=studio&studioStudy=sdk-v2-release');
+    const node = (id: string) => byTestId(app.container, id);
+    try {
+      expect(node('measurement-progress')?.textContent).toContain('10 planned trials');
+      expect(node('measurement-progress')?.textContent).toMatch(/sandbox/i);
+      expect(node('studio-continue')?.textContent).toContain('Explain this run');
+      expect(reactPropsOf(node('studio-message')!)?.placeholder).toBe('Ask about this measurement…');
+      expect(node('step9-prepare-btn')).toBeUndefined();
+      await clickNode(hubTab(app.container, 'studies'));
+      expect(node('measurement-progress')).toBeUndefined();
+      const reads = server.calls.filter((c) => c.url.endsWith('/launch-history')).length;
+      await clickNode(hubTab(app.container, 'studio'));
+      expect(server.calls.filter((c) => c.url.endsWith('/launch-history'))).toHaveLength(reads + 1);
+      expect(node('measurement-progress')).toBeTruthy();
+      await clickNode(node('studio-manual-mode'));
+      await clickNode(node('studio-chat-mode'));
+      expect(node('measurement-progress')?.textContent).toContain('1 of 5 rounds reported');
+      expect(server.calls.filter((c) => c.url.endsWith('/readout'))).toEqual([]);
+      server.launches[0] = { kind: 'measurement', status: 'succeeded', runId: '123' };
+      await clickNode(node('measurement-refresh'));
+      expect(node('measurement-progress')).toBeUndefined();
+      expect(node('studio-activity')?.textContent).toContain('checking for scores');
+      expect(app.container.textContent).not.toContain('Talk through my results');
+      expect(server.calls.filter((c) => c.url.endsWith('/readout'))).toHaveLength(1);
+      expect(server.calls.filter((c) => c.method !== 'GET')).toEqual([]);
+    } finally {
+      app.unmount();
+    }
+  });
 
   it('restores a bookmarked study through browser Back and Forward without replaying work', async () => {
     const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);

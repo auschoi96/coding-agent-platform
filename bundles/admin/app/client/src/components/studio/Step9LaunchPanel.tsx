@@ -19,7 +19,8 @@ import {
   Skeleton,
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, Play, RefreshCw, ShieldCheck } from 'lucide-react';
-import { ActivityNotice, StudioLaunchResult } from './StudioLaunchResult';
+import { ActivityNotice, StudioLaunchResult, TrialAccess } from './StudioLaunchResult';
+import { MeasurementProgress, MeasurementStopped, MeasurementSubmitted } from './MeasurementProgress';
 import { incompleteLaunch, useStudyActivity, useStudioOnce } from '@/lib/study-submission';
 import { studioText } from '@/lib/studio-language';
 import { isStudyStatusLaunchable } from '@/lib/studies';
@@ -36,6 +37,7 @@ export interface Step9LaunchPanelProps {
   canEdit: boolean;
   busy?: boolean;
   guided?: boolean;
+  visible?: boolean;
   onMeasurementStarted?: (runId: string) => void;
   onRefreshCalibrations?: () => void;
   onGoStep8?: () => void;
@@ -47,6 +49,7 @@ export function Step9LaunchPanel({
   canEdit,
   busy = false,
   guided = false,
+  visible = true,
   onMeasurementStarted,
   onRefreshCalibrations,
   onGoStep8,
@@ -56,7 +59,7 @@ export function Step9LaunchPanel({
   const studioOnce = useStudioOnce(guided);
   const activity = useStudyActivity(
     study,
-    studioOnce && canEdit && isStudyStatusLaunchable(study.status),
+    visible && studioOnce && canEdit && isStudyStatusLaunchable(study.status),
     'measurement'
   );
   const calibrations = trustLoadState.kind === 'ready' ? trustLoadState.calibrations : [];
@@ -75,25 +78,37 @@ export function Step9LaunchPanel({
     calibrations,
     canEdit: canEdit && !staleCalibration,
     catalog,
-    beforeConfirm: activity.verify,
+    beforeConfirm: visible ? activity.verify : () => Promise.resolve(false),
     onLaunchSucceeded: (runId) => {
       if (guided) onMeasurementStarted?.(runId);
       else onRefreshCalibrations?.();
     },
   });
 
+  if (!visible) return null;
   const title = guided ? 'Review your measurement' : 'Step 9 — Study-Bound Measurement Launch';
   const { contextResult, state } = launch;
   const guidance = (text: string) => (guided ? studioText(text) : text);
   if (studioOnce && state.kind !== 'confirmed' && state.kind !== 'submitting_confirm' && state.kind !== 'preparing') {
     const measured = activity.measurement;
+    if (measured?.stopped && measured.runId)
+      return (
+        <div className="space-y-2">
+          <TrialAccess check={measured.access} domain={study.arms_plan?.ontology_domain} />
+          <MeasurementStopped runId={measured.runId} stopped={measured.stopped} refresh={activity.refresh} />
+        </div>
+      );
     if (measured?.runId && (measured.status === 'succeeded' || measured.status === 'running')) {
       const id = measured.runId;
       return (
         <div className="space-y-2 text-sm">
-          <p role="status">
-            {measured.status === 'running' ? 'Your measurement is in progress.' : 'Your measurement finished.'}
-          </p>
+          {activity.liveMeasurement ? (
+            <MeasurementProgress study={study} {...activity.liveMeasurement} refresh={activity.refresh} />
+          ) : (
+            <p role="status">
+              {measured.status === 'running' ? 'Your measurement is in progress.' : 'Your measurement finished.'}
+            </p>
+          )}
           {onMeasurementStarted && (
             <Button
               type="button"
@@ -108,7 +123,8 @@ export function Step9LaunchPanel({
         </div>
       );
     }
-    if (state.kind === 'submitted') return <p role="status">Measurement submitted. Checking progress…</p>;
+    if (state.kind === 'submitted' || activity.pendingMeasurement)
+      return <MeasurementSubmitted refresh={activity.refresh} />;
     if (activity.problem) return <ActivityNotice message={activity.problem} refresh={activity.refresh} />;
     if (staleCalibration)
       return (
@@ -170,7 +186,7 @@ export function Step9LaunchPanel({
     );
   }
 
-  if (state.kind === 'submitted') return <p role="status">Measurement submitted. Waiting for the workspace run ID…</p>;
+  if (state.kind === 'submitted') return <MeasurementSubmitted />;
   const isConfirmStep = state.kind === 'confirming_card' || state.kind === 'submitting_confirm';
   const showResultOnly =
     state.kind === 'confirmed' &&

@@ -32,7 +32,7 @@ describe('Step 10 evidence selection', () => {
         tasks, valid_trials, excluded_trials, fallback_trials);
       CREATE TABLE harbor_trial_usage(run_id, trial_id, suite_digest, labels, est_list_cost, task_name, task_checksum, reward_valid, reward, rewards, started_at, recorded_at,
         harness, harness_version, model, policy_digest, kit_commit, variant, reasoning_effort, skills, mcp_servers,
-        destination_models, own_service_destination_models);
+        destination_models, own_service_destination_models, exception_type, exception_message, agent_sec);
     `);
     db.function('sha2', (text, bits) =>
       createHash('sha' + String(bits))
@@ -174,6 +174,31 @@ describe('Step 10 evidence selection', () => {
         JSON.stringify(servers)
       );
     }
+
+    it('describes a setup lost to discovery across all attempts, never returning the exception message', async () => {
+      gate({ verdict: 'incomplete' }, 1, suite, 'incomplete');
+      trial('first', null, ontology);
+      trial('retry', null, ontology);
+      native(['system-ai-genie_one_mcp=https://private.invalid']);
+      db.exec(`UPDATE harbor_trial_usage SET reward_valid=false, reward=NULL, exception_type='SandboxBuildFailedError',
+        exception_message='required ontology tools could not be verified by tools/list'`);
+      const diagnosed = await read();
+      expect(diagnosed).toMatchObject({
+        runs: [{ verdict: 'incomplete', observedSetup: { trials: 2, startupFailure: 'ontology_discovery' } }],
+      });
+      expect(JSON.stringify(diagnosed)).not.toMatch(/tools\/list|exception|private|passRate/);
+      db.exec("UPDATE harbor_trial_usage SET exception_message='private failure' WHERE trial_id='retry'");
+      const generic = await read();
+      expect(generic).toMatchObject({ runs: [{ observedSetup: { startupFailure: 'sandbox' } }] });
+      expect(JSON.stringify(generic)).not.toContain('private failure');
+      db.exec("UPDATE harbor_trial_usage SET agent_sec=1 WHERE trial_id='retry'");
+      expect(JSON.stringify(await read())).not.toContain('startupFailure');
+      db.exec("UPDATE harbor_trial_usage SET agent_sec=NULL, reward_valid=true, reward=0 WHERE trial_id='retry'");
+      expect(JSON.stringify(await read())).not.toContain('startupFailure');
+      db.exec(`UPDATE harbor_trial_usage SET reward_valid=false, reward=NULL,
+        own_service_destination_models='["model"]' WHERE trial_id='retry'`);
+      expect(JSON.stringify(await read())).not.toContain('startupFailure');
+    });
 
     it('keeps a configured SDK separate from the control absence check and returns only the digest from SQL', async () => {
       gate({ arm: 'current', verdict: 'incomplete', incomplete_kinds: 'no_baseline' }, 1, suite, 'no_baseline');

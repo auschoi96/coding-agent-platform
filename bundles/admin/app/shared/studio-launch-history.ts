@@ -1,4 +1,18 @@
 import { z } from 'zod';
+import { MAX_EVAL_ATTEMPTS, MAX_EVAL_CANDIDATE_ARMS, MAX_EVAL_CONCURRENT } from './action-types';
+import { projectStudyArmsPlanToBrokerArms, type StudyArmsPlan, type StudyReadoutRun } from './study-types';
+
+export function measurementSetupNames(plan: StudyArmsPlan) {
+  return ['current', ...projectStudyArmsPlanToBrokerArms(plan).map((a) => a.name)];
+}
+
+// Arrival is independent of eligibility. An incomplete verdict still deserves
+// a readout, but seeing current alone cannot finish a multi-setup watch.
+export function hasMeasurementRows(runs: StudyReadoutRun[], runId: string, plan: StudyArmsPlan) {
+  const ids = new Set(measurementSetupNames(plan).map((name) => (name === 'current' ? runId : runId + '-' + name)));
+  const group = runs.filter((r) => r.comparison === runId);
+  return group.length === ids.size && group.every((r) => ids.delete(r.runId));
+}
 
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const jobId = z.string().regex(/^[1-9]\d{0,17}$/);
@@ -13,20 +27,76 @@ export const calibrationActivity = z
     lastRequestMs: timestamp,
   })
   .refine((x) => x.trialIds <= x.requests && x.errors <= x.requests);
-export const calibrationStatus = z
-  .object({
-    jobId,
-    phase: z.enum(['queued', 'preflight', 'running', 'scoring', 'finishing']),
-    startedAtMs: timestamp,
-    cases: z.int().min(1).max(200),
-    attempts: z.int().min(1).max(5),
+const runStatus = z.object({
+  jobId,
+  phase: z.enum(['queued', 'preflight', 'running', 'scoring', 'finishing']),
+  startedAtMs: timestamp,
+  cases: z.int().min(1).max(200),
+  attempts: z.int().min(1).max(MAX_EVAL_ATTEMPTS),
+  concurrency: z.int().min(1).max(MAX_EVAL_CONCURRENT),
+});
+export const calibrationStatus = runStatus
+  .extend({
     setups: z.int().min(3).max(4),
-    concurrency: z.int().min(1).max(4),
     roundsDone: z.int().nonnegative().optional(),
     activity: calibrationActivity.optional(),
   })
   .refine((x) => x.roundsDone === undefined || x.roundsDone <= x.attempts);
 export type CalibrationStatus = z.infer<typeof calibrationStatus>;
+
+// An exit is a report from a runner. Even a successful retry can leave invalid
+// trials, so neither the round nor the request counts are eligible scores.
+const round = z.union([
+  z.strictObject({ state: z.enum(['reported', 'error']) }),
+  z
+    .strictObject({
+      state: z.enum(['retrying', 'retried', 'error']),
+      excluded: z.int().positive(),
+      reason: z.enum(['sandbox', 'other']),
+      initialError: z.literal(true).optional(),
+      remaining: z.int().positive().optional(),
+    })
+    .refine(
+      (r) =>
+        !(r.initialError && r.state === 'retried') &&
+        (!r.remaining || (r.state !== 'retrying' && r.remaining <= r.excluded))
+    ),
+]);
+export type MeasurementRound = z.infer<typeof round>;
+const setup = z.object({
+  name: z.string().regex(/^[a-z][a-z0-9-]{0,39}$/),
+  rounds: z.array(round).min(1).max(MAX_EVAL_ATTEMPTS).optional(),
+  activity: calibrationActivity.optional(),
+});
+export const measurementStatus = runStatus
+  .extend({
+    setups: z
+      .array(setup)
+      .min(1)
+      .max(1 + MAX_EVAL_CANDIDATE_ARMS),
+  })
+  .refine(
+    (m) =>
+      m.setups[0]?.name === 'current' &&
+      new Set(m.setups.map((s) => s.name)).size === m.setups.length &&
+      m.setups.every(
+        (s) =>
+          (m.phase === 'running' || (!s.rounds && !s.activity)) &&
+          (!s.activity || s.activity.lastRequestMs >= m.startedAtMs) &&
+          (!s.rounds ||
+            (s.rounds.length <= m.attempts &&
+              s.rounds.every(
+                (r, i, all) =>
+                  (!('excluded' in r) || r.excluded <= m.cases) && (r.state !== 'retrying' || i === all.length - 1)
+              )))
+      )
+  );
+export type MeasurementStatus = z.infer<typeof measurementStatus>;
+export const ontologyCheck = z.object({
+  scope: z.enum(['tools', 'domain']),
+  state: z.enum(['started', 'verified', 'tools_unavailable', 'domain_not_visible', 'ambiguous_domain', 'unavailable']),
+});
+export type OntologyCheck = z.infer<typeof ontologyCheck>;
 // At most six controls per task in a 200-task suite. These are execution counts only.
 export const knownAnswerProgress = z
   .object({ completed: z.int().nonnegative(), total: z.int().min(1).max(1200) })
@@ -38,8 +108,21 @@ const record = z
     runId: jobId.nullable(),
     progress: knownAnswerProgress.optional(),
     calibration: calibrationStatus.optional(),
+    measurement: measurementStatus.optional(),
+    access: ontologyCheck.optional(),
+    stopped: z.object({ jobId, reason: z.enum(['cancelled', 'timeout', 'skipped', 'failed']) }).optional(),
   })
   .refine((r) => !r.calibration || (r.kind === 'calibration' && r.status === 'running'))
+  .refine((r) => !r.measurement || (r.kind === 'measurement' && r.status === 'running'))
+  .refine((r) => !r.stopped || (r.kind === 'measurement' && r.status === 'failed'))
+  .refine(
+    (r) =>
+      !r.access ||
+      (r.runId &&
+        ['running', 'succeeded', 'failed'].includes(r.status) &&
+        (r.access.state !== 'started' || r.status === 'running') &&
+        (r.access.scope === 'domain' || !['domain_not_visible', 'ambiguous_domain'].includes(r.access.state)))
+  )
   .refine((r) => !r.progress || (r.kind === 'known_answer' && r.status === 'running'))
   .refine((r) => r.runId !== null || ['unknown', 'pending', 'partial'].includes(r.status));
 
@@ -57,3 +140,10 @@ export const studioLaunchHistory = z.object({
 });
 export type StudioLaunchHistory = z.infer<typeof studioLaunchHistory>;
 export type StudioLaunchRecord = z.infer<typeof record>;
+
+export function unsettledLaunch(records: StudioLaunchRecord[]) {
+  return (
+    records.find((r) => ['partial', 'failed', 'unknown'].includes(r.status)) ??
+    records.find((r) => r.status !== 'succeeded')
+  );
+}

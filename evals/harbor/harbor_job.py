@@ -1733,6 +1733,21 @@ def evaluate_round_fallback_stop(
     return stopped
 
 
+def _report_retry(job_dir: Path, excluded: int, resumed: int, say) -> None:
+    """Report observed exclusions after resume without starting more work or changing results."""
+    say(f"harbor resume exit {resumed}")
+    if resumed != 0:
+        return
+    # Even a zero exit can leave invalid trials. Never log names or
+    # diagnostics, and don't infer recovery from missing evidence.
+    try:
+        remaining = len(to_rerun(job_dir))
+    except Exception:
+        return
+    if 0 < remaining <= excluded:
+        say(f"retry left {remaining} excluded trials")
+
+
 def run_arm_round(plan: ArmPlan, round_id: int, a, env: dict, *, log_mode: str = "a") -> tuple[int, int]:
     """Run one interleaved round (`round-NN`, `-k 1`) of an arm, plus its per-round excluded-trial resume."""
     def say(*parts) -> None:
@@ -1785,7 +1800,7 @@ def run_arm_round(plan: ArmPlan, round_id: int, a, env: dict, *, log_mode: str =
         types = sorted({t for _, t in rerun})
         say(f"re-running {len(rerun)} excluded trials ({', '.join(types)})")
         resumed = harbor([*HARBOR, "job", "resume", "-p", str(job_dir), *[arg for t in types for arg in ("-f", t)]], "a")
-        say(f"harbor resume exit {resumed}")
+        _report_retry(job_dir, len(rerun), resumed, say)
     return returncode, resumed
 
 
@@ -1817,6 +1832,13 @@ def run_arm(plan: ArmPlan, a, env: dict, secrets: tuple[str, ...], model_mismatc
     def say(*parts) -> None:
         print(plan.prefix + " ".join(str(p) for p in parts))
 
+    # Only a single-attempt measurement on this non-interleaved path has a
+    # known round number. A combined -k batch must never imply per-round reports.
+    single = getattr(a, "study_run_kind", "") == "measurement" and getattr(a, "attempts", 0) == 1
+
+    def report(message: str) -> None:
+        say(("[round 1] " if single else "") + message)
+
     def harbor(cmd: list[str], mode: str) -> int:
         if plan.log is None:
             return subprocess.run(cmd, env=env, cwd=a.code_dir).returncode
@@ -1828,7 +1850,7 @@ def run_arm(plan: ArmPlan, a, env: dict, secrets: tuple[str, ...], model_mismatc
     started = time.time()
     # Suite task paths are relative to the code directory.
     returncode = harbor(plan.cmd, "w")
-    say(f"harbor exit {returncode} after {time.time() - started:.0f}s")
+    report(f"harbor exit {returncode} after {time.time() - started:.0f}s")
     resumed = 0
     job_dir = next((d for d in sorted(plan.local_out.glob("*")) if (d / "config.json").exists()), None)
     fp_payload = None
@@ -1861,9 +1883,12 @@ def run_arm(plan: ArmPlan, a, env: dict, secrets: tuple[str, ...], model_mismatc
         for trial_dir, _ in rerun:
             shutil.copytree(trial_dir, plan.local_out / "excluded" / trial_dir.name)
         types = sorted({t for _, t in rerun})
-        say(f"re-running {len(rerun)} excluded trials ({', '.join(types)})")
+        report(f"re-running {len(rerun)} excluded trials ({', '.join(types)})")
         resumed = harbor([*HARBOR, "job", "resume", "-p", str(job_dir), *[arg for t in types for arg in ("-f", t)]], "a")
-        say(f"harbor resume exit {resumed}")
+        if single:
+            _report_retry(job_dir, len(rerun), resumed, report)
+        else:
+            say(f"harbor resume exit {resumed}")
     # Harbor redacts env by name only; a credential can still land in output files (a kwarg, an agent's own logs).
     say(f"removed the run's credentials from {scrub(plan.local_out, *secrets)} output files")
     if plan.log is not None:
@@ -1943,6 +1968,16 @@ def validate_study_args(a, arms=()) -> dict[str, str]:
     native = [arm for arm in arms if getattr(arm, "runtime_image", "") or getattr(arm, "mcp_tools", "")]
     if native and (not study_id or study_run_kind != "measurement"):
         raise ValueError("native candidates require a sealed study measurement")
+
+    if scope := getattr(a, "ontology_access", ""):
+        from cap_harbor import ontology_access
+        from cap_harbor.arms import ONTOLOGY_SERVER, ONTOLOGY_TOOLS
+
+        ontology_access.validate_scope(scope)
+        # arms.parse pins the candidate. A server name alone is not an Ontology plan.
+        pinned = any(arm.mcp_tools == ONTOLOGY_TOOLS and arm.mcp_servers == (ONTOLOGY_SERVER,) for arm in native)
+        if not study_id or not (study_run_kind == "calibration" or (study_run_kind == "measurement" and pinned)):
+            raise ValueError("--ontology-access requires study calibration or a pinned Ontology measurement")
 
     if not study_id:
         orphan = [
@@ -2037,6 +2072,31 @@ def build_study_labels(a) -> dict[str, str]:
     return out
 
 
+def verified_trial_client(w: WorkspaceClient, a) -> tuple[WorkspaceClient, str]:
+    """Use the Job's configured cap-trial identity. Only Harbor needs the secret for its private file."""
+    try:
+        if a.ontology_access and (not os.environ.get("DATABRICKS_RUNTIME_VERSION") or w.config.auth_type != "runtime"):
+            raise ValueError
+        trial_secret = w.secrets_uc.get_secret(a.trial_secret, include_value=True).effective_value
+        if not trial_secret:
+            raise RuntimeError(f"{a.trial_secret} returned no value: cap-eval needs READ_SECRET on it")
+        host = w.config.host.rstrip("/")
+        # A one-second retry budget bounds the SDK's requests during the disposable probe.
+        options = {"retry_timeout_seconds": 1} if a.ontology_access else {}
+        trial = WorkspaceClient(config=Config(host=host, client_id=a.trial_client_id, client_secret=trial_secret,
+                                              auth_type="oauth-m2m", **options))
+        if a.ontology_access and (trial.config.host.rstrip("/") != host or trial.config.auth_type != "oauth-m2m"):
+            raise ValueError
+        if (me := trial.current_user.me().user_name) != a.trial_client_id:
+            raise RuntimeError(f"the trial secret signs in as {me}, not {a.trial_client_id}")
+        return trial, trial_secret
+    except Exception:
+        if not a.ontology_access:
+            raise
+        from cap_harbor.ontology_access import failed_setup
+        failed_setup(a.ontology_access)
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--suite", help="Harbor job config with datasets and tasks, relative to --code-dir (evals/harbor/suites)")
@@ -2126,6 +2186,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--study-lock-digest", default="", help="Sealed Step 7 study_lock_digest (64-hex SHA-256)")
     p.add_argument("--study-suite-digest", default="", help="Expected canonical suite_digest (64-hex SHA-256) bound to this study run")
     p.add_argument("--study-run-kind", default="", help="Study run kind: 'calibration' (Step 8) or 'measurement' (Step 9)")
+    p.add_argument("--ontology-access", default="", help="Trial access check (tools or a lowercase SHA-256 domain digest)")
     p.add_argument("--allow-fallback-route", action="store_true", default=False,
                    help="Allow a candidate UC model service with an active fallback route on a value-role suite (opt-in override; off by default)")
     a = p.parse_args(argv)
@@ -2247,7 +2308,21 @@ def main(argv: list[str] | None = None) -> int:
                     f"(current plus {MAX_DATASET_ARMS - 1} candidate) to guard the 7200s timeout; got {len(arms)}. "
                     "Compare one candidate at a time, or use a local-task suite")
 
-    w = WorkspaceClient()
+    if a.ontology_access:
+        from cap_harbor import ontology_access
+
+        if not a.run_id.startswith("job-"):
+            p.error("--ontology-access requires the parent Job run ID")
+        w = ontology_access.job_workspace(
+            a.run_id.removeprefix("job-"), "cap-harbor-codex" if a.agent == "codex" else "cap-harbor-regression",
+            parameters={"ontology_access": a.ontology_access, "study_id": a.study_id,
+                        "study_run_kind": a.study_run_kind, "arms": a.arms},
+            trial_secret=a.trial_secret, trial_client_id=a.trial_client_id,
+        )
+        trial, trial_secret = verified_trial_client(w, a)
+        ontology_access.require_access(a.ontology_access, trial)
+    else:
+        w = WorkspaceClient()
     # G1 + H2 Choice A: snapshot each arm's configured priority-1 destination and active fallback routes before spend.
     configured_routing = {
         m: resolve_configured_routing(w, m)
@@ -2293,14 +2368,10 @@ def main(argv: list[str] | None = None) -> int:
 
     host = w.config.host.rstrip("/")
     token = w.config.authenticate()["Authorization"].split(" ", 1)[1]
-    # Sandboxes are created as cap-trial (gap 76). Its secret stays in this process and a private 0600 file (never Harbor's env); check it before any trial runs.
-    trial_secret = w.secrets_uc.get_secret(a.trial_secret, include_value=True).effective_value
-    if not trial_secret:
-        raise RuntimeError(f"{a.trial_secret} returned no value: cap-eval needs READ_SECRET on it")
-    trial = WorkspaceClient(config=Config(host=host, client_id=a.trial_client_id, client_secret=trial_secret, auth_type="oauth-m2m"))
-    if (me := trial.current_user.me().user_name) != a.trial_client_id:
-        raise RuntimeError(f"the trial secret signs in as {me}, not {a.trial_client_id}")
-    print(f"trials' Sandboxes are created as {me}")
+    # Scoped runs already verified cap-trial before even looking up model routes.
+    if not a.ontology_access:
+        trial, trial_secret = verified_trial_client(w, a)
+        print(f"trials' Sandboxes are created as {a.trial_client_id}")
     if multi:
         # A run id is used once: an arm's leftover output on this host would satisfy the stagger without caching anything.
         outputs = [

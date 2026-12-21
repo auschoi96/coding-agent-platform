@@ -725,6 +725,36 @@ Mint it just before you push images (the quickstart's step 1 block, into `CAP_IM
 push: nothing else reads it. If it's expired, only the next image push fails.
 
 ## 8. When things go wrong
+**A Studio measurement is running.** Return to the saved study for the current phase, elapsed time
+including the queue, and planned work. Each setup has its own row. Each segment represents one
+round of attempts across the cases. For example, 14 cases with five attempts and two setups plan
+140 trials. The setups can report at different times. A round can finish with excluded attempts.
+Model requests show activity and can arrive late. Neither counter establishes a passing score.
+
+Studio checks automatically while the study is open. **Refresh status** reads the same run.
+**Open Job run** shows its workspace details if you have access. **Explain this run** asks the
+agent about the verified activity and can use model credits. Closing Studio stops the display
+updates. Harbor continues checking each Sandbox and handling eligible retries in the workspace.
+
+**Check access to Unity Ontology.** Enter the exact published domain display name when Studio asks
+which domain to check. Before the known answers, consistency check and measurement, a temporary
+Sandbox checks the three required tools as the trial identity. For a named domain it also checks
+the list of domains for one exact match. Each launch rechecks access before model work. With
+no domain selected, only tool discovery is checked. The controls do not receive extra tools.
+
+The access check makes no model calls. Temporary compute can incur charges. Seeing a domain
+does not verify access to every source, page or snippet. Ask the domain curator about publication
+and visibility, and the relevant asset owner about source access. Check the trial service
+principal, which can have different access from the app, the evaluation Job and your account.
+Studio never grants access.
+
+**Sandbox setup or discovery failed.** The runner can retry a transient discovery failure once
+in the same Sandbox. It never substitutes another tool. Harbor can also retry excluded
+attempts under the original setup. Studio shows reported retries and any attempts known to remain
+excluded. If problems repeat, check that the trial identity can discover the required tools.
+Preserve the benchmark and check final coverage before comparing configurations. A new paid
+measurement requires separate approval.
+
 **Studio is checking consistency.** Calibration runs the current setup and comparison controls before
 the actual measurement. Check the planned trial count before approving. For example, 14 cases with five
 attempts and three setups means 210 calibration trials. The measurement has its own approval.

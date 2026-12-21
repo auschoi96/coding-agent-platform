@@ -158,6 +158,16 @@ export function setupAlternatives(study: StudyScope, inventory: StudioInventory)
   return valid.length > 1 ? valid : [];
 }
 
+export function isOntologySetup(plan: StudyArmsPlan) {
+  return (
+    !plan.baseline_only &&
+    plan.shipped_components === 'none' &&
+    plan.arms.length === 1 &&
+    plan.arms[0].mcp_servers === STUDIO_MCP_SERVER &&
+    plan.arms[0].mcp_tools === STUDIO_MCP_TOOLS
+  );
+}
+
 export function setupDescription(plan?: StudyArmsPlan | null): string | null {
   const arm = plan?.arms[0];
   if (arm?.runtime_image && arm.sdk_package)
@@ -167,8 +177,14 @@ export function setupDescription(plan?: StudyArmsPlan | null): string | null {
       '. The runner checks its version and its absence from the control. Other image contents may differ. ' +
       'Both setups get the same task. The SDK is optional. This tests whether access helps, even if the agent never uses it.'
     );
-  if (arm?.mcp_tools)
-    return 'Only the second setup gets Unity Ontology search, domain listing and asset lookup. Genie answers and writes are excluded. Access to relevant business definitions still needs verification.';
+  if (plan && isOntologySetup(plan))
+    return (
+      'Only the second setup gets Unity Ontology search, domain listing and asset lookup. Genie answers and writes are excluded. ' +
+      (plan.ontology_domain
+        ? 'With a domain name, the runner uses the trial identity to check all three tools and domain visibility before any model calls. '
+        : 'Without a domain name, the runner checks only the three tools and domain access remains unknown. ') +
+      'This check does not verify pages or source data. It grants no access.'
+    );
   if (arm?.name === 'with-skill' && arm.skills && plan?.shipped_components === 'none')
     return (
       'Only the second setup gets the installed skill ' + arm.skills + '. The runner will load it for this evaluation.'

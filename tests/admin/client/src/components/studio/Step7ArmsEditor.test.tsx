@@ -2,6 +2,7 @@
 import React, { act, useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, mountReact } from '../../lib/test-dom';
+import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
 import type { StudyArmsPlan } from '@app/shared/study-types';
 
 vi.mock('@databricks/appkit-ui/react', () => {
@@ -81,6 +82,52 @@ describe('Step7ArmsEditor (lossless Step 7 editable arms[])', () => {
 
   afterEach(() => {
     dom.cleanup();
+  });
+
+  it('edits one optional display name on the isolated plan and drops it when the candidate is removed', async () => {
+    const initial: StudyArmsPlan = {
+      job_key: 'cap_harbor_regression',
+      shipped_components: 'none',
+      attempts: 2,
+      arms: [{ name: 'with-ontology', mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS }],
+    };
+    const onChange = vi.fn<(plan: StudyArmsPlan) => void>();
+    const latest = () => onChange.mock.calls.at(-1)![0];
+    const view = (armsPlan: StudyArmsPlan, locked = false) => (
+      <Step7ArmsEditor
+        armsPlan={armsPlan}
+        isStudyLocked={locked}
+        canEdit
+        busy={false}
+        subagentsDir=""
+        onChange={onChange}
+        onProposeCanonicalByoArms={vi.fn()}
+      />
+    );
+    const mounted = mountReact(view(initial), dom.container);
+    const field = () => byId(dom.container, 'step7-ontology-domain');
+    expect(reactPropsOf(field()!)?.value).toBe('');
+    expect(dom.container.textContent).toContain('domain access remains unknown');
+    await setVal(field(), '  Ｒetail Sales  ');
+    const named = latest();
+    expect(named).toStrictEqual({ ...initial, ontology_domain: 'Retail Sales' });
+    mounted.rerender(view(named));
+    expect(dom.container.textContent).toContain('trial identity');
+    await setVal(field(), 'Retail!');
+    mounted.rerender(view(latest()));
+    expect(field()?.getAttribute?.('aria-invalid')).toBe('true');
+    await setVal(field(), '');
+    expect(latest()).toStrictEqual(initial);
+    mounted.rerender(view(named, true));
+    expect(reactPropsOf(field()!)?.disabled).toBe(true);
+    expect(reactPropsOf(field()!)?.value).toBe('Retail Sales');
+    mounted.rerender(view(named));
+    act(() => reactPropsOf(byTestId(dom.container, 'step7-remove-arm-0')!)?.onClick?.({}));
+    expect(latest()).toStrictEqual({ ...initial, arms: [] });
+    mounted.rerender(view({ ...initial, arms: [{ name: 'with-tool', mcp_servers: STUDIO_MCP_SERVER }] }));
+    expect(field()).toBeUndefined();
+    expect(dom.container.textContent).not.toContain('Retail');
+    mounted.unmount();
   });
 
   it('losslessly edits and round-trips every StudyArmsPlan and StudyArmDraft field (including overlays and BYO wheelhouse) across save and reload', async () => {

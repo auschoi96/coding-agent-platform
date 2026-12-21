@@ -1,6 +1,10 @@
 // Keep a submitted broker action across route changes in this app visit. Never
 // retain a confirmation token, replay a POST or attach results to a new lock.
-import { studioLaunchHistory, type StudioLaunchRecord as LaunchRecord } from '../../../shared/studio-launch-history';
+import {
+  studioLaunchHistory,
+  unsettledLaunch,
+  type StudioLaunchRecord as LaunchRecord,
+} from '../../../shared/studio-launch-history';
 import { createVisibilityAwareScheduler, nextMeasureWatchPollDelayMs } from './poll-visibility';
 import { useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { KitContext } from './kit';
@@ -179,8 +183,14 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
   const run = String(submission?.result?.run_id ?? '').replace(/^job-/, '');
   const requested = submission?.kind;
   const scope = JSON.stringify([key, enabled, reload, requested, submission?.state, run]);
-  const [snapshot, setSnapshot] = useState<{ scope: string; records?: LaunchRecord[]; error?: string }>();
+  const [snapshot, setSnapshot] = useState<{
+    scope: string;
+    records?: LaunchRecord[];
+    checkedAt?: number;
+    error?: string;
+  }>();
   const active = useRef<AbortController | null>(null);
+  if (!enabled && snapshot) setSnapshot(undefined);
   const { study_id, revision_num, study_lock_digest, value_card_digest } = study;
   useEffect(() => {
     if (!enabled) return;
@@ -197,8 +207,8 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
         scheduler.stop();
         setSnapshot({ scope, error: 'Automatic status checks paused. Check again to see whether the run finished.' });
       },
-      // A paid calibration alone can run for four hours before downstream scoring.
-      (phase === 'trust' ? 8 : 2) * 60 * 60 * 1000
+      // A measurement or calibration can run for four hours before downstream scoring.
+      8 * 60 * 60 * 1000
     );
     async function check() {
       try {
@@ -208,14 +218,16 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
         const waiting = requested && (!expected || (run && run !== expected.runId));
         if (waiting && expected?.runId) throw new Error('Another request was recorded.');
         failures = 0;
-        setSnapshot({ scope, records });
+        setSnapshot({ scope, records, checkedAt: Date.now() });
         if (waiting || records.some((r) => ['unknown', 'pending', 'running'].includes(r.status))) {
           // Quiet during long model runs. At the end, shorten the wait for a
           // verified terminal state without polling gateway activity more often.
           const finishing = records.some(
-            (r) => r.calibration?.phase === 'finishing' || (r.progress && r.progress.completed === r.progress.total)
+            (r) =>
+              (r.calibration ?? r.measurement)?.phase === 'finishing' ||
+              (r.progress && r.progress.completed === r.progress.total)
           );
-          const scoring = records.some((r) => r.calibration?.phase === 'scoring');
+          const scoring = records.some((r) => (r.calibration ?? r.measurement)?.phase === 'scoring');
           finalReads = finishing ? finalReads + 1 : 0;
           reads++;
           const delay =
@@ -250,9 +262,7 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
   const calibration = records?.find((r) => r.kind === 'calibration');
   const measurement = records?.find((r) => r.kind === 'measurement');
   const awaiting = requested && !records?.some((r) => r.kind === requested);
-  const pending =
-    records?.find((r) => ['partial', 'failed', 'unknown'].includes(r.status)) ??
-    records?.find((r) => r.status !== 'succeeded');
+  const pending = records && unsettledLaunch(records);
   const problem = !enabled
     ? null
     : current?.error
@@ -280,7 +290,13 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
     try {
       const latest = await readActivity(study, signal);
       if (signal.aborted) return false;
-      if (JSON.stringify(latest) === JSON.stringify(records)) return true;
+      // Both reads verified the same user, revision and locks. Display-only
+      // observations can lag or disappear without changing a launch receipt.
+      if (
+        latest.length === records.length &&
+        records.every((r) => latest.some((n) => n.kind === r.kind && n.runId === r.runId && n.status === r.status))
+      )
+        return true;
     } catch (error) {
       if (!signal.aborted && error instanceof ActivityReadError && (error.status === 401 || error.status === 403)) {
         setSnapshot({ scope, error: activityReadProblem(error.status) });
@@ -292,5 +308,31 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
     return false;
   }
   const progress = pending?.kind === 'known_answer' && pending.status === 'running' ? pending.progress : undefined;
-  return { known, calibration, measurement, problem, progress, verify, refresh: () => setReload((n) => n + 1) };
+  const liveMeasurement =
+    measurement?.status === 'running' &&
+    measurement.runId &&
+    records?.every((r) => r === measurement || r.status === 'succeeded') &&
+    !(submission?.result && incompleteLaunch(submission.result))
+      ? {
+          runId: measurement.runId,
+          details: measurement.measurement,
+          checkedAt: current?.checkedAt,
+          access: measurement.access,
+        }
+      : undefined;
+  return {
+    known,
+    calibration,
+    measurement,
+    liveMeasurement,
+    pendingMeasurement:
+      !!records &&
+      !(submission?.result && incompleteLaunch(submission.result)) &&
+      ((pending?.kind === 'measurement' && pending.status === 'pending') ||
+        (!pending && awaiting && requested === 'measurement' && submission?.state === 'received')),
+    problem,
+    progress,
+    verify,
+    refresh: () => setReload((n) => n + 1),
+  };
 }

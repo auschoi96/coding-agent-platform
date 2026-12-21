@@ -51,6 +51,7 @@ interface Props {
   canAccept: (proposal: StudyStepProposal) => boolean;
   onAccept: (proposal: StudyStepProposal) => Promise<StudySpecRevision | undefined>;
   activity?: ReactNode;
+  measuring?: boolean;
   initialMessage?: string;
   savedSuiteRequest?: boolean;
   onDirtyChange?: (dirty: boolean) => void;
@@ -170,6 +171,7 @@ export function StudioInterview({
   canAccept,
   onAccept,
   activity,
+  measuring = false,
   initialMessage,
   savedSuiteRequest,
   onDirtyChange,
@@ -533,6 +535,7 @@ export function StudioInterview({
     if (canDraft) return 'What should the benchmark focus on? (optional)';
     if (choices) return 'Or write your own answer…';
     if (reviewing) return 'Ask about this proposal or suggest changes…';
+    if (measuring) return 'Ask about this measurement…';
     if (activity || step >= 8) return step === 10 ? 'Ask about your results…' : 'Ask about your study…';
     if (prompt) return question?.placeholder ?? interviewQuestion(prompt)?.placeholder ?? 'Write your reply…';
     return start && !study ? 'Describe a goal or a task…' : 'Write your reply…';
@@ -618,7 +621,9 @@ export function StudioInterview({
             : 'contents'
       }
     >
-      {discussing && <h2 className="px-5 pt-4 font-semibold">Discuss your results</h2>}
+      {discussing && (
+        <h2 className="px-5 pt-4 font-semibold">{measuring ? 'Ask about this measurement' : 'Discuss your results'}</h2>
+      )}
       <div
         ref={transcript}
         className="space-y-4 overflow-y-auto max-h-[55vh] px-4 sm:px-6 text-sm empty:hidden py-4"
@@ -1023,18 +1028,22 @@ export function StudioInterview({
                 disabled={!readyToContinue}
                 onClick={() =>
                   void send(
-                    step === 10
-                      ? 'Read my verified results. Explain how my agent performed on my business outcome and each metric, including regressions, missing evidence, cost and setup differences. Cite the runs and suggest what to retest. Leave trade-offs to me.'
-                      : (draftNext.get(step) ??
+                    measuring
+                      ? 'Check the latest measurement for this study. Explain progress, any retries, what is still unknown and whether I need to act. Do not start another run.'
+                      : step === 10
+                        ? 'Read my verified results. Explain how my agent performed on my business outcome and each metric, including regressions, missing evidence, cost and setup differences. Cite the runs and suggest what to retest. Leave trade-offs to me.'
+                        : (draftNext.get(step) ??
                           'Read my saved study and recommend what to do next. Draft a proposal if you have enough information.')
                   )
                 }
               >
-                {step === 10
-                  ? 'Talk through my results'
-                  : step === 3 && !study.value_card
-                    ? 'Draft success criteria'
-                    : 'Suggest what to do next'}
+                {measuring
+                  ? 'Explain this run'
+                  : step === 10
+                    ? 'Talk through my results'
+                    : step === 3 && !study.value_card
+                      ? 'Draft success criteria'
+                      : 'Suggest what to do next'}
               </Button>
             </div>
           )}
@@ -1210,7 +1219,10 @@ export function StudioInterview({
       )}
       {conversation}
       {!signedOut && discussing && (
-        <div data-testid="studio-activity" className="min-w-0 text-sm [overflow-wrap:anywhere]">
+        <div
+          data-testid="studio-activity"
+          className={`min-w-0 text-sm [overflow-wrap:anywhere] ${measuring ? 'max-xl:order-first' : ''}`}
+        >
           {activity}
         </div>
       )}

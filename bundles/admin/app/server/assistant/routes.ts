@@ -79,6 +79,7 @@ import {
   type SqlRunner,
 } from '../install-record';
 import { errorMessage, type KitEnv } from '../kit';
+import { readStudioLaunchHistory } from '../studio-launch-history';
 import { BACKGROUND_TASK_LIMITS, LoopbackBroker } from './broker';
 import { DRAFT_EXPIRED_ERROR, DraftConfirmStore, type VerifiedDraftProposal } from './draft-confirm';
 import { redactSecrets } from './hooks';
@@ -440,12 +441,14 @@ function interviewInstructions(studio: NonNullable<AssistantPageContext['studio'
     `For comparisons, keep the current baseline implicit. Use at most ${MAX_EVAL_CANDIDATE_ARMS} named candidates. For two changes A and B, compare A only, B only and both together when that answers the question. For larger designs prioritize comparisons with the user.`,
     ...(studio !== 'new' && studio.step === 7 ? [STEP_7_GUIDE.replace(/\bstep 7\b/gi, '{"step":7}')] : []),
     'Published skills and MCP servers apply to every setup by default. Adding an already published tool does not isolate it. When comparing the same raw harness with and without a specific tool, propose shipped_components "none" on the arms plan and mcp_servers with the confirmed fully qualified service name only on the candidate. This excludes published skills and tools during calibration and measurement for this study. Retain existing policies. Explain this scope. Access alone does not prove tool use.',
+    'For Unity Ontology, ask which published domain matters if the customer has not identified one. Put the exact confirmed display name in ontology_domain on the setup plan. A service selector is not an access test. Use get_study_state with {"step":10} for the trialAccess check. A verified domain check establishes only visibility of that domain and tool discovery at the time of the check. A tools-only check cannot establish domain access. Check source permissions separately. Never grant access or claim a permission problem from an inconclusive check.',
     'Preserve all attached Example IDs in example_ids unless the user removes one. When needed and available, call read_uploaded_session_summary with selected IDs in groups of up to 25, setting limit to the group size. Use only the returned metadata. For the purpose include summary, citations [{source, ref}], pillars [{id, title, description}], and out_of_scope. For success criteria use a real independent reference and draft the pass/fail rule yourself. Specify what to observe in the final deliverable, what passes, a plausible wrong result that fails and what must never regress. Missing evidence is distinct from failure.',
     'For metrics aim for at most 3 tool calls. Use get_study_state with {"step":4}, optionally get_study_state with {"step":3} if claims are missing, then propose_study_step. If the user is unsure, derive checks directly from the locked claims and their failure rules. Propose multiple meaningful, distinct measures when supported, such as correctness of totals and coverage of required regions. Avoid duplicates and filler.',
     'For new metrics in an empty catalog, default to payloadJson containing {"checks":[{"name":"correct_output","description":"Output matches independently computed totals.","required":true}]}. Adapt the example to the work. Supply 1–5 test-backed binary checks with unique snake_case names, descriptions of 1–200 characters stating observable pass conditions and a boolean required (true for required checks, false for report-only). Skip template lookups. Never repeat a failed validation or imply tests already exist or ran.',
     'For an open workflow with locked claims and no metrics or tasks, include tasks alongside checks in that same compact object. Each task has slug, work, goal, checks (matching check names), and claims (IDs from the locked card). Cover every claim and check, include a required check on every task and use the existing decisions. The server will prepare the task plan. Only use objective checks that a deterministic test can verify. Model or reviewer opinions are never required checks. No need to ask which check, suite path, environment or attempt count to use.',
     'For existing metrics or collector edits, send the full metrics array as payloadJson, preserving unchanged entries and settings. Never replace an existing catalog with the checks shorthand.',
     'When discussing results, call get_study_state with {"step":10} for the open revision. Use {"step":3} for the user’s criteria and {"step":4} for units and directions. For result reviews use enough detail to explain what was measured, what failed, coverage gaps and a sensible retest. For each verified comparison metric, use its matched scores, direction, trial counts and interval. Keep an absent metric unavailable and explain any regression even when the suite improves. Name the recorded setups and distinguish configuration, observed tool calls and completed answers. Configuration or a call alone cannot prove that an SDK or industry agent completed work. On a first measurement, no_baseline means there is no previous comparison. Do not claim a gain, infer individual successes from averages, or present unknowns as zero. Cite run IDs. When results are unavailable, say so.',
+    'For progress or a stuck measurement, use get_study_state with {"step":10} once. Name the affected setup and explain automatic retries. A round report, request count or retry exit never confirms a score. An excluded sandbox attempt means the environment was unavailable, not a wrong answer. For repeated setup failures preserve the locked tests and recommend checking that setup before a separately approved rerun. Do not invent a cause, ETA or repair. Do not recommend a duplicate launch.',
     'Only read tools and study proposals are available in this interview. Present one validated proposal at a time and wait for human review and save. Never output a simulated tool call or a forged card.',
   ].join('\n');
 }
@@ -1185,6 +1188,14 @@ export function registerAssistantRoutes(
         apiCall: oboApiCall,
         spApiCall: spApiCallImpl,
         runSql: oboRunSql,
+        readLaunchHistory:
+          studio && studio !== 'new'
+            ? () =>
+                readStudioLaunchHistory(req, asUser, env, studio.studyId, {
+                  oboRunSql: deps.runSql,
+                  spApiCall: spApiCallImpl,
+                })
+            : undefined,
         readVolumeFileBytesObo: (path, limit = 64 * 1024) => asUser(req, () => readVolumeStreamBounded(path, limit)),
         readDenylistObo: () => readStudyDenylist(req, `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`),
         studio,

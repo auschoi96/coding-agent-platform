@@ -205,8 +205,14 @@ function parseArmSpecs(rawArms: unknown): EvalArmSpec[] | null {
 function parseStudyBinding(raw: unknown): StudyLaunchBinding | null {
   if (!isPlainObject(raw)) return null;
   for (const k of Object.keys(raw)) {
-    if (!STUDY_BINDING_KEYS.has(k)) return null;
+    if (k !== 'ontology_access' && !STUDY_BINDING_KEYS.has(k)) return null;
   }
+  if (
+    raw.ontology_access !== undefined &&
+    raw.ontology_access !== 'tools' &&
+    (typeof raw.ontology_access !== 'string' || !SHA256_HEX_RE.test(raw.ontology_access))
+  )
+    return null;
   if (typeof raw.study_id !== 'string' || !STUDY_ID_RE.test(raw.study_id)) return null;
   if (typeof raw.study_revision !== 'number' || !Number.isInteger(raw.study_revision) || raw.study_revision < 1) {
     return null;
@@ -218,6 +224,7 @@ function parseStudyBinding(raw: unknown): StudyLaunchBinding | null {
     if (typeof raw.study_suite_digest !== 'string' || !SHA256_HEX_RE.test(raw.study_suite_digest)) return null;
   }
   return {
+    ...(typeof raw.ontology_access === 'string' ? { ontology_access: raw.ontology_access } : {}),
     study_id: raw.study_id,
     study_revision: raw.study_revision,
     value_card_digest: raw.value_card_digest,
@@ -402,7 +409,7 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
       !parsedStudyBinding ||
       parsedStudyBinding.study_run_kind !== 'measurement' ||
       !parsedStudyBinding.study_suite_digest ||
-      Object.entries(parsedStudyBinding).some(([key, value]) => vp[key] !== value) ||
+      Object.entries(parsedStudyBinding).some(([key, value]) => key !== 'ontology_access' && vp[key] !== value) ||
       raw.job_key !== vp.job_key ||
       raw.target_resource !== `${vp.job_key}:${raw.job_id}` ||
       !/^[1-9][0-9]*$/.test(raw.job_id) ||

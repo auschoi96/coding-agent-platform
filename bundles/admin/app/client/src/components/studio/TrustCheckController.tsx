@@ -4,7 +4,8 @@ import { TrustCheckLaunchCard } from '@/components/studio/TrustCheckLaunchCard';
 import { TrustCheckPanel, type TrustCheckLoadState } from '@/components/studio/TrustCheckPanel';
 import { incompleteLaunch, useStudyActivity, useStudyIdentity, useStudioOnce } from '@/lib/study-submission';
 import { studioText } from '@/lib/studio-language';
-import { ActivityNotice, CalibrationStatus } from './StudioLaunchResult';
+import { ActivityNotice, CalibrationStatus, TrialAccess } from './StudioLaunchResult';
+import { MeasurementSubmitted } from './MeasurementProgress';
 import { KitContext } from '@/lib/kit';
 import { isStudyStatusLaunchable } from '@/lib/studies';
 import { resolveStep9LaunchContext } from '@/lib/study-launch-actions';
@@ -17,6 +18,7 @@ export interface TrustCheckControllerProps {
   loadState: TrustCheckLoadState;
   canEdit: boolean;
   guided?: boolean;
+  visible?: boolean;
   busy?: boolean;
   onRefresh?: () => void;
   onProceedStep9?: () => void;
@@ -45,6 +47,7 @@ function ScopedTrustCheck({
   loadState,
   canEdit,
   guided = false,
+  visible = true,
   busy = false,
   onRefresh,
   onProceedStep9,
@@ -53,7 +56,11 @@ function ScopedTrustCheck({
 }: TrustCheckControllerProps & { catalog?: string }) {
   const studioOnce = useStudioOnce(guided);
   const workspaceUrl = useContext(KitContext)?.workspaceUrl;
-  const activity = useStudyActivity(study, studioOnce && canEdit && isStudyStatusLaunchable(study.status), 'trust');
+  const activity = useStudyActivity(
+    study,
+    visible && studioOnce && canEdit && isStudyStatusLaunchable(study.status),
+    'trust'
+  );
   const knownAnswerCompleted = activity.known?.status === 'succeeded';
   const launch = useTrustCheckLaunch({
     study,
@@ -62,7 +69,7 @@ function ScopedTrustCheck({
     studioOnce,
     canEdit: canEdit && (!studioOnce || isStudyStatusLaunchable(study.status)),
     onLaunchSucceeded: onRefresh,
-    beforeConfirm: activity.verify,
+    beforeConfirm: visible ? activity.verify : () => Promise.resolve(false),
     knownAnswerCompleted,
   });
   const { state } = launch;
@@ -76,13 +83,16 @@ function ScopedTrustCheck({
     : (recovered ?? (followGuidedRun ? String(state.result.run_id ?? '').trim() : undefined));
   const measured = activity.measurement;
   const measurementId =
-    measured && (measured.status === 'running' || measured.status === 'succeeded') ? measured.runId : null;
+    measured && (measured.status === 'running' || measured.status === 'succeeded' || measured.stopped)
+      ? measured.runId
+      : null;
   const routed = useRef<string | null>(null);
   useEffect(() => {
     if (!guided || !measurementId || !onMeasurementStarted || busy || routed.current === measurementId) return;
     routed.current = measurementId;
     onMeasurementStarted(measurementId);
   }, [guided, measurementId, onMeasurementStarted, busy]);
+  if (!visible) return null;
   if (measurementId && !guided)
     return (
       <Button disabled={busy || !onMeasurementStarted} onClick={() => onMeasurementStarted?.(measurementId)}>
@@ -90,12 +100,26 @@ function ScopedTrustCheck({
       </Button>
     );
   if (measurementId) return <p role="status">Opening your measurement…</p>;
+  if (activity.pendingMeasurement) return <MeasurementSubmitted refresh={activity.refresh} />;
   // A response from the confirmation call is a dispatch receipt only. Never
   // advance to a paid check while activity is unknown or a run is pending.
   const incomplete = state.kind === 'confirmed' && incompleteLaunch(state.result);
   // Enrich only the current calibration's waiting notice. Other unfinished history takes
   // priority, and only the existing receipt watch below can advance to measurement review.
   const calibration = activity.calibration;
+  const access = (calibration ?? activity.known)?.access;
+  const check = access && <TrialAccess check={access} domain={study.arms_plan?.ontology_domain} />;
+  if (
+    access &&
+    !['started', 'verified'].includes(access.state) &&
+    (calibration ?? activity.known)?.status === 'running'
+  )
+    return (
+      <div className="space-y-2">
+        {check}
+        <p role="status">Access check failed. Waiting for the workspace to finish closing this run.</p>
+      </div>
+    );
   const runningId =
     calibration?.status === 'running' &&
     (!activity.known || activity.known.status === 'succeeded') &&
@@ -139,8 +163,9 @@ function ScopedTrustCheck({
     state.kind !== 'preparing' &&
     state.kind !== 'confirming'
   ) {
-    return runningId && stopWatching ? (
+    return (runningId && stopWatching) || check ? (
       <div className="space-y-2">
+        {check}
         {notice}
         {stopWatching}
       </div>
@@ -180,6 +205,7 @@ function ScopedTrustCheck({
 
   return (
     <div className="space-y-3" data-testid="trust-check-controller">
+      {check}
       {runId && !stopped && (guided || followGuidedRun) ? (
         <CalibrationFollowUp
           runId={runId}

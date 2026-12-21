@@ -3,9 +3,11 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { PrepareTaskSuite } from '@/components/studio/PrepareTaskSuite';
 import { AgentSetup } from '@/components/studio/AgentSetup';
+import { ChatSetup } from '@/lib/studio-setup';
 import { prepareMissingTests, proveBatch } from '@/lib/studio-operations';
+import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
 import type { StudioOperation } from '@app/shared/studio-operations';
-import type { StudySpecRevision } from '@app/shared/study-types';
+import type { StudyArmsPlan, StudySpecRevision } from '@app/shared/study-types';
 import { installTestDom, mountReact } from '../../lib/test-dom';
 
 const kit = { user: 'one@example.invalid', target: 'prod', catalog: 'kit' };
@@ -166,14 +168,14 @@ function find(id: string, root = dom.container): Node | undefined {
   }
   return undefined;
 }
-function button(id: string) {
+function controlProps<T>(id: string) {
   const el = find(id)!;
   expect(el, dom.container.textContent).toBeDefined();
   const k = Object.keys(el).find((k) => k.startsWith('__reactProps$'))!;
-  return Object.getOwnPropertyDescriptor(el, k)!.value as {
-    disabled?: boolean;
-    onClick: () => void;
-  };
+  return Object.getOwnPropertyDescriptor(el, k)!.value as T;
+}
+function button(id: string) {
+  return controlProps<{ disabled?: boolean; onClick: () => void }>(id);
 }
 async function click(id = 'suite-prepare', twice = false) {
   const control = button(id);
@@ -226,6 +228,7 @@ beforeEach(async () => {
         : Response.json(result);
     }
     if (path === '/api/cc/context') return reply({ ...kit });
+    if (path === '/api/cc/config') return reply({ mcpServers: [STUDIO_MCP_SERVER] });
     if (path === experience) return reply({ study, operations: [saved] });
     if (path.startsWith(studyApi + '/saved-tests/')) {
       const row = prepared.find((r) => path === studyApi + '/saved-tests/' + r.taskSlug + '/' + r.stagingId);
@@ -357,6 +360,160 @@ afterEach(() => {
   dom.cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
+});
+
+const ontologyStudy: StudySpecRevision = {
+  ...study,
+  current_step: 7,
+  purpose_brief: {
+    summary: 'Compare Unity Ontology',
+    execution: { kind: 'tool', target: 'Unity Ontology', harness: 'codex', verification: 'offline' },
+    citations: [],
+    out_of_scope: [],
+    pillars: [],
+  },
+};
+const ontologyPlan: StudyArmsPlan = {
+  job_key: 'cap_harbor_codex',
+  shipped_components: 'none',
+  attempts: 2,
+  arms: [{ name: 'with-ontology', mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS }],
+};
+const domainId = 'guided-ontology-domain';
+function enterDomain(value: string) {
+  const field = controlProps<{ onChange: (e: { target: { value: string } }) => void }>(domainId);
+  act(() => field.onChange({ target: { value } }));
+}
+function setupReview() {
+  const onSeal = vi.fn<(plan: StudyArmsPlan) => void>();
+  respond = (path, value) =>
+    path.startsWith(api + 'suites')
+      ? {
+          ...value,
+          suites: [{ suitePath, isEditable: true, tasks: slugs, unprovenTasks: [] }],
+          customTasks: slugs.map((taskSlug) => ({
+            taskSlug,
+            taskRelPath: taskSlug,
+            taskChecksum: digest,
+            oraclePassed: true,
+            nopFailed: true,
+            proofStatus: 'proven',
+          })),
+        }
+      : value;
+  async function open(saved = ontologyStudy, suggestedPlan = ontologyPlan, plan?: StudyArmsPlan) {
+    const chat = {
+      scope: saved.study_id + '@' + saved.revision_num,
+      register: vi.fn(),
+      working: false,
+      otherEdit: false,
+      dismiss: vi.fn(),
+      plan,
+    };
+    await act(async () => {
+      app.rerender(
+        <ChatSetup.Provider value={chat}>
+          <AgentSetup study={saved} disabled={false} suggestedPlan={suggestedPlan} onSeal={onSeal} />
+        </ChatSetup.Provider>
+      );
+      await Promise.resolve();
+    });
+  }
+  return { onSeal, open };
+}
+
+it('asks once and locks only the normalized top-level domain from the reviewed proposal', async () => {
+  const { open, onSeal } = setupReview();
+  await open();
+  expect(dom.container.textContent.match(/\?/g)).toHaveLength(1);
+  expect(dom.container.textContent).toContain('checks only the three tools');
+  expect(dom.container.textContent).toContain('domain access remains unknown');
+  expect(button('guided-seal').disabled).toBeFalsy();
+  for (const invalid of ['Retail@', 'a'.repeat(129)]) {
+    enterDomain(invalid);
+    expect(find(domainId)?.getAttribute('aria-invalid')).toBe('true');
+    expect(button('guided-seal').disabled).toBe(true);
+    button('guided-seal').onClick();
+    expect(onSeal).not.toHaveBeenCalled();
+    expect(dom.container.textContent).not.toContain(invalid);
+  }
+  enterDomain('Ｒetail ');
+  expect(find(domainId)?.value).toBe('Ｒetail ');
+  enterDomain('  Ｒetail Sales  ');
+  expect(dom.container.textContent).toContain('before any model calls');
+  expect(dom.container.textContent).toContain('trial identity to check all three tools and domain visibility');
+  expect(dom.container.textContent).toContain('does not verify pages or source data. It grants no access');
+  expect(dom.container.textContent).toContain('"ontology_domain": "Retail Sales"');
+  expect(dom.container.textContent).not.toContain('domain access remains unknown');
+  expect(onSeal).not.toHaveBeenCalled();
+  await click('guided-seal');
+  expect(onSeal).toHaveBeenCalledExactlyOnceWith({ ...ontologyPlan, ontology_domain: 'Retail Sales' });
+  expect(ontologyPlan).not.toHaveProperty('ontology_domain');
+  expect(writes()).toEqual([]);
+});
+
+it('clears a domain proposed in chat and omits it from inspection and the lock', async () => {
+  const { open, onSeal } = setupReview();
+  const chatPlan = { ...ontologyPlan, ontology_domain: 'Retail' };
+  await open(ontologyStudy, ontologyPlan, chatPlan);
+  expect(find(domainId)?.value).toBe('Retail');
+  enterDomain('   ');
+  expect(dom.container.textContent).not.toContain('ontology_domain');
+  expect(dom.container.textContent).toContain('domain access remains unknown');
+  await click('guided-seal');
+  expect(onSeal.mock.calls[0][0]).toStrictEqual(ontologyPlan);
+  expect(chatPlan.ontology_domain).toBe('Retail');
+});
+
+it('keeps edits scoped to the study, revision and proposal', async () => {
+  const { open } = setupReview();
+  await open();
+  enterDomain('Retail');
+  await open(ontologyStudy, { ...ontologyPlan });
+  expect(find(domainId)?.value).toBe('Retail');
+  await open(ontologyStudy, ontologyPlan, { ...ontologyPlan });
+  expect(find(domainId)?.value).toBe('');
+  enterDomain('Retail');
+  await open();
+  expect(find(domainId)?.value).toBe('');
+  enterDomain('Retail');
+  await open(ontologyStudy, { ...ontologyPlan, attempts: 3 });
+  expect(find(domainId)?.value).toBe('');
+  enterDomain('Retail');
+  await open({ ...ontologyStudy, revision_num: 8 }, { ...ontologyPlan, attempts: 3 });
+  expect(find(domainId)?.value).toBe('');
+  enterDomain('Retail');
+  await open({ ...ontologyStudy, revision_num: 8, study_id: 'another-study' }, { ...ontologyPlan, attempts: 3 });
+  expect(find(domainId)?.value).toBe('');
+});
+
+it.each(['tool', 'skill', 'sdk'] as const)('leaves the ordinary %s setup unchanged', async (kind) => {
+  const { open, onSeal } = setupReview();
+  await open();
+  enterDomain('Retail');
+  const target = { tool: STUDIO_MCP_SERVER, skill: 'checks', sdk: 'example-sdk' }[kind];
+  const arm = {
+    tool: { name: 'with-tool', mcp_servers: target },
+    skill: { name: 'with-skill', skills: 'skills/checks/v1' },
+    sdk: {
+      name: 'with-sdk',
+      runtime_image: 'kit.cap_images.example-sdk@sha256:' + digest,
+      sdk_package: 'example-sdk==1.0.0',
+    },
+  }[kind];
+  const other = { ...ontologyPlan, arms: [arm] };
+  const brief = ontologyStudy.purpose_brief!;
+  await open(
+    {
+      ...ontologyStudy,
+      purpose_brief: { ...brief, summary: 'Compare ' + target, execution: { ...brief.execution!, kind, target } },
+    },
+    other
+  );
+  expect(find(domainId)).toBeUndefined();
+  expect(dom.container.textContent).not.toMatch(/Retail|domain access/i);
+  await click('guided-seal');
+  expect(onSeal.mock.calls[0][0]).toStrictEqual(other);
 });
 
 function pausedCases(count = 12) {

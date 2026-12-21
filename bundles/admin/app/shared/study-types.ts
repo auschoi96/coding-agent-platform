@@ -382,6 +382,8 @@ export function isBaselineCard(card?: StudyValueCard | null): boolean {
 }
 
 export interface StudyArmsPlan {
+  /** Exact display name for the read-only, trial-identity access check. Never a permission grant. */
+  ontology_domain?: string;
   /** Omit to inherit the published skills and MCP servers. Applies to all arms. */
   shipped_components?: 'none';
   /** Explicit intent. An empty candidate list by itself is never a valid study plan. */
@@ -516,6 +518,8 @@ export interface StudyObservedSetup {
   absentSdkPackage?: string;
   runtimeImageDigest?: string;
   ontologyReadOnly?: true;
+  /** Every recorded attempt stopped before agent execution. Includes any automatic retries. */
+  startupFailure?: 'sandbox' | 'ontology_discovery';
   /** Current is missing historical results only. Never set for integrity or coverage gaps. */
   noPriorBaseline?: true;
   trials: number;

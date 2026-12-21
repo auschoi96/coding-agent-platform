@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
@@ -367,7 +368,7 @@ function createStudyHarness(
   return { callRoute, runNowCalls, auditInserts, studySqlQueries, confirmStore, oboRunSql, spApiCall };
 }
 
-describe('Isolated study measurements', () => {
+describe('Isolated study launches', () => {
   const digest = 'sha256:' + 'f'.repeat(64);
   const artifact = 'test_cat.cap_images.sample-sdk';
   const sdk = { name: 'sdk', runtime_image: artifact + '@' + digest, sdk_package: 'sample-sdk==0.12.0' };
@@ -376,6 +377,9 @@ describe('Isolated study measurements', () => {
     mcp_servers: 'system.ai.genie_one_mcp',
     mcp_tools: 'ontology_get_asset_info,ontology_list_domains,ontology_search',
   };
+  const domain = 'Orbit Écho 47';
+  const domainDigest = createHash('sha256').update('orbit écho 47', 'utf8').digest('hex');
+  const controls = buildCalibrationArmsPreset({ knownBad: {} });
   const version = {
     name: 'software-artifacts/' + artifact + '/versions/' + digest,
     digest,
@@ -409,6 +413,145 @@ describe('Isolated study measurements', () => {
     });
     return { study, request };
   }
+
+  function ontologyFixture(ontologyDomain?: string) {
+    const { study, request } = fixture(tools);
+    if (ontologyDomain !== undefined) {
+      study.arms_plan.ontology_domain = ontologyDomain;
+      study.study_lock_digest = computeStudyLockDigest(study);
+    }
+    const check = {
+      action_name: 'launch_known_answer',
+      params: { job_key: 'cap_known_answer', suite: DEFAULT_SUITE, study_id: study.study_id },
+    };
+    return {
+      study,
+      check,
+      dryRun: { ...check, params: { ...check.params, dry_run: true } },
+      calibration: request({ arms: controls, calibration_mode: true, attempts: 1 }),
+      measurement: request(),
+    };
+  }
+
+  describe.each([
+    { label: 'named domain', name: domain, access: domainDigest },
+    { label: 'legacy tool discovery', name: undefined, access: 'tools' },
+  ])('Ontology with $label', ({ name, access }) => {
+    it.each(['check', 'dryRun', 'calibration', 'measurement'] as const)(
+      'binds %s to the sealed plan and keeps the display name private',
+      async (phase) => {
+        const launches = ontologyFixture(name);
+        const { study } = launches;
+        const knownAnswer = phase === 'check' || phase === 'dryRun';
+        const measurement = phase === 'measurement';
+        const h = createStudyHarness({
+          getStudy: () => study,
+          getCalibration: measurement ? getCalibration : undefined,
+        });
+        const sign = vi.spyOn(h.confirmStore, 'sign');
+        const prep = await h.callRoute(prepare, launches[phase]);
+        expect(prep.status).toBe(200);
+        expect(h.runNowCalls).toHaveLength(0);
+        const provenance = {
+          study_id: study.study_id,
+          study_revision: study.revision_num,
+          value_card_digest: study.value_card_digest,
+          study_lock_digest: study.study_lock_digest,
+          study_run_kind: measurement ? 'measurement' : 'calibration',
+          ...(measurement && { study_suite_digest: CAL_SUITE_DIGEST }),
+        };
+        const [signed] = sign.mock.calls[0];
+        expect(signed.study_binding).toStrictEqual({ ...provenance, ontology_access: access });
+        expect(prep.body.card).toMatchObject({
+          study_binding: signed.study_binding,
+          params_summary: signed.params_summary,
+        });
+        const params = knownAnswer ? signed.validated_known_answer_params : signed.validated_params;
+        expect(params).toHaveProperty('study_lock_digest', study.study_lock_digest);
+        expect(params).not.toHaveProperty('ontology_access');
+        expect(signed.params_summary).not.toMatch(/ontology_access|ontology_domain/);
+        expect(signed.params_summary).not.toContain(domainDigest);
+        expect(JSON.stringify([signed, prep.body.card]).toLowerCase()).not.toContain(domain.toLowerCase());
+
+        const result = await h.callRoute(confirm, { confirm_token: prep.body.confirm_token });
+        expect(result.status).toBe(200);
+        const jobParams = knownAnswer
+          ? { suite: DEFAULT_SUITE, dry_run: String(phase === 'dryRun') }
+          : {
+              ...provenance,
+              study_revision: String(study.revision_num),
+              suite: DEFAULT_SUITE,
+              model: DEFAULT_MODEL,
+              attempts: measurement ? '3' : '1',
+              n_concurrent: '2',
+              shipped_components: 'none',
+              variant: 'study:explicit-components',
+              arms: JSON.stringify(measurement ? [tools] : controls),
+            };
+        expect(h.runNowCalls).toStrictEqual([
+          {
+            job_id: knownAnswer ? 9001 : 4001,
+            job_parameters: { ...jobParams, ...(phase !== 'dryRun' && { ontology_access: access }) },
+          },
+        ]);
+        expect(h.auditInserts.map((row) => row.params_summary)).toEqual([signed.params_summary, signed.params_summary]);
+      }
+    );
+  });
+
+  it('rejects client-supplied ontology fields before looking up a study', async () => {
+    const { check, calibration, measurement } = ontologyFixture(domain);
+    const h = createStudyHarness();
+    for (const override of [
+      { ontology_access: domainDigest },
+      { ontology_access: 'tools' },
+      { ontology_domain: domain },
+    ]) {
+      for (const launch of [check, calibration, measurement]) {
+        const res = await h.callRoute(prepare, { ...launch, params: { ...launch.params, ...override } });
+        expect(res.status).toBe(400);
+      }
+      const params = { ...measurement.params, arms: [{ ...tools, ...override }] };
+      expect((await h.callRoute(prepare, { ...measurement, params })).status).toBe(400);
+    }
+    expect(h.studySqlQueries).toHaveLength(0);
+    expect(h.runNowCalls).toHaveLength(0);
+  });
+
+  it.each([
+    { ontology_access: 'tools' },
+    { ontology_domain: 'Orbit Delta' },
+    { study_binding: { ontology_access: 'tools' } },
+  ])('rejects an ontology override at confirmation (%j)', async (override) => {
+    const { study, measurement } = ontologyFixture(domain);
+    const h = createStudyHarness({ getStudy: () => study, getCalibration });
+    const prep = await h.callRoute(prepare, measurement);
+    expect(prep.status).toBe(200);
+    const result = await h.callRoute(confirm, { confirm_token: prep.body.confirm_token, ...override });
+    expect(result.status).toBe(400);
+    expect(h.runNowCalls).toHaveLength(0);
+    expect(h.auditInserts).toHaveLength(0);
+  });
+
+  it.each([
+    { ontology_domain: '' },
+    { ontology_domain: ' ' + domain },
+    { ontology_domain: 'Ｏrbit Écho 47' },
+    { ontology_domain: null },
+    { arms: [sdk] },
+    { arms: [{ name: 'server', mcp_servers: tools.mcp_servers }] },
+    { arms: {} },
+  ])('rejects a malformed sealed ontology plan before known-answer review (%j)', async (patch) => {
+    const { study, check } = ontologyFixture(domain);
+    Object.assign(study.arms_plan, patch);
+    study.study_lock_digest = computeStudyLockDigest(study);
+    const h = createStudyHarness({ getStudy: () => study });
+    const refused = await h.callRoute(prepare, check);
+    expect(refused.status).toBe(409);
+    expect(refused.body.confirm_token).toBeUndefined();
+    expect(h.spApiCall).not.toHaveBeenCalled();
+    expect(h.runNowCalls).toHaveLength(0);
+  });
 
   it.each(['cap_harbor_regression', 'cap_harbor_codex'] as const)(
     'binds review, signer and dispatch on %s',

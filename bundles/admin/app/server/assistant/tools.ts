@@ -262,6 +262,7 @@ export interface AssistantToolDeps {
   requestRawVolume?: RawVolumeRequester;
   readDenylistObo?: () => Promise<string[]>;
   studio?: StudyToolDeps['studio'];
+  readLaunchHistory?: StudyToolDeps['readLaunchHistory'];
   visibleDraft?: StudyToolDeps['visibleDraft'];
   revisionOnly?: boolean;
   onStudyIntake?: StudyToolDeps['onStudyIntake'];
@@ -2971,6 +2972,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     requestRawVolume: deps.requestRawVolume,
     readDenylistObo: deps.readDenylistObo,
     studio: deps.studio,
+    readLaunchHistory: deps.readLaunchHistory,
     visibleDraft: deps.visibleDraft,
     onStudyIntake: deps.onStudyIntake,
     onStudyProposal: deps.onStudyProposal,

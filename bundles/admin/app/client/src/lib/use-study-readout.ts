@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { z } from 'zod';
 import { METRIC_NAME_RE } from '../../../shared/metric-spec-contract';
 import { studyPairSchema } from '../../../shared/study-pair';
+import { hasMeasurementRows } from '../../../shared/studio-launch-history';
 import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS, STUDIO_SDK_PACKAGE_RE } from '../../../shared/studio-arm-pins';
 import { getStudyReadout, StudyApiError } from '@/lib/studies';
 import { createVisibilityAwareScheduler, nextMeasureWatchPollDelayMs } from '@/lib/poll-visibility';
@@ -143,6 +144,14 @@ export function measurementSummary(study: StudySpecRevision, runs: StudyReadoutR
   const id = focusRun ?? runs[0]?.comparison;
   const group = runs.filter((r) => r.comparison === id);
   if (!id || !group.length) return 'No matching measurement is available yet.';
+  const startup = group.map(projectReadoutRun).find((r) => r.observedSetup?.startupFailure);
+  if (startup?.observedSetup?.startupFailure) {
+    const cause =
+      startup.observedSetup.startupFailure === 'ontology_discovery'
+        ? 'The runner couldn’t verify the required Unity Ontology tools.'
+        : 'Sandbox setup failed before the agent started.';
+    return cause + (group.length === 1 ? ' This setup has no score.' : ' This setup has no score to compare.');
+  }
   const { current, comparison, paired } = comparisonEvidence(study, id, group);
   if (study.arms_plan?.baseline_only) {
     const ev = current?.evidence;
@@ -251,6 +260,7 @@ const observedSetupSchema: z.ZodType<StudyObservedSetup> = z
       .regex(/^sha256:[0-9a-f]{64}$/)
       .optional(),
     ontologyReadOnly: z.literal(true).optional(),
+    startupFailure: z.enum(['sandbox', 'ontology_discovery']).optional(),
     trials: z.int().positive(),
     noPriorBaseline: z.literal(true).optional(),
     harness: observedName.nullable(),
@@ -275,11 +285,28 @@ const observedSetupSchema: z.ZodType<StudyObservedSetup> = z
 
 type GateRun = Omit<StudyReadoutRun, 'observedSetup'> & { observedSetup?: unknown };
 
-function setupFields({ observedSetup, runId, comparison, evidence }: GateRun): Pick<StudyReadoutRun, 'observedSetup'> {
+function setupFields({
+  observedSetup,
+  runId,
+  comparison,
+  evidence,
+  verdict,
+}: GateRun): Pick<StudyReadoutRun, 'observedSetup'> {
   if (observedSetup === undefined) return {};
   const result = observedSetupSchema.safeParse(observedSetup);
   if (!result.success) return {};
   const s = result.data;
+  if (
+    s.startupFailure &&
+    (verdict !== 'incomplete' ||
+      evidence ||
+      s.noPriorBaseline ||
+      s.gatewayVerifiedTrials ||
+      s.mcpUsage?.usedTrials ||
+      (s.startupFailure === 'ontology_discovery' && !s.ontologyReadOnly))
+  ) {
+    delete s.startupFailure;
+  }
   if (s.sdkPackage || s.absentSdkPackage || s.runtimeImageDigest || s.ontologyReadOnly) {
     const current = runId === comparison;
     if (s.skills?.length !== 0 || (evidence && (evidence.arm === 'current') !== current)) return {};
@@ -307,6 +334,16 @@ function setupFields({ observedSetup, runId, comparison, evidence }: GateRun): P
 export function projectReadoutRun(raw: GateRun): StudyReadoutRun {
   const { observedSetup, ...run } = raw;
   return observedSetup === undefined ? run : { ...run, ...setupFields(raw) };
+}
+
+export function startupFailureNote(s: StudyObservedSetup) {
+  const next =
+    s.startupFailure === 'ontology_discovery'
+      ? 'Verify that the trial identity can discover all three Unity Ontology tools before retesting.'
+      : 'Check sandbox startup for this setup before retesting.';
+  const count =
+    s.trials === 1 ? 'The only recorded attempt' : 'All ' + s.trials + ' recorded attempts, including any retries,';
+  return count + ' stopped before the agent started. ' + next;
 }
 
 const ontologyTools = new Set(STUDIO_MCP_TOOLS.split(','));
@@ -699,8 +736,11 @@ export interface UseStudyReadoutResult {
 
 const READOUT_WAIT_MS = 2 * 60 * 60 * 1000;
 
-export function hasStudyRun(state: StudyReadoutLoadState, runId: string) {
-  return state.kind === 'partial' && state.runs.some((run) => run.runId === runId);
+export function hasStudyRun(state: StudyReadoutLoadState, runId: string, plan?: StudySpecRevision['arms_plan']) {
+  return (
+    state.kind === 'partial' &&
+    (plan ? hasMeasurementRows(state.runs, runId, plan) : state.runs.some((run) => run.runId === runId))
+  );
 }
 
 export function useStudyReadout(
@@ -708,7 +748,8 @@ export function useStudyReadout(
   revisionNum: number | null,
   enabled: boolean,
   waitingForRun?: string,
-  scope?: string
+  scope?: string,
+  plan?: StudySpecRevision['arms_plan']
 ): UseStudyReadoutResult {
   const [reloadNonce, setReloadNonce] = useState(0);
   const requestKey =
@@ -757,7 +798,7 @@ export function useStudyReadout(
       if (
         waitingForRun &&
         (loadState.kind === 'confirmed_empty' || loadState.kind === 'partial') &&
-        !hasStudyRun(loadState, waitingForRun)
+        !hasStudyRun(loadState, waitingForRun, plan)
       ) {
         scheduler?.schedule(nextMeasureWatchPollDelayMs(++checks));
       } else {
@@ -772,7 +813,7 @@ export function useStudyReadout(
       clearTimeout(deadline);
       controller.abort();
     };
-  }, [enabled, requestKey, studyId, revisionNum, waitingForRun]);
+  }, [enabled, requestKey, studyId, revisionNum, waitingForRun, plan]);
 
   const refresh = useCallback(() => {
     setReloadNonce((n) => n + 1);
