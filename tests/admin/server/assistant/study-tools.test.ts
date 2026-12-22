@@ -1,4 +1,9 @@
-import { computeValueCardDigest, computeStudyLockDigest, validateClaimsMatrix } from '@app/server/studies';
+import {
+  computeValueCardDigest,
+  computeStudyLockDigest,
+  rowToStudyRevision,
+  validateClaimsMatrix,
+} from '@app/server/studies';
 import { validateMetricTemplates } from '@app/server/metric-template';
 import { createHash } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
@@ -21,6 +26,7 @@ import {
   ASSISTANT_READ_TOOL_NAMES,
   ASSISTANT_STUDY_PROPOSAL_TOOL_NAMES,
   ASSISTANT_SUBAGENTS,
+  createAssistantMcpServer,
   createAssistantTools,
   MAX_TOOL_OUTPUT_BYTES,
   type AssistantToolDeps,
@@ -172,7 +178,10 @@ it('looks up attached active examples by ID before applying the list limit', asy
 
 describe('saved Studio case explanations', () => {
   const studyId = 'inventory-review';
-  const studio = { studyId, revision: 7, step: 5 };
+  const studio = { studyId, revision: 7, step: 4 };
+  const state = 'get_study_state';
+  const getCase = 'get_study_case';
+  const listCases = 'list_study_cases';
   const gate = {
     schema_version: 1,
     template_id: 'inventory_check',
@@ -260,6 +269,10 @@ describe('saved Studio case explanations', () => {
     catalog.value
   );
   const [selected] = matrix.rows;
+  const caseReads = [
+    [getCase, { caseSlug: selected.task_slug }],
+    [listCases, { caseListOffset: 0 }],
+  ] as const;
   // With the smaller matrix, ignoring a bad selector would return the entire step successfully.
   const smallMatrix = { ...matrix, rows: [selected, matrix.rows[1], matrix.rows[matrix.rows.length - 1]] };
   const snapshot = (overrides: Record<string, string> = {}) =>
@@ -273,25 +286,27 @@ describe('saved Studio case explanations', () => {
       ...overrides,
     });
 
-  function open(row = snapshot(), context: AssistantToolDeps['studio'] | null = studio) {
+  function open(row = snapshot(), overrides: Partial<AssistantToolDeps> = {}) {
     const runSql = vi.fn<SqlRunner>((sql) =>
       Promise.resolve(sql.includes('is_account_group_member') ? [['true']] : [row])
     );
     const readDenylistObo = vi.fn(() => Promise.resolve<string[]>([]));
     const otherRead = vi.fn(() => Promise.reject(new Error('private-fixture diagnostic')));
-    const tool = createAssistantTools(
+    const tools = createAssistantTools(
       makeBaseDeps({
-        studio: context ?? undefined,
+        studio,
         runSql,
         readDenylistObo,
         apiCall: otherRead,
         readVolumeFileBytesObo: otherRead,
         requestRawVolume: otherRead,
         readLaunchHistory: otherRead,
+        ...overrides,
       })
-    ).find((t) => t.name === 'get_study_state')!;
-    const ask = (args: Record<string, unknown>) => tool.handler({ studyId, step: 5, ...args }, {});
-    return { tool, ask, runSql, readDenylistObo, otherRead };
+    );
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    const ask = (name: string, args: Record<string, unknown>) => byName.get(name)!.handler(args, {});
+    return { byName, ask, runSql, readDenylistObo, otherRead };
   }
 
   type Reply = Awaited<ReturnType<ReturnType<typeof open>['ask']>>;
@@ -314,27 +329,110 @@ describe('saved Studio case explanations', () => {
     );
   }
 
+  it('advertises one required input per case tool and keeps selectors out of the study state schema', () => {
+    const { byName } = open();
+    for (const [name, args] of [...caseReads, [state, { studyId, step: 4 }]] as const) {
+      const tool = byName.get(name)!;
+      expect(tool.annotations?.readOnlyHint).toBe(true);
+      const schema = z.object(tool.inputSchema as z.ZodRawShape);
+      const input = z.toJSONSchema(schema, { target: 'draft-7', io: 'input' });
+      expect(Object.keys(input.properties ?? {}).sort()).toEqual(Object.keys(args).sort());
+      expect(input.required).toEqual(name === state ? ['studyId'] : Object.keys(args));
+      expect(schema.parse(args)).toEqual(args);
+      if (name === state) {
+        expect(schema.parse({ studyId })).toEqual({ studyId });
+        expect(schema.parse({ studyId, step: 10 })).toEqual({ studyId, step: 10 });
+      }
+    }
+  });
+
+  it('omits both case tools outside an open study conversation', () => {
+    const taskDraft = { study: rowToStudyRevision(snapshot()), slug: selected.task_slug, denylist: [] };
+    for (const overrides of [
+      { studio: undefined },
+      { studio: 'new' },
+      { taskDraft },
+      { revisionOnly: true },
+      { attachedDocument: true },
+    ] as const) {
+      const { byName, runSql } = open(snapshot(), overrides);
+      for (const [name] of caseReads) expect(byName.has(name)).toBe(false);
+      expect(runSql).not.toHaveBeenCalled();
+    }
+  });
+
+  it('reads metrics and measurement status with just the study ID and step', async () => {
+    const { ask, runSql } = open();
+    const metrics = await ask(state, { studyId, step: 4 });
+    expect(metrics.isError).toBeUndefined();
+    expect(body(metrics)).toMatchObject({ study_id: studyId, revision_num: 7, field: 'metrics', value: catalog.value });
+    const status = await ask(state, { studyId, step: 10 });
+    expect(status.isError).toBeUndefined();
+    expect(body(status)).toMatchObject({ studyId, state: 'unavailable' }); // No sealed study plan.
+    expect(runSql.mock.calls.filter(([, params]) => params?.study_id === studyId)).toHaveLength(2);
+  });
+
+  it('refuses direct case arguments on the state handler before SQL', async () => {
+    const { ask, runSql } = open();
+    for (const [, selector] of caseReads) refused(await ask(state, { studyId, step: 5, ...selector }));
+    refused(await ask(state, { studyId, step: 4, caseSlug: selected.task_slug, caseListOffset: 0 }));
+    expect(runSql).not.toHaveBeenCalled();
+  });
+
+  it('refuses a mixed selector before SDK normalization can turn it into a full matrix read', async () => {
+    const { runSql, readDenylistObo } = open();
+    const server = createAssistantMcpServer(makeBaseDeps({ studio, runSql, readDenylistObo })).instance;
+    let receive: (message: unknown) => void;
+    const transport: Parameters<typeof server.connect>[0] = {
+      start: () => Promise.resolve(),
+      close: () => Promise.resolve(),
+      send(message) {
+        receive(message);
+        return Promise.resolve();
+      },
+    };
+    let id = 0;
+    const call = (name: string, args: Record<string, unknown>) =>
+      new Promise<unknown>((resolve) => {
+        receive = resolve;
+        transport.onmessage!({ jsonrpc: '2.0', id: ++id, method: 'tools/call', params: { name, arguments: args } });
+      });
+    await server.connect(transport);
+    try {
+      for (const [name, args] of [
+        [state, { studyId, step: 5, caseSlug: selected.task_slug }],
+        [getCase, { caseSlug: selected.task_slug, caseListOffset: 0 }],
+        [listCases, { caseListOffset: 0, studyId: 'different' }],
+      ] as const) {
+        const reply = await call(name, args);
+        expect(reply).toMatchObject({ result: { isError: true } });
+        expect(JSON.stringify(reply)).not.toContain('stock-in-transit');
+      }
+      expect(runSql).not.toHaveBeenCalled();
+      expect(readDenylistObo).not.toHaveBeenCalled();
+      const exact = JSON.stringify(await call(getCase, { caseSlug: selected.task_slug }));
+      expect(exact).toContain(selected.task_slug);
+      expect(exact).not.toContain('stock-in-transit');
+      expect(JSON.stringify(await call(state, { studyId, step: 4 }))).toContain('quantity_match');
+    } finally {
+      await server.close();
+    }
+  });
+
   it('reads the whole small step and withholds the entire 14-case matrix when it exceeds the output limit', async () => {
-    const small = await open().ask({});
+    const small = await open().ask(state, { studyId, step: 5 });
     expect(small.isError).toBeUndefined();
     expect(body(small)).toMatchObject({ field: 'claims_matrix', value: smallMatrix });
     expect(matrix.rows).toHaveLength(14);
     expect(Buffer.byteLength(JSON.stringify(matrix, null, 2))).toBeGreaterThan(MAX_TOOL_OUTPUT_BYTES);
-    const large = await open(snapshot({ claims_matrix_json: JSON.stringify(matrix) })).ask({});
+    const large = await open(snapshot({ claims_matrix_json: JSON.stringify(matrix) })).ask(state, { studyId, step: 5 });
     refused(large);
     expect(proposalText(large)).toMatch(/output limit|too large/i);
   });
 
   it('reads only the exact case and its metric definitions from a 14-case saved design', async () => {
-    const { ask, tool, runSql, readDenylistObo, otherRead } = open(
-      snapshot({ claims_matrix_json: JSON.stringify(matrix) })
-    );
-    const schema = z.object(tool.inputSchema as z.ZodRawShape);
-    for (const selector of [{ caseSlug: selected.task_slug }, { caseListOffset: 0 }]) {
-      const args = { studyId, step: 5, ...selector };
-      expect(schema.parse(args)).toEqual(args);
-    }
-    const reply = await ask({ caseSlug: selected.task_slug });
+    const { ask, runSql, readDenylistObo, otherRead } = open(snapshot({ claims_matrix_json: JSON.stringify(matrix) }));
+    const reply = await ask(getCase, { caseSlug: selected.task_slug });
     expect(reply.isError).toBeUndefined();
     const data = body(reply);
     expect(savedRevision.safeParse(data).success).toBe(true);
@@ -371,7 +469,7 @@ describe('saved Studio case explanations', () => {
 
   it('keeps a control case free of lookup criteria and unrelated metrics', async () => {
     const { ask } = open();
-    const reply = await ask({ caseSlug: 'balance-control' });
+    const reply = await ask(getCase, { caseSlug: 'balance-control' });
     expect(reply.isError).toBeUndefined();
     expect(body(reply)).toMatchObject({
       case: { task_slug: 'balance-control', gating_reward_rule: 'balance_match == 1' },
@@ -385,7 +483,7 @@ describe('saved Studio case explanations', () => {
     const rule = 'Both quantity and balance must match.';
     const legacy = { ...selected, required_metrics: undefined, lookup: undefined, gating_reward_rule: rule };
     const { ask } = open(snapshot({ claims_matrix_json: JSON.stringify({ rows: [legacy] }) }));
-    const reply = await ask({ caseSlug: legacy.task_slug });
+    const reply = await ask(getCase, { caseSlug: legacy.task_slug });
     expect(reply.isError).toBeUndefined();
     expect(body(reply)).toMatchObject({
       case: { gating_reward_rule: rule },
@@ -401,7 +499,7 @@ describe('saved Studio case explanations', () => {
     let offset: number | null = 0;
     do {
       const args = { caseListOffset: offset };
-      const reply = await ask(args);
+      const reply = await ask(listCases, args);
       expect(reply.isError).toBeUndefined();
       const data = body(reply);
       const page = savedRevision
@@ -411,7 +509,7 @@ describe('saved Studio case explanations', () => {
         })
         .strict()
         .parse(data);
-      expect(body(await ask(args))).toEqual(data);
+      expect(body(await ask(listCases, args))).toEqual(data);
       seen.push(...page.case_slugs);
       expect(page.next_offset).toBe(seen.length < rows.length ? seen.length : null);
       offset = page.next_offset;
@@ -420,60 +518,69 @@ describe('saved Studio case explanations', () => {
     expect(otherRead).not.toHaveBeenCalled();
   });
 
-  it.each([{ caseSlug: selected.task_slug }, { caseListOffset: 0 }])(
-    'reads %j only for an authorized, unambiguous open revision',
-    async (selector) => {
-      for (const context of [null, 'new', { ...studio, studyId: 'different' }] as const) {
-        const { ask, runSql } = open(snapshot(), context);
-        refused(await ask(selector));
-        expect(runSql).not.toHaveBeenCalled();
-      }
-      const { ask, runSql, readDenylistObo, otherRead } = open();
-      runSql.mockResolvedValueOnce([['false']]);
-      refused(await ask(selector));
-      expect(runSql).toHaveBeenCalledTimes(1);
-      for (const rows of [[snapshot({ revision_num: '8' })], [snapshot(), snapshot()], []]) {
-        runSql.mockResolvedValueOnce([['true']]).mockResolvedValueOnce(rows);
-        refused(await ask(selector));
-      }
-      runSql.mockResolvedValueOnce([['true']]).mockRejectedValueOnce(new Error('private-fixture SQL'));
-      refused(await ask(selector));
-      expect(readDenylistObo).not.toHaveBeenCalled();
-      expect(
-        runSql.mock.calls.every(
-          ([sql, params]) =>
-            /^\s*SELECT\b/i.test(sql) &&
-            (sql.includes('is_account_group_member') || params?.tbl === 'test_cat.cap_evals.study_specs_v1')
-        )
-      ).toBe(true);
-      readDenylistObo.mockRejectedValueOnce(new Error('private-fixture list'));
-      refused(await ask(selector));
-      expect(otherRead).not.toHaveBeenCalled();
+  it.each(caseReads)('%s reads only an authorized, unambiguous open revision', async (name, selector) => {
+    const { ask, runSql, readDenylistObo, otherRead } = open();
+    runSql.mockResolvedValueOnce([['false']]);
+    refused(await ask(name, selector));
+    expect(runSql).toHaveBeenCalledTimes(1);
+    for (const rows of [
+      [snapshot({ study_id: 'different' })],
+      [snapshot({ revision_num: '8' })],
+      [snapshot(), snapshot()],
+      [],
+    ]) {
+      runSql.mockResolvedValueOnce([['true']]).mockResolvedValueOnce(rows);
+      refused(await ask(name, selector));
     }
-  );
+    runSql.mockResolvedValueOnce([['true']]).mockRejectedValueOnce(new Error('private-fixture SQL'));
+    refused(await ask(name, selector));
+    expect(readDenylistObo).not.toHaveBeenCalled();
+    expect(
+      runSql.mock.calls.every(
+        ([sql, params]) =>
+          /^\s*SELECT\b/i.test(sql) &&
+          (sql.includes('is_account_group_member') ||
+            (params?.tbl === 'test_cat.cap_evals.study_specs_v1' && params.study_id === studio.studyId))
+      )
+    ).toBe(true);
+    readDenylistObo.mockRejectedValueOnce(new Error('private-fixture list'));
+    refused(await ask(name, selector));
+    expect(otherRead).not.toHaveBeenCalled();
+  });
 
-  it.each([
-    { caseSlug: 'partial' },
-    { caseSlug: 'Partial-Returns' },
-    { caseSlug: 'partial-returns ' },
-    { caseSlug: selected.task_slug, caseListOffset: 0 },
-    { caseSlug: selected.task_slug, step: 4 },
-    { caseListOffset: 0, step: 10 },
-    { caseListOffset: 0, step: undefined },
-    { caseListOffset: -1 },
-    { caseListOffset: 0.5 },
-  ])('refuses an inexact case or invalid selector %j', async (selector) => {
-    refused(await open().ask(selector));
+  it.each(caseReads)('%s refuses missing, mixed or externally scoped arguments before SQL', async (name, selector) => {
+    const { ask, runSql } = open();
+    for (const args of [
+      {},
+      { caseSlug: selected.task_slug, caseListOffset: 0 },
+      { ...selector, studyId: 'different' },
+      { ...selector, step: 5 },
+    ]) {
+      refused(await ask(name, args));
+    }
+    expect(runSql).not.toHaveBeenCalled();
   });
 
   it.each([
-    ['a lookup source', { caseSlug: selected.task_slug }, 'Warehouse reporting handbook'],
-    ['a linked metric description', { caseSlug: selected.task_slug }, coverage.description],
-    ['a later slug on the same page', { caseListOffset: 0 }, 'stock-in-transit'],
-  ] as const)('withholds the entire response for a denylisted term in %s', async (_field, selector, term) => {
+    [getCase, { caseSlug: 'partial' }],
+    [getCase, { caseSlug: 'Partial-Returns' }],
+    [getCase, { caseSlug: 'partial-returns ' }],
+    [getCase, { caseListOffset: 0 }],
+    [listCases, { caseSlug: selected.task_slug }],
+    [listCases, { caseListOffset: -1 }],
+    [listCases, { caseListOffset: 0.5 }],
+  ] as const)('%s refuses an inexact case or invalid selector %j', async (name, selector) => {
+    refused(await open().ask(name, selector));
+  });
+
+  it.each([
+    ['a lookup source', getCase, { caseSlug: selected.task_slug }, 'Warehouse reporting handbook'],
+    ['a linked metric description', getCase, { caseSlug: selected.task_slug }, coverage.description],
+    ['a later slug on the same page', listCases, { caseListOffset: 0 }, 'stock-in-transit'],
+  ] as const)('withholds the entire response for a denylisted term in %s', async (_field, name, selector, term) => {
     const { ask, readDenylistObo } = open();
     readDenylistObo.mockResolvedValueOnce([term]);
-    const reply = await ask(selector);
+    const reply = await ask(name, selector);
     refused(reply);
     expect(proposalText(reply)).not.toContain(term);
   });
@@ -482,10 +589,9 @@ describe('saved Studio case explanations', () => {
     ['malformed JSON', '{"rows":[{"task_slug":"private-fixture"'],
     ['duplicate slugs', JSON.stringify({ rows: [selected, selected] })],
     ['missing slug', JSON.stringify({ rows: [selected, { prompt_goal: 'private-fixture' }] })],
-  ])('refuses both selectors for a matrix with %s', async (_reason, claims_matrix_json) => {
+  ])('refuses both case tools for a matrix with %s', async (_reason, claims_matrix_json) => {
     const { ask } = open(snapshot({ claims_matrix_json }));
-    refused(await ask({ caseListOffset: 0 }));
-    refused(await ask({ caseSlug: selected.task_slug }));
+    for (const [name, selector] of caseReads) refused(await ask(name, selector));
   });
 
   it.each([
@@ -499,7 +605,7 @@ describe('saved Studio case explanations', () => {
     ['oversized prompt', { prompt_goal: 'private-fixture '.repeat(1200) }],
   ] as const)('withholds the entire explanation on case validation failure (%s)', async (_reason, change) => {
     const claims_matrix_json = JSON.stringify({ rows: [{ ...selected, ...change }] });
-    refused(await open(snapshot({ claims_matrix_json })).ask({ caseSlug: selected.task_slug }));
+    refused(await open(snapshot({ claims_matrix_json })).ask(getCase, { caseSlug: selected.task_slug }));
   });
 
   it.each([
@@ -507,7 +613,7 @@ describe('saved Studio case explanations', () => {
     ['missing description', JSON.stringify([{ ...gate, description: '' }, coverage])],
     ['duplicate definition', JSON.stringify([gate, coverage, gate])],
   ])('refuses invalid saved metrics (%s)', async (_reason, metrics_json) => {
-    refused(await open(snapshot({ metrics_json })).ask({ caseSlug: selected.task_slug }));
+    refused(await open(snapshot({ metrics_json })).ask(getCase, { caseSlug: selected.task_slug }));
   });
 });
 

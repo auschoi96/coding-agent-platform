@@ -1,4 +1,5 @@
 import type { AttentionItemData } from '@/components/kit/helpers';
+import { isAuthFailure } from '@/lib/swr-cache';
 import { count, escapeInvisibleChars, money, pct, shortModel } from '@/lib/format';
 
 /**
@@ -84,15 +85,11 @@ export interface HomeAttentionCheckSummary {
   allOk: boolean;
 }
 
-const NOT_PERMITTED_RE =
-  /(?:^|\b)(?:401|403|PERMISSION_DENIED|FORBIDDEN|UNAUTHORIZED)(?:\b|$)|not permitted|not authorized|permission denied|access denied|not allowed/i;
-
 export function classifyCheckError(
   error: string | null | undefined,
   errorCode?: string | null
 ): 'failed' | 'not_permitted' {
-  const hay = `${errorCode ?? ''} ${error ?? ''}`;
-  return NOT_PERMITTED_RE.test(hay) ? 'not_permitted' : 'failed';
+  return isAuthFailure(error, errorCode) ? 'not_permitted' : 'failed';
 }
 
 export function summarizeAttentionChecks(checks: ReadonlyArray<HomeAttentionCheck>): HomeAttentionCheckSummary {

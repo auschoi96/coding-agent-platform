@@ -117,6 +117,8 @@ export const ASSISTANT_READ_TOOL_NAMES = [
   'mcp__cap-kit__get_study_state',
 ] as const;
 
+export const OPEN_STUDY_CASE_TOOLS = ['mcp__cap-kit__list_study_cases', 'mcp__cap-kit__get_study_case'] as const;
+
 export const ASSISTANT_DRAFT_TOOL_NAMES = [
   'mcp__cap-kit__propose_draft_adopt',
   'mcp__cap-kit__propose_draft_promote_baseline',
@@ -265,6 +267,7 @@ export interface AssistantToolDeps {
   readLaunchHistory?: StudyToolDeps['readLaunchHistory'];
   visibleDraft?: StudyToolDeps['visibleDraft'];
   revisionOnly?: boolean;
+  attachedDocument?: boolean;
   onStudyIntake?: StudyToolDeps['onStudyIntake'];
   onStudyProposal?: StudyToolDeps['onStudyProposal'];
   taskDraft?: StudyToolDeps['taskDraft'];
@@ -2962,6 +2965,8 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     proposeStudyStep,
     proposeStageByoStudyConfig,
     proposeStudyTaskFiles,
+    listStudyCases,
+    getStudyCase,
   ] = createStudyAssistantTools({
     catalog: deps.catalog,
     target: deps.target,
@@ -3008,6 +3013,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     inspectVolumeArtifactObo,
     readUploadedSessionSummary,
     getStudyState,
+    ...(deps.studio && deps.studio !== 'new' && !deps.attachedDocument ? [listStudyCases, getStudyCase] : []),
     proposeDraftAdopt,
     proposeDraftPromoteBaseline,
     proposeDraftEditInputs,
@@ -3035,9 +3041,26 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
 }
 
 export function createAssistantMcpServer(deps: AssistantToolDeps): McpSdkServerConfigWithInstance {
-  return createSdkMcpServer({
+  const tools = createAssistantTools(deps);
+  const strictRead = new Set(['get_study_state', 'list_study_cases', 'get_study_case']);
+  const server = createSdkMcpServer({
     name: ASSISTANT_SERVER_NAME,
     version: '1.0.0',
-    tools: createAssistantTools(deps),
+    tools: tools.filter((t) => !strictRead.has(t.name)),
   });
+  // The SDK's raw shapes strip unknown fields before invoking a handler.
+  // Register strict object schemas through the MCP server API so a legacy
+  // case request cannot silently turn into a read of the whole matrix.
+  for (const t of tools.filter((t) => strictRead.has(t.name))) {
+    server.instance.registerTool(
+      t.name,
+      {
+        description: t.description,
+        inputSchema: z.strictObject(t.inputSchema as z.ZodRawShape),
+        annotations: t.annotations,
+      },
+      t.handler
+    );
+  }
+  return server;
 }

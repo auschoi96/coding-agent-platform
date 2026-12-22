@@ -263,6 +263,8 @@ describe('S3-1 & S3-2: stale state isolation across sign-out and user switch', (
     await flushMicrotasks();
 
     expect(fetchCount).toBeGreaterThanOrEqual(2);
+    expect(dom.container.textContent).not.toContain('alice@example.com');
+    await flushMicrotasks(); // Allow AppKit's deferred release before Bob subscribes.
     expect(dom.container.textContent).toContain('bob@example.com');
     expect(dom.container.textContent).not.toContain('alice@example.com');
     mounted.unmount();

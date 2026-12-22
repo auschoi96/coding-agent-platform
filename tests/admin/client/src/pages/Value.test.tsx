@@ -1,10 +1,11 @@
 import { readdirSync, readFileSync } from 'node:fs';
 import { relative, resolve } from 'node:path';
-import type { ReactNode } from 'react';
+import { act, type ReactNode } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { MemoryRouter } from 'react-router';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
+const kit = { catalog: 'test_cat', user: 'admin@example.com', workspaceUrl: 'https://ws.example.com', target: 'dev' };
 const retryActions = new Map<string, () => void>();
 const queryState = new Map<string, Record<string, unknown>>();
 const jsonState = new Map<string, Record<string, unknown>>();
@@ -86,10 +87,10 @@ vi.mock('@databricks/appkit-ui/react', () => {
 
 vi.mock('@/lib/kit', () => ({
   NO_PARAMS: {},
-  useKit: () => ({ catalog: 'test_cat', user: 'admin@example.com' }),
-  useCatalogParams: () => ({ catalog: { __sqlType: 'STRING', value: 'test_cat' } }),
+  useKit: () => kit,
+  useCatalogParams: () => ({ catalog: { __sqlType: 'STRING', value: kit.catalog } }),
   useCatalogAndEnvParams: () => ({
-    catalog: { __sqlType: 'STRING', value: 'test_cat' },
+    catalog: { __sqlType: 'STRING', value: kit.catalog },
     env: { __sqlType: 'STRING', value: 'dev' },
   }),
 }));
@@ -181,8 +182,8 @@ vi.mock('@/lib/swr-query', async () => {
   };
 });
 
-import { SWR_ALLOWED_QUERY_KEYS, writeSwrCache } from '@/lib/swr-cache';
-import { MemoryStorage } from '../lib/test-dom';
+import { scopedSwrParams, SWR_ALLOWED_QUERY_KEYS, writeSwrCache } from '@/lib/swr-cache';
+import { installTestDom, MemoryStorage, mountReact } from '../lib/test-dom';
 import { ValuePage } from '@/pages/Value';
 
 function ok<T>(data: T[]) {
@@ -2575,7 +2576,7 @@ describe('ValuePage', () => {
           catalog: 'test_cat',
           user: 'admin@example.com',
           queryKey: 'sessions_7d',
-          params: { catalog: { __sqlType: 'STRING', value: 'test_cat' } },
+          params: scopedSwrParams(kit, { catalog: { __sqlType: 'STRING', value: 'test_cat' } }),
           data: [{ requester_type: 'USER', sessions: '32', touched_credentials: '1' }],
           now: Date.now() - 180000,
         });
@@ -2683,31 +2684,110 @@ describe('ValuePage', () => {
     expect(html).toContain('Nothing needs you right now.');
   });
 
-  it('sessions_7d loading race: shows loading state (never 0) in Sessions stat and setup progress while sessions_7d is in flight', () => {
+  function mountHome() {
+    vi.useFakeTimers();
+    const dom = installTestDom();
+    const page = () => (
+      <MemoryRouter>
+        <ValuePage />
+      </MemoryRouter>
+    );
+    const app = mountReact(page(), dom.container);
+    onTestFinished(() => {
+      app.unmount();
+      dom.cleanup();
+      vi.useRealTimers();
+    });
+    function stats(root = dom.container): string[] {
+      const state = root.getAttribute('data-stat-state');
+      return state
+        ? [state]
+        : root.childNodes.flatMap((child) => (child.nodeType === 1 ? stats(child as typeof root) : []));
+    }
+    return {
+      stats,
+      text: () => dom.container.textContent,
+      update: () => app.rerender(page()),
+      advance: (ms: number) =>
+        act(() => {
+          vi.advanceTimersByTime(ms);
+        }),
+    };
+  }
+
+  it('reveals staggered gateway, adoption and session results together, then respects refresh and access changes', () => {
+    const cold = { ...ok([]), data: null, loading: true };
+    queryState.set('gateway_24h', cold);
+    queryState.set('home_adoption_7d', cold);
+    queryState.set('sessions_7d', cold);
+    const home = mountHome();
+    const waiting = ['loading', 'loading', 'loading', 'loading'];
+    expect(home.stats()).toEqual(waiting);
+    expect(home.text()).toContain('Awaiting first rollup');
+    queryState.set('gateway_24h', ok([{ requests: 100, succeeded: 97 }]));
+    home.update();
+    expect(home.stats()).toEqual(waiting);
+    const summary = ok([{ kind: 'summary', active_devs_7d: 23, cost_per_active_dev_day: 4.75 }]);
+    queryState.set('home_adoption_7d', { ...summary, isStale: true, refreshing: true, asOf: 'as of 4m ago' });
+    queryState.set('sessions_7d', { ...cold, warming: true });
+    home.advance(2500);
+    home.update();
+    expect(home.stats()).toEqual(waiting);
+    expect(home.text()).toContain('Warming the SQL warehouse…');
+    expect(home.text()).not.toMatch(/97%|\$4.75/);
+    const sessions = ok([{ requester_type: 'USER', sessions: 312 }]);
+    queryState.set('sessions_7d', sessions);
+    home.update();
+    expect(home.stats()).toEqual(['ready', 'ready', 'ready', 'ready']);
+    expect(home.text()).toMatch(/Active developers23.*Sessions312.*\$4.75.*97%/);
+    queryState.set('sessions_7d', { ...sessions, isStale: true, refreshing: true, asOf: 'as of 1m ago' });
+    home.update();
+    expect(home.text()).toMatch(/as of 1m ago312.*Showing cached sessions/);
+    const revalidate = vi.fn();
+    queryState.set('sessions_7d', { ...sessions, error: 'PERMISSION_DENIED', revalidate });
+    home.update();
+    expect(home.stats()).toEqual(['ready', 'unknown', 'ready', 'ready']);
+    expect(home.text()).not.toContain('312');
+    retryActions.get('Retry traces')?.();
+    expect(revalidate).toHaveBeenCalledOnce();
+    queryState.set('sessions_7d', sessions);
+    home.update();
+    expect(home.text()).toContain('Sessions312');
+    queryState.set('gateway_24h', { ...ok([{ requests: 100, succeeded: 97 }]), error: 'HTTP 403' });
+    home.update();
+    expect(home.stats()).toEqual(['ready', 'ready', 'ready', 'unknown']);
+    expect(home.text()).not.toContain('97%');
+  });
+
+  it('bounds the wait across fallback startup and accepts a late provisional count', () => {
+    const idle = { ...ok([]), data: null };
+    queryState.set('gateway_24h', ok([{ requests: 100, succeeded: 93 }]));
+    queryState.set('sessions_7d', { ...idle, loading: true });
+    const home = mountHome();
+    home.advance(10_000);
+    queryState.set('sessions_7d', ok([]));
+    queryState.set('fleet_sessions_fast', idle);
+    home.update();
+    expect(autoStartCalls.get('fleet_sessions_fast')?.at(-1)).toBe(true);
+    expect(home.text()).not.toContain('93%');
+    queryState.set('fleet_sessions_fast', { ...idle, loading: true });
+    home.update();
+    home.advance(2000);
+    expect(home.stats()).toEqual(['ready', 'loading', 'unknown', 'ready']);
+    expect(home.text()).toContain('93%');
+    queryState.set('fleet_sessions_fast', ok([{ requester_type: 'USER', sessions: 41 }]));
+    home.update();
+    expect(home.text()).toContain('Sessions41Provisional count');
+  });
+
+  it('shares one loading note across stats while setup progress still explains the pending sessions query', () => {
     queryState.set(
       'home_adoption_7d',
-      ok([
-        {
-          kind: 'summary',
-          active_devs_7d: '1',
-          requests_7d: '48379',
-          cost_per_active_dev_day: '677.44',
-          unpriced_cost_rows_7d: '0',
-          priced_dev_days_7d: '1',
-          active_dev_days_7d: '1',
-        },
-      ])
+      ok([{ kind: 'summary', active_devs_7d: '1', cost_per_active_dev_day: '677.44' }])
     );
     queryState.set('service_usage_7d', ok([{ service_name: 'coding_default', requests: '7593', list_cost: '820.94' }]));
     queryState.set('gateway_24h', ok([{ requests: '8273', succeeded: '7859' }]));
-    queryState.set('sessions_7d', {
-      data: null,
-      loading: true,
-      warming: false,
-      refreshing: false,
-      asOf: null,
-      error: null,
-    });
+    queryState.set('sessions_7d', { ...ok([]), data: null, loading: true });
 
     const html = renderToStaticMarkup(
       <MemoryRouter>
@@ -2721,7 +2801,10 @@ describe('ValuePage', () => {
     const spendIdx = html.indexOf('>Spend per developer-day<');
     expect(html.slice(sessionsIdx, spendIdx)).not.toContain('>0<');
     expect(html).toMatch(/data-stat-state="loading"[^>]*><dt[^>]*><span[^>]*>Sessions<\/span>/);
-    expect(html).toContain('Loading sessions…');
+    const strip = html.slice(html.indexOf('home-adoption-section'), html.indexOf('home-spend-card'));
+    expect(strip).toContain('Loading adoption and spend…');
+    expect(strip).not.toContain('Loading sessions…');
+    expect(html.slice(0, html.indexOf('home-adoption-section'))).toContain('Loading sessions…');
   });
 
   it('sessions_7d error honesty: renders Unknown (never 0) in Sessions stat when sessions_7d fails', () => {

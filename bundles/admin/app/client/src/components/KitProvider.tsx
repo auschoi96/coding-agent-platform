@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { clearStudySubmissions, syncStudySubmissions } from '@/lib/study-submission';
 import { clearAllBenchmarkWizardStorage, syncBenchmarkWizardUser } from '@/lib/benchmark-resume';
 import { AUTH_FAILURE_EVENT, KitContext, useJson, type Fetched } from '@/lib/kit';
@@ -8,6 +8,34 @@ import type { ContextView } from '@/lib/types';
 
 const CONTEXT_PATH = '/api/cc/context';
 const CONTEXT_REVALIDATE_COOLDOWN_MS = 10_000;
+
+// Only the identity is remembered across provider remounts. AppKit 0.84
+// releases its shared requests one timer tick after the last consumer leaves.
+const lastScope = new WeakMap<Window, string>();
+
+function ScopedConsumers({
+  scope,
+  children,
+  pending,
+}: {
+  scope: string;
+  children: ReactNode;
+  pending: () => ReactNode;
+}) {
+  const [ready, setReady] = useState(
+    () => typeof window === 'undefined' || !lastScope.has(window) || lastScope.get(window) === scope
+  );
+  useEffect(() => {
+    if (ready) {
+      lastScope.set(window, scope);
+      return;
+    }
+    // Effects for the old keyed subtree have already scheduled every release.
+    const timer = setTimeout(() => setReady(true), 0);
+    return () => clearTimeout(timer);
+  }, [scope, ready]);
+  return ready ? children : pending();
+}
 
 function authFailureSourcePath(evt: Event): string | null {
   if ('detail' in evt) {
@@ -103,5 +131,15 @@ export function KitProvider({
   }, [state.data, state.error]);
 
   if (!state.data || !state.data.catalog) return <>{fallback(state)}</>;
-  return <KitContext.Provider value={state.data}>{children}</KitContext.Provider>;
+  const { user, workspaceUrl, workspaceId, target, catalog } = state.data;
+  const scope = JSON.stringify([user, workspaceUrl, workspaceId, target, catalog]);
+  return (
+    <ScopedConsumers
+      key={scope}
+      scope={scope}
+      pending={() => fallback({ loading: true, data: null, error: null, nextAction: null })}
+    >
+      <KitContext.Provider value={state.data}>{children}</KitContext.Provider>
+    </ScopedConsumers>
+  );
 }

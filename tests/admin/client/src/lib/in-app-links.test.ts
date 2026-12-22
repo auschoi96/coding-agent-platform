@@ -251,7 +251,12 @@ describe('Systemic in-app route, ?view=, ?tab=, ?runbook=, and #anchor contract'
   it('verifies every in-app link with ? or # resolves to a live route, view, tab, runbook, and mounted anchor', () => {
     const links = extractInAppLinks();
     expect(links.length).toBeGreaterThanOrEqual(33);
-    expect(links.some((l) => l.file === 'client/src/lib/home-attention.ts' && l.line === 235)).toBe(true);
+    expect(links).toContainEqual(
+      expect.objectContaining({
+        file: 'client/src/lib/home-attention.ts',
+        target: '/changes?view=change-sets#change-then-effect',
+      })
+    );
 
     expect(validateInAppLinks(links)).toEqual([]);
   });
