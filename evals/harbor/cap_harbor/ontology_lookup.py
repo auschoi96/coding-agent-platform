@@ -8,8 +8,11 @@ import re
 import stat
 from pathlib import Path
 
-_NAMESPACE = "mcp__system-ai-genie_one_mcp"
-_NORMALIZED = "mcp__system_ai_genie_one_mcp"
+from cap_harbor.arms import ONTOLOGY_SERVER
+
+_SERVER = ONTOLOGY_SERVER.replace(".", "-")
+_NAMESPACE = f"mcp__{_SERVER}"
+_NORMALIZED = _NAMESPACE.replace("-", "_")
 _CODEX_NS = {base + suffix for base in (_NAMESPACE, _NORMALIZED) for suffix in ("", "__")}
 _TOOLS = {name: f"{_NAMESPACE}__{name}" for name in ("ontology_search", "ontology_get_asset_info")}
 _CANONICAL = {tool: tool for tool in _TOOLS.values()}
@@ -206,7 +209,92 @@ def _claude_names(agent: Path, session: str, calls: dict) -> set[str]:
     return {name for name, _, _ in calls.values()} if answered == calls.keys() else set()
 
 
-def _codex_names(agent: Path, session: str, calls: dict, *, requests_only: bool = False,
+_TURN_META = "internal_chat_message_metadata_passthrough"
+
+
+def _belongs(record, session, turn):
+    return (_fresh(record) and record.get("session_id", session) == session and record.get("thread_id", session) == session
+            and record.get("turn_id", turn) == turn and record.get("root_turn_id", turn) == turn)
+
+
+def _match_prompt(payload, step, session, turn):
+    """Match Codex user messages to Harbor, including the separate setup context."""
+    blocks = payload["content"]
+    meta = payload[_TURN_META]
+    extra = step.extra or {}
+    if (step.is_copied_context or not _ok(extra) or not _belongs(extra, session, turn)
+            or meta["turn_id"] != turn or not _ok(meta) or not _belongs(meta, session, turn)
+            or not isinstance(blocks, list) or not all(b["type"] == "input_text" and _ok(b) for b in blocks)):
+        raise ValueError
+    prompt = "".join(b["text"] for b in blocks)
+    if prompt != step.message or not prompt.strip():
+        raise ValueError
+    return not prompt.lstrip().startswith("<environment_context>")
+
+
+def _codex_session(agent: Path, doc):
+    """The one fresh lead rollout. Validate the entire stream, even after a match."""
+    session = doc.session_id
+    prompts = [step for step in doc.steps if step.source == "user"]
+    user_index = 0
+    turn = None
+    ended = called = context = current = False
+    for index, event in enumerate(_events(agent / "sessions", session)):
+        kind, payload = event["type"], event["payload"]
+        if (not isinstance(kind, str) or not isinstance(payload, dict)
+                or any(not _fresh(m) or m.get("session_id", session) != session for m in (event, payload))):
+            raise ValueError
+        if index == 0:
+            if (kind != "session_meta" or payload["id"] != session
+                    or payload.get("thread_source", "user") != "user"
+                    or payload.get("source", "exec") not in ("exec", "cli")):
+                raise ValueError
+        elif kind == "session_meta":
+            raise ValueError
+        # Older direct-call rollouts lack turn markers. Once the native
+        # stream declares them, neither path can cross or ignore them.
+        op = payload.get("type")
+        if kind == "event_msg" and op in ("task_started", "turn_started"):
+            if turn or called or not _ID.fullmatch(payload["turn_id"]) or not _ok(payload) or not _ok(event):
+                raise ValueError
+            turn = payload["turn_id"]
+            attr = payload.get("turn_attribution", {})
+            if (not _belongs(attr, session, turn) or attr.get("parent_turn_id") is not None
+                    or attr.get("initiating_agent_path") is not None
+                    or any((s.extra or {}).get("codex_turn_id") != turn for s in doc.steps if s.tool_calls)):
+                raise ValueError
+        elif kind == "event_msg" and op in ("task_complete", "turn_complete", "turn_aborted"):
+            if (ended or not turn or op == "turn_aborted" or payload["turn_id"] != turn
+                    or not _ok(payload) or not _ok(event)):
+                raise ValueError
+            ended = True
+        elif kind == "turn_context":
+            if not turn or context or ended or payload["turn_id"] != turn or not _ok(payload):
+                raise ValueError
+            context = True
+        elif turn and kind == "response_item" and op == "message" and payload.get("role") == "user":
+            if called or ended or user_index >= len(prompts) or not _ok(event) or not _ok(payload):
+                raise ValueError
+            task = _match_prompt(payload, prompts[user_index], session, turn)
+            user_index += 1
+            current = context and task
+        if kind == "response_item" and op in (
+            "function_call", "function_call_output", "custom_tool_call", "custom_tool_call_output",
+        ):
+            if ended or (turn and not current):
+                raise ValueError
+            called = True
+            meta = payload.get(_TURN_META, {})
+            if not _ok(meta) or not _belongs(meta, session, turn):
+                raise ValueError
+        if not all(_belongs(m, session, turn) for m in (event, payload)):
+            raise ValueError
+        yield event, payload, turn
+    if turn and (not ended or user_index != len(prompts) or not current):
+        raise ValueError
+
+
+def _codex_names(agent: Path, doc, calls: dict, *, requests_only: bool = False,
                  frames: dict[str, str] | None = None) -> set[str]:
     """Reattach the namespace dropped by Codex._convert_session_events in Harbor 0.26."""
     sessions = agent / "sessions"
@@ -218,19 +306,8 @@ def _codex_names(agent: Path, session: str, calls: dict, *, requests_only: bool 
         return {name for name, _, _ in calls.values() if name in _CANONICAL}
     seen, answered = {}, set()
     current = False
-    for index, event in enumerate(_events(sessions, session)):
-        kind, payload = event["type"], event["payload"]
-        if (not isinstance(kind, str) or not isinstance(payload, dict)
-                or any(not _fresh(m) or m.get("session_id", session) != session for m in (event, payload))):
-            raise ValueError
-        if index == 0:
-            if (kind != "session_meta" or payload["id"] != session
-                    or payload.get("thread_source", "user") != "user"
-                    or payload.get("source", "exec") not in ("exec", "cli")):
-                raise ValueError
-            continue
-        if kind == "session_meta":
-            raise ValueError
+    for event, payload, _ in _codex_session(agent, doc):
+        kind = event["type"]
         if kind != "response_item":
             continue
         item = payload["type"]
@@ -292,14 +369,19 @@ def codex_call_names(trial_dir: Path, trajectory: dict) -> set[str] | None:
                         or not _fresh(step) or not _fresh(step.get("extra") or {})):
                     return None
                 calls[cid] = (name, call["arguments"], None)
-        if not calls:
+        wrapped = any(call.get("function_name") == "exec" for step in trajectory["steps"] for call in step.get("tool_calls") or [])
+        if not calls and not wrapped:
             return set()
         agent = trial_dir / "agent"
         session = trajectory["session_id"]
         if (trial_dir.is_symlink() or agent.is_symlink() or not _ID.fullmatch(session)
                 or trajectory.get("continued_trajectory_ref")):
             return None
-        return _codex_names(agent, session, calls, requests_only=True)
+        doc = _document(trajectory, "codex")
+        names = _codex_names(agent, doc, calls, requests_only=True) if calls else set()
+        if wrapped:
+            names.update(_nested_names(agent, doc, requests_only=True))
+        return names
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
         return None
 
@@ -341,34 +423,217 @@ def _matched(harness, extra, call, result, frames):
         return None
     if not data or not _consistent(meta.get("tool_use_result", {}), data):
         return None
-    args = call.arguments
-    if _CODEX[call.function_name] == _TOOLS["ontology_search"]:
-        if "pages" not in data or args.keys() - {"user_question", "search_query", "max_results"}:
-            return None
-        if not all(isinstance(args.get(k), str) and args[k].strip() for k in ("user_question", "search_query")):
-            return None
-        limit = args.get("max_results")
-        if "max_results" in args and (type(limit) is not int or not 1 <= limit <= 20):
-            return None
-    elif "asset_id" not in data or args != {"asset_type": "knowledge_page", "asset_id": data["asset_id"]}:
+    if not _valid_reply(call.function_name, call.arguments, data):
         return None
     if frame is not None:
         frames[call.tool_call_id] = frame
     return data
 
 
-def _evidence(agent: Path, harness: str) -> set[str]:
+def _valid_reply(name, args, data):
+    """The same argument and return-value contract for every supported wire format."""
+    if not isinstance(args, dict) or not data:
+        return False
+    if _CODEX[name] == _TOOLS["ontology_search"]:
+        if "pages" not in data or args.keys() - {"user_question", "search_query", "max_results"}:
+            return False
+        if not all(isinstance(args.get(k), str) and args[k].strip() for k in ("user_question", "search_query")):
+            return False
+        limit = args.get("max_results")
+        return "max_results" not in args or (type(limit) is int and 1 <= limit <= 20)
+    return "asset_id" in data and args == {"asset_type": "knowledge_page", "asset_id": data["asset_id"]}
+
+
+def _exec_wrappers(doc):
+    """Harbor 0.26 retains the exec request and observation, but omits nested MCP items."""
+    wrappers, seen = {}, set()
+    current = False
+    for step in doc.steps:
+        extra = step.extra or {}
+        fresh = not step.is_copied_context and _ok(extra) and extra.get("session_id", doc.session_id) == doc.session_id
+        if step.source == "user":
+            if not fresh or wrappers:
+                raise ValueError
+            current = True
+        results = step.observation.results if step.observation else []
+        replies = {r.source_call_id: r for r in results}
+        if len(replies) != len(results) or None in replies:
+            raise ValueError
+        for call in step.tool_calls or ():
+            cid = call.tool_call_id
+            if not _ID.fullmatch(cid) or cid in seen:
+                raise ValueError
+            seen.add(cid)
+            if call.function_name != "exec":
+                continue
+            details = extra["tool_call_details"][cid]
+            reply = replies.get(cid)
+            turn = extra["codex_turn_id"]
+            code = details["raw_arguments"]
+            if (not current or not fresh or step.source != "agent" or step.llm_call_count != 1
+                    or not _ID.fullmatch(turn) or not isinstance(code, str) or not code.strip()
+                    or details.get("item_type") != "custom_tool_call" or details.get("status") != "completed"
+                    or not all(_ok(m) for m in (call.extra or {}, details, details.get("metadata", {})))
+                    or call.arguments != {"input": code} or not reply or not _ok(reply.extra or {})
+                    or reply.subagent_trajectory_ref or not reply.content):
+                raise ValueError
+            # Harbor stores images separately. Do not verify any receipt
+            # against a lossy rendering of that wrapper.
+            wrappers[cid] = (turn, code, reply.content if isinstance(reply.content, str) else None)
+    return wrappers, seen
+
+
+def _wrapped_text(output):
+    # Codex._tool_output_content joins text blocks this way. Never interpret
+    # wrapper input or output as an MCP result, even if it looks like one.
+    if not isinstance(output, list) or not output:
+        raise ValueError
+    if any(not _ok(b) or b["type"] not in ("text", "input_text") or not isinstance(b["text"], str) for b in output):
+        raise ValueError
+    return "\n".join(b["text"] for b in output)
+
+
+def _mcp_metadata(record):
+    return all(isinstance(m, dict) and _ok(m) and m.get("type") != "error" and "message" not in m
+               for m in (record.get("_meta", {}), record.get("metadata", {})))
+
+
+def _nested_reply(item):
+    """A real MCP result envelope, independently checked for each sibling call."""
+    result = item.get("result")
+    if (item.get("status") != "completed" or not _ok(item) or not _mcp_metadata(item) or not isinstance(result, dict)
+            or result.keys() - {"content", "structuredContent", "isError", "_meta", "metadata"}
+            or not _ok(result) or not _mcp_metadata(result)):
+        return False
+    try:
+        # The generic decoder also accepts direct CLI serializations. An
+        # MCP completion must instead carry actual typed MCP content.
+        bodies = []
+        if "content" in result:
+            if not isinstance(result["content"], list):
+                return False
+            block, = result["content"]
+            if (not isinstance(block, dict) or block.get("type") != "text" or not isinstance(block.get("text"), str)
+                    or block.keys() - {"type", "text", "annotations", "_meta", "metadata"} or not _mcp_metadata(block)):
+                return False
+            bodies.append(_parse(block["text"]))
+        if "structuredContent" in result:
+            bodies.append(result["structuredContent"])
+        if not bodies or any(not isinstance(b, dict) or "type" in b or not _mcp_metadata(b)
+                             or any(key in b for key in _WRAPPERS) for b in bodies):
+            return False
+        data = [_payload(b) for b in bodies]
+        return all(d == data[0] for d in data) and _valid_reply(item["tool"], item.get("arguments"), data[0])
+    except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
+        return False
+
+
+def _nested_names(agent: Path, doc, *, requests_only: bool = False) -> set[str]:
+    """Bind native tool completions to one fresh, completed Codex turn.
+
+    A nested item has its own ID, not the parent call ID. Require it inside
+    one unambiguous exec interval, with matching ATIF input and output. A
+    completion proves invocation only, never that the answer used the data.
+    """
+    if not any(c.function_name == "exec" for s in doc.steps for c in s.tool_calls or ()):
+        return set()
+    wrappers, ids = _exec_wrappers(doc)
+    pending = None
+    first = last = None
+    finished = False
+    answered, receipts, names = set(), set(), set()
+    for event, p, turn in _codex_session(agent, doc):
+        kind, op = event["type"], p.get("type")
+        if kind == "session_meta":
+            if p.get("source") != "exec" or p.get("cli_version") != doc.agent.version or not _ok(p):
+                raise ValueError
+            continue
+        if kind == "event_msg" and op in ("task_started", "turn_started", "turn_aborted", "task_complete", "turn_complete"):
+            if (not _ok(p) or not _ok(event) or p["root_turn_id"] != p["turn_id"] or not _ID.fullmatch(p["turn_id"])):
+                raise ValueError
+            if op == "task_started":
+                first = p["started_at"]
+                if type(first) is not int or first <= 0:
+                    raise ValueError
+                last = first
+            elif (op == "task_complete" and turn and not finished and p["turn_id"] == turn
+                  and p.get("started_at") == first and type(p["completed_at"]) is int and p["completed_at"] >= last):
+                finished = True
+            else:
+                raise ValueError
+            continue
+        if kind == "response_item":
+            cid = p.get("call_id")
+            if cid is not None:
+                if cid in receipts:
+                    raise ValueError
+                ids.add(cid)
+            if not (cid in wrappers or (p.get("name") == "exec" and op == "custom_tool_call")):
+                continue
+            meta = p[_TURN_META]
+            if (not turn or finished or meta["turn_id"] != turn
+                    or not all(_ok(m) and _belongs(m, doc.session_id, turn) for m in (event, p, meta))):
+                raise ValueError
+            expected_turn, code, text = wrappers[cid]
+            if turn != expected_turn or cid in answered or p.get("role", "assistant") != "assistant":
+                raise ValueError
+            if op == "custom_tool_call":
+                if (pending or p.get("name") != "exec" or p.get("namespace") != "functions"
+                        or p.get("status") != "completed" or p["input"] != code):
+                    raise ValueError
+                pending = cid
+            elif (op == "custom_tool_call_output" and cid == pending and p.get("name", "exec") == "exec"
+                  and p.get("namespace", "functions") == "functions"):
+                if text is not None and _wrapped_text(p["output"]) != text:
+                    raise ValueError
+                answered.add(cid)
+                pending = None
+            else:
+                raise ValueError
+            continue
+        if kind != "event_msg" or op != "item_completed":
+            continue
+        item = p["item"]
+        if item["type"] != "McpToolCall":
+            continue
+        uid, start, end = item["id"], p["started_at_ms"], p["completed_at_ms"]
+        if (not pending or finished or p["thread_id"] != doc.session_id or p["turn_id"] != turn
+                or not _ID.fullmatch(uid) or uid in receipts or uid in ids
+                or type(start) is not int or type(end) is not int or not first * 1000 <= start <= end
+                or not _ok(event) or not _ok(p) or not all(_belongs(m, doc.session_id, turn) for m in (event, p, item))):
+            raise ValueError
+        receipts.add(uid)
+        last = max(last, end // 1000)
+        tool = item["tool"]
+        if (wrappers[pending][2] is None or item["server"] != _SERVER
+                or (tool not in _TOOLS and tool != "ontology_list_domains")):
+            continue
+        if requests_only:
+            names.add(f"{_NAMESPACE}__{tool}")
+        elif tool in _TOOLS and _nested_reply(item):
+            names.add(_TOOLS[tool])
+    if pending or not finished or answered != wrappers.keys():
+        raise ValueError
+    return names
+
+
+def _document(raw, harness):
     from harbor.models.trajectories import Trajectory
 
+    doc = Trajectory.model_validate(raw, strict=True)
+    if (doc.schema_version != "ATIF-v1.7" or doc.agent.name != harness or not _ID.fullmatch(doc.session_id or "")
+            or doc.trajectory_id not in (None, doc.session_id) or doc.continued_trajectory_ref is not None
+            or not _fresh(doc.extra or {}) or not _fresh(doc.agent.extra or {})):
+        raise ValueError
+    return doc
+
+
+def _evidence(agent: Path, harness: str) -> set[str]:
     text = _read(agent / "trajectory.json")
     # Bound schema validation work on malformed arrays before building model errors.
     if text.count(",") > 100_000:
         return set()
-    doc = Trajectory.model_validate(_parse(text), strict=True)
-    if (doc.schema_version != "ATIF-v1.7" or doc.agent.name != harness or not _ID.fullmatch(doc.session_id or "")
-            or doc.trajectory_id not in (None, doc.session_id) or doc.continued_trajectory_ref is not None
-            or not _fresh(doc.extra or {}) or not _fresh(doc.agent.extra or {})):
-        return set()
+    doc = _document(_parse(text), harness)
     calls, seen, frames = {}, set(), {}
     allowed = _CODEX if harness == "codex" else _CANONICAL
     current = False
@@ -393,11 +658,10 @@ def _evidence(agent: Path, harness: str) -> set[str]:
                 continue
             if data := _matched(harness, extra, call, replies.get(cid), frames):
                 calls[cid] = (name, call.arguments, data)
-    if not calls:
-        return set()
     if harness == "codex":
-        return _codex_names(agent, doc.session_id, calls, frames=frames)
-    return _claude_names(agent, doc.session_id, calls)
+        named = _codex_names(agent, doc, calls, frames=frames) if calls else set()
+        return named | _nested_names(agent, doc)
+    return _claude_names(agent, doc.session_id, calls) if calls else set()
 
 
 def lookup_tools(trial_dir: Path, harness: str) -> set[str]:
