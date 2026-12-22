@@ -158,6 +158,8 @@ function ToolActivityCollapsible({
   const summaryParts: string[] = [];
   if (toolEvents.length > 0) {
     summaryParts.push(`${toolEvents.length} tool call${toolEvents.length === 1 ? '' : 's'}`);
+    const failed = toolEvents.filter((ev) => !ev.ok).length;
+    if (failed) summaryParts.push(`${failed} failed`);
   }
   if (subagentList.length > 0) {
     summaryParts.push(`${subagentList.length} subagent event${subagentList.length === 1 ? '' : 's'}`);
@@ -213,7 +215,7 @@ function ToolActivityCollapsible({
               {ev.ok ? (
                 <CheckCircle2 className="size-3 text-success shrink-0" />
               ) : (
-                <XCircle className="size-3 text-destructive shrink-0" />
+                <XCircle aria-label="Failed" className="size-3 text-destructive shrink-0" />
               )}
               <code className="font-mono text-[11px] text-foreground">{shortToolName(ev.toolName)}</code>
               <Badge variant="outline" className="text-[10px] px-1.5 py-0">

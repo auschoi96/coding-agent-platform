@@ -39,7 +39,7 @@ import type {
 } from '../../shared/assistant-types';
 import { expandModelLookupKeys, type PriceEntry } from '../../shared/cost-preview';
 import { ASSISTANT_EFFORT, LoopbackBroker } from './broker';
-import { classifyToolKind, createPostToolUseHook, redactSecrets } from './hooks';
+import { classifyToolKind, createFailedToolAudit, createPostToolUseHook, redactSecrets } from './hooks';
 import { formatReplayedHistory } from './sessions';
 
 export const AGENT_BUILT_IN_NAME = 'Agent' as const;
@@ -821,6 +821,10 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
     try {
       tempConfigDir = await mkdtemp(join(tmpdir(), 'cap-assistant-'));
       abortController.signal.throwIfAborted();
+      const onToolAudit = (event: AssistantToolEvent) => {
+        toolEvents.push(event);
+        params.onEvent?.({ type: 'tool', event });
+      };
       const options = buildAssistantQueryOptions({
         model: params.model,
         configDir: tempConfigDir,
@@ -836,16 +840,14 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
         maxTurns: params.maxTurns,
         abortController,
         canUseTool: gate.canUseTool,
-        onToolAudit: (event) => {
-          toolEvents.push(event);
-          params.onEvent?.({ type: 'tool', event });
-        },
+        onToolAudit,
       });
       if (correcting) options.tools = [];
       const studio = params.pageContext?.studio;
       if (!studio) {
         options.hooks = {
           ...options.hooks,
+          PostToolUseFailure: [createFailedToolAudit(params.allowedMcpTools, onToolAudit)],
           PostToolBatch: [adminTurnBudget(options.maxTurns ?? DEFAULT_MAX_TURNS)],
         };
       }

@@ -1957,7 +1957,12 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
           propose_draft_set_model_service_users: {
             changeId: 'access-models',
             add: users,
+            // Some model adapters fill in every optional list, including
+            // unused removal and full-replacement fields.
+            users: [],
+            remove: [],
             alsoAddTo: ['obs_readers', 'eval_readers'],
+            note: '',
           },
         },
       ];
@@ -2047,6 +2052,11 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
     const { proposal } = events.find((e) => e.type === 'draft_proposal')!;
     const done = events.find((e) => e.type === 'done')!;
     expect(sign).toHaveReturnedWith(proposal);
+    expect(proposal.params).toEqual({
+      changeId: 'access-models',
+      add: users,
+      alsoAddTo: ['obs_readers', 'eval_readers'],
+    });
     expect(store.verifyDraftProposal(proposal.proposalToken, caller, sessionId)).toMatchObject({
       ok: true,
       proposal: { action: 'edit_inputs', touchesAccess: true },
