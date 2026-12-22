@@ -303,3 +303,109 @@ def test_bounded_direct_lookup_also_requires_the_fresh_matching_task(tmp_path):
     for messages in ([], [_user("Different task")], [_user("Find sample", SESSION)], [replay]):
         _write(path, events[:4] + messages + events[5:])
         assert not lookup_tools(tmp_path, "codex")
+
+
+def _with_catalog():
+    # Reduced from a disconnected Codex 0.166.0 rollout. This is a tool
+    # declaration emitted by the client, never a string in a user message.
+    events = _rollout(_receipt(), computed=True)
+    functions = {"type": "namespace", "name": "functions", "tools": [{"type": "custom", "name": "exec"}]}
+    events.insert(2, _event("response_item", type="additional_tools", role="developer", tools=[functions]))
+    return events
+
+
+def test_declared_code_mode_accepts_optional_wrapper_fields_but_still_requires_the_actual_mcp_result(tmp_path):
+    from cap_harbor.lookup_observations import inspect_observations
+
+    for index, (namespace, status) in enumerate(((None, True), ("", True), ("functions", False), (None, False))):
+        trial = tmp_path / str(index)
+        events = _with_catalog()
+        wrapper = events[-4]["payload"]
+        if namespace is None:
+            del wrapper["namespace"]
+        else:
+            wrapper["namespace"] = namespace
+        if not status:
+            del wrapper["status"]
+        doc, path = _convert(trial, events)
+        assert lookup_tools(trial, "codex") == codex_call_names(trial, doc) == {SEARCH}
+        counts = inspect_observations(trial)
+        assert counts["verified"] == counts["exec_declaration"] == counts["nested_search_reply"] == 1
+        assert "exec_request_mismatch" not in counts
+        assert counts.get("exec_namespace_absent", 0) == int(namespace is None)
+        assert counts.get("exec_namespace_empty", 0) == int(namespace == "")
+        assert counts.get("exec_status_absent", 0) == int(not status)
+        events[-3]["payload"]["item"]["status"] = "failed"
+        _write(path, events)
+        assert not lookup_tools(trial, "codex")
+        assert "verified" not in inspect_observations(trial)
+
+
+def test_omitted_namespace_needs_one_unambiguous_native_declaration(tmp_path):
+    from copy import deepcopy
+
+    original = _with_catalog()
+    del original[-4]["payload"]["namespace"]
+    _, path = _convert(tmp_path, original)
+    for change in ("absent", "duplicate", "late", "wrong-role", "wrong-namespace", "wrong-kind", "ambiguous",
+                   "bad-output", "bad-status", "missing-status", "explicit-other"):
+        events = deepcopy(original)
+        catalog = events[2]["payload"]
+        if change == "absent":
+            del events[2]
+        elif change == "duplicate":
+            events.insert(2, events[2])
+        elif change == "late":
+            events.insert(-1, events.pop(2))
+        elif change == "wrong-role":
+            catalog["role"] = "assistant"
+        elif change == "wrong-namespace":
+            catalog["tools"][0]["name"] = "elsewhere"
+        elif change == "wrong-kind":
+            catalog["tools"][0]["tools"][0]["type"] = "function"
+        elif change == "ambiguous":
+            catalog["tools"].append({**catalog["tools"][0], "name": "other"})
+        elif change == "bad-output":
+            events[-2]["payload"]["namespace"] = "other"
+        elif change == "bad-status":
+            events[-4]["payload"]["status"] = "failed"
+        elif change == "missing-status":
+            del events[-4]["payload"]["status"]
+        else:
+            events[-4]["payload"]["namespace"] = "other"
+        _write(path, events)
+        assert not lookup_tools(tmp_path, "codex"), change
+
+
+def test_declaration_provenance_and_diagnostic_counts_agree(tmp_path):
+    from copy import deepcopy
+    from cap_harbor.lookup_observations import inspect_observations
+
+    original = _with_catalog()
+    del original[-4]["payload"]["namespace"]
+    doc, path = _convert(tmp_path, original)
+    for change in ("replayed", "turn", "thread", "session", "early", "after-task", "three"):
+        events = deepcopy(original)
+        metadata = {"replayed": {"is_replay": True}, "turn": {"turn_id": SESSION},
+                    "thread": {"thread_id": TURN}, "session": {"session_id": TURN}}
+        if change == "early":
+            events.insert(1, events.pop(2))
+        elif change == "after-task":
+            events.insert(5, events.pop(2))
+        elif change == "three":
+            events[2:3] = [events[2]] * 3
+        else:
+            events[2]["payload"][META] = metadata[change]
+        _write(path, events)
+        counts = inspect_observations(tmp_path)
+        assert "verified" not in counts and "exec_declaration" not in counts
+        assert counts["exec_declaration_rejected"] == (3 if change == "three" else 1)
+        assert counts["exec_request_mismatch"] == counts["exec_namespace_rejected"] == 1
+    _write(path, original[:-1] + original[-4:])
+    counts = inspect_observations(tmp_path)
+    assert "verified" not in counts and counts["exec_request_mismatch"] == counts["exec_id_reused"] == 1
+    _write(path, original)
+    doc["steps"][-1]["extra"]["tool_call_details"]["call_1"]["status"] = "failed"
+    (tmp_path / "agent/trajectory.json").write_text(json.dumps(doc))
+    counts = inspect_observations(tmp_path)
+    assert "verified" not in counts and counts["exec_status_rejected"] == 1
