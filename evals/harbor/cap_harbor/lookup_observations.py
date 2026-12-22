@@ -4,6 +4,8 @@ search_calls and asset_calls count ATIF request records bearing those names, inc
 failed attempts. Native request counts are independent observations, never additive to ATIF.
 Native comparisons use the ATIF session ID and discard earlier candidates at each fresh
 user prompt. An exact native frame match alone says nothing about the reply schema.
+Code-mode item counts are local observations, even for an untrusted turn. Only verified
+trial counts below incorporate the production session, turn and wrapper checks.
 """
 
 from __future__ import annotations
@@ -26,6 +28,10 @@ OBSERVATION_CODES = frozenset({
     "native_search_requests", "native_asset_requests", "native_request_unlinked", "native_arguments_rejected",
     "native_namespace_ok", "native_namespace_rejected", "native_output_missing", "native_output_rejected",
     "native_output_matched", "native_unexpected_event", "inspection_incomplete", "atif_step_rejected", "native_malformed",
+    "atif_exec", "native_exec", "exec_request_mismatch", "exec_output_mismatch", "exec_output_matched",
+    "nested_mcp", "nested_other_server", "nested_other_tool", "nested_domains", "nested_search", "nested_asset",
+    "nested_outside_exec", "nested_binding_mismatch", "nested_arguments_rejected", "nested_failed",
+    "nested_search_reply", "nested_asset_reply", "nested_reply_rejected", "verified_search_trials", "verified_asset_trials",
 })
 _BAD = (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError)
 _AUTH = re.compile(r"\b(?:unauthenticated|unauthorized|forbidden|(?:access|permission)[ _-]denied|"
@@ -136,7 +142,7 @@ def _steps(raw, counts):
                     counts["atif_step_rejected"] += 1
 
 
-def _calls(steps, session, counts):
+def _calls(steps, session, counts, wrappers):
     calls, seen = {}, set()
     current = False
     for step in steps:
@@ -164,6 +170,10 @@ def _calls(steps, session, counts):
                 counts["call_id_rejected"] += 1
                 continue
             seen.add(cid)
+            if name == "exec":
+                counts["atif_exec"] += 1
+                wrappers[cid] = (extra.get("codex_turn_id"), args.get("input"), getattr(replies.get(cid), "content", None))
+                continue
             if name not in reader._CODEX:
                 counts["other_calls"] += 1
                 continue
@@ -191,9 +201,39 @@ def _calls(steps, session, counts):
     return calls
 
 
-def _native(agent, session, calls, counts):
+def _nested_item(p, session, pending, counts):
+    item = p["item"]
+    counts["nested_mcp"] += 1
+    if not pending:
+        counts["nested_outside_exec"] += 1
+    if p.get("thread_id") != session or len(pending) != 1 or p.get("turn_id") != next(iter(pending.values())):
+        counts["nested_binding_mismatch"] += 1
+    if item.get("server") != reader._SERVER:
+        counts["nested_other_server"] += 1
+        return
+    tool = item.get("tool")
+    if tool not in reader._TOOLS:
+        counts["nested_domains" if tool == "ontology_list_domains" else "nested_other_tool"] += 1
+        return
+    search = tool == "ontology_search"
+    counts["nested_search" if search else "nested_asset"] += 1
+    reply = item.get("result")
+    if not _arguments(item.get("arguments"), search):
+        counts["nested_arguments_rejected"] += 1
+    if (item.get("status") != "completed" or not reader._ok(item)
+            or not isinstance(reply, dict) or not reader._ok(reply)):
+        counts["nested_failed"] += 1
+        counts[_failed_reply(item.get("error") or reply) or "reply_error"] += 1
+    elif reader._nested_reply(item):
+        counts["nested_search_reply" if search else "nested_asset_reply"] += 1
+    else:
+        counts["nested_reply_rejected"] += 1
+        counts[_failed_reply(reply) or "reply_shape_rejected"] += 1
+
+
+def _native(agent, session, calls, counts, wrappers):
     """One bounded scan of the original for the ATIF session, even if another check failed."""
-    requests, outputs = {}, set()
+    requests, outputs, pending = {}, set(), {}
     current = False
     for index, event in enumerate(reader._events(agent / "sessions", session)):
         counts["native_present"] = 1
@@ -208,6 +248,9 @@ def _native(agent, session, calls, counts):
             if (index or kind != "session_meta" or item.get("id") != session
                     or item.get("thread_source", "user") != "user" or item.get("source", "exec") not in ("exec", "cli")):
                 counts["native_metadata_rejected"] = 1
+        if (kind == "event_msg" and item.get("type") == "item_completed"
+                and (item.get("item") or {}).get("type") == "McpToolCall"):
+            _nested_item(item, session, pending, counts)
         if kind != "response_item":
             continue
         op = item["type"]
@@ -217,6 +260,19 @@ def _native(agent, session, calls, counts):
             current = True
         cid = item.get("call_id")
         named, ns = item.get("name"), item.get("namespace")
+        if op == "custom_tool_call" and named == "exec":
+            counts["native_exec"] += 1
+            turn = (item.get("internal_chat_message_metadata_passthrough") or {}).get("turn_id")
+            if (ns != "functions" or cid not in wrappers or cid in pending
+                    or (turn, item.get("input")) != wrappers[cid][:2]):
+                counts["exec_request_mismatch"] += 1
+            pending[cid] = turn
+        elif op == "custom_tool_call_output" and cid in pending:
+            turn = pending.pop(cid)
+            text = _decoded(item.get("output"), reader._wrapped_text)
+            matched = (cid in wrappers and text and text == wrappers[cid][2]
+                       and (item.get("internal_chat_message_metadata_passthrough") or {}).get("turn_id") == turn)
+            counts["exec_output_matched" if matched else "exec_output_mismatch"] += 1
         if op == "function_call" and isinstance(named, str) and named in reader._CODEX:
             search = reader._CODEX[named] == reader._TOOLS["ontology_search"]
             counts["native_search_requests" if search else "native_asset_requests"] += 1
@@ -260,8 +316,13 @@ def inspect_observations(trial: Path) -> dict[str, int]:
     try:
         if trial.is_symlink() or agent.is_symlink():
             return {"atif_unreadable": 1}
-        if not (agent / "sessions").is_symlink() and reader.lookup_tools(trial, "codex"):
+        verified = set() if (agent / "sessions").is_symlink() else reader.lookup_tools(trial, "codex")
+        if verified:
             counts["verified"] = 1
+            if reader._TOOLS["ontology_search"] in verified:
+                counts["verified_search_trials"] = 1
+            if reader._TOOLS["ontology_get_asset_info"] in verified:
+                counts["verified_asset_trials"] = 1
         text = reader._read(agent / "trajectory.json")
         if text.count(",") > 100_000:
             raise ValueError
@@ -283,14 +344,15 @@ def inspect_observations(trial: Path) -> dict[str, int]:
         not reader._fresh(m["extra"]) for m in (raw, agent_info) if isinstance(m, dict) and isinstance(m.get("extra"), dict)
     ):
         counts["atif_history"] = 1
+    wrappers = {}
     try:
-        calls = _calls(_steps(raw, counts), session, counts)
+        calls = _calls(_steps(raw, counts), session, counts, wrappers)
     except _BAD:
         counts["inspection_incomplete"] = 1
         calls = {}
     if valid_id:
         try:
-            _native(agent, session, calls, counts)
+            _native(agent, session, calls, counts, wrappers)
         except _BAD:
             counts["native_malformed" if counts["native_present"] else "native_unavailable"] = 1
     else:

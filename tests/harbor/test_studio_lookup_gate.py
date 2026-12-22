@@ -12,13 +12,48 @@ from harbor.models.task.task import Task
 
 import harbor_job as job
 from cap_harbor import native_study, ontology_lookup, results
+from conftest import REPO
+from test_codex_nested_lookup import _convert, _receipt, _rollout
 from test_native_study import ONTOLOGY, TASK, optional_parser as optional_parser, parse
-from test_ontology_lookup import CODEX_HEADER, HITS, _codex
+from test_ontology_lookup import CODEX_HEADER, HITS, SEARCH, _claude, _codex
 from test_results_rows import result, write
 
 CONTRACT = {"rule": "Eligible lines at month close", "source": "Network policy v3",
             "metric": "scope", "alternative": "All accounts"}
 STAMP = hashlib.sha256(json.dumps(CONTRACT, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def test_supported_ontology_clients_convert_report_and_verify_independently(tmp_path):
+    """Recheck these wire formats when bumping a client or the pinned converter."""
+    from importlib.metadata import version
+
+    pins = json.loads((REPO / "config/dev/client.json").read_text())
+    assert (pins["codex"], pins["claude_code"], version("harbor")) == ("0.166.0", "2.1.312", "0.26.0")
+    for harness in ("claude-code", "codex"):
+        _, candidate = parse(ONTOLOGY, agent=harness)
+        for denied in (True, False):
+            root = tmp_path / harness / ("denied" if denied else "returned")
+            trial = root / "round-01" / "sample"
+            # A response is a protocol observation. It never implies a passing answer.
+            task = result(trial.name, "work", "aa", reward=int(denied), harness=harness)
+            task.config.environment.kwargs = {
+                **candidate.native_settings(), "trial_arm": candidate.name, "trial_run_id": candidate.run_id,
+            }
+            write(trial, task)
+            (trial / "runtime-evidence.json").write_text(json.dumps({
+                "arm": candidate.name, "trial": trial.name, "mcp_servers": list(candidate.mcp_servers),
+                "mcp_tools": candidate.mcp_tools, "tools_list_verified": True,
+            }))
+            if harness == "codex":
+                status = {"status": "failed", "error": {"message": "Permission denied"}} if denied else {}
+                _convert(trial, _rollout(_receipt(**status), computed=True))
+            else:
+                _claude(trial, (SEARCH,), error=denied)
+            row, = results.trial_rows(root, candidate.run_id, None, None, None, labels={"mcp_tools": candidate.mcp_tools})
+            assert SEARCH in row["labels"]["tools_used"].split(",")
+            assert row["reward"] == int(denied)
+            assert native_study.observed_lookup(root, candidate, harness, {"work": "aa"}) is not denied
+            assert not native_study.observed_lookup(root, candidate, harness, {"work": "different"})
 
 
 @pytest.mark.parametrize("data,expected", [

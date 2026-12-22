@@ -7,6 +7,7 @@ import pytest
 
 from cap_harbor import ontology_lookup as reader
 from cap_harbor.lookup_observations import OBSERVATION_CODES, inspect_observations
+from test_codex_nested_lookup import _convert, _receipt, _rollout
 from test_ontology_lookup import (
     ARGS, ASSET, ASSET_ARGS, CODEX_HEADER, HITS, INFO, NS, SID, _codex, _convert_codex, _save, _write,
 )
@@ -50,6 +51,26 @@ def test_one_verified_trial_multiple_requests_and_a_failed_attempt(tmp_path, ins
     assert counts["native_namespace_ok"] == counts["reply_linked"] == counts["bare_names"] == 3
     assert counts["fresh_users"] == counts["native_present"] == 1
     assert counts["fresh_assistants"] >= 1
+
+
+def test_nested_counts_distinguish_receipts_and_complete_trials(tmp_path, inspect):
+    denied = _receipt(asset=True, status="failed", error={"message": "HTTP 403 private"})
+    events = _rollout(_receipt(), denied)
+    _, path = _convert(tmp_path, events)
+    counts = inspect()
+    assert counts["native_exec"] == counts["atif_exec"] == counts["exec_output_matched"] == 1
+    assert counts["nested_mcp"] == 2
+    assert counts["nested_search"] == counts["nested_asset"] == counts["nested_failed"] == counts["auth_error"] == 1
+    assert counts["nested_search_reply"] == counts["verified"] == counts["verified_search_trials"] == 1
+    assert not counts.keys() & {"verified_asset_trials", "nested_asset_reply", "nested_outside_exec"}
+    # A valid-looking reply on an unmatched turn cannot be treated as proof.
+    for event in events:
+        if event["payload"].get("type") == "item_completed":
+            event["payload"]["turn_id"] = "other"
+    _write(path, events)
+    counts = inspect()
+    assert counts["nested_binding_mismatch"] == 2 and counts["nested_search_reply"] == 1
+    assert not counts.keys() & {"verified", "verified_search_trials"}
 
 
 def test_only_production_proof_can_set_verified(tmp_path, inspect, monkeypatch):
