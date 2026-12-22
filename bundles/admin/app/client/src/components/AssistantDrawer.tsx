@@ -665,8 +665,6 @@ export function AssistantDrawer({
   const [streamingText, setStreamingText] = useState('');
   const [streamingTools, setStreamingTools] = useState<AssistantToolEvent[]>([]);
   const [streamingSubagents, setStreamingSubagents] = useState<SubagentActivityItem[]>([]);
-  const [streamingDrafts, setStreamingDrafts] = useState<PendingDraftProposal[]>([]);
-  const [streamingStudyProposals, setStreamingStudyProposals] = useState<StudyStepProposal[]>([]);
   const [studyProposalStates, setStudyProposalStates] = useState<Record<string, 'pending' | 'rejected' | 'handed_off'>>(
     {}
   );
@@ -720,7 +718,7 @@ export function AssistantDrawer({
 
   useEffect(() => {
     scrollAnchorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
-  }, [messages.length, streamingText, streamingTools.length, streamingDrafts.length, streamingStudyProposals.length]);
+  }, [messages.length, streamingText, streamingTools.length, streamingSubagents.length]);
 
   const resetForUserSwitch = useCallback(() => {
     const hadActiveTool = streamingRef.current && hasActiveToolRef.current;
@@ -741,8 +739,6 @@ export function AssistantDrawer({
     setStreamingText('');
     setStreamingTools([]);
     setStreamingSubagents([]);
-    setStreamingDrafts([]);
-    setStreamingStudyProposals([]);
     setStudyProposalStates({});
     setStreamError(null);
     setSessionActionError(null);
@@ -784,6 +780,8 @@ export function AssistantDrawer({
 
   const startNewChat = useCallback(() => {
     abortRef.current?.abort();
+    abortRef.current = null;
+    hasActiveToolRef.current = false;
     setStreaming(false);
     setSessionId(null);
     setSessionTitle('New chat');
@@ -792,8 +790,6 @@ export function AssistantDrawer({
     setStreamingText('');
     setStreamingTools([]);
     setStreamingSubagents([]);
-    setStreamingDrafts([]);
-    setStreamingStudyProposals([]);
     setStudyProposalStates({});
     setStreamError(null);
     setDraftStates({});
@@ -802,6 +798,7 @@ export function AssistantDrawer({
   const loadSession = useCallback(async (id: string) => {
     const epoch = resetEpochRef.current;
     abortRef.current?.abort();
+    abortRef.current = null;
     hasActiveToolRef.current = false;
     setStreaming(false);
     setStreamError(null);
@@ -816,8 +813,6 @@ export function AssistantDrawer({
       setStreamingText('');
       setStreamingTools([]);
       setStreamingSubagents([]);
-      setStreamingDrafts([]);
-      setStreamingStudyProposals([]);
       setStudyProposalStates({});
       setDraftStates({});
     } catch (e) {
@@ -885,7 +880,7 @@ export function AssistantDrawer({
   const sendMessage = useCallback(
     async (rawText: string) => {
       const trimmed = rawText.trim();
-      if (!trimmed || streaming) return;
+      if (!trimmed || streaming || abortRef.current) return;
       if (new TextEncoder().encode(trimmed).byteLength > MAX_CHAT_MESSAGE_BYTES) {
         setStreamError({
           message: `Message exceeds maximum length of ${MAX_CHAT_MESSAGE_BYTES} bytes.`,
@@ -911,33 +906,30 @@ export function AssistantDrawer({
       setStreamingText('');
       setStreamingTools([]);
       setStreamingSubagents([]);
-      setStreamingDrafts([]);
-      setStreamingStudyProposals([]);
 
       const ctrl = new AbortController();
       abortRef.current = ctrl;
 
-      const prevSessionId = sessionId;
       const prevSessionTitle = sessionTitleRef.current;
+      const prevSessionUsage = sessionUsageRef.current;
       let receivedDone = false;
       let upsertSnapshot: OptimisticUpsertSnapshot | null = null;
-      let accText = '';
       const accTools: AssistantToolEvent[] = [];
-      const accDrafts: PendingDraftProposal[] = [];
       const accStudyProposals: StudyStepProposal[] = [];
 
+      const isCurrentTurn = () => resetEpochRef.current === turnEpoch && abortRef.current === ctrl;
       const rollbackTurnSession = () => {
-        if (receivedDone || resetEpochRef.current !== turnEpoch) return;
+        if (!isCurrentTurn() || receivedDone) return;
+        setStreamingText('');
         const snap = upsertSnapshot;
         upsertSnapshot = null;
-        if (snap) {
+        if (snap && !pendingDeletesRef.current.has(snap.sessionId)) {
           setSessions((prev) => rollbackOptimisticUpsert(prev, snap));
-        }
-        if (!prevSessionId) {
-          setSessionId(null);
+          setSessionId(sessionId);
           setSessionTitle(prevSessionTitle);
         }
       };
+      ctrl.signal.addEventListener('abort', rollbackTurnSession, { once: true });
 
       try {
         await streamAssistantChat({
@@ -946,11 +938,11 @@ export function AssistantDrawer({
           pageContext,
           signal: ctrl.signal,
           onRateLimitRemaining: (rem) => {
-            if (resetEpochRef.current !== turnEpoch) return;
+            if (!isCurrentTurn()) return;
             setRateLimitRemaining(rem);
           },
           onEvent: (evt) => {
-            if (resetEpochRef.current !== turnEpoch) return;
+            if (!isCurrentTurn() || ctrl.signal.aborted || receivedDone) return;
             if (evt.type === 'session') {
               setSessionId(evt.sessionId);
               setSessionTitle(evt.title);
@@ -960,7 +952,7 @@ export function AssistantDrawer({
                 createdAt: evt.createdAt,
                 updatedAt: new Date().toISOString(),
                 expiresAt: evt.expiresAt,
-                usage: sessionUsageRef.current,
+                usage: prevSessionUsage,
               };
               if (!upsertSnapshot) {
                 const res = beginOptimisticUpsert(sessionsRef.current, entry);
@@ -969,8 +961,7 @@ export function AssistantDrawer({
               }
               setSessions((prev) => beginOptimisticUpsert(prev, entry).sessions);
             } else if (evt.type === 'delta') {
-              accText += evt.text;
-              setStreamingText(accText);
+              setStreamingText((prev) => prev + evt.text);
             } else if (evt.type === 'tool') {
               hasActiveToolRef.current = true;
               accTools.push(evt.event);
@@ -986,12 +977,9 @@ export function AssistantDrawer({
                   description: evt.description,
                 },
               ]);
-            } else if (evt.type === 'draft_proposal') {
-              accDrafts.push(evt.proposal);
-              setStreamingDrafts([...accDrafts]);
             } else if (evt.type === 'study_step_proposal') {
+              // Draft cards come from done.message. Study cards arrive separately and must wait for done.
               accStudyProposals.push(evt.proposal);
-              setStreamingStudyProposals([...accStudyProposals]);
             } else if (evt.type === 'usage') {
               setSessionUsage((prev) => addUsageTotals(prev, evt.usage));
             } else if (evt.type === 'done') {
@@ -1006,8 +994,6 @@ export function AssistantDrawer({
               setStreamingText('');
               setStreamingTools([]);
               setStreamingSubagents([]);
-              setStreamingDrafts([]);
-              setStreamingStudyProposals([]);
               const existing = sessionsRef.current.find((s) => s.sessionId === evt.sessionId);
               const entry: AssistantSessionSummary = {
                 sessionId: evt.sessionId,
@@ -1015,7 +1001,7 @@ export function AssistantDrawer({
                 createdAt: existing?.createdAt ?? evt.message.createdAt,
                 updatedAt: evt.message.createdAt,
                 expiresAt: existing?.expiresAt ?? new Date(Date.now() + 7 * 86400_000).toISOString(),
-                usage: addUsageTotals(sessionUsageRef.current, evt.usage),
+                usage: addUsageTotals(prevSessionUsage, evt.usage),
               };
               if (!upsertSnapshot) {
                 const res = beginOptimisticUpsert(sessionsRef.current, entry);
@@ -1023,54 +1009,51 @@ export function AssistantDrawer({
                 sessionsRef.current = res.sessions;
               }
               setSessions((prev) => beginOptimisticUpsert(prev, entry).sessions);
-              void refreshSessions();
             } else if (evt.type === 'error') {
               hasActiveToolRef.current = false;
-              rollbackTurnSession();
               setStreamError({ message: evt.error, nextAction: evt.nextAction ?? null });
+              ctrl.abort();
             }
           },
         });
+        // The server saves the exchange after done. A dropped connection or
+        // Stop after done can still leave that save in progress.
+        if (isCurrentTurn() && receivedDone && !ctrl.signal.aborted) void refreshSessions();
       } catch (e) {
-        if (resetEpochRef.current !== turnEpoch) return;
+        if (!isCurrentTurn() || receivedDone || ctrl.signal.aborted) return;
         if (e instanceof DOMException && e.name === 'AbortError') {
-          if (hasActiveToolRef.current) {
-            setInterruptedToolNotice(
-              'Response stopped while a tool call was running. Any server-side tool call already started may still finish — check workspace state before retrying.'
-            );
-          }
+          ctrl.abort();
         } else {
-          rollbackTurnSession();
           setStreamError({
             message: e instanceof Error ? e.message : String(e),
             nextAction: e instanceof AssistantApiError ? e.nextAction : null,
           });
         }
       } finally {
-        if (resetEpochRef.current === turnEpoch) {
-          hasActiveToolRef.current = false;
-          if (
-            !receivedDone &&
-            (accText || accTools.length > 0 || accDrafts.length > 0 || accStudyProposals.length > 0)
-          ) {
+        ctrl.signal.removeEventListener('abort', rollbackTurnSession);
+        if (isCurrentTurn()) {
+          if (!receivedDone) {
+            // A clean EOF without done is also an interruption.
+            rollbackTurnSession();
+            if (ctrl.signal.aborted && hasActiveToolRef.current) {
+              setInterruptedToolNotice(
+                'Response stopped while a tool call was running. Any server-side tool call already started may still finish — check workspace state before retrying.'
+              );
+            }
             setMessages((prev) => [
               ...prev,
               {
-                id: `assistant-partial-${Date.now()}`,
+                id: `assistant-interrupted-${Date.now()}`,
                 role: 'assistant',
-                text: accText || '(Response stopped before completion)',
+                text: 'The reply was interrupted. You can send your message again.',
                 createdAt: new Date().toISOString(),
-                toolEvents: accTools.length > 0 ? accTools : undefined,
-                pendingDrafts: accDrafts.length > 0 ? accDrafts : undefined,
-                studyProposals: accStudyProposals.length > 0 ? accStudyProposals : undefined,
+                toolEvents: accTools,
               },
             ]);
-            setStreamingText('');
             setStreamingTools([]);
             setStreamingSubagents([]);
-            setStreamingDrafts([]);
-            setStreamingStudyProposals([]);
           }
+          hasActiveToolRef.current = false;
           setStreaming(false);
           abortRef.current = null;
         }
@@ -1340,28 +1323,6 @@ export function AssistantDrawer({
                   </span>
                 )}
               </div>
-              {streamingDrafts.map((proposal) => (
-                <DraftProposalCard
-                  key={proposal.proposalToken}
-                  proposal={proposal}
-                  state={draftStates[proposal.proposalToken] ?? { status: 'idle' }}
-                  onConfirm={(p, opts) => void handleConfirmDraft(p, opts)}
-                  onRequestRepropose={handleRequestRepropose}
-                  onNavigate={() => onOpenChange(false)}
-                />
-              ))}
-              {streamingStudyProposals.map((proposal, idx) => {
-                const key = studyProposalKey(proposal, 'streaming', idx);
-                return (
-                  <StudyStepProposalCard
-                    key={key}
-                    proposal={proposal}
-                    status={studyProposalStates[key] ?? 'pending'}
-                    onReject={() => handleRejectStudyProposal(key)}
-                    onReviewInStudio={(p) => handleReviewStudyProposal(key, p)}
-                  />
-                );
-              })}
             </div>
           )}
 

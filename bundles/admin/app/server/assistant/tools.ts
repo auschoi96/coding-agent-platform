@@ -1719,12 +1719,18 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     'propose_draft_set_model_service_users',
     'Propose drafting a change set that updates kit.yaml terraform.model_service_users (requires human click-to-confirm; never runs cap-draft-change directly). ' +
       'Accepts add/remove principal lists or a target users list (compiled to add_unique/remove ops). ' +
+      'With add alone, alsoAddTo combines explicitly requested dashboard (obs_readers) or evaluation (eval_readers) access for the exact same principals on one card. Omit it for models only. ' +
       'Verifies every added principal exists in workspace SCIM Users or Groups after OBO validation.',
     {
       changeId: z.string().min(1).max(64),
       add: z.array(z.string().min(1).max(256)).max(50).optional(),
       remove: z.array(z.string().min(1).max(256)).max(50).optional(),
       users: z.array(z.string().min(1).max(256)).max(50).optional(),
+      alsoAddTo: z
+        .array(z.enum(['obs_readers', 'eval_readers']))
+        .min(1)
+        .max(2)
+        .optional(),
       note: z.string().max(500).optional(),
     },
     async (args) => {
@@ -1741,6 +1747,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           add: args.add,
           remove: args.remove,
           users: args.users,
+          alsoAddTo: args.alsoAddTo,
           note: args.note,
         });
         const proposal = await deps.proposeDraft({
@@ -1752,6 +1759,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           params: {
             changeId: prepared.changeId,
             ...(args.add?.length ? { add: args.add } : {}),
+            ...(args.alsoAddTo ? { alsoAddTo: args.alsoAddTo } : {}),
             ...(args.remove?.length ? { remove: args.remove } : {}),
             ...(args.users ? { users: args.users } : {}),
             ...(prepared.note ? { note: prepared.note } : {}),

@@ -16,6 +16,7 @@ import {
 } from '@app/shared/assistant-types';
 import { FIRST_TIMER_STARTER_PROMPTS, OPERATIONAL_STARTER_PROMPTS } from '@app/shared/tour-content';
 import * as assistantLib from '@/lib/assistant';
+import * as optimistic from '@/lib/assistant-optimistic';
 import { installTestDom, mountReact } from '../lib/test-dom';
 
 const { confirmAssistantDraft, escapeInvisibleChars, formatDiffValue } = assistantLib;
@@ -65,6 +66,8 @@ vi.mock('lucide-react', () => {
     ChevronDown: icon('ChevronDown'),
     ChevronRight: icon('ChevronRight'),
     Clock: icon('Clock'),
+    Eye: icon('Eye'),
+    FileDiff: icon('FileDiff'),
     FilePlus2: icon('FilePlus2'),
     History: icon('History'),
     MessageSquarePlus: icon('MessageSquarePlus'),
@@ -1030,6 +1033,160 @@ describe('AssistantDrawer optimistic writes (II-2)', () => {
     mounted.unmount();
   });
 
+  it('replaces unfinished text with the limit notice and shows each access card once for human review', async () => {
+    const summary = makeSummary('access', 'Access review');
+    const proposals: PendingDraftProposal[] = ['models', 'readers'].map((changeId) => ({
+      changeId,
+      proposalToken: `synthetic-${changeId}`,
+      action: 'edit_inputs',
+      touchesAccess: true,
+      summary: `Review ${changeId}`,
+      expiresAt: summary.expiresAt,
+      params: {},
+    }));
+    const text = 'I reached the limit for this reply. I made no changes.';
+    vi.spyOn(assistantLib, 'listAssistantSessions').mockResolvedValue({ sessions: [summary] });
+    const confirm = vi.spyOn(assistantLib, 'confirmAssistantDraft');
+    const chat = vi.spyOn(assistantLib, 'streamAssistantChat').mockImplementation(({ onEvent }) => {
+      onEvent({ type: 'session', ...summary });
+      onEvent({ type: 'delta', text: 'I will prepare review cards.' });
+      for (const proposal of proposals) onEvent({ type: 'draft_proposal', proposal });
+      onEvent({
+        type: 'done',
+        sessionId: summary.sessionId,
+        usage: EMPTY_USAGE,
+        message: { id: 'reply', role: 'assistant', text, createdAt: summary.updatedAt, pendingDrafts: proposals },
+      });
+      return Promise.resolve();
+    });
+    const mounted = mountReact(
+      <MemoryRouter>
+        <AssistantDrawer open onOpenChange={vi.fn()} />
+      </MemoryRouter>,
+      dom.container
+    );
+    await flushMicrotasks();
+    const starter = findNodes(
+      dom.container,
+      (el) => el.tagName === 'BUTTON' && !!el.textContent?.includes('Check kit install status')
+    )[0];
+    act(() => clickNode(starter));
+    await flushMicrotasks();
+    expect(dom.container.textContent).toContain(text);
+    expect(dom.container.textContent).not.toMatch(/Assistant error|I will prepare/);
+    expect(dom.container.textContent?.match(/Access-impacting change/g)).toHaveLength(2);
+    expect(dom.container.textContent?.match(/Confirm & Draft/g)).toHaveLength(2);
+    expect(chat).toHaveBeenCalledOnce();
+    expect(confirm).not.toHaveBeenCalled();
+    mounted.unmount();
+  });
+
+  it.each(['error', 'abort', 'disconnect', 'EOF', 'new chat', 'done'])('waits for done (%s)', async (end) => {
+    const summary = makeSummary('pending', 'Unfinished session');
+    const usage = { ...EMPTY_USAGE, outputTokens: 25 };
+    const upsert = vi.spyOn(optimistic, 'beginOptimisticUpsert');
+    const claim = 'Both users now have access.';
+    const draft: PendingDraftProposal = {
+      proposalToken: 'synthetic-access',
+      changeId: 'access',
+      action: 'edit_inputs',
+      summary: 'Review access',
+      touchesAccess: true,
+      params: {},
+      expiresAt: summary.expiresAt,
+    };
+    let stream!: ReadableStreamDefaultController<Uint8Array>;
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) {
+        stream = controller;
+      },
+    });
+    const emit = (event: AssistantSseEvent) =>
+      stream.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(event)}\n\n`));
+    vi.spyOn(assistantLib, 'listAssistantSessions').mockResolvedValue({ sessions: [] });
+    const requests = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(body));
+    const mounted = mountReact(
+      <MemoryRouter>
+        <AssistantDrawer open onOpenChange={vi.fn()} />
+      </MemoryRouter>,
+      dom.container
+    );
+    const button = (label: string) =>
+      findNodes(
+        dom.container,
+        (el) => el.tagName === 'BUTTON' && (el.getAttribute?.('aria-label') ?? el.textContent ?? '').includes(label)
+      )[0];
+    await flushMicrotasks();
+    act(() => clickNode(button('Check kit install status')));
+    emit({ type: 'session', ...summary });
+    emit({ type: 'delta', text: claim });
+    emit({ type: 'tool', event: { toolName: 'propose_draft_edit_inputs', kind: 'draft_proposal', ok: true } });
+    emit({ type: 'usage', usage });
+    emit({ type: 'draft_proposal', proposal: draft });
+    emit({
+      type: 'study_step_proposal',
+      proposal: {
+        proposalKind: 'study_step_proposal',
+        studyId: 'example',
+        expectedRevision: 1,
+        persisted: false,
+        step: 2,
+        field: 'purpose_brief',
+        before: null,
+        payload: { summary: 'Check totals', citations: [], pillars: [], out_of_scope: [] },
+        guardrailsChecked: [],
+      },
+    });
+    await flushMicrotasks();
+    expect(dom.container.textContent).toContain(claim);
+    expect(dom.container.textContent).toContain('1 tool call');
+    expect(dom.container.textContent).not.toMatch(/Confirm & Draft|Review in Studio|Reject/);
+
+    if (end === 'abort') act(() => clickNode(button('Stop response')));
+    if (end === 'error') emit({ type: 'error', error: 'Stream failed' });
+    if (end === 'new chat') {
+      const item = findNodes(dom.container, (el) => el.tagName === 'DIV' && el.textContent === 'New chat').pop();
+      act(() => clickNode(item));
+    }
+    if (end !== 'disconnect' && end !== 'EOF') {
+      const message = {
+        ...makeDetail('pending', summary.title).messages[1],
+        text: 'Review below.',
+        pendingDrafts: [draft],
+      };
+      emit({ type: 'done', sessionId: summary.sessionId, usage, message });
+    }
+    if (end === 'done') {
+      emit({ type: 'error', error: 'Late error' });
+      await flushMicrotasks();
+      expect(dom.container.textContent).toContain('Review below.');
+      expect(dom.container.textContent).not.toContain('Late error');
+      expect(button('Send message')).toBeUndefined();
+      expect(upsert.mock.calls.at(-1)?.[1].usage).toEqual(usage);
+    }
+    if (end === 'disconnect') stream.error(new TypeError('Connection lost'));
+    else stream.close();
+    await flushMicrotasks();
+    expect(dom.container.textContent).not.toContain(claim);
+    if (end === 'done') {
+      expect(button('Confirm & Draft')).toBeDefined();
+      expect(button('Review in Studio')).toBeDefined();
+    } else {
+      expect(dom.container.textContent).not.toMatch(
+        /Confirm & Draft|Review in Studio|Reject|Unfinished session|Review below/
+      );
+      expect(button('Delete conversation')).toBeUndefined();
+      if (end === 'new chat') expect(dom.container.textContent).not.toMatch(/interrupt|tool call/i);
+      else {
+        expect(dom.container.textContent).toMatch(/interrupt|stopped/i);
+        expect(dom.container.textContent).toContain('1 tool call');
+      }
+    }
+    expect(button('Send message')).toBeDefined();
+    expect(requests).toHaveBeenCalledOnce();
+    mounted.unmount();
+  });
+
   it('rolls back deleted session on network error (TypeError) and on non-404 4xx (403)', async () => {
     const s1 = makeSummary('sess-1', 'Alpha chat');
     const s2 = makeSummary('sess-2', 'Beta chat');
@@ -1404,6 +1561,8 @@ describe('AssistantDrawer optimistic writes (II-2)', () => {
 
     expect(dom.container.textContent).toContain('Committed chat');
     expect(dom.container.textContent).toContain('Committed reply');
+    expect(assistantLib.listAssistantSessions).toHaveBeenCalledOnce();
+    expect(dom.container.textContent).not.toContain('Late trailing error');
     mounted.unmount();
   });
 

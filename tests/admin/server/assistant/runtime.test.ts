@@ -658,7 +658,8 @@ describe('runtime: runAssistantTurn end-to-end orchestration (0 live calls)', ()
     };
 
     try {
-      const res = await runAssistantTurn({
+      const events: AssistantSseEvent[] = [];
+      const turn = runAssistantTurn({
         userId: 'alice@example.com',
         sessionId: 'sess-timeout',
         userPrompt: 'Hang please',
@@ -672,10 +673,12 @@ describe('runtime: runAssistantTurn end-to-end orchestration (0 live calls)', ()
         allowedMcpTools: ALL_ALLOWED_MCP_TOOLS,
         turnTimeoutMs: 40,
         queryFn: hangingQuery,
+        onEvent: (event) => events.push(event),
       });
 
+      await expect(turn).rejects.toMatchObject({ name: 'AbortError' });
       expect(sawAbort).toBe(true);
-      expect(res.timedOut).toBe(true);
+      expect(events.some((event) => event.type === 'done')).toBe(false);
       expect(closeSpy).toHaveBeenCalledTimes(1);
       expect(broker.activeSessionCount()).toBe(0);
       expect(limiter.activeCount('alice@example.com')).toBe(0);
@@ -742,7 +745,7 @@ it.each([
   expect(events.map((event) => event.type)).toEqual(['usage']);
 });
 
-describe('runtime: Studio turn limit', () => {
+describe('runtime: assistant turn limits', () => {
   const sdkError = 'Claude Code returned an error result: Reached maximum number of turns (6)';
   const result: SDKResultError = {
     type: 'result',
@@ -950,7 +953,6 @@ describe('runtime: Studio turn limit', () => {
   );
 
   it.each([
-    ['outside Studio', sdkError],
     ['aborted', sdkError],
     ['additional error', `${sdkError}; permission denied`],
     ['different limit', sdkError.replace('(6)', '(4)')],
@@ -964,7 +966,7 @@ describe('runtime: Studio turn limit', () => {
         throw error;
       },
       {
-        pageContext: { pathname: '/evals', studio: mode === 'outside Studio' ? undefined : 'new' },
+        pageContext: { pathname: '/evals', studio: 'new' },
         signal: controller.signal,
         hasValidatedStudyProposal,
       }
@@ -974,17 +976,66 @@ describe('runtime: Studio turn limit', () => {
     expect(events).toEqual([]);
   });
 
-  it('preserves non-Studio streaming and returned text on a yielded limit', async () => {
-    const hasValidatedStudyProposal = vi.fn(() => true);
-    const { turn, events } = startTurn(() => stream(delta('Unfinished prose'), result), {
-      pageContext: { pathname: '/evals' },
-      hasValidatedStudyProposal,
-    });
-    const { message, usage } = await turn;
-    expect(message.text).toBe('Unfinished prose');
-    expect(usage.inputTokens).toBe(1234);
-    expect(events.map((event) => event.type)).toEqual(['delta', 'usage', 'done']);
-    expect(hasValidatedStudyProposal).not.toHaveBeenCalled();
+  // The pinned SDK reports num_turns = 7 after six model calls with tools, then throws.
+  const adminLimit = { ...result, num_turns: 7, terminal_reason: 'max_turns' as const };
+  it.each(['throw', 'result', 'result then throw'])(
+    'finishes an interrupted admin reply without saving unverified claims or retrying on %s',
+    async (mode) => {
+      const query = vi.fn<QueryRunner>(() => {
+        const items: (SDKMessage | Error)[] = [delta('I have already granted access.')];
+        if (mode !== 'throw') items.push(adminLimit);
+        if (mode !== 'result') items.push(new Error(sdkError));
+        return stream(...items);
+      });
+      const { turn, events, rateLimiter } = startTurn(query, { pageContext: { pathname: '/' } });
+      const { message, pendingDrafts, usage } = await turn;
+      expect(message.text).toMatch(/limit/i);
+      expect(message.text).toMatch(/no changes/i);
+      expect(message.text).not.toMatch(/granted|Claude Code|your study/);
+      expect(pendingDrafts).toEqual([]);
+      expect(usage.inputTokens).toBe(mode === 'throw' ? 0 : 1234);
+      if (mode === 'throw') expect(usage.estimatedUsd).toBeNull();
+      expect(events.map((event) => event.type)).toEqual(['delta', 'usage', 'done']);
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(broker.activeSessionCount()).toBe(0);
+      expect(rateLimiter.activeCount('studio-user')).toBe(0);
+    }
+  );
+
+  it('counts parent tool batches, not parallel calls or subagent work, and reserves the final admin reply', async () => {
+    const { turn } = startTurn(
+      async function* ({ options }) {
+        const hook = options.hooks?.PostToolBatch?.[0].hooks[0];
+        if (!hook) throw new Error('Missing admin tool budget');
+        const batch = (agent_id?: string) =>
+          hook(
+            {
+              hook_event_name: 'PostToolBatch',
+              session_id: 'parent',
+              transcript_path: '',
+              cwd: '/tmp',
+              agent_id,
+              tool_calls: READ_TOOLS.slice(0, 2).map((tool_name) => ({
+                tool_name,
+                tool_use_id: tool_name,
+                tool_input: {},
+                tool_response: 'private lookup',
+              })),
+            },
+            undefined,
+            { signal: new AbortController().signal }
+          );
+        for (let i = 0; i < 3; i++) expect(await batch()).toEqual({ continue: true });
+        expect(await batch('child')).toEqual({ continue: true });
+        const lastTools = JSON.stringify(await batch());
+        expect(lastTools).toMatch(/last tool/i);
+        expect(lastTools).not.toMatch(/private lookup/);
+        expect(JSON.stringify(await batch())).toMatch(/no more tools/i);
+        yield success;
+      },
+      { pageContext: undefined }
+    );
+    expect((await turn).message.text).toBe('Final answer');
   });
 
   it('never completes an aborted Studio turn on a yielded limit', async () => {
@@ -1058,6 +1109,39 @@ describe('runtime: Studio turn limit', () => {
   });
 
   const failure: SDKResultError = { ...result, subtype: 'error_during_execution', errors: ['Connection failed'] };
+  it('does not release admin proposals on cancellation, denial, mixed or unrelated failures', async () => {
+    for (const items of [
+      [new Error(sdkError.replace('(6)', '(4)'))],
+      [new Error(sdkError + ' with another error')],
+      [Object.assign(new Error(sdkError), { status: 403 })],
+      [failure, new Error(sdkError)],
+      [{ ...adminLimit, errors: [] }],
+      [{ ...adminLimit, is_error: false }],
+      [{ ...adminLimit, errors: [...adminLimit.errors, 'Connection failed'] }],
+      [{ ...adminLimit, terminal_reason: 'aborted_streaming' as const }],
+      [{ ...adminLimit, stop_reason: 'refusal' }],
+      [{ ...success, terminal_reason: 'aborted_tools' as const }],
+      [{ ...adminLimit, permission_denials: [{ tool_name: 'Read', tool_input: {}, tool_use_id: 'x' }] }],
+      [adminLimit, adminLimit],
+      [adminLimit, success],
+      [
+        {
+          type: 'assistant',
+          aborted: true,
+          message: { content: [{ type: 'text', text: 'Interrupted' }] },
+        } as SDKMessage,
+        success,
+      ],
+      [{ type: 'system', subtype: 'permission_denied' } as SDKMessage, adminLimit],
+      [{ ...success, api_error_status: 403 }],
+    ]) {
+      const pendingDraftsCollector = vi.fn(() => []);
+      const { turn, events } = startTurn(() => stream(...items), { pageContext: undefined, pendingDraftsCollector });
+      await expect(turn).rejects.toThrow();
+      expect(events.some((e) => ['done', 'draft_proposal'].includes(e.type))).toBe(false);
+      expect(pendingDraftsCollector).not.toHaveBeenCalled();
+    }
+  });
   it.each<{ name: string; items: (SDKMessage | Error)[] }>([
     { name: 'execution failure', items: [failure] },
     { name: 'failure followed by limit throw', items: [failure, new Error(sdkError)] },
