@@ -1228,6 +1228,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--suite-digest", default="", help="Optional explicit harbor_trials.suite_digest override")
     p.add_argument("--dry-run", default="false", help="true|false: plan cases and exclusions without running Sandboxes")
     p.add_argument("--ontology-access", default="", help="Trial access check (tools or a lowercase SHA-256 domain digest)")
+    p.add_argument("--diagnose-lookup", default="", help="Digest of an approver-scoped request for a read-only diagnostic")
     return p
 
 
@@ -1247,6 +1248,11 @@ def _check_ontology_access(a: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     a = build_parser().parse_args(argv)
+    if a.diagnose_lookup:
+        from cap_harbor.lookup_diagnostic import diagnose
+
+        diagnose(a)
+        return  # No trial credentials, Sandbox, grading, score write or known-answer report.
     if a.code_dir and a.code_dir not in sys.path:
         sys.path.insert(0, a.code_dir)
     dry = str(a.dry_run or "false").strip().lower() in ("1", "true", "yes")
