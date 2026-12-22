@@ -27,6 +27,7 @@ import {
   KIT_DEFAULT_MODEL_SERVICES,
   MAX_EDITS_BYTES,
   MAX_SKILL_EDITS_BYTES,
+  MAX_EDITS_OPS,
   MAX_MCP_SERVER_FQN_LEN,
   MCP_SERVER_FQN_RE,
   SERVICE_SHORT_NAME_RE,
@@ -5045,6 +5046,7 @@ export async function prepareSetModelServiceUsersDraft(opts: {
   add?: unknown;
   remove?: unknown;
   users?: unknown;
+  alsoAddTo?: ('obs_readers' | 'eval_readers')[];
   note?: unknown;
 }): Promise<PreparedEditInputsDraft> {
   const changeIdErr = validateChangeIdField(opts.changeId);
@@ -5081,6 +5083,27 @@ export async function prepareSetModelServiceUsersDraft(opts: {
   const requestedUsers = hasUsers ? validatePrincipalList(opts.users, 'users') : null;
   const requestedAdd = hasAdd ? validatePrincipalList(opts.add, 'add') : [];
   const requestedRemove = hasRemove ? validatePrincipalList(opts.remove, 'remove') : [];
+  // Related additions must share one installed digest. Only the same SCIM-checked
+  // principals may be added to an explicitly named reader list on this card.
+  const readers = opts.alsoAddTo;
+  if (
+    readers !== undefined &&
+    (!Array.isArray(readers) ||
+      !readers.length ||
+      readers.length > 2 ||
+      new Set(readers).size !== readers.length ||
+      readers.some((key) => key !== 'obs_readers' && key !== 'eval_readers') ||
+      !requestedAdd.length ||
+      hasUsers ||
+      hasRemove ||
+      requestedAdd.length * (1 + readers.length) > MAX_EDITS_OPS)
+  ) {
+    throw new DraftRefused(
+      'Combined access requires an add list and distinct dashboard or evaluation reader lists.',
+      400,
+      'Only add the same people to the explicitly requested lists, up to 50 additions total.'
+    );
+  }
 
   if (!hasUsers && requestedAdd.length === 0 && requestedRemove.length === 0) {
     throw new DraftRefused(
@@ -5159,14 +5182,17 @@ export async function prepareSetModelServiceUsersDraft(opts: {
     await verifyPrincipalsExistScim(opts.spApiCall, toAdd);
   }
 
+  const accessLists = ['model_service_users', ...(readers ?? [])];
   const ops: EditInputsOp[] = [
-    ...toAdd.map(
-      (u): EditInputsOp => ({
-        file: 'kit.yaml',
-        op: 'add_unique',
-        path: ['terraform', 'model_service_users'],
-        value: u,
-      })
+    ...accessLists.flatMap((key) =>
+      toAdd.map(
+        (u): EditInputsOp => ({
+          file: 'kit.yaml',
+          op: 'add_unique',
+          path: ['terraform', key],
+          value: u,
+        })
+      )
     ),
     ...toRemove.map(
       (u): EditInputsOp => ({
@@ -5200,7 +5226,9 @@ export async function prepareSetModelServiceUsersDraft(opts: {
     baseRelease: snapshot.baseRelease,
     installedDigest: snapshot.installedDigest,
     note: noteRes.value,
-    summary: `Update model_service_users (+${toAdd.length} / -${toRemove.length}) in change set '${changeId}'`,
+    summary: readers
+      ? `Review additions to ${accessLists.join(', ')} in change set '${changeId}'`
+      : `Update model_service_users (+${toAdd.length} / -${toRemove.length}) in change set '${changeId}'`,
   };
 }
 

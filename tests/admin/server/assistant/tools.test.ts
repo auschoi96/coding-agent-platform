@@ -1448,6 +1448,27 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
     const usersTools = createAssistantTools(okRun.deps);
     const usersTool = usersTools.find((t) => t.name === 'propose_draft_set_model_service_users')!;
     const schema = z.object(usersTool.inputSchema as z.ZodRawShape);
+    const combined = { changeId: 'combined-access', add: ['bob@example.com'], alsoAddTo: ['eval_readers'] };
+    scimOkSp.mockClear();
+    for (const attempt of [
+      { ...combined, alsoAddTo: ['trace_readers'] },
+      { ...combined, alsoAddTo: ['eval_readers', 'eval_readers'] },
+      { ...combined, remove: ['old-group'] },
+      { ...combined, users: ['old-group'] },
+      { ...combined, add: Array.from({ length: 26 }, (_, i) => `u${i}@example.com`) },
+    ]) {
+      expect((await callTool(usersTools, usersTool.name, attempt)).isError).toBe(true);
+    }
+    expect(scimOkSp).not.toHaveBeenCalled();
+    expect((await callTool(usersTools, usersTool.name, { ...combined, add: ['unknown@example.com'] })).isError).toBe(
+      true
+    );
+    expect(okRun.proposals).toHaveLength(1);
+    expect((await callTool(usersTools, usersTool.name, combined)).isError).toBeUndefined();
+    expect(okRun.proposals[1].diffLines?.map((line) => line.path)).toEqual([
+      'terraform.model_service_users',
+      'terraform.eval_readers',
+    ]);
     const tooMany = Array.from({ length: 51 }, (_, i) => `u${i}@example.com`);
     expect(schema.safeParse({ changeId: 'users-cap', add: tooMany }).success).toBe(false);
     expect(schema.safeParse({ changeId: 'users-cap', remove: tooMany }).success).toBe(false);

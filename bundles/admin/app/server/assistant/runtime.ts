@@ -19,6 +19,7 @@ import {
   query as sdkQuery,
   type AgentDefinition,
   type CanUseTool,
+  type HookCallbackMatcher,
   type McpServerConfig,
   type ModelUsage,
   type Options,
@@ -588,7 +589,7 @@ export interface RunAssistantTurnParams {
   draftTools?: readonly string[];
   subagentAllowedTools?: readonly string[];
   pendingDraftsCollector?: () => PendingDraftProposal[];
-  /** True only if the Studio tool validated a proposal during this turn. */
+  /** True only if the study tool validated a proposal during this turn. */
   hasValidatedStudyProposal?: () => boolean;
   /** Request-local only. Only the visible draft validator can request a correction. */
   visibleRevision?: {
@@ -656,6 +657,53 @@ function extractAssistantFallbackText(msg: SDKMessage): string | null {
   return parts.length > 0 ? parts.join('') : null;
 }
 
+// A batch may contain several parallel tool calls. Only parent batches consume
+// the main loop's turns. Give the model time to propose, then time to explain.
+function adminTurnBudget(remaining: number): HookCallbackMatcher {
+  return {
+    hooks: [
+      (input) => {
+        if (input.hook_event_name !== 'PostToolBatch' || input.agent_id) return Promise.resolve({ continue: true });
+        remaining--;
+        if (remaining !== 2 && remaining !== 1) return Promise.resolve({ continue: true });
+        return Promise.resolve({
+          continue: true,
+          hookSpecificOutput: {
+            hookEventName: 'PostToolBatch',
+            additionalContext:
+              remaining === 2
+                ? 'Last tool round. If the user requested a proposal and you have the exact details, propose it now. Otherwise answer with the available evidence and identify what is missing. Do not repeat lookups.'
+                : 'Final reply. Use no more tools. Explain only verified results, which proposals need review and what remains unresolved. Never claim a change was made.',
+          },
+        });
+      },
+    ],
+  };
+}
+
+// Only server-validated proposals count. An attempted tool call or a streamed
+// promise is not evidence. Review cards are ephemeral and are not in history.
+function adminPartialAnswer(drafts: number, hasStudyProposal: boolean, tools: readonly AssistantToolEvent[]): string {
+  const status = 'I reached the limit for this reply. I made no changes.';
+  if (drafts || hasStudyProposal) {
+    const prepared = [
+      ...(drafts ? [`${drafts} change ${drafts === 1 ? 'proposal' : 'proposals'}`] : []),
+      ...(hasStudyProposal ? ['a study proposal'] : []),
+    ].join(' and ');
+    return `I prepared ${prepared} for review. ${status} Check what each card covers. If a card is missing or expired, ask me to prepare it again.`;
+  }
+  const access = tools.some(({ toolName }) =>
+    [
+      'mcp__cap-kit__check_viewer_readiness',
+      'mcp__cap-kit__get_models_and_access',
+      'mcp__cap-kit__propose_draft_set_model_service_users',
+    ].includes(toolName)
+  );
+  return access
+    ? `${status} I have no review card yet. Tell me which access to focus on first, such as coding models or dashboards. An admin handles group membership separately.`
+    : `${status} I couldn’t finish the request. Tell me which part to finish first in this chat.`;
+}
+
 function studioPartialAnswer(text: string, tools: readonly AssistantToolEvent[]): string {
   const guidance = redactSecrets(text).trim();
   const limit = 'I reached the turn limit. No proposal was validated and I made no changes to your study.';
@@ -672,9 +720,15 @@ function studioPartialAnswer(text: string, tools: readonly AssistantToolEvent[])
   return `${evidence}${limit} Try asking “What’s the next step here, and what evidence is missing?”`;
 }
 
+export function requestErrorStatus(error: unknown): 401 | 403 | 429 | undefined {
+  if (typeof error !== 'object' || !error) return;
+  const status = 'status' in error ? error.status : 'statusCode' in error ? error.statusCode : undefined;
+  return status === 401 || status === 403 || status === 429 ? status : undefined;
+}
+
 // Only a terminal refusal can authorize a fresh Studio draft. Intermediate
 // api_retry events and the text of a failed response are not evidence.
-function studioRefusalStatus(result: SDKResultMessage | null, error?: SDKAssistantMessageError) {
+function refusalStatus(result: SDKResultMessage | null, error?: SDKAssistantMessageError) {
   if (result?.subtype !== 'success') return;
   const status = result.api_error_status;
   if (status === 401 || status === 403 || status === 429) return status;
@@ -720,7 +774,9 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
 
   const timer = setTimeout(() => {
     timedOut = true;
-    abortController.abort();
+    abortController.abort(
+      new DOMException('The assistant ran out of time. Please try a smaller request.', 'AbortError')
+    );
   }, timeoutMs);
 
   const toolEvents: AssistantToolEvent[] = [];
@@ -786,6 +842,13 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
         },
       });
       if (correcting) options.tools = [];
+      const studio = params.pageContext?.studio;
+      if (!studio) {
+        options.hooks = {
+          ...options.hooks,
+          PostToolBatch: [adminTurnBudget(options.maxTurns ?? DEFAULT_MAX_TURNS)],
+        };
+      }
 
       const prompt = buildContextualPrompt(params.userPrompt, params.pageContext, params.priorMessages);
       const runner: QueryRunner =
@@ -798,27 +861,26 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
       let streamedText = '';
       let fallbackAssistantText = '';
       let finalResult: SDKResultMessage | null = null;
-      let maxTurnsError: Error | undefined;
-      const studio = params.pageContext?.studio;
+      let threwLimit = false;
+      let multipleResults = false;
       const limitMessage = `Reached maximum number of turns (${options.maxTurns})`;
       let assistantError: SDKAssistantMessageError | undefined;
       let interrupted = false;
-      let correctionError: Error | undefined;
+      let retried = false;
+      let queryError: Error | undefined;
 
       try {
         activeQuery = runner({ prompt, options });
         for await (const msg of activeQuery) {
+          if (msg.type === 'system' && msg.subtype === 'api_retry') retried = true;
           if (
-            revision &&
+            (revision || !studio) &&
             ((msg.type === 'system' &&
-              ['api_retry', 'permission_denied', 'model_refusal_fallback', 'model_refusal_no_fallback'].includes(
-                msg.subtype
-              )) ||
+              ['permission_denied', 'model_refusal_fallback', 'model_refusal_no_fallback'].includes(msg.subtype)) ||
               (msg.type === 'assistant' && (msg.aborted || msg.message.stop_reason === 'refusal')) ||
               (msg.type === 'stream_event' &&
                 msg.event.type === 'message_delta' &&
-                msg.event.delta.stop_reason === 'refusal') ||
-              (msg.type === 'result' && finalResult))
+                msg.event.delta.stop_reason === 'refusal'))
           )
             interrupted = true;
           if (studio && (msg.type === 'assistant' || msg.type === 'stream_event') && msg.parent_tool_use_id) {
@@ -867,65 +929,88 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
           }
 
           if (msg.type === 'result') {
+            if (finalResult) multipleResults = true;
             finalResult = msg;
           }
         }
       } catch (err) {
         // The SDK can also throw after yielding the result. Keep its modelUsage if present.
-        if (!studio || abortController.signal.aborted || !(err instanceof Error)) throw err;
-        if (err.message === `Claude Code returned an error result: ${limitMessage}`) maxTurnsError = err;
-        else if (!studioRefusalStatus(finalResult, assistantError)) {
-          if (!correcting) throw err;
-          // Keep any usage yielded before teardown. Without a final result
-          // the second price is unknown, even if the first was fitted.
-          correctionError = err;
-        }
+        if (!(err instanceof Error)) throw err;
+        threwLimit =
+          err.message === `Claude Code returned an error result: ${limitMessage}` &&
+          !('status' in err) &&
+          !('statusCode' in err);
+        if (!finalResult && (abortController.signal.aborted || (!correcting && !threwLimit))) throw err;
+        if (!threwLimit) queryError = err;
       }
 
+      // The SDK can yield an error, throw, or do both. The structured result
+      // takes precedence. Its num_turns can include the next, refused round.
+      const turnLimit = finalResult
+        ? finalResult.subtype === 'error_max_turns' &&
+          (Boolean(studio) || (finalResult.is_error && finalResult.errors.length === 1)) &&
+          finalResult.errors.every((error) => error === limitMessage)
+        : threwLimit;
+      const success =
+        finalResult?.subtype === 'success' && !finalResult.is_error && !finalResult.api_error_status && !threwLimit;
+      const reason = finalResult?.terminal_reason;
+      const unsafeAdminReply =
+        !studio &&
+        (multipleResults ||
+          interrupted ||
+          finalResult?.stop_reason === 'refusal' ||
+          (reason && reason !== (turnLimit ? 'max_turns' : 'completed')) ||
+          (turnLimit &&
+            (retried ||
+              finalResult?.permission_denials?.length ||
+              gate.auditLog.some((entry) => entry.decision === 'deny'))));
+      const failed = queryError || assistantError || unsafeAdminReply || (!success && !turnLimit);
+
+      // Keep metering even if the iterator threw after the result. Failed
+      // requests must not trigger a service-principal lookup for pricing.
       const observedModel = params.broker.getObservedModel();
       let cost = computeUsageTotals(finalResult?.modelUsage, params.prices, params.destinationModel, observedModel);
-      if (cost.priceStatus === 'unknown' && params.destinationModel === undefined && params.resolveDestinationModel) {
+      if (
+        !failed &&
+        !abortController.signal.aborted &&
+        finalResult &&
+        cost.priceStatus === 'unknown' &&
+        params.destinationModel === undefined &&
+        params.resolveDestinationModel
+      ) {
         const resolvedDestination = await params.resolveDestinationModel();
         if (resolvedDestination) {
-          cost = computeUsageTotals(finalResult?.modelUsage, params.prices, resolvedDestination, observedModel);
+          cost = computeUsageTotals(finalResult.modelUsage, params.prices, resolvedDestination, observedModel);
         }
       }
       usage = usage ? combinedUsage(usage, cost) : cost;
       if (correcting) correctionUsagePending = false;
-      if (correctionError)
-        throw new Error('The study assistant could not complete the model request. Please try again.');
-
-      let studioTurnLimit = false;
-      if (studio) {
-        abortController.signal.throwIfAborted();
-        // A yielded SDK failure may never throw. Only a clean turn limit is recoverable,
-        // even if the iterator also throws the exact limit exception during teardown.
-        studioTurnLimit = finalResult
-          ? finalResult.subtype === 'error_max_turns' && finalResult.errors.every((error) => error === limitMessage)
-          : Boolean(maxTurnsError);
-        const success =
-          finalResult?.subtype === 'success' &&
-          !finalResult.is_error &&
-          !finalResult.api_error_status &&
-          !maxTurnsError;
-        if (assistantError || (!success && !studioTurnLimit)) {
-          const error = new Error('The study assistant could not complete the model request. Please try again.');
-          const status = studioRefusalStatus(finalResult, assistantError);
-          throw status ? Object.assign(error, { status }) : error;
-        }
+      abortController.signal.throwIfAborted();
+      if (failed) {
+        const error = new Error(
+          studio
+            ? 'The study assistant could not complete the model request. Please try again.'
+            : 'The assistant could not complete the request. Please try again.'
+        );
+        const status =
+          refusalStatus(finalResult, assistantError) ?? (!studio ? requestErrorStatus(queryError) : undefined);
+        throw status ? Object.assign(error, { status }) : error;
       }
 
       const resultText =
         finalResult && finalResult.subtype === 'success' && finalResult.result ? finalResult.result : '';
-      const finalText = studioTurnLimit
-        ? params.hasValidatedStudyProposal?.()
-          ? 'Your proposal is ready to review. I stopped before finishing the explanation.'
-          : studioPartialAnswer(streamedText || fallbackAssistantText, toolEvents)
-        : redactSecrets(streamedText || fallbackAssistantText || resultText);
+      const finalText =
+        studio && turnLimit
+          ? params.hasValidatedStudyProposal?.()
+            ? 'Your proposal is ready to review. I stopped before finishing the explanation.'
+            : studioPartialAnswer(streamedText || fallbackAssistantText, toolEvents)
+          : redactSecrets((!studio && resultText) || streamedText || fallbackAssistantText || resultText);
       const cleanEnd =
         !!revision &&
         !interrupted &&
-        !studioTurnLimit &&
+        !retried &&
+        !multipleResults &&
+        !turnLimit &&
         finalResult?.subtype === 'success' &&
         finalResult.stop_reason === 'end_turn' &&
         finalResult.api_error_status == null &&
@@ -939,7 +1024,7 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
             entry.decision === 'allow' &&
             ['mcp__cap-kit__get_study_template', 'mcp__cap-kit__propose_study_step'].includes(entry.toolName)
         );
-      return { finalText, studioTurnLimit, cleanEnd };
+      return { finalText, turnLimit, cleanEnd };
     } finally {
       gateAuditLog.push(...gate.auditLog);
       brokerHandle.revoke();
@@ -981,9 +1066,13 @@ export async function runAssistantTurn(params: RunAssistantTurnParams): Promise<
       if (usage) params.onEvent?.({ type: 'usage', usage });
     }
     if (!usage) throw new Error('Missing assistant usage.');
-    if (params.pageContext?.studio) abortController.signal.throwIfAborted();
-    const finalText = revision?.reply() ?? answer.finalText;
-    const pendingDrafts = answer.studioTurnLimit ? [] : (params.pendingDraftsCollector?.() ?? []);
+    abortController.signal.throwIfAborted();
+    const studio = params.pageContext?.studio;
+    const pendingDrafts = studio && answer.turnLimit ? [] : (params.pendingDraftsCollector?.() ?? []);
+    const finalText =
+      !studio && answer.turnLimit
+        ? adminPartialAnswer(pendingDrafts.length, Boolean(params.hasValidatedStudyProposal?.()), toolEvents)
+        : (revision?.reply() ?? answer.finalText);
     for (const proposal of pendingDrafts) {
       params.onEvent?.({ type: 'draft_proposal', proposal });
     }

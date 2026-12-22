@@ -265,6 +265,17 @@ function makeTestApp(deps: AssistantRouteDeps = {}, envOverride: Partial<typeof 
   };
 }
 
+const parentUsage = {
+  inputTokens: 4000,
+  outputTokens: 600,
+  cacheReadInputTokens: 2000,
+  cacheCreationInputTokens: 500,
+  webSearchRequests: 0,
+  costUSD: 0,
+  contextWindow: 200000,
+  maxOutputTokens: 4096,
+};
+
 function makeSuccessResult(
   modelUsage: SDKResultSuccess['modelUsage'],
   resultText = 'All checks green.'
@@ -1893,6 +1904,168 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
     expect(prompt).toContain('separate governed change set');
   });
 
+  function postToolUse(
+    options: Parameters<QueryRunner>[0]['options'],
+    id: string,
+    name: string,
+    input: unknown,
+    response: unknown
+  ) {
+    return options.hooks?.PostToolUse?.[0].hooks[0](
+      {
+        hook_event_name: 'PostToolUse',
+        session_id: 'sdk-sess-1',
+        transcript_path: '',
+        cwd: options.cwd ?? '/tmp',
+        tool_name: 'mcp__cap-kit__' + name,
+        tool_input: input,
+        tool_response: response,
+        tool_use_id: id,
+        duration_ms: 85,
+      },
+      id,
+      { signal: options.abortController!.signal }
+    );
+  }
+
+  it.each(['turn limit', 'transport failure'])('handles a %s after a bulk admin access proposal', async (end) => {
+    const caller = 'admin@example.test';
+    const sessionId = 'sess-access';
+    const users = ['user1@example.test', 'user2@example.test'];
+    const prior = [
+      { role: 'user', text: `Add access for ${users.join(' and ')}.` },
+      { role: 'assistant', text: 'Which access? 1. Models 2. Dashboards 3. Models, dashboards and eval results' },
+    ];
+    const at = '2026-12-01';
+    const row = [sessionId, 'Access', at, at, '2027-03-01', JSON.stringify(prior), '50', '5', '10', '1', caller];
+    const additions = (key: string) =>
+      users.map((value) => ({ file: 'kit.yaml', op: 'add_unique', path: ['terraform', key], value }));
+    const store = new DraftConfirmStore();
+    const sign = vi.spyOn(store, 'signDraftProposal');
+    const unexpected = vi.fn(() => Promise.reject(new Error('Unexpected write, job or non-OBO SQL')));
+    const saved: Record<string, string>[] = [];
+    const install = { status: 'finished', release: 'a'.repeat(64), inputs_digest: 'b'.repeat(64) };
+    const claim = 'I have granted both users access.';
+    let tools: ReturnType<typeof createAssistantTools> = [];
+    const queryFn = vi.fn<QueryRunner>(async function* ({ options }): AsyncGenerator<SDKMessage> {
+      const turns: Record<string, Record<string, unknown>>[] = [
+        { get_install_status: {}, get_models_and_access: {} },
+        ...users.map((principal) => ({ check_viewer_readiness: { principal } })),
+        { get_admin_recipe_guide: { topic: 'command_center_code_or_viewers' } },
+        { list_change_sets: {}, get_admin_recipe_guide: { topic: 'how_change_sets_work' } },
+        {
+          propose_draft_set_model_service_users: {
+            changeId: 'access-models',
+            add: users,
+            alsoAddTo: ['obs_readers', 'eval_readers'],
+          },
+        },
+      ];
+      for (const [i, turn] of turns.entries()) {
+        for (const [name, input] of Object.entries(turn)) {
+          const result = await tools.find((t) => t.name === name)!.handler(input, {});
+          await postToolUse(options, `tool-${i}-${name}`, name, input, result);
+        }
+      }
+      yield { type: 'assistant', message: { content: [{ type: 'text', text: claim }] } } as SDKMessage;
+      const limit = 'Reached maximum number of turns (6)';
+      const { result: _text, ...metered } = makeSuccessResult({ 'claude-sonnet-5-5': parentUsage });
+      yield {
+        ...metered,
+        subtype: 'error_max_turns' as const,
+        is_error: true,
+        terminal_reason: 'max_turns' as const,
+        num_turns: turns.length + 1, // The SDK counts the refused seventh round.
+        stop_reason: null,
+        errors: [limit],
+      };
+      throw new Error(end === 'turn limit' ? `Claude Code returned an error result: ${limit}` : 'Connection lost');
+    });
+    const app = makeTestApp({
+      queryFn,
+      now: () => Date.parse(at),
+      draftConfirmStore: store,
+      getOboToken: () => Promise.resolve('synthetic'),
+      loadPrices: () => Promise.resolve(FITTED_PRICES),
+      destinationModel: null,
+      launchDraft: unexpected,
+      putVolumeFile: unexpected,
+      createMcpServer: (deps) => {
+        tools = createAssistantTools(deps);
+        return createAssistantMcpServer(deps);
+      },
+      apiCall: (method, path, query) => {
+        if (method !== 'GET' || path.includes('/jobs/')) return unexpected();
+        if (path.endsWith('/workspace/export'))
+          return Promise.resolve({ content: Buffer.from(JSON.stringify(install)).toString('base64') });
+        if (path.endsWith('/Users')) {
+          const userName = users.find((u) => query?.filter?.includes(u));
+          return Promise.resolve({ Resources: userName ? [{ userName }] : [] });
+        }
+        return Promise.resolve({});
+      },
+      runSql: (sql, params) => {
+        if (app.getCurrentAsUserEmail() !== caller) return unexpected();
+        if (sql.startsWith('MERGE INTO') && params?.tbl === 'cap_cat.cap_assistant.assistant_sessions_v1')
+          saved.push(params);
+        else if (!/^(SELECT|LIST) /.test(sql)) return unexpected();
+        if (sql.includes('DESCRIBE HISTORY')) return Promise.resolve([['1', caller]]);
+        if (sql.startsWith('SELECT') && params?.sid === sessionId) return Promise.resolve([row]);
+        if (sql === 'SELECT current_user()') return Promise.resolve([[caller]]);
+        if (sql.includes('/kit.yaml'))
+          return Promise.resolve([['terraform:\n  model_service_users: []\n  obs_readers: []\n  eval_readers: []']]);
+        if (sql.includes('/kill-switch.json')) return Promise.resolve([['{"killed_model_services":[]}']]);
+        return Promise.resolve([]);
+      },
+    });
+
+    const { sseEvents, rawText } = await app.invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': caller },
+      body: { sessionId, message: '3', pageContext: { pathname: '/changes' } },
+    });
+    expect(queryFn).toHaveBeenCalledOnce();
+    const { prompt } = queryFn.mock.calls[0][0];
+    for (const { text } of prior) expect(prompt).toContain(text);
+    expect(prompt).toMatch(/\n3\s*$/);
+    expect(unexpected).not.toHaveBeenCalled();
+    expect(sign).toHaveBeenCalledOnce();
+    expect(JSON.parse(sign.mock.calls[0][0].editsJson!)).toEqual(
+      ['model_service_users', 'obs_readers', 'eval_readers'].flatMap(additions)
+    );
+    expect(sseEvents.filter((e) => e.type === 'tool')).toHaveLength(8);
+    const events = sseEvents.filter((e) => e.type !== 'tool');
+    expect(events[0]).toMatchObject({ type: 'session', sessionId });
+    expect(rawText).not.toContain(claim);
+    if (end === 'transport failure') {
+      expect(events[events.length - 1].type).toBe('error');
+      expect(events.some((e) => e.type === 'draft_proposal' || e.type === 'done')).toBe(false);
+      expect(rawText).not.toContain('proposalToken');
+      expect(saved).toEqual([]);
+      return;
+    }
+    expect(events.map((e) => e.type)).toEqual(['session', 'usage', 'draft_proposal', 'done']);
+    const { proposal } = events.find((e) => e.type === 'draft_proposal')!;
+    const done = events.find((e) => e.type === 'done')!;
+    expect(sign).toHaveReturnedWith(proposal);
+    expect(store.verifyDraftProposal(proposal.proposalToken, caller, sessionId)).toMatchObject({
+      ok: true,
+      proposal: { action: 'edit_inputs', touchesAccess: true },
+    });
+    expect(saved[0].messages_json).not.toContain(proposal.proposalToken);
+    expect(done.sessionId).toBe(sessionId);
+    expect(done.message.pendingDrafts).toEqual([proposal]);
+    expect(done.message.text).toContain('1 change proposal');
+    expect(done.message.text).toContain('no changes');
+    expect(done.usage).toMatchObject({ inputTokens: 4000, cacheReadTokens: 2000, outputTokens: 600 });
+    expect(events[1]).toEqual({ type: 'usage', usage: done.usage });
+    expect(saved).toMatchObject([{ sid: sessionId, in_tok: '4050', cache_tok: '2005', out_tok: '610' }]);
+    expect(JSON.parse(saved[0].messages_json)).toMatchObject([
+      ...prior,
+      { role: 'user', text: '3' },
+      { role: 'assistant', text: done.message.text },
+    ]);
+  });
+
   it('streams session, delta, tool, subagent, draft_proposal, usage (parent + subagent tokens from modelUsage), and done', async () => {
     const store = new DraftConfirmStore({ now: () => 1_700_000_000_000 });
     const stopSpy = vi.fn<() => Promise<void>>().mockResolvedValue(undefined);
@@ -1915,25 +2088,7 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
     const savedSqlCalls: Array<{ stmt: string; params?: Record<string, string> }> = [];
     const queryFn: QueryRunner = ({ options }) => {
       async function* stream(): AsyncGenerator<SDKMessage> {
-        // Trigger PostToolUse hook to emit a tool event
-        const hookMatcher = options.hooks?.PostToolUse?.[0];
-        if (hookMatcher?.hooks[0]) {
-          await hookMatcher.hooks[0](
-            {
-              hook_event_name: 'PostToolUse',
-              session_id: 'sdk-1',
-              transcript_path: '',
-              cwd: options.cwd ?? '/tmp',
-              tool_name: 'mcp__cap-kit__get_gate_verdict',
-              tool_input: { runId: 'job-555' },
-              tool_response: { verdict: 'Safe' },
-              tool_use_id: 'tu-1',
-              duration_ms: 85,
-            },
-            'tu-1',
-            { signal: new AbortController().signal }
-          );
-        }
+        await postToolUse(options, 'tu-1', 'get_gate_verdict', { runId: 'job-555' }, { verdict: 'Safe' });
 
         // Trigger subagent started + completed events
         yield {
@@ -1997,16 +2152,7 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
         // Emit final result with BOTH parent and subagent token entries in result.modelUsage!
         yield makeSuccessResult(
           {
-            'claude-sonnet-5-5': {
-              inputTokens: 4000,
-              outputTokens: 600,
-              cacheReadInputTokens: 2000,
-              cacheCreationInputTokens: 500,
-              webSearchRequests: 0,
-              costUSD: 0,
-              contextWindow: 200000,
-              maxOutputTokens: 4096,
-            },
+            'claude-sonnet-5-5': parentUsage,
             'claude-sonnet-5': {
               // Subagent tokens! Must be summed into streamed usage & done events.
               inputTokens: 3000,
@@ -3575,6 +3721,13 @@ describe('POST /api/cc/assistant/confirm-draft (HMAC verification, 410 expiry/re
     expect(prompt).toContain('check_viewer_readiness');
     expect(prompt).toContain('cap-admin');
     expect(prompt).toContain('home-folder');
+    expect(prompt).toContain('Reserve the final round');
+    expect(prompt).toContain('one propose_draft_set_model_service_users call');
+    expect(prompt).toContain('alsoAddTo');
+    expect(prompt).toContain('add_unique');
+    const env = { ...ENV, workspaceId: '1234' };
+    expect(buildAssistantSystemPrompt(env)).toContain('cap-approvers-1234-prod');
+    expect(buildAssistantSystemPrompt(env, 'new')).not.toContain('cap-approvers-1234-prod');
   });
 });
 
@@ -3825,6 +3978,36 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
     const errEvt = deniedRes.sseEvents.find((e) => e.type === 'error');
     expect(errEvt).toMatchObject({ type: 'error', status: 403 });
     expect(spGet).not.toHaveBeenCalled();
+  });
+
+  it('keeps structured refusal status and usage without fetching destination metadata or publishing a proposal', async () => {
+    for (const status of [401, 403, 429]) {
+      const spGet = vi.fn(() => Promise.resolve({}));
+      const app = makeTestApp({
+        spGet,
+        getOboToken: () => Promise.resolve('synthetic'),
+        loadPrices: () => Promise.resolve({}),
+        queryFn: async function* () {
+          yield Promise.resolve({
+            ...makeSuccessResult({ unpriced: parentUsage }, 'Private answer'),
+            is_error: true,
+            api_error_status: status,
+          });
+          if (status !== 401) throw new Error('Claude Code returned an error result: Private details');
+        },
+      });
+      const res = await app.invoke('POST', '/api/cc/assistant/chat', {
+        headers: { 'x-forwarded-email': 'test@example.com' },
+        body: { message: 'Check my access' },
+      });
+      expect(res.sseEvents).toMatchObject([
+        { type: 'session' },
+        { type: 'usage', usage: { inputTokens: 4000, priceStatus: 'unknown' } },
+        { type: 'error', status },
+      ]);
+      expect(res.rawText).not.toMatch(/Private|Claude Code/);
+      expect(spGet).not.toHaveBeenCalled();
+    }
   });
 
   it('uses CAP_ASSISTANT_DESTINATION_MODEL env override without calling spGet, and rejects invalid catalog names with 500', async () => {
