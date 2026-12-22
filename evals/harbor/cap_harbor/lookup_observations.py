@@ -29,6 +29,9 @@ OBSERVATION_CODES = frozenset({
     "native_namespace_ok", "native_namespace_rejected", "native_output_missing", "native_output_rejected",
     "native_output_matched", "native_unexpected_event", "inspection_incomplete", "atif_step_rejected", "native_malformed",
     "atif_exec", "native_exec", "exec_request_mismatch", "exec_output_mismatch", "exec_output_matched",
+    "exec_declaration", "exec_declaration_rejected", "exec_namespace_absent", "exec_namespace_empty",
+    "exec_namespace_rejected", "exec_status_absent", "exec_status_rejected", "exec_unlinked",
+    "exec_id_reused", "exec_turn_absent", "exec_turn_mismatch", "exec_input_mismatch",
     "nested_mcp", "nested_other_server", "nested_other_tool", "nested_domains", "nested_search", "nested_asset",
     "nested_outside_exec", "nested_binding_mismatch", "nested_arguments_rejected", "nested_failed",
     "nested_search_reply", "nested_asset_reply", "nested_reply_rejected", "verified_search_trials", "verified_asset_trials",
@@ -172,7 +175,9 @@ def _calls(steps, session, counts, wrappers):
             seen.add(cid)
             if name == "exec":
                 counts["atif_exec"] += 1
-                wrappers[cid] = (extra.get("codex_turn_id"), args.get("input"), getattr(replies.get(cid), "content", None))
+                detail = (extra.get("tool_call_details") or {}).get(cid, {})
+                wrappers[cid] = (extra.get("codex_turn_id"), args.get("input"), getattr(replies.get(cid), "content", None),
+                                 "status" in detail, detail.get("status", "completed") == "completed")
                 continue
             if name not in reader._CODEX:
                 counts["other_calls"] += 1
@@ -231,10 +236,47 @@ def _nested_item(p, session, pending, counts):
         counts[_failed_reply(reply) or "reply_shape_rejected"] += 1
 
 
+def _exec_request(item, declared, wrappers, pending, seen_exec, counts):
+    counts["native_exec"] += 1
+    cid = item.get("call_id")
+    turn = (item.get(reader._TURN_META) or {}).get("turn_id")
+    if "namespace" not in item:
+        counts["exec_namespace_absent"] += 1
+    elif item["namespace"] == "":
+        counts["exec_namespace_empty"] += 1
+    if "status" not in item:
+        counts["exec_status_absent"] += 1
+    errors = []
+    if not reader._exec_source(item, declared):
+        errors.append("exec_namespace_rejected")
+    if not turn:
+        errors.append("exec_turn_absent")
+    if cid in seen_exec:
+        errors.append("exec_id_reused")
+    seen_exec.add(cid)
+    if cid not in wrappers:
+        errors.append("exec_unlinked")
+    else:
+        expected_turn, code, _, has_status, ok = wrappers[cid]
+        if turn != expected_turn:
+            errors.append("exec_turn_mismatch")
+        if item.get("input") != code:
+            errors.append("exec_input_mismatch")
+        if (not ok or ("status" in item) != has_status or (not has_status and not declared)
+                or item.get("status", "completed") != "completed"):
+            errors.append("exec_status_rejected")
+    if errors:
+        counts.update(errors)
+        counts["exec_request_mismatch"] += 1
+    pending[cid] = turn
+
+
 def _native(agent, session, calls, counts, wrappers):
     """One bounded scan of the original for the ATIF session, even if another check failed."""
     requests, outputs, pending = {}, set(), {}
-    current = False
+    current = declared = catalog_closed = False
+    active_turn = None
+    seen_exec = set()
     for index, event in enumerate(reader._events(agent / "sessions", session)):
         counts["native_present"] = 1
         kind, item = event["type"], event["payload"]
@@ -248,12 +290,25 @@ def _native(agent, session, calls, counts, wrappers):
             if (index or kind != "session_meta" or item.get("id") != session
                     or item.get("thread_source", "user") != "user" or item.get("source", "exec") not in ("exec", "cli")):
                 counts["native_metadata_rejected"] = 1
+        if kind == "event_msg" and item.get("type") == "task_started":
+            active_turn = item.get("turn_id")
+        if kind == "turn_context" or (kind == "response_item" and item.get("type") != "additional_tools"):
+            catalog_closed = True
+        if kind == "event_msg" and item.get("type") in ("task_complete", "turn_complete", "turn_aborted"):
+            active_turn = None
         if (kind == "event_msg" and item.get("type") == "item_completed"
                 and (item.get("item") or {}).get("type") == "McpToolCall"):
             _nested_item(item, session, pending, counts)
         if kind != "response_item":
             continue
         op = item["type"]
+        if op == "additional_tools":
+            declared = (not catalog_closed and not declared and not counts["exec_declaration_rejected"]
+                        and reader._declares_exec(event, session, active_turn))
+            if declared:
+                counts["exec_declaration"] = 1
+            else:
+                counts["exec_declaration_rejected"] += 1 + counts.pop("exec_declaration", 0)
         if op == "message" and item.get("role") == "user":
             if requests:
                 counts["native_history"] = 1
@@ -261,17 +316,12 @@ def _native(agent, session, calls, counts, wrappers):
         cid = item.get("call_id")
         named, ns = item.get("name"), item.get("namespace")
         if op == "custom_tool_call" and named == "exec":
-            counts["native_exec"] += 1
-            turn = (item.get("internal_chat_message_metadata_passthrough") or {}).get("turn_id")
-            if (ns != "functions" or cid not in wrappers or cid in pending
-                    or (turn, item.get("input")) != wrappers[cid][:2]):
-                counts["exec_request_mismatch"] += 1
-            pending[cid] = turn
+            _exec_request(item, declared, wrappers, pending, seen_exec, counts)
         elif op == "custom_tool_call_output" and cid in pending:
             turn = pending.pop(cid)
             text = _decoded(item.get("output"), reader._wrapped_text)
             matched = (cid in wrappers and text and text == wrappers[cid][2]
-                       and (item.get("internal_chat_message_metadata_passthrough") or {}).get("turn_id") == turn)
+                       and (item.get(reader._TURN_META) or {}).get("turn_id") == turn)
             counts["exec_output_matched" if matched else "exec_output_mismatch"] += 1
         if op == "function_call" and isinstance(named, str) and named in reader._CODEX:
             search = reader._CODEX[named] == reader._TOOLS["ontology_search"]

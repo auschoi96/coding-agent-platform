@@ -472,14 +472,14 @@ def _exec_wrappers(doc):
             code = details["raw_arguments"]
             if (not current or not fresh or step.source != "agent" or step.llm_call_count != 1
                     or not _ID.fullmatch(turn) or not isinstance(code, str) or not code.strip()
-                    or details.get("item_type") != "custom_tool_call" or details.get("status") != "completed"
+                    or details.get("item_type") != "custom_tool_call" or details.get("status", "completed") != "completed"
                     or not all(_ok(m) for m in (call.extra or {}, details, details.get("metadata", {})))
                     or call.arguments != {"input": code} or not reply or not _ok(reply.extra or {})
                     or reply.subagent_trajectory_ref or not reply.content):
                 raise ValueError
             # Harbor stores images separately. Do not verify any receipt
             # against a lossy rendering of that wrapper.
-            wrappers[cid] = (turn, code, reply.content if isinstance(reply.content, str) else None)
+            wrappers[cid] = (turn, code, reply.content if isinstance(reply.content, str) else None, "status" in details)
     return wrappers, seen
 
 
@@ -528,6 +528,42 @@ def _nested_reply(item):
         return False
 
 
+def _declares_exec(event: dict, session: str, turn: str) -> bool:
+    """Resolve an unqualified exec only from the native developer tool catalog."""
+    def trusted(record):
+        if not isinstance(record, dict):
+            return False
+        meta = record.get(_TURN_META, {})
+        return all(isinstance(m, dict) and _ok(m) and _belongs(m, session, turn) and _mcp_metadata(m)
+                   for m in (record, meta))
+
+    message = event["payload"]
+    if (not turn or not trusted(event) or not trusted(message) or message.get("role") != "developer"
+            or not isinstance(message.get("tools"), list)):
+        return False
+    matches = []
+    for namespace in message["tools"]:
+        if not trusted(namespace) or namespace.get("name") == "exec":
+            return False
+        if namespace.get("type") != "namespace":
+            continue
+        if not isinstance(namespace.get("tools"), list):
+            return False
+        for tool in namespace["tools"]:
+            if not trusted(tool):
+                return False
+            if tool.get("name") == "exec":
+                matches.append((namespace.get("name"), tool.get("type")))
+    return matches == [("functions", "custom")]
+
+
+def _exec_source(p: dict, declared: bool) -> bool:
+    # Codex 0.166.0 resolves an omitted or empty namespace. It does not
+    # execute an arbitrary alternate namespace. The MCP server, tool,
+    # completion status and reply all remain mandatory on the nested item.
+    return p.get("namespace") == "functions" or (declared and p.get("namespace", "") == "")
+
+
 def _nested_names(agent: Path, doc, *, requests_only: bool = False) -> set[str]:
     """Bind native tool completions to one fresh, completed Codex turn.
 
@@ -541,9 +577,12 @@ def _nested_names(agent: Path, doc, *, requests_only: bool = False) -> set[str]:
     pending = None
     first = last = None
     finished = False
+    declared = catalog_closed = False
     answered, receipts, names = set(), set(), set()
     for event, p, turn in _codex_session(agent, doc):
         kind, op = event["type"], p.get("type")
+        if kind == "turn_context" or (kind == "response_item" and op != "additional_tools"):
+            catalog_closed = True
         if kind == "session_meta":
             if p.get("source") != "exec" or p.get("cli_version") != doc.agent.version or not _ok(p):
                 raise ValueError
@@ -563,6 +602,11 @@ def _nested_names(agent: Path, doc, *, requests_only: bool = False) -> set[str]:
                 raise ValueError
             continue
         if kind == "response_item":
+            if op == "additional_tools":
+                if finished or catalog_closed or declared or not _declares_exec(event, doc.session_id, turn):
+                    raise ValueError
+                declared = True
+                continue
             cid = p.get("call_id")
             if cid is not None:
                 if cid in receipts:
@@ -574,16 +618,17 @@ def _nested_names(agent: Path, doc, *, requests_only: bool = False) -> set[str]:
             if (not turn or finished or meta["turn_id"] != turn
                     or not all(_ok(m) and _belongs(m, doc.session_id, turn) for m in (event, p, meta))):
                 raise ValueError
-            expected_turn, code, text = wrappers[cid]
+            expected_turn, code, text, has_status = wrappers[cid]
             if turn != expected_turn or cid in answered or p.get("role", "assistant") != "assistant":
                 raise ValueError
             if op == "custom_tool_call":
-                if (pending or p.get("name") != "exec" or p.get("namespace") != "functions"
-                        or p.get("status") != "completed" or p["input"] != code):
+                if (pending or p.get("name") != "exec" or not _exec_source(p, declared)
+                        or ("status" in p) != has_status or (not has_status and not declared)
+                        or p.get("status", "completed") != "completed" or p["input"] != code):
                     raise ValueError
                 pending = cid
             elif (op == "custom_tool_call_output" and cid == pending and p.get("name", "exec") == "exec"
-                  and p.get("namespace", "functions") == "functions"):
+                  and ("namespace" not in p or _exec_source(p, declared))):
                 if text is not None and _wrapped_text(p["output"]) != text:
                     raise ValueError
                 answered.add(cid)
