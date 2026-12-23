@@ -750,6 +750,7 @@ def _mlflow_steps(spans: list[dict[str, Any]], groups: list[list[dict[str, Any]]
             last[i] = max(last[i], last[j])
             end[i] = max(end[i], end[j])
         used = defaultdict(int)
+        matched = set()
         own = []
         for k, step in enumerate(groups[i]):
             prompt = step["source"] == "user"
@@ -761,10 +762,13 @@ def _mlflow_steps(spans: list[dict[str, Any]], groups: list[list[dict[str, Any]]
             elif nested and not calls:
                 position = (last[i], 1, -depth[i], k)
             matches = kept[key]
+            while used[key] < len(matches) and matches[-1 - used[key]] in matched:
+                used[key] += 1
             if used[key] < len(matches):
                 child = matches[-1 - used[key]]
                 if rank[child[0]] < end[i]:
                     used[key] += 1
+                    matched.add(child)
                     if prompt:
                         # A tool may precede the model span that repeated the original input.
                         order[child] = min(position, order[child])
@@ -773,6 +777,12 @@ def _mlflow_steps(spans: list[dict[str, Any]], groups: list[list[dict[str, Any]]
             own.append((key, (i, k)))
         for key, entry in reversed(own):
             kept[key].append(entry)
+            # A text-only wrapper may summarize a more detailed model turn.
+            # Keep the child's tool dispatch. Never match in the opposite
+            # direction or collapse different calls merely because text agrees.
+            message, calls = key
+            if calls and message[1]:
+                kept[message, ()].append(entry)
     steps = [groups[i][k] for i, k in sorted(order, key=order.__getitem__)]
     for i, step in enumerate(steps, 1):
         step["step_id"] = i

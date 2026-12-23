@@ -362,6 +362,29 @@ def test_mlflow_deep_wrappers_preserve_repeats_and_reject_ambiguous_ancestry():
         si.convert_mlflow({"spans": [dict(spans[0], parent_span_id="1"), spans[1]]})
 
 
+def test_mlflow_plain_wrapper_keeps_richer_descendant_tool_evidence_once():
+    text = "Reading both files."
+    prompt = "Check empty CSV"
+    spans = [
+        {"span_id": "root", "span_type": "AGENT", "inputs": prompt, "outputs": text},
+        {"span_id": "model", "parent_id": "root", "span_type": "LLM", "attributes": {
+            "gen_ai.input.messages": [{"role": "user", "content": prompt}],
+            "gen_ai.output.messages": [{"role": "assistant", "parts": [
+                {"type": "text", "content": text},
+                {"type": "tool_call", "id": "c1", "name": "Read", "arguments": {"path": "a.csv"}},
+            ]}],
+        }},
+        {"span_id": "tool", "parent_id": "model", "span_type": "TOOL",
+         "tool_call_id": "c1", "name": "Read", "inputs": {"path": "a.csv"}, "outputs": "empty"},
+    ]
+    for chain in ([], [{"span_id": "chain", "parent_id": "root", "inputs": prompt}]):
+        model = dict(spans[1], parent_id="chain" if chain else "root")
+        steps = si.convert_mlflow({"spans": [spans[0], *chain, model, spans[2]]})["steps"]
+        assert [(s["source"], s["message"]) for s in steps] == [("user", prompt), ("agent", text)]
+        assert steps[1]["tool_calls"] == [{"tool_call_id": "c1", "function_name": "Read", "arguments": {"path": "a.csv"}}]
+        assert steps[1]["observation"]["results"] == [{"source_call_id": "c1", "content": "empty"}]
+
+
 def test_mlflow_named_conversation_without_ids_keeps_independent_turns():
     # The name-only pair is a copy. Another identical LLM exchange is a real turn.
     caller = [{"role": "system", "content": "Be concise"}, {"role": "user", "content": "Again"}]
