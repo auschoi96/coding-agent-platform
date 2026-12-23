@@ -52,6 +52,26 @@ function snapshot(
 }
 
 describe('Verified suite listing', () => {
+  it.each([null, '', 'invalid', undefined])(
+    'reports an unverified installation for digest %s',
+    async (inputs_digest) => {
+      const { options } = snapshot({ [kit]: 'ok' });
+      const apiCall = () =>
+        Promise.resolve({
+          content: Buffer.from(JSON.stringify({ status: 'finished', release: 'a'.repeat(64), inputs_digest })).toString(
+            'base64'
+          ),
+        });
+      for (const studySuite of [undefined, 'checks']) {
+        const listing = await listBenchmarkSuitesAndTasks({ ...options, apiCall, studySuite });
+        expect(listing.installInputsDigest).toBeNull();
+        expect(listing.problem).toMatch(/verify the installed benchmark inputs/);
+      }
+      expect(options.readInputBytes).not.toHaveBeenCalled();
+      expect(options.runSql).not.toHaveBeenCalled();
+    }
+  );
+
   it('loads the selected suite and its exact members without fetching the rest of the library', async () => {
     const other = 'evals/harbor/envs/prod/suites/unrelated.yaml';
     const files = {
@@ -263,6 +283,9 @@ describe('Verified suite listing', () => {
       const data = await listBenchmarkSuitesAndTasks({ ...options, studySuite });
       expect(data.suites.find((s) => s.suitePath === suite)?.tasks).toEqual(['tasks/custom/t0', 'tasks/custom/t1']);
       expect(data.customTasks.map((t) => t.taskSlug)).toEqual(['t0', 't1']);
+      expect(data.customTasks[0].studioMetricsDigest).toMatch(/^[a-f0-9]{64}$/);
+      expect(data.customTasks[1].studioMetricsDigest).toBeNull();
+      expect(JSON.stringify(data)).not.toContain('test_matched_row');
     }
   });
 

@@ -111,6 +111,7 @@ import { errorMessage, isEvalLaunchAllowed, summarizeService, type AppActionsEnv
 import { parseSimpleSuiteTaskPaths, parseSuiteProfileYamlStrict } from '../tasks-staging';
 import { ActionConfirmStore, type SignedChildProfileMeta } from './confirm';
 import { verifyGatewayLaunch, verifyGatewayDeployment } from './gateway-config';
+import type { assertStudioSuiteReady } from '../studio-suites';
 import { ActionRefused } from './refusal';
 export { ActionRefused } from './refusal';
 import {
@@ -1173,6 +1174,32 @@ const GATEWAY_RUN_KEYS = new Set([
   'reason',
   'target_part',
 ]);
+
+type CheckCurrentSuite = (checks: Parameters<typeof assertStudioSuiteReady>[0], digest: string) => Promise<void>;
+const uncheckedSuite = (): never => {
+  throw new ActionRefused(
+    'Current suite verification is unavailable.',
+    503,
+    'Review the installed suite again.',
+    'GATEWAY_CONFIG_DRIFT'
+  );
+};
+
+// The signed parameters must match the freshly verified runner in both
+// directions, including an implicit Job default with no overrides.
+function checkGatewayRunner(
+  params: LaunchEvalRunInput,
+  override: Pick<LaunchEvalRunInput, 'model' | 'reasoning_effort'> | undefined
+) {
+  if (params.model !== override?.model || params.reasoning_effort !== override?.reasoning_effort) {
+    throw new ActionRefused(
+      'The reviewed model or reasoning effort no longer matches the verified runner.',
+      409,
+      'Verify the suite settings and review the launch again.',
+      'GATEWAY_CONFIG_DRIFT'
+    );
+  }
+}
 
 export function validatePrepareRequest(
   body: unknown,
@@ -4648,7 +4675,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
   async function prepareLaunchEval(
     oboRunSql: SqlRunner,
     body: unknown,
-    oboApiCall?: ApiCall
+    oboApiCall?: ApiCall,
+    checkSuite: CheckCurrentSuite = uncheckedSuite
   ): Promise<PrepareActionResponse> {
     const studioSuite = isObj(body) && body.studio_suite !== undefined;
     if (studioSuite && isObj(body)) {
@@ -4699,7 +4727,9 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const checks = gatewayChecks(rawParams, oboRunSql, effectiveOboApiCall, reviewedJob);
     const gateway = checks ? await verifyGatewayLaunch(checks) : undefined;
     let studyBinding: StudyLaunchBinding | undefined;
-    let params: LaunchEvalRunInput = rawParams;
+    // Keep the browser contract closed. Only the verified guided runner can
+    // supply these fields, before pricing, kill checks, reservation and signing.
+    let params: LaunchEvalRunInput = gateway?.runnerOverride ? { ...rawParams, ...gateway.runnerOverride } : rawParams;
     if (rawParams.study_id) {
       studyBinding = await resolveAndVerifyStudyBindingObo({
         oboRunSql,
@@ -4846,6 +4876,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       studioSuite && gateway
         ? await suiteReservation(oboRunSql, clickedBy, targetResource, params, gateway.binding)
         : undefined;
+    if (reservation && checks && gateway) await checkSuite(checks, gateway.binding.installed_inputs_digest);
     const { summary: baseSummary, hasInvisibleUnicode: hasInvisible } = buildParamsSummary(params, estimatedCostUsd);
     const summary = reservation ? baseSummary + ' ' + reservation.marker : baseSummary;
 
@@ -4905,7 +4936,10 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         (params.shipped_components === 'none'
           ? `${SPEND_COUNTING_NOTE} This run excludes published skills and MCP servers. Only explicitly configured arm components apply.`
           : SPEND_COUNTING_NOTE) +
-        (studyBinding && params.reasoning_effort ? ` Codex reasoning effort is ${params.reasoning_effort}.` : ''),
+        (studyBinding && params.reasoning_effort ? ` Codex reasoning effort is ${params.reasoning_effort}.` : '') +
+        (gateway?.runnerOverride
+          ? ` Codex uses ${gateway.runnerOverride.model} with ${gateway.runnerOverride.reasoning_effort} reasoning effort.`
+          : ''),
       requires_unknown_cost_ack: estimatedCostUsd === null,
       unknown_cost_warning:
         estimatedCostUsd === null
@@ -4937,7 +4971,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     oboRunSql: SqlRunner,
     body: unknown,
     oboApiCall?: ApiCall,
-    createStudioClaim?: (path: string, bytes: Buffer) => Promise<void>
+    createStudioClaim?: (path: string, bytes: Buffer) => Promise<void>,
+    checkSuite: CheckCurrentSuite = uncheckedSuite
   ): Promise<ConfirmActionResponse> {
     if (!isObj(body)) {
       throw new ActionRefused('Request body must be a JSON object', 400, 'Submit a valid confirmation payload.');
@@ -5011,15 +5046,23 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           effectiveOboApiCall,
           payload.studio_suite_key ? payload.job_id : undefined
         );
+      let gateway: Awaited<ReturnType<typeof verifyGatewayLaunch>> | undefined;
       if (checks && evalParams) {
         if (
           !payload.gateway_binding ||
+          payload.target_resource !== `${evalParams.job_key}:${payload.job_id}` ||
           Object.keys(body).some((key) => key !== 'confirm_token' && key !== 'acknowledge_unknown_cost') ||
           computeParamsSha256(evalParams, payload.estimated_cost_usd) !== payload.params_sha256
         ) {
           throw new ActionRefused('Invalid Gateway launch confirmation.', 400, 'Review the launch again.');
         }
-        validatePrepareRequest({ action_name: payload.action_name, params: evalParams }, env.catalog, env.target);
+        // Replay only the original browser request through the closed allowlist.
+        // Verify the two server-derived fields separately, even if both are absent.
+        const { model: _model, reasoning_effort: _effort, ...submitted } = evalParams;
+        const params = payload.studio_suite_key && evalParams.job_key === 'cap_harbor_codex' ? submitted : evalParams;
+        validatePrepareRequest({ action_name: payload.action_name, params }, env.catalog, env.target);
+        gateway = await verifyGatewayLaunch(checks, payload.gateway_binding);
+        checkGatewayRunner(evalParams, gateway.runnerOverride);
         const reservation = payload.studio_suite_key
           ? await suiteReservation(oboRunSql, clickedBy, payload.target_resource, evalParams, payload.gateway_binding)
           : undefined;
@@ -5035,7 +5078,6 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           throw new ActionRefused('Invalid Gateway launch confirmation.', 400, 'Review the launch again.');
         }
       }
-      const gateway = checks ? await verifyGatewayLaunch(checks, payload.gateway_binding) : undefined;
       if (
         payload.study_binding &&
         evalParams?.reasoning_effort &&
@@ -5226,7 +5268,11 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           payload.job_key,
           groupSuites ? groupSuites.length : null
         );
-        if (checks && gateway) await verifyGatewayDeployment(checks, gateway.binding, gateway.configHash);
+        if (checks && gateway && evalParams) {
+          if (payload.studio_suite_key) await checkSuite(checks, gateway.binding.installed_inputs_digest);
+          const runner = await verifyGatewayDeployment(checks, gateway.binding, gateway.configHash);
+          checkGatewayRunner(evalParams, runner);
+        }
       } catch (e) {
         const errCode: AppActionErrorCode =
           e instanceof ActionRefused && e.code === 'GATEWAY_CONFIG_DRIFT'

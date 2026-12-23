@@ -138,9 +138,27 @@ interface GatewayChecks {
   isShippedSuite: () => Promise<boolean>;
 }
 
+function hasSingleDefault(parameters: unknown, name: string, expected: string) {
+  const matches: unknown[] = Array.isArray(parameters) ? parameters.filter((p) => isObj(p) && p.name === name) : [];
+  return matches.length === 1 && isObj(matches[0]) && matches[0].default === expected;
+}
+
+// harbor_job.py uses argparse. Long options accept prefixes, with or without
+// an inline value. Exact --agent and --policy-tier take precedence over their
+// longer *-kwarg options.
+function matchesHarborFlag(arg: string, flag: '--model' | '--agent-kwarg' | '--policy-tier-kwarg') {
+  if (!arg.startsWith('--')) return false;
+  const [name] = arg.split('=', 1);
+  return name !== '--agent' && name !== '--policy-tier' && flag.startsWith(name);
+}
+
+function wiredOnce(args: string[], flag: '--model' | '--agent-kwarg', value: string) {
+  const index = args.indexOf(flag);
+  return index >= 0 && args[index + 1] === value && !args.some((arg, i) => i !== index && matchesHarborFlag(arg, flag));
+}
+
 // The live config has already matched the reviewed, content-addressed snapshot.
-// A matching snapshot alone says nothing about the model used when the runner
-// receives no model override. Check the actual Job and its Harbor argument too.
+// Only a guided Codex suite may override the deployed Sol / medium defaults.
 async function verifyStudioRunner(checks: GatewayChecks, jobId: string, doc: unknown) {
   const { harness, env, sp } = checks;
   const claude = harness === 'CODING_AGENT_CLAUDE_CODE';
@@ -154,14 +172,21 @@ async function verifyStudioRunner(checks: GatewayChecks, jobId: string, doc: unk
   const config = isObj(agent) && isObj(agent.config) ? agent.config : {};
   const offered = isObj(config.models) ? config.models.model_services : undefined;
   const defaults = config.default_models;
-  if (!Array.isArray(offered) || !offered.includes(service) || (defaults !== undefined && !isObj(defaults))) {
+  if (!Array.isArray(offered) || (defaults !== undefined && !isObj(defaults))) {
     refuse('The selected agent must offer the required runner model. Check its installed model list.');
   }
   // Only Claude's managed settings fall back to the first offered model
   // (infra/terraform/workspace/modules/client-files/main.tf).
   const effective: unknown =
     defaults && 'default_model' in defaults ? defaults.default_model : claude ? offered[0] : undefined;
-  if (effective !== service) {
+  // Match the complete org service name. A different catalog, an admin service,
+  // a direct foundation model or a different Codex choice cannot opt in.
+  const astra = `${env.catalog}.cap_gateway.coding_astra`;
+  const useAstra = harness === 'CODING_AGENT_CODEX' && effective === astra;
+  if (!offered.includes(useAstra ? astra : service)) {
+    refuse('The selected agent must offer the required runner model. Check its installed model list.');
+  }
+  if (!useAstra && effective !== service) {
     refuse(
       'The selected agent’s default model does not match the required runner model. Review its settings or choose another agent.'
     );
@@ -172,21 +197,30 @@ async function verifyStudioRunner(checks: GatewayChecks, jobId: string, doc: unk
     refuse('Cannot verify the evaluation runner’s model settings.');
   }
   const { parameters, tasks } = job.settings;
-  const models: unknown[] = Array.isArray(parameters) ? parameters.filter((p) => isObj(p) && p.name === 'model') : [];
   const harbor: unknown[] = Array.isArray(tasks) ? tasks.filter((t) => isObj(t) && t.task_key === 'harbor') : [];
   const task = harbor.length === 1 && isObj(harbor[0]) ? harbor[0].python_wheel_task : null;
-  const args = isObj(task) ? task.parameters : null;
+  const args: unknown[] = isObj(task) && Array.isArray(task.parameters) ? task.parameters : [];
+  const modelRef = '{{job.parameters.model}}';
   if (
-    models.length !== 1 ||
-    !isObj(models[0]) ||
-    models[0].default !== model ||
-    !Array.isArray(args) ||
-    args.filter((arg) => typeof arg === 'string' && (arg === '--model' || arg.startsWith('--model='))).length !== 1 ||
-    !args.includes('--model') ||
-    args[args.indexOf('--model') + 1] !== '{{job.parameters.model}}'
+    !args.every((arg): arg is string => typeof arg === 'string') ||
+    !hasSingleDefault(parameters, 'model', model) ||
+    !wiredOnce(args, '--model', modelRef)
   ) {
     refuse('The evaluation runner cannot be verified to use the required model. Check the deployed runner settings.');
   }
+  if (!useAstra) return;
+  const effortRef = '{{job.parameters.reasoning_effort}}';
+  if (
+    !hasSingleDefault(parameters, 'reasoning_effort', 'medium') ||
+    !wiredOnce(args, '--agent-kwarg', 'reasoning_effort=' + effortRef) ||
+    // Harbor appends policy-tier kwargs after agent kwargs. Codex ships none.
+    args.some((arg) => matchesHarborFlag(arg, '--policy-tier-kwarg')) ||
+    args.filter((arg) => arg.startsWith('reasoning_effort=') || arg.includes(effortRef)).length !== 1 ||
+    args.filter((arg) => arg.includes(modelRef)).length !== 1
+  ) {
+    refuse('The Codex runner cannot be verified to use the reviewed model and reasoning effort.');
+  }
+  return { model: `openai/${astra}`, reasoning_effort: 'high' } as const;
 }
 
 async function installation({ env, obo }: GatewayChecks, expected?: Binding): Promise<Binding> {
@@ -239,11 +273,13 @@ export async function verifyGatewayDeployment(checks: GatewayChecks, expected: B
     ) {
       refuse('The live Gateway configuration does not match the reviewed snapshot.');
     }
-    if (checks.studioJobId !== undefined) {
-      await verifyStudioRunner(checks, checks.studioJobId, live.coding_agent_configs[0]);
-    }
+    const runnerOverride =
+      checks.studioJobId !== undefined
+        ? await verifyStudioRunner(checks, checks.studioJobId, live.coding_agent_configs[0])
+        : undefined;
     await installation(checks, expected);
     await checkDeployJob(checks.sp, checks.env.target, expected.installed_release);
+    return runnerOverride;
   } catch (error) {
     sanitized(error);
   }
@@ -271,8 +307,8 @@ export async function verifyGatewayLaunch(checks: GatewayChecks, expected?: Bind
     if (reviewed !== current && (await snapshot(sql, env, reviewed, harness)) !== configHash) {
       refuse('The reviewed Gateway configuration has not been installed.');
     }
-    await verifyGatewayDeployment(checks, binding, configHash);
-    return { binding, configHash };
+    const runnerOverride = await verifyGatewayDeployment(checks, binding, configHash);
+    return { binding, configHash, ...(runnerOverride && { runnerOverride }) };
   } catch (error) {
     sanitized(error);
   }

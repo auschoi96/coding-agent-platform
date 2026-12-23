@@ -1,6 +1,7 @@
 // Client-side SSE parser, page-context extractor, usage/cost formatter, relative-URL guard,
 // keyboard-shortcut predicate, and API client for the In-App Kit Assistant (PR-9).
 
+import type { StudioSuiteReference } from '../../../shared/studio-suites';
 import {
   KIT_YAML_COMMENTS_DROP_NOTICE,
   OFFER_SYSTEM_AI_ACK_LABEL,
@@ -405,6 +406,8 @@ export async function confirmAssistantDraft(
 }
 
 export interface StreamChatParams {
+  studySuite?: StudioSuiteReference;
+  studyExampleIds?: string[];
   visibleDesign?: StudyDesign;
   requestOffline?: boolean;
   studyTaskSlug?: string;
@@ -451,6 +454,8 @@ export async function streamAssistantChat(params: StreamChatParams): Promise<voi
     body: JSON.stringify({
       ...(params.sessionId ? { sessionId: params.sessionId } : {}),
       message: params.message,
+      ...(params.studySuite && { studySuite: params.studySuite }),
+      ...(params.studyExampleIds?.length ? { studyExampleIds: params.studyExampleIds } : {}),
       ...(params.studyTaskSlug ? { studyTaskSlug: params.studyTaskSlug } : {}),
       ...(params.studyDocument ? { studyDocument: params.studyDocument } : {}),
       ...(studyDraft ? { studyDraft } : {}),

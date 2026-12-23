@@ -42,3 +42,7 @@ export interface StudioSuiteVersions {
 export type ReviewedSuite = Pick<BenchmarkSuiteSummary, 'suiteName' | 'suitePath' | 'tasks'> &
   Pick<StudioSuiteVersions, 'suiteUid' | 'reviewDigest' | 'scope'> &
   Omit<StudioSuiteVersion, 'current' | 'results'>;
+
+// Only a reference crosses the browser boundary. The signed-in user's
+// current installation supplies the cases and scoring definitions.
+export type StudioSuiteReference = Pick<ReviewedSuite, 'suiteName' | 'suiteUid' | 'versionDigest' | 'reviewDigest'>;

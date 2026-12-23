@@ -2,9 +2,15 @@ import { useContext, useRef, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { KitContext, useJson } from '@/lib/kit';
 import { prepareAppAction } from '@/lib/actions';
+import type { ConfigView } from '@/lib/types';
 import type { BenchmarkSuiteSummary } from '../../../shared/benchmark-types';
 import type { PartsHistoryResponse } from '../../../shared/parts-types';
-import { MAX_EVAL_ATTEMPTS, studioRunnerModel, type PrepareActionResponse } from '../../../shared/action-types';
+import {
+  MAX_EVAL_ATTEMPTS,
+  SPEND_COUNTING_NOTE,
+  studioRunnerModel,
+  type PrepareActionResponse,
+} from '../../../shared/action-types';
 import { ActionConfirmCard } from './ActionConfirmCard';
 import { RollbackPartDialog, type RollbackTarget } from './RollbackPartDialog';
 
@@ -14,6 +20,46 @@ const parts: RollbackTarget[] = [
   { partKind: 'skills', label: 'Skills' },
 ];
 const hash = /^[a-f0-9]{64}$/;
+
+// The guided preview is advisory. Only the server can select the runner settings.
+function publishedCodexModel(config: ConfigView | null, catalog: string) {
+  if (!Array.isArray(config?.agents)) return null;
+  const entries = config.agents.filter((entry) => entry?.agent === 'CODING_AGENT_CODEX');
+  if (entries.length !== 1) return null;
+  const { defaults, models } = entries[0];
+  const service = defaults?.default_model;
+  if (
+    (service !== `${catalog}.cap_gateway.coding_astra` && service !== `${catalog}.cap_gateway.coding_codex`) ||
+    !Array.isArray(models) ||
+    !models.includes(service)
+  )
+    return null;
+  return `openai/${service}`;
+}
+
+// The guided broker signs both Astra parameters or neither. An implicit model
+// means the server verified the physical Job default. Never reuse a preview here.
+function reviewedCodexModel(card: PrepareActionResponse['card'], catalog: string) {
+  const { params_summary: summary, spend_counting_note: note } = card;
+  if (
+    typeof summary !== 'string' ||
+    !summary.startsWith('job=cap_harbor_codex ') ||
+    !/ studio_suite=[a-f0-9]{64}$/.test(summary)
+  )
+    return null;
+  const overrides = summary.split(/\s+/).filter((field) => /^(model|effort|reasoning_effort)=/.test(field));
+  if (!overrides.length && note === SPEND_COUNTING_NOTE) return studioRunnerModel('cap_harbor_codex', catalog);
+  const astra = `openai/${catalog}.cap_gateway.coding_astra`;
+  if (
+    overrides.length === 2 &&
+    overrides[0] === `model=${astra}` &&
+    overrides[1] === 'effort=high' &&
+    note === `${SPEND_COUNTING_NOTE} Codex uses ${astra} with high reasoning effort.`
+  )
+    return astra;
+  return null;
+}
+
 // Deliberately a closed YAML reference to immutable workspace inputs. Imports
 // cannot supply settings, service endpoints, privileges, or executable content.
 export function snapshotYaml(scope: string, digest: string) {
@@ -72,6 +118,9 @@ function GatewayReview({
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [prepared, setPrepared] = useState<PrepareActionResponse | null>(null);
+  const guidedCodex = guided && job === 'cap_harbor_codex';
+  const config = useJson<ConfigView | null>(guidedCodex && !prepared ? '/api/cc/config' : null, 10_000);
+  const codexModel = prepared ? reviewedCodexModel(prepared.card, catalog) : publishedCodexModel(config.data, catalog);
   const [rerun, setRerun] = useState(false);
   const pending = useRef(false);
   const current = history.data?.currentDigest;
@@ -124,6 +173,7 @@ function GatewayReview({
         c.action_name !== 'launch_eval_run' ||
         c.suites !== undefined ||
         c.job_key !== job ||
+        (guidedCodex && !reviewedCodexModel(c, catalog)) ||
         (guided &&
           (typeof c.studio_suite_key !== 'string' ||
             !hash.test(c.studio_suite_key) ||
@@ -159,7 +209,22 @@ function GatewayReview({
           ? `${suite.tasks.length} ${suite.tasks.length === 1 ? 'task' : 'tasks'} × ${attempts} ${attempts === 1 ? 'attempt' : 'attempts'} = ${suite.tasks.length * attempts} ${suite.tasks.length * attempts === 1 ? 'trial' : 'trials'} with the installed tools and skills.`
           : `${suite.tasks.length} tasks · ${suite.tasks.length * attempts} planned trials. All tasks run with the deployed tools and skills and the runner’s configured model.`}
       </p>
-      {guided && (
+      {guidedCodex && allowed && !busy && !error && (
+        <p role="status">
+          {config.loading ? (
+            'Checking the published Codex default…'
+          ) : codexModel ? (
+            <>
+              {prepared ? 'Verified Codex model for this review' : 'Published Codex default'}{' '}
+              <code className="break-all">{codexModel}</code>
+              {codexModel.endsWith('.coding_astra') && ' · high reasoning effort'}
+            </>
+          ) : (
+            'The published Codex default is unavailable. Verify settings to review the model before starting.'
+          )}
+        </p>
+      )}
+      {guided && !guidedCodex && (
         <p>
           Required runner model <code className="break-all">{studioRunnerModel(job, catalog)}</code>. The selected
           agent’s default must match before the evaluation can start.
@@ -326,6 +391,7 @@ function GatewayReview({
             onClick={() => {
               setError('');
               history.reload();
+              if (guidedCodex) config.reload();
             }}
           >
             Refresh

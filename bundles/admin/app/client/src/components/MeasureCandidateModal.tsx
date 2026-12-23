@@ -39,6 +39,7 @@ import {
   filterSuitesForRole,
   formatArmSetupSummary,
   getArmChangedParts,
+  jobDefaultService,
   normalizeMcpList,
   normalizeSkillList,
   stripHarborModelProvider,
@@ -326,9 +327,12 @@ export function MeasureCandidateModal({
         if (!enabledAgents) return installed;
       }
     }
-    const fallbackShort = jk === 'cap_harbor_codex' ? 'coding_codex' : 'coding_default';
+    const fallbackShort = jobDefaultService(jk);
     const row = offered.find((m) => m.shortName === fallbackShort);
     if (row) return row.fqn;
+    // Without a Codex list the picker may contain only Claude services. Leave the job default intact.
+    if (jk === 'cap_harbor_codex' && !enabledAgents?.some((a) => a.agent === 'CODING_AGENT_CODEX' && a.models?.length))
+      return '';
     return offered[0]?.fqn ?? '';
   };
 
@@ -398,8 +402,9 @@ export function MeasureCandidateModal({
       const match = selectableModels.find((m) => m.fqn === stripped || m.shortName === stripped);
       if (match?.pricingDestinationModel) return match.pricingDestinationModel;
     }
-    return target?.currentLivePricingModel ?? null;
-  }, [currentModel, selectableModels, target?.currentLivePricingModel]);
+    // Parts and Evals supply the Claude Code baseline here, even after a switch to Codex.
+    return jobKey === 'cap_harbor_codex' ? null : (target?.currentLivePricingModel ?? null);
+  }, [jobKey, currentModel, selectableModels, target?.currentLivePricingModel]);
 
   const resolveArmLivePricingModel = (draft: MultiPartArmDraft | null, isPrimary: boolean): string | null => {
     if (!draft) return null;
@@ -777,7 +782,7 @@ export function MeasureCandidateModal({
     setConfirmRefused(false);
   };
 
-  const currentModelLabel = currentModel?.trim() || 'job default (coding_default)';
+  const currentModelLabel = currentModel.trim() || `job default (${jobDefaultService(jobKey)})`;
   const primarySummaryLabel = effectivePrimaryArm ? formatArmSetupSummary(effectivePrimaryArm, currentSetup) : '';
   const formatArmRealModelLabel = (draft: MultiPartArmDraft): string => {
     const effectiveDraft = jobKey === 'cap_harbor_regression' ? draft : { ...draft, subagentsDir: '' };
@@ -2166,13 +2171,19 @@ export function MeasureCandidateModal({
                         {m.shortName} ({m.fqn})
                       </option>
                     ))}
-                    {!currentModel && selectableModels.length === 0 && (
-                      <option value="">Job default (coding_default)</option>
+                    {!currentModel && (jobKey === 'cap_harbor_codex' || selectableModels.length === 0) && (
+                      <option value="">Job default ({jobDefaultService(jobKey)})</option>
                     )}
                   </select>
                   <span className="block text-[11px] text-muted-foreground">
-                    Defaults to this harness&apos;s installed default from <code>coding-agent-config.json</code>.
-                    Nightly canary Jobs stay pinned on <code>coding_default</code>.
+                    {jobKey === 'cap_harbor_codex' ? (
+                      'This baseline applies only to this comparison.'
+                    ) : (
+                      <>
+                        Defaults to this harness&apos;s installed default from <code>coding-agent-config.json</code>.
+                        Nightly canary Jobs stay pinned on <code>coding_default</code>.
+                      </>
+                    )}
                   </span>
                 </label>
 

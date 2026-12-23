@@ -59,7 +59,7 @@ const study: StudySpecRevision = {
       work_type: 'Sum entries',
       claims_covered: [],
       prompt_goal: 'Calculate the total for ' + task_slug,
-      gating_reward_rule: 'Exact sum',
+      gating_reward_rule: 'passes == 1',
       report_only_metrics: [],
     })),
   },
@@ -140,7 +140,7 @@ beforeEach(() => {
     const method = init?.method ?? 'GET';
     if (method === 'GET') {
       if (path === '/api/cc/benchmarks/suites?studySuite=totals')
-        return Promise.resolve(Response.json({ suites: [], customTasks: [] }));
+        return Promise.resolve(Response.json({ suites: [], customTasks: [], installInputsDigest: 'd'.repeat(64) }));
       if (path === api + '/experience') return read();
       const i = reviewUrls.indexOf(path);
       if (i >= 0) {

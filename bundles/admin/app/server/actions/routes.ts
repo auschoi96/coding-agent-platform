@@ -21,6 +21,8 @@ import {
 import { appActionsEnv, errorMessage, type AppActionsEnv, type KitEnv } from '../kit';
 import { WatchTokenStore } from '../watch-token';
 import { makeDefaultTaskVolumePutter } from '../tasks-staging';
+import { readVolumeStreamBounded } from '../volume-stream';
+import { assertStudioSuiteReady } from '../studio-suites';
 import { ActionRefused, createActionBroker, type SubagentsDirEntry } from './broker';
 import { ActionConfirmStore } from './confirm';
 import { createGateResultsFreshHandler, RateLimitRefused, type UncachedGateResultsQuery } from './gate-results-fresh';
@@ -29,6 +31,7 @@ import { createRejudgeHandler } from './rejudge';
 export const ACTIONS_CSRF_HEADER = 'x-cap-request';
 
 export interface ActionRoutesDeps {
+  assertSuiteReady?: typeof assertStudioSuiteReady;
   putStudioClaim?: ReturnType<typeof makeDefaultTaskVolumePutter>;
   confirmStore?: ActionConfirmStore;
   watchTokens?: WatchTokenStore;
@@ -119,6 +122,11 @@ export function registerActionRoutes(
     (method, path, query, payload) =>
       asUser(req, () => rawOboApiCall(method, path, query, payload));
 
+  const checkSuiteFor = (req: Request) => (checks: Parameters<typeof assertStudioSuiteReady>[0], digest: string) =>
+    (deps.assertSuiteReady ?? assertStudioSuiteReady)(checks, digest, (path, limit) =>
+      asUser(req, () => readVolumeStreamBounded(path, limit))
+    );
+
   const send = async (res: Response, statusOnOk: number, fn: () => Promise<unknown>): Promise<void> => {
     try {
       const body = await fn();
@@ -168,18 +176,23 @@ export function registerActionRoutes(
   app.post('/api/cc/actions/prepare', (req, res) =>
     send(res, 200, async () => {
       checkCsrfAndJson(req);
-      return broker.prepareLaunchEval(oboSqlFor(req), req.body, oboApiFor(req));
+      return broker.prepareLaunchEval(oboSqlFor(req), req.body, oboApiFor(req), checkSuiteFor(req));
     })
   );
 
   app.post('/api/cc/actions/confirm', (req, res) =>
     send(res, 200, async () => {
       checkCsrfAndJson(req);
-      return broker.confirmLaunchEval(oboSqlFor(req), req.body, oboApiFor(req), (path, bytes) =>
-        asUser(req, () => {
-          const put = deps.putStudioClaim ?? makeDefaultTaskVolumePutter(env.workspaceUrl, env.catalog);
-          return put(path, bytes, { overwrite: false });
-        })
+      return broker.confirmLaunchEval(
+        oboSqlFor(req),
+        req.body,
+        oboApiFor(req),
+        (path, bytes) =>
+          asUser(req, () => {
+            const put = deps.putStudioClaim ?? makeDefaultTaskVolumePutter(env.workspaceUrl, env.catalog);
+            return put(path, bytes, { overwrite: false });
+          }),
+        checkSuiteFor(req)
       );
     })
   );

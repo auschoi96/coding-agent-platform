@@ -101,7 +101,19 @@ export function useJson<T>(path: string | null, timeoutMs?: number): Fetched<T> 
         const body: unknown = await r.json().catch(() => null);
         if (!live) return;
         if (!r.ok) {
-          if ((r.status === 401 || r.status === 403) && typeof window !== 'undefined') {
+          // Owner-only activity and readiness requests can resolve in either
+          // order. Neither refusal means that the collaborator signed out.
+          const scopedDenial =
+            r.status === 403 &&
+            body &&
+            typeof body === 'object' &&
+            'code' in body &&
+            ((body.code === 'STUDY_READINESS_DENIED' && /^\/api\/cc\/studies\/[a-z0-9_-]+\/readiness$/.test(path)) ||
+              (body.code === 'STUDY_OWNER_REQUIRED' &&
+                /^\/api\/cc\/studies\/[a-z0-9_-]+\/(?:experience|operations\/[a-f0-9]{64}\/events(?:\?.*)?)$/.test(
+                  path
+                )));
+          if ((r.status === 401 || (r.status === 403 && !scopedDenial)) && typeof window !== 'undefined') {
             const evt =
               typeof CustomEvent === 'function'
                 ? new CustomEvent(AUTH_FAILURE_EVENT, { detail: { path } })

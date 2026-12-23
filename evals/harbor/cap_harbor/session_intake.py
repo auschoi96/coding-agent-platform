@@ -27,13 +27,15 @@ import re
 import shutil
 import stat
 import tempfile
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 HARBOR_PIN_COMMIT = "3cb627394b95d3ae605f31e0d694edf508cf4b7b"
 ATIF_SCHEMA_VERSION = "ATIF-v1.7"
-SOURCE_KINDS = ("claude_code", "codex", "mlflow", "agent_turns", "session_review")
+UPLOAD_KINDS = ("claude_code", "codex", "mlflow")
+SOURCE_KINDS = (*UPLOAD_KINDS, "agent_turns", "session_review")
 LABELS = ("good", "bad", "partly")
 RETENTION_DAYS = 30
 STAGING_DIR_NAME = "_staging"
@@ -41,6 +43,7 @@ STAGING_MAX_AGE_HOURS = 24
 MAX_STAGING_BYTES = 10 * 1024 * 1024
 EXAMPLE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 TABLE_NAME_RE = re.compile(r"^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){2}$")
+_CREDENTIAL_KEY = re.compile(r"(?:^|[-_])(?:token|secret|password|passwd|api[-_]?key|authorization)$", re.IGNORECASE)
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 
 
@@ -83,6 +86,9 @@ def _parse_args(raw: Any) -> dict[str, Any]:
 
 
 def _str_or_empty(val: Any) -> str:
+    if isinstance(val, (dict, list)):
+        # Keep structured tool responses recognizable to the JSON redactor.
+        return json.dumps(val, sort_keys=True)
     return "" if val is None else str(val)
 
 
@@ -99,11 +105,26 @@ def _redact(text: str) -> str:
 
 
 def redact_credentials(obj: Any) -> Any:
-    """Recursively apply `integrity.redact()` to strings (values and dict keys). Removes credentials only, not personal data."""
+    """Scrub credential fields as well as credentials embedded in text. Personal data remains governed by UC."""
     if isinstance(obj, str):
+        # Codex retains raw_arguments as serialized JSON alongside parsed tool
+        # arguments. Tool responses and MLflow span messages can be JSON too.
+        if obj.lstrip().startswith(("{", "[")):
+            try:
+                parsed = json.loads(obj)
+            except json.JSONDecodeError:
+                pass
+            else:
+                scrubbed = redact_credentials(parsed)
+                return json.dumps(scrubbed, sort_keys=True) if parsed != scrubbed else obj
         return _redact(obj)
     if isinstance(obj, dict):
-        return {(_redact(k) if isinstance(k, str) else k): redact_credentials(v) for k, v in obj.items()}
+        return {
+            (_redact(k) if isinstance(k, str) else k): (
+                "<redacted>" if isinstance(k, str) and _CREDENTIAL_KEY.search(k) else redact_credentials(v)
+            )
+            for k, v in obj.items()
+        }
     if isinstance(obj, list):
         return [redact_credentials(v) for v in obj]
     return obj
@@ -139,8 +160,8 @@ def convert_claude_code(path: Path) -> dict[str, Any]:
         logs_dir.mkdir()
         try:
             traj = ClaudeCode(logs_dir=logs_dir)._convert_events_to_trajectory(session_dir, logs_dir=logs_dir)
-        except (AttributeError, UnicodeDecodeError, ValueError, OSError) as e:
-            raise ValueError(f"failed to parse Claude Code session {path}: {e}") from None
+        except (AttributeError, TypeError, ValueError, OSError) as e:
+            raise ValueError(f"failed to parse Claude Code session: {type(e).__name__}") from None
     if traj is None or not traj.steps:
         raise ValueError(f"no Claude Code trajectory events found in {path}")
     return _finalize(traj)
@@ -157,8 +178,8 @@ def convert_codex(path: Path) -> dict[str, Any]:
         logs_dir.mkdir()
         try:
             traj = Codex(logs_dir=logs_dir)._convert_events_to_trajectory(session_dir)
-        except (AttributeError, UnicodeDecodeError, ValueError, OSError) as e:
-            raise ValueError(f"failed to parse Codex rollout {path}: {e}") from None
+        except (AttributeError, TypeError, ValueError, OSError) as e:
+            raise ValueError(f"failed to parse Codex rollout: {type(e).__name__}") from None
     if traj is None or not traj.steps:
         raise ValueError(f"no Codex rollout events found in {path}")
     return _finalize(traj)
@@ -273,7 +294,7 @@ def convert_session_review(record: dict[str, Any]) -> dict[str, Any]:
     return convert_agent_turns(
         turns,
         session_id=None if inputs.get("session_id") is None else str(inputs["session_id"]),
-        harness=str(inputs.get("harness") or "unknown"),
+        harness=str(inputs.get("harness") or inputs.get("coding_agent") or "unknown"),
         agent_version=str(inputs.get("agent_version") or "unknown"),
     )
 
@@ -562,20 +583,32 @@ def build_value_suite_profile(
     return profile
 
 
-def _mlflow_messages(raw: Any) -> list[dict[str, Any]]:
-    if isinstance(raw, str) and raw.strip():
+def _mlflow_attribute(raw: Any) -> Any:
+    """MLflow 3 exports can encode each span attribute as a JSON string."""
+    if isinstance(raw, str):
         try:
-            raw = json.loads(raw)
+            return json.loads(raw)
         except json.JSONDecodeError:
-            return []
+            pass
+    return raw
+
+
+def _mlflow_messages(raw: Any) -> list[dict[str, Any]]:
+    # A JSON-encoded attribute may itself be an OTel JSON message array.
+    raw = _mlflow_attribute(_mlflow_attribute(raw))
     return [m for m in raw if isinstance(m, dict)] if isinstance(raw, list) else []
 
 
 def _text_from_parts(msg: dict[str, Any]) -> str:
     if isinstance(msg.get("content"), str):
         return msg["content"]
-    parts = msg.get("parts") if isinstance(msg.get("parts"), list) else []
-    return "\n".join(_str_or_empty(p.get("content")) for p in parts if isinstance(p, dict) and p.get("type") == "text")
+    parts = msg.get("parts") if isinstance(msg.get("parts"), list) else msg.get("content")
+    if not isinstance(parts, list):
+        return ""
+    return "\n".join(
+        _str_or_empty(p.get("content", p.get("text"))) for p in parts
+        if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text")
+    )
 
 
 def _span_sort_key(span: dict[str, Any], idx: int) -> tuple[float, int]:
@@ -593,6 +626,159 @@ def _span_sort_key(span: dict[str, Any], idx: int) -> tuple[float, int]:
     return (0.0, idx)
 
 
+def _mlflow_span_id(span: dict[str, Any]) -> str:
+    context = span.get("context") if isinstance(span.get("context"), dict) else {}
+    return str(span.get("span_id") or context.get("span_id") or "")
+
+
+def _mlflow_parent_id(span: dict[str, Any]) -> str:
+    return str(span.get("parent_span_id") or span.get("parent_id") or "")
+
+
+def _merge_mlflow_tools(
+    spans: list[dict[str, Any]], groups: list[list[dict[str, Any]]],
+    executions: list[tuple[int, dict[str, Any], Any]], results: dict[str, str],
+) -> None:
+    """Join execution spans to model calls before emitting any standalone ATIF dispatches."""
+    if not executions:
+        return
+
+    def call_key(span_id: str, call: dict[str, Any]) -> tuple[str, str, str]:
+        return span_id, call["function_name"], json.dumps(call["arguments"], sort_keys=True)
+
+    known: dict[str, dict[str, Any]] = {}
+    unique_calls: dict[tuple[str, str, str], str | None] = {}
+    for span, group in zip(spans, groups):
+        sid = _mlflow_span_id(span)
+        for step in group:
+            for call in step.get("tool_calls", []):
+                known[call["tool_call_id"]] = call
+                if sid:
+                    k = call_key(sid, call)
+                    unique_calls[k] = call["tool_call_id"] if k not in unique_calls else None
+
+    for index, call, output in executions:
+        span = spans[index]
+        sid = _mlflow_span_id(span)
+        # Without a call ID, only match exact name and arguments on a single
+        # call in the direct parent. Parallel identical calls are ambiguous.
+        match = unique_calls.pop(call_key(_mlflow_parent_id(span), call), None)
+        call_id = call["tool_call_id"] or (sid if sid in known else match) or sid or f"tool_{index + 1}"
+        if output is not None and not results.get(call_id):
+            results[call_id] = _str_or_empty(output)
+        if call_id in known:
+            original = known[call_id]
+            if not original["arguments"]:
+                original["arguments"] = call["arguments"]
+            if original["function_name"] == "unknown":
+                original["function_name"] = call["function_name"]
+        else:
+            call["tool_call_id"] = call_id
+            groups[index].append({"source": "agent", "message": "", "llm_call_count": 0, "tool_calls": [call]})
+            known[call_id] = call
+
+
+def _mlflow_message_key(step: dict[str, Any]) -> tuple[str, str]:
+    # A plain span can wrap a message that the model records as chat text.
+    # Keep the original JSON for storage, especially when it has other fields.
+    text = step["message"].strip()
+    if text.startswith("{"):
+        obj = _mlflow_attribute(text)
+        key = "prompt" if step["source"] == "user" else "reply"
+        if isinstance(obj, dict) and len(obj) == 1 and isinstance(obj.get(key), str):
+            text = obj[key].strip()
+    return step["source"], text
+
+
+def _mlflow_steps(spans: list[dict[str, Any]], groups: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Keep the detailed exchange when a wrapper span repeats a descendant's messages."""
+    by_id: dict[str, int] = {}
+    for i, span in enumerate(spans):
+        sid = _mlflow_span_id(span)
+        if sid:
+            if sid in by_id:
+                raise ValueError("MLflow trace contains a duplicate span ID")
+            by_id[sid] = i
+
+    roots: list[int] = []
+    children: dict[int, list[int]] = defaultdict(list)
+    for i, span in enumerate(spans):
+        parent_id = _mlflow_parent_id(span)
+        parent = by_id.get(parent_id)
+        # Some exports omit IDs. Only collapse an adjacent conversation/LLM
+        # pair with the same dialogue, never two LLM requests with equal text.
+        if (
+            i and not parent_id and not _mlflow_span_id(span) and not _mlflow_span_id(spans[i - 1])
+            and str(spans[i - 1].get("name")).lower().endswith("conversation")
+            and str(span.get("name")).lower() == "llm"
+            and list(map(_mlflow_message_key, groups[i - 1])) == list(map(_mlflow_message_key, groups[i]))
+        ):
+            parent = i - 1
+        if parent is None:
+            roots.append(i)
+        else:
+            children[parent].append(i)
+
+    # Each parent has one contiguous range of descendants in depth-first
+    # order, even with missing timestamps or intermediate spans with no I/O.
+    # Avoid recursion and repeated walks over large, deeply nested exports.
+    visit: list[int] = []
+    rank = [0] * len(spans)
+    depth = [0] * len(spans)
+    todo = roots[::-1]
+    while todo:
+        i = todo.pop()
+        rank[i] = len(visit)
+        visit.append(i)
+        for j in reversed(children.get(i, [])):
+            depth[j] = depth[i] + 1
+            todo.append(j)
+    if len(visit) != len(spans):
+        raise ValueError("MLflow span parent links contain a cycle")
+
+    # Visit children first. Each retained message is indexed once. Consume
+    # matches only within one wrapper, never across sibling or repeated turns.
+    first = list(range(len(spans)))
+    last = first.copy()
+    end = [r + 1 for r in rank]
+    kept = defaultdict(list)
+    order: dict[tuple[int, int], tuple[int, int, int, int]] = {}
+    for i in reversed(visit):
+        nested = children.get(i, [])
+        for j in nested:
+            first[i] = min(first[i], first[j])
+            last[i] = max(last[i], last[j])
+            end[i] = max(end[i], end[j])
+        used = defaultdict(int)
+        own = []
+        for k, step in enumerate(groups[i]):
+            prompt = step["source"] == "user"
+            calls = tuple(c["tool_call_id"] for c in step.get("tool_calls", []))
+            key = (_mlflow_message_key(step), calls)
+            position = (i, 0, 0, k)
+            if nested and prompt:
+                position = (first[i], -1, depth[i], k)
+            elif nested and not calls:
+                position = (last[i], 1, -depth[i], k)
+            matches = kept[key]
+            if used[key] < len(matches):
+                child = matches[-1 - used[key]]
+                if rank[child[0]] < end[i]:
+                    used[key] += 1
+                    if prompt:
+                        # A tool may precede the model span that repeated the original input.
+                        order[child] = min(position, order[child])
+                    continue
+            order[i, k] = position
+            own.append((key, (i, k)))
+        for key, entry in reversed(own):
+            kept[key].append(entry)
+    steps = [groups[i][k] for i, k in sorted(order, key=order.__getitem__)]
+    for i, step in enumerate(steps, 1):
+        step["step_id"] = i
+    return steps
+
+
 def convert_mlflow(trace: dict[str, Any]) -> dict[str, Any]:
     """Convert an MLflow 3 trace export dict (`info`, `data.spans`) into a validated ATIF-v1.7 trajectory."""
     if not isinstance(trace, dict):
@@ -603,40 +789,80 @@ def convert_mlflow(trace: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("MLflow trace has no spans")
 
     ordered = [s for _, s in sorted(((i, s) for i, s in enumerate(spans) if isinstance(s, dict)), key=lambda x: _span_sort_key(x[1], x[0]))]
-    steps: list[dict[str, Any]] = []
-    call_step_by_id: dict[str, dict[str, Any]] = {}
-    seen_obs_ids: set[str] = set()
-    seen_user_msgs: set[str] = set()
+    groups: list[list[dict[str, Any]]] = [[] for _ in ordered]
+    executions: list[tuple[int, dict[str, Any], Any]] = []
+    results: dict[str, str] = {}
+    previous_users: list[str] = []
     first_model: str | None = None
 
-    for span in ordered:
+    for index, span in enumerate(ordered):
+        group = groups[index]
         attrs = span.get("attributes") if isinstance(span.get("attributes"), dict) else {}
-        span_model = attrs.get("gen_ai.response.model") or attrs.get("gen_ai.request.model")
-        first_model = first_model or span_model
+        inp = span.get("inputs") if span.get("inputs") is not None else _mlflow_attribute(attrs.get("mlflow.spanInputs"))
+        out = span.get("outputs") if span.get("outputs") is not None else _mlflow_attribute(attrs.get("mlflow.spanOutputs"))
+        span_type = _mlflow_attribute(span.get("span_type") or attrs.get("mlflow.spanType"))
+        operation = _mlflow_attribute(attrs.get("gen_ai.operation.name"))
+        tool_name = _mlflow_attribute(attrs.get("gen_ai.tool.name"))
+        call_id = span.get("tool_call_id")
+        if call_id is None:
+            call_id = _mlflow_attribute(attrs.get("gen_ai.tool.call.id", attrs.get("mlflow.toolCallId")))
         in_msgs = _mlflow_messages(attrs.get("gen_ai.input.messages"))
         out_msgs = _mlflow_messages(attrs.get("gen_ai.output.messages"))
+        tool_fields = tool_name or call_id is not None or "gen_ai.tool.call.arguments" in attrs or "gen_ai.tool.call.result" in attrs
+        if (
+            str(span_type or span.get("name")).lower() in ("tool", "execute_tool")
+            or operation == "execute_tool" or (tool_fields and not in_msgs and not out_msgs)
+        ):
+            if inp is None:
+                inp = _mlflow_attribute(attrs.get("gen_ai.tool.call.arguments"))
+            if out is None:
+                out = _mlflow_attribute(attrs.get("gen_ai.tool.call.result"))
+            executions.append((index, {
+                "tool_call_id": str(call_id) if call_id is not None else None,
+                "function_name": str(tool_name or span.get("name") or "unknown"),
+                "arguments": _parse_args(inp) if inp is None or isinstance(inp, (dict, str)) else {"raw": inp},
+            }, out))
+            continue
 
+        span_model = _mlflow_attribute(
+            attrs.get("gen_ai.response.model") or attrs.get("gen_ai.request.model") or attrs.get("mlflow.llm.model")
+        )
+        first_model = first_model or span_model
+        # A gateway request can replay a full conversation, including tool
+        # results. Only the matching history prefix is already represented.
+        users: list[str] = []
+        history_size = 0
         for m in in_msgs:
+            if m.get("role") in ("assistant", "tool"):
+                history_size = len(users)
             parts = m.get("parts") if isinstance(m.get("parts"), list) else []
             for p in parts:
                 if not isinstance(p, dict) or p.get("type") != "tool_call_response":
                     continue
                 rid = None if p.get("id") is None else str(p["id"])
                 val = p.get("response") if p.get("response") is not None else p.get("content")
-                if rid and rid in call_step_by_id and rid not in seen_obs_ids:
-                    seen_obs_ids.add(rid)
-                    _attach_observation(call_step_by_id[rid], rid, _str_or_empty(val))
+                if rid:
+                    results.setdefault(rid, _str_or_empty(val))
             if m.get("role") == "user":
                 text = _text_from_parts(m).strip()
-                if text and text not in seen_user_msgs:
-                    seen_user_msgs.add(text)
-                    steps.append({"step_id": len(steps) + 1, "source": "user", "message": text})
+                if text:
+                    users.append(text)
+        if users:
+            n = len(previous_users)
+            replay = users[:n] == previous_users and (len(users) > n or history_size == n)
+            for text in users[n:] if replay else users:
+                group.append({"source": "user", "message": text})
+            previous_users = users
+        elif not in_msgs and inp is not None:
+            text = inp if isinstance(inp, str) else json.dumps(inp, sort_keys=True)
+            if text.strip():
+                group.append({"source": "user", "message": text})
 
-        for m in out_msgs:
+        for message_index, m in enumerate(out_msgs, 1):
             parts = m.get("parts") if isinstance(m.get("parts"), list) else []
             tcalls = [
                 {
-                    "tool_call_id": str(p.get("id") if p.get("id") is not None else f"call_{len(steps) + 1}_{i}"),
+                    "tool_call_id": str(p.get("id") if p.get("id") is not None else f"call_{index + 1}_{message_index}_{i}"),
                     "function_name": str(p.get("name") or "unknown"),
                     "arguments": _parse_args(p.get("arguments")),
                 }
@@ -644,26 +870,27 @@ def convert_mlflow(trace: dict[str, Any]) -> dict[str, Any]:
             ]
             text = _text_from_parts(m).strip()
             if text or tcalls:
-                step: dict[str, Any] = {"step_id": len(steps) + 1, "source": "agent", "message": text}
+                step: dict[str, Any] = {"source": "agent", "message": text}
                 if step_model := (span_model or first_model):
                     step["model_name"] = str(step_model)
                 if tcalls:
                     step["tool_calls"] = tcalls
-                    for tc in tcalls:
-                        call_step_by_id[tc["tool_call_id"]] = step
-                steps.append(step)
+                group.append(step)
 
-        if not in_msgs and not out_msgs:
-            if (inp := span.get("inputs")) is not None:
-                text = inp if isinstance(inp, str) else json.dumps(inp, sort_keys=True)
-                if text.strip() and text not in seen_user_msgs:
-                    seen_user_msgs.add(text)
-                    steps.append({"step_id": len(steps) + 1, "source": "user", "message": text})
-            if (out := span.get("outputs")) is not None:
-                text = out if isinstance(out, str) else json.dumps(out, sort_keys=True)
-                if text.strip():
-                    steps.append({"step_id": len(steps) + 1, "source": "agent", "message": text})
+        if not out_msgs and out is not None:
+            text = out if isinstance(out, str) else json.dumps(out, sort_keys=True)
+            if text.strip():
+                step = {"source": "agent", "message": text}
+                if span_model:
+                    step["model_name"] = str(span_model)
+                group.append(step)
 
+    _merge_mlflow_tools(ordered, groups, executions, results)
+    steps = _mlflow_steps(ordered, groups)
+    call_step_by_id = {c["tool_call_id"]: step for step in steps for c in step.get("tool_calls", [])}
+    for call_id, content in results.items():
+        if call_id in call_step_by_id:
+            _attach_observation(call_step_by_id[call_id], call_id, content)
     if not steps:
         raise ValueError("no ATIF steps could be extracted from MLflow trace")
     tags = info.get("tags") if isinstance(info.get("tags"), dict) else {}
@@ -728,9 +955,9 @@ def save_example(
         "source_session_id": _redact(source_session_id) if source_session_id else None,
         "harness": str((clean_traj.get("agent") or {}).get("name") or "unknown"),
         "label": label,
-        "suite_goal": _redact(suite_goal) if suite_goal else "",
-        "work_type": work_type or "",
-        "notes": _redact(notes) if notes else "",
+        "suite_goal": redact_credentials(suite_goal or ""),
+        "work_type": redact_credentials(work_type or ""),
+        "notes": redact_credentials(notes or ""),
         "volume_path": str(target),
         "trajectory_sha256": sha,
         "step_count": len(clean_traj.get("steps") or []),
@@ -1183,7 +1410,7 @@ def _load_agent_turns(spark: Any, turns_view: str, session_id: str) -> list[dict
         raise ValueError("source_session_id is required for agent_turns ingest")
     rows = spark.sql(
         f"SELECT client_session_id, time, coding_agent, agent_version, destination_model, prompt, reply, tool_calls, tool_results "
-        f"FROM {turns_view} WHERE client_session_id = :sid ORDER BY time",
+        f"FROM {turns_view} WHERE client_session_id = :sid ORDER BY time, request_id",
         args={"sid": session_id.strip()},
     ).collect()
     turns = [_spark_row_dict(r) for r in rows]
@@ -1197,8 +1424,11 @@ def _load_session_review(spark: Any, table: str, session_id: str) -> dict[str, A
         raise ValueError(f"session_review_table must be a plain three-part identifier, got {table!r}")
     if not isinstance(session_id, str) or not session_id.strip():
         raise ValueError("source_session_id is required for session_review ingest")
+    # Match the latest snapshot shown in the benchmark session picker.
     rows = spark.sql(
-        f"SELECT inputs FROM {table} WHERE get_json_object(inputs, '$.session_id') = :sid LIMIT 1",
+        f"SELECT inputs FROM {table} WHERE get_json_object(inputs, '$.session_id') = :sid "
+        "ORDER BY try_cast(get_json_object(inputs, '$.last_request_at') AS TIMESTAMP) DESC NULLS LAST, "
+        "try_cast(get_json_object(inputs, '$.queued_at') AS TIMESTAMP) DESC NULLS LAST, sha2(inputs, 256) ASC LIMIT 1",
         args={"sid": session_id.strip()},
     ).collect()
     if not rows:
@@ -1214,27 +1444,29 @@ def _load_session_review(spark: Any, table: str, session_id: str) -> dict[str, A
 
 
 def _load_and_convert(
-    stage: Path, *, source_kind: str, source_session_id: str | None,
+    stage: Path | None, *, source_kind: str, source_session_id: str | None,
     spark: Any, turns_view: str | None, session_review_table: str | None,
 ) -> dict[str, Any]:
-    if source_kind == "claude_code":
-        return convert_claude_code(_pick_single_staged_file(stage, "claude_code"))
-    if source_kind == "codex":
-        return convert_codex(_pick_single_staged_file(stage, "codex"))
-    if source_kind == "mlflow":
-        src = _pick_single_staged_file(stage, "mlflow")
-        try:
-            raw_json = json.loads(src.read_text(encoding="utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"invalid UTF-8 JSON in staged mlflow export: {type(exc).__name__}") from None
-        return convert_mlflow(raw_json)
     if source_kind == "agent_turns":
         if spark is None or not turns_view:
             raise ValueError("spark and turns_view are required for agent_turns ingest")
         return convert_agent_turns(_load_agent_turns(spark, turns_view, source_session_id or ""), session_id=source_session_id)
-    if spark is None or not session_review_table:
-        raise ValueError("spark and session_review_table are required for session_review ingest")
-    return convert_session_review(_load_session_review(spark, session_review_table, source_session_id or ""))
+    if source_kind == "session_review":
+        if spark is None or not session_review_table:
+            raise ValueError("spark and session_review_table are required for session_review ingest")
+        return convert_session_review(_load_session_review(spark, session_review_table, source_session_id or ""))
+    if stage is None:
+        raise ValueError("staging directory is required for upload ingest")
+    if source_kind == "claude_code":
+        return convert_claude_code(_pick_single_staged_file(stage, "claude_code"))
+    if source_kind == "codex":
+        return convert_codex(_pick_single_staged_file(stage, "codex"))
+    src = _pick_single_staged_file(stage, "mlflow")
+    try:
+        raw_json = json.loads(src.read_text(encoding="utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"invalid UTF-8 JSON in staged mlflow export: {type(exc).__name__}") from None
+    return convert_mlflow(raw_json)
 
 
 def _validate_table_name(table: str, label: str = "table") -> str:
@@ -1318,7 +1550,8 @@ def ingest_example(
         if spark is None:
             raise ValueError("spark is required when table is set for --ingest")
 
-    stage = staging_dir(staging_volume if staging_volume is not None else volume_root, example_id)
+    # Workspace imports do not own any upload that happens to share the same ID.
+    stage = staging_dir(staging_volume or volume_root, example_id) if source_kind in UPLOAD_KINDS else None
     target = example_dir(volume_root, example_id)
     try:
         if table is not None:
@@ -1357,7 +1590,7 @@ def ingest_example(
                 shutil.rmtree(target, ignore_errors=True)
                 raise
     finally:
-        if stage.exists() and not stage.is_symlink():
+        if stage is not None and stage.exists() and not stage.is_symlink():
             if stage.is_dir():
                 shutil.rmtree(stage)
             else:

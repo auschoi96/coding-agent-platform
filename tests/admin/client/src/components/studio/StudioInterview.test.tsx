@@ -72,7 +72,7 @@ const props = {
   busy: false,
   step: 1,
   study: null,
-  onCreate: vi.fn(),
+  onCreate: vi.fn<ComponentProps<typeof StudioInterview>['onCreate']>(),
   onAccept: vi.fn(),
   canAccept: () => true,
   onDirtyChange: vi.fn(),
@@ -229,6 +229,56 @@ describe('Studio conversation', () => {
     await mount({ initialMessage: 'Use the installed suite', savedSuiteRequest: true });
     expect(find('studio-browse-public')).toBeUndefined();
     expect(chat).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Use the installed suite', ''],
+    ['I added a question. Use the installed suite', 'I added a question. '],
+    [
+      'Use the installed suite\nKeep my extra instructions.\nExample ID: ex-1',
+      'Keep my extra instructions.\nExample ID: ex-1',
+    ],
+    ['I edited the request myself.', 'I edited the request myself.'],
+  ])('removes only the original suite prefill from %s', async (input, expected) => {
+    await mount({ initialMessage: 'Use the installed suite', savedSuiteRequest: true, activity: <div>Selected</div> });
+    change('studio-message', input);
+    app.rerender(<StudioInterview {...props} initialMessage="" savedSuiteRequest={false} />);
+    expect(handlers('studio-message').value).toBe(expected);
+    expect(handlers('studio-send').disabled).toBe(!expected);
+    expect(find('studio-browse-public')).toBeDefined();
+    expect(props.onDirtyChange).toHaveBeenLastCalledWith(Boolean(expected));
+    expect(chat).not.toHaveBeenCalled();
+  });
+
+  it('restores only the user text after a pending suite message fails following removal', async () => {
+    const initialMessage = 'Use the installed suite';
+    await mount({ initialMessage, savedSuiteRequest: true, activity: <div>Selected</div> });
+    let finish!: (response: Response) => void;
+    chat.mockReturnValueOnce(
+      new Promise<Response>((resolve) => {
+        finish = resolve;
+      })
+    );
+    await send(initialMessage + '\nKeep me.');
+    app.rerender(<StudioInterview {...props} initialMessage="" savedSuiteRequest={false} />);
+    await act(async () => {
+      finish(new Response(''));
+      await Promise.resolve();
+    });
+    expect(handlers('studio-message').value).toBe('Keep me.');
+    expect(chat).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the next unsent message and the conversation when a sent suite request is removed', async () => {
+    const initialMessage = 'Use the installed suite';
+    await mount({ initialMessage, savedSuiteRequest: true, activity: <div>Selected</div> });
+    chat.mockResolvedValueOnce(reply('Choose your agent.'));
+    await send(initialMessage);
+    change('studio-message', initialMessage + ' in another study.');
+    app.rerender(<StudioInterview {...props} initialMessage="" savedSuiteRequest={false} />);
+    expect(handlers('studio-message').value).toBe(initialMessage + ' in another study.');
+    expect(dom.container.textContent).toContain('Choose your agent.');
+    expect(chat).toHaveBeenCalledTimes(1);
   });
 
   it('leaves an editable business question unsent until the user sends it', async () => {
@@ -601,6 +651,7 @@ describe('Studio conversation', () => {
           work_type: 'review',
           claims_covered: ['C1'],
           prompt_goal: 'Review the totals',
+          gating_reward_rule: 'totals == 1',
           report_only_metrics: [],
         },
       ],
@@ -608,6 +659,108 @@ describe('Studio conversation', () => {
     environment: { mode: 'default_ubuntu' },
     arms_plan: { baseline_only: true, job_key: 'cap_harbor_codex', attempts: 3, arms: [] },
   };
+
+  it.each([true, false])(
+    'uses the published Codex default on an agent edit only when offered (%s)',
+    async (offered) => {
+      const service = 'demo.cap_gateway.coding_astra';
+      const readiness = assessStudioReadiness(study);
+      readiness.inventory.published = {
+        state: 'checked',
+        agents: [{ harness: 'codex', model: service }],
+        models: offered ? [{ harness: 'codex', service, destinations: [], fallbacks: [] }] : [],
+        skills: [],
+        tools: [],
+      };
+      const design = {
+        ...reportDesign,
+        purpose_brief: {
+          ...reportDesign.purpose_brief,
+          execution: { kind: 'offline', verification: 'offline', harness: 'claude-code' },
+        },
+        arms_plan: { ...reportDesign.arms_plan, job_key: 'cap_harbor_regression', estimated_cost_usd: 2 },
+      };
+      const proposal = { studyId: 'reports', subject: study.subject, design, readiness, persisted: false };
+      await mount();
+      chat.mockResolvedValueOnce(reply('Review.', { type: 'study_intake_proposal', proposal }));
+      await send('Measure reports.');
+      await click('studio-edit-design');
+      const controls = () => nodes(find('studio-inline-editor')).filter((n) => n.tagName === 'SELECT');
+      change(controls()[0], 'codex');
+      expect(controls()).toHaveLength(2);
+      change(controls()[0], 'claude-code');
+      await click('Review edits');
+      expect(find('study-design-preview')?.textContent).toContain('Claude Code · 3 attempts');
+      expect(find('study-design-preview')?.textContent).not.toContain('High reasoning');
+      await click('studio-edit-design');
+      change(controls()[0], 'codex');
+      await click('Review edits');
+      expect(find('study-design-preview')?.textContent?.includes('High reasoning')).toBe(offered);
+      change('studio-intake-check', '');
+      await click('studio-save-only');
+      const saved = props.onCreate.mock.calls[0][0].design;
+      expect(saved?.purpose_brief.execution?.harness).toBe('codex');
+      expect(saved?.arms_plan).toEqual({
+        ...reportDesign.arms_plan,
+        ...(offered && { current_model: 'openai/' + service, reasoning_effort: 'high' }),
+      });
+      expect(chat).toHaveBeenCalledTimes(1);
+    }
+  );
+
+  it.each(['goal', 'criterion', 'task'])(
+    'drops old search results but keeps the offered Codex default after editing the %s in a Claude draft',
+    async (part) => {
+      const service = 'demo.cap_gateway.coding_astra';
+      const readiness = assessStudioReadiness(study);
+      readiness.inventory = {
+        published: {
+          state: 'checked',
+          agents: [{ harness: 'codex', model: service }],
+          models: [{ harness: 'codex', service, destinations: [], fallbacks: [] }],
+          tools: [],
+          skills: [],
+        },
+        suites: { state: 'checked', matches: [{ name: 'old-suite', taskCount: 3, proofCount: 1, examples: [] }] },
+        runtime: { state: 'checked', matches: [{ name: 'old-package', kind: 'wheel' }] },
+        installedSkills: { state: 'checked', paths: ['skills/old/v1'] },
+      };
+      const design = {
+        ...reportDesign,
+        purpose_brief: {
+          ...reportDesign.purpose_brief,
+          execution: { kind: 'offline', verification: 'offline', harness: 'claude-code' },
+        },
+        arms_plan: { ...reportDesign.arms_plan, job_key: 'cap_harbor_regression' },
+      };
+      const proposal = { studyId: 'reports', subject: study.subject, design, readiness, persisted: false };
+      await mount();
+      chat.mockResolvedValueOnce(reply('Review.', { type: 'study_intake_proposal', proposal }));
+      await send('Measure reports.');
+      expect(find('studio-readiness')?.textContent).toContain('old-suite');
+      await click('studio-edit-design');
+      const fields = nodes(find('studio-inline-editor')).filter((n) => n.tagName === 'TEXTAREA');
+      change(fields[part === 'goal' ? 0 : part === 'criterion' ? 1 : 4], 'Match all totals to the cent.');
+      change(nodes(find('studio-inline-editor')).find((n) => n.tagName === 'SELECT')!, 'codex');
+      await click('Review edits');
+      expect(find('study-design-preview')?.textContent).toContain('openai/' + service + ' · High reasoning');
+      expect(find('studio-readiness')?.textContent).not.toMatch(/old-suite|old-package/);
+      change('studio-intake-check', '');
+      await click('studio-save-only');
+      const saved = props.onCreate.mock.calls[0][0];
+      expect(saved.design?.arms_plan).toEqual({
+        ...reportDesign.arms_plan,
+        current_model: 'openai/' + service,
+        reasoning_effort: 'high',
+      });
+      expect(saved.readiness?.inventory).toEqual({
+        suites: { state: 'unavailable', matches: [] },
+        runtime: { state: 'unavailable', matches: [] },
+        published: readiness.inventory.published,
+      });
+      expect(chat).toHaveBeenCalledTimes(1);
+    }
+  );
 
   it('shows correction choices without losing the visible draft or saving it', async () => {
     const design = {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router';
 import { StudyTaskImport } from '@/components/StudyTaskImport';
 import { HarborExamples } from '@/components/HarborExamples';
@@ -84,7 +84,8 @@ import {
 } from '@/lib/benchmark-resume';
 import { formatRunEndedMessage, formatRunStatus } from '@/lib/benchmark-run-status';
 import { ago, count, escapeInvisibleChars, parseClusterFilterParams, type Tone, utc } from '@/lib/format';
-import { useCatalogParams, useJson, useKit } from '@/lib/kit';
+import { AUTH_FAILURE_EVENT, useCatalogParams, useJson, useKit } from '@/lib/kit';
+import { resolveEvalsHubView } from '@/lib/navigation';
 import { useSwrAnalyticsQuery } from '@/lib/swr-query';
 import type {
   BenchmarkExample,
@@ -124,6 +125,7 @@ import type { DraftStartResponse } from '../../../shared/draft-types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const PICKER_READ_TIMEOUT_MS = 60_000;
 const ACTIVE_STATES = ['QUEUED', 'PENDING', 'RUNNING', 'BLOCKED', 'TERMINATING', 'WAITING', 'WAITING_FOR_RETRY'];
 
 function slugifyMetricName(raw: string): string {
@@ -202,15 +204,104 @@ function labelTone(label: string): Tone {
   return 'neutral';
 }
 
+function exampleExpiry(ex: BenchmarkExample) {
+  return ex.retentionExpiresAt == null ? Infinity : Date.parse(ex.retentionExpiresAt);
+}
+
+function RegisteredExamples({
+  examples,
+  onSelect,
+  onSelectMany,
+}: {
+  examples: BenchmarkExample[];
+  onSelect: (id: string) => void;
+  onSelectMany?: (ids: string[]) => void;
+}) {
+  const [checkedIds, setCheckedIds] = useState<string[]>([]);
+  const valid = examples.filter((ex) => typeof ex.exampleId === 'string' && !exampleIdIssue(ex.exampleId, []));
+  const selection = checkedIds.filter((id) => valid.some((ex) => ex.exampleId === id));
+  // Timers may be delayed in a background tab. Recheck at the moment of adding.
+  const add = (now: number, id?: string) => {
+    const available = new Set(valid.filter((ex) => exampleExpiry(ex) > now).map((ex) => ex.exampleId));
+    if (id) {
+      if (available.has(id)) onSelect(id);
+      return;
+    }
+    const ids = selection.filter((selected) => available.has(selected));
+    if (ids.length) onSelectMany?.(ids);
+  };
+  if (!valid.length)
+    return (
+      <p className="text-sm text-muted-foreground">
+        No registered examples are available. Choose a workspace session, upload a file or paste an export.
+      </p>
+    );
+  return (
+    <div className="min-w-0 space-y-2">
+      {onSelectMany && (
+        <p className="text-xs text-muted-foreground">
+          Add one example directly or check several to add them together. No new job will run.
+        </p>
+      )}
+      <ul className="max-h-64 divide-y overflow-y-auto rounded-md border">
+        {valid.map(({ exampleId, label, harness, sourceKind, stepCount }) => (
+          <li key={exampleId} className="flex flex-wrap items-center gap-2 p-2 text-sm">
+            <label className="flex min-w-0 flex-1 items-center gap-2">
+              {onSelectMany && (
+                <input
+                  type="checkbox"
+                  className="size-4 shrink-0"
+                  data-testid={`existing-example-${exampleId}`}
+                  aria-label={`Select example ${exampleId}`}
+                  checked={selection.includes(exampleId)}
+                  onChange={(event) => {
+                    const checked = event.target.checked;
+                    setCheckedIds((ids) => (checked ? [...ids, exampleId] : ids.filter((id) => id !== exampleId)));
+                  }}
+                />
+              )}
+              <span className="min-w-0 break-all">
+                <span className="font-mono">{exampleId}</span>
+                <span className="block text-xs text-muted-foreground">
+                  {[label, harness || sourceKind, stepCount != null ? `${stepCount} steps` : '']
+                    .filter(Boolean)
+                    .join(' · ')}
+                </span>
+              </span>
+            </label>
+            {!selection.length && (
+              <Button type="button" size="sm" variant="outline" onClick={() => add(Date.now(), exampleId)}>
+                Add<span className="sr-only"> example {exampleId}</span>
+              </Button>
+            )}
+          </li>
+        ))}
+      </ul>
+      {onSelectMany && selection.length > 0 && (
+        <div className="flex flex-wrap gap-2">
+          <Button type="button" size="sm" data-testid="existing-add-selected" onClick={() => add(Date.now())}>
+            Add selected ({selection.length})
+          </Button>
+          <Button type="button" size="sm" variant="ghost" onClick={() => setCheckedIds([])}>
+            Clear selection
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function BenchmarkRunWatch({
   run,
   onDone,
   expectedExample,
+  allowMissingSummary,
   onPause,
 }: {
   run: number;
   onDone: (status: BenchmarkRunStatusResponse) => void;
   expectedExample?: string;
+  allowMissingSummary?: boolean;
   onPause?: () => void;
 }) {
   const [seen, setSeen] = useState<BenchmarkRunStatusResponse | null>(null);
@@ -226,8 +317,9 @@ function BenchmarkRunWatch({
       try {
         const r = await fetch(`/api/cc/benchmarks/runs/${run}`, { signal: ctrl.signal });
         const body = (await r.json().catch(() => null)) as (BenchmarkRunStatusResponse & { error?: string }) | null;
-        if (!r.ok || !body) throw new Error(body?.error ?? `HTTP ${r.status}`);
         if (!live || ctrl.signal.aborted) return;
+        if (expectedExample && r.status === 401) window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+        if (!r.ok || !body) throw new Error(body?.error ?? `HTTP ${r.status}`);
         if (
           expectedExample &&
           (body.run !== run ||
@@ -237,6 +329,7 @@ function BenchmarkRunWatch({
             (body.state === 'TERMINATED' && !body.result) ||
             (body.state === 'TERMINATED' &&
               body.result === 'SUCCESS' &&
+              !(allowMissingSummary && body.intakeSummary === null) &&
               body.intakeSummary?.exampleId !== expectedExample))
         ) {
           throw new Error(`Cannot confirm the result of intake run ${run} for ${expectedExample}.`);
@@ -250,7 +343,13 @@ function BenchmarkRunWatch({
         }
       } catch (e) {
         if (!live || ctrl.signal.aborted || (e instanceof DOMException && e.name === 'AbortError')) return;
-        setError(e instanceof Error ? e.message : String(e));
+        setError(
+          expectedExample
+            ? `Couldn’t confirm intake run ${run}. Check this run again before retrying intake.`
+            : e instanceof Error
+              ? e.message
+              : String(e)
+        );
       }
     };
     void tick();
@@ -259,7 +358,7 @@ function BenchmarkRunWatch({
       ctrl.abort();
       if (timer !== null) clearTimeout(timer);
     };
-  }, [run, attempt, expectedExample]);
+  }, [run, attempt, expectedExample, allowMissingSummary]);
 
   if (error)
     return (
@@ -321,7 +420,7 @@ function BenchmarkRunWatch({
             : 'This job is running in the background. You can leave this page; the status updates here while open.'}
         </RunningNote>
       )}
-      {seen.error && <div className="text-xs text-destructive break-words">{seen.error}</div>}
+      {!expectedExample && seen.error && <div className="text-xs text-destructive break-words">{seen.error}</div>}
     </div>
   );
 }
@@ -368,7 +467,7 @@ export interface BenchmarksPageInitialState {
 }
 
 type StudioMode =
-  | { kind: 'example'; onSelect: (id: string) => void; onSelectMany?: (ids: string[]) => void }
+  | { kind: 'example'; onSelect: (id: string) => void; onSelectMany?: (ids: string[]) => void; onClose?: () => void }
   | { kind: 'task'; studyId: string; revision: number; guided?: boolean; onAddExample?: () => void };
 
 export function BenchmarksPage({
@@ -383,6 +482,23 @@ export function BenchmarksPage({
   const embedded = Boolean(studio);
   const selectExample = studio?.kind === 'example' ? studio.onSelect : undefined;
   const selectMany = studio?.kind === 'example' ? studio.onSelectMany : undefined;
+  const closePicker = studio?.kind === 'example' ? studio.onClose : undefined;
+  const picker = useRef<HTMLDivElement>(null);
+  // Evals keeps the conversation mounted while other views are visible. A
+  // session export and its intake queue belong only to the open picker.
+  useLayoutEffect(() => {
+    if (!closePicker) return;
+    if (resolveEvalsHubView(routeParams) !== 'studio' || picker.current?.closest?.('[hidden]')) {
+      closePicker();
+      return;
+    }
+    window.addEventListener('pagehide', closePicker);
+    window.addEventListener(AUTH_FAILURE_EVENT, closePicker);
+    return () => {
+      window.removeEventListener('pagehide', closePicker);
+      window.removeEventListener(AUTH_FAILURE_EVENT, closePicker);
+    };
+  }, [closePicker, routeParams]);
   const allowMany = !embedded || Boolean(selectMany);
   const studyId = studio?.kind === 'task' ? studio.studyId : null;
   const revision = studio?.kind === 'task' ? studio.revision : null;
@@ -478,9 +594,16 @@ export function BenchmarksPage({
   const [refreshTick, setRefreshTick] = useState(0);
   const reload = useCallback(() => setRefreshTick((n) => n + 1), []);
 
+  const readTimeout = selectExample ? PICKER_READ_TIMEOUT_MS : undefined;
   const examplesRes = useJson<BenchmarkExamplesResponse>(
-    activeTab === 'harbor' ? null : `/api/cc/benchmarks/examples?n=${refreshTick}`
+    activeTab === 'harbor' ? null : `/api/cc/benchmarks/examples?n=${refreshTick}`,
+    readTimeout
   );
+  const exampleUser = examplesRes.data?.user;
+  useLayoutEffect(() => {
+    if (closePicker && exampleUser && kit.user && exampleUser.toLowerCase() !== kit.user.toLowerCase())
+      window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+  }, [closePicker, exampleUser, kit.user]);
   const sessionsUrl = useMemo(() => {
     const qs = new URLSearchParams({ n: String(refreshTick) });
     if (clusterFilter.rule) qs.set('rule', clusterFilter.rule);
@@ -488,26 +611,40 @@ export function BenchmarksPage({
     if (partDeepLink) qs.set('part', partDeepLink.raw);
     return `/api/cc/benchmarks/sessions?${qs.toString()}`;
   }, [refreshTick, clusterFilter.rule, clusterFilter.harness, partDeepLink]);
+  const [requestedSessions, setRequestedSessions] = useState(!embedded);
   const sessionsRes = useJson<WorkspaceSessionsResponse>(
-    (studio && !selectExample) || activeTab === 'harbor' ? null : sessionsUrl
+    requestedSessions && activeTab !== 'harbor' ? sessionsUrl : null,
+    readTimeout
   );
 
   // Step 1 & 2 state: source + label
   const [sourceMode, setSourceMode] = useState<SourceMode>(() =>
-    hasClusterFilter || partDeepLink ? 'workspace' : 'upload'
+    selectExample ? 'existing' : hasClusterFilter || partDeepLink ? 'workspace' : 'upload'
   );
   const [uploadKind, setUploadKind] = useState<UploadSourceKind>('claude_code');
   const [uploadFile, setUploadFile] = useState<File | null>(null);
-  const [fileError, setFileError] = useState<string | null>(null);
+  const [pastedExport, setPastedExport] = useState('');
+  const [uploadReviewed, setUploadReviewed] = useState(false);
+  const exportData = useMemo(
+    () => uploadFile ?? (pastedExport.trim() ? new Blob([pastedExport]) : null),
+    [uploadFile, pastedExport]
+  );
+  const exportName = uploadFile ? escapeInvisibleChars(uploadFile.name) : 'Pasted session';
+  const fileError =
+    exportData?.size === 0
+      ? 'The selected file is empty.'
+      : exportData && exportData.size > MAX_UPLOAD_BYTES
+        ? `File is ${(exportData.size / (1024 * 1024)).toFixed(1)} MiB, which exceeds the 10 MiB staging limit.`
+        : null;
   const [picks, setPicks] = useState<WorkspacePick[]>([]);
   const selectedSession = picks[0];
   const registered = picks.filter((pick) => pick.status === 'registered');
   const batch = sourceMode === 'workspace' && (picks.length > 1 || picks.some((pick) => pick.status !== 'ready'));
   const currentPick = picks.find((pick) => pick.status === 'running');
   const unconfirmed = picks.some((pick) => pick.status === 'unconfirmed');
-  const batchController = useRef<AbortController | null>(null);
-  useEffect(() => () => batchController.current?.abort(), []);
-  const [manualSessionKind, setManualSessionKind] = useState<'agent_turns' | 'session_review'>('agent_turns');
+  const intakeController = useRef<AbortController | null>(null);
+  useLayoutEffect(() => () => intakeController.current?.abort(), []);
+  const [manualSource, setManualSource] = useState<WorkspaceSessionOption['sourceKind']>();
   const [manualSessionId, setManualSessionId] = useState('');
 
   const [exampleId, setExampleId] = useState(() => initialPlan.exampleId ?? `ex-${Date.now().toString(36)}`);
@@ -591,18 +728,41 @@ export function BenchmarksPage({
   const previewAbortRef = useRef<AbortController | null>(null);
   const hydratedExamplesRef = useRef(false);
 
-  const examples = examplesRes.data?.examples ?? [];
-  const generationExamples = [
-    ...examples,
-    ...recentlyRegistered.filter((pick) => !examples.some((ex) => ex.exampleId === pick.exampleId)),
-  ];
-  const existingIds = generationExamples.map((ex) => ex.exampleId);
+  // Keep the picker current while it stays open. A retention period can exceed
+  // the browser's maximum timeout, so wake up again for a distant deadline.
+  const [exampleNow, setExampleNow] = useState(Date.now);
+  const registeredExamples = examplesRes.data?.examples ?? [];
+  const examples = registeredExamples.filter((ex) => exampleExpiry(ex) > exampleNow);
+  const nextExpiry = Math.min(...examples.map(exampleExpiry));
+  useEffect(() => {
+    if (!Number.isFinite(nextExpiry)) return;
+    const timer = setTimeout(() => setExampleNow(Date.now()), Math.min(nextExpiry - Date.now(), 2_147_483_647));
+    return () => clearTimeout(timer);
+  }, [nextExpiry, exampleNow]);
+
+  // An expired example can still own its ID pending daily cleanup.
+  const registeredIds = new Set(registeredExamples.map((ex) => ex.exampleId));
+  // A confirmed intake can precede the refreshed list. A saved URL alone
+  // cannot put a filtered-out example back into the available choices.
+  const confirmed = intakeResult ? [intakeResult] : recentlyRegistered;
+  const generationExamples = [...examples, ...confirmed.filter((pick) => !registeredIds.has(pick.exampleId))];
+  const existingIds = [...registeredIds, ...confirmed.map((ex) => ex.exampleId)];
+  const hasUnavailableSelection = (now: number) =>
+    [primaryExampleId, ...pairedIds].some(
+      (id) =>
+        id &&
+        !generationExamples.some(
+          (ex) => ex.exampleId === id && (!('retentionExpiresAt' in ex) || exampleExpiry(ex) > now)
+        )
+    );
+  const selectionUnavailable = hasUnavailableSelection(exampleNow);
   const pickIssues = picks.map((pick, index) =>
     pick.status === 'registered' || pick.status === 'unconfirmed'
       ? null
       : exampleIdIssue(pick.exampleId, [...existingIds, ...picks.filter((_, i) => i !== index).map((p) => p.exampleId)])
   );
-  const singleIssue = sourceMode === 'workspace' && !batch ? exampleIdIssue(exampleId.trim(), existingIds) : null;
+  const singleIssue =
+    !batch && (sourceMode === 'workspace' || selectExample) ? exampleIdIssue(exampleId.trim(), existingIds) : null;
   const filteredSessions = useMemo(() => {
     const all = sessionsRes.data?.sessions ?? [];
     const targetHarness = clusterFilter.harness?.toLowerCase();
@@ -615,6 +775,16 @@ export function BenchmarksPage({
       return true;
     });
   }, [sessionsRes.data?.sessions, clusterFilter.harness]);
+  const sessionNotes = sessionsRes.data?.notes ?? [];
+  const tracesDenied = Boolean(selectExample && sessionNotes.some((note) => /access denied.*agent_turns/i.test(note)));
+  const reviewDenied = Boolean(
+    selectExample && sessionNotes.some((note) => /access denied.*session_review/i.test(note))
+  );
+  const reviewAvailable = filteredSessions.some((row) => row.sourceKind === 'session_review');
+  const manualSessionKind = manualSource ?? (tracesDenied && !reviewDenied ? 'session_review' : 'agent_turns');
+  const manualSessionValid =
+    !(manualSessionKind === 'agent_turns' ? tracesDenied : reviewDenied) &&
+    validSession({ sourceKind: manualSessionKind, sessionId: manualSessionId });
   const installBaseRelease = examplesRes.data?.installBaseRelease ?? null;
   const installInputsDigest = examplesRes.data?.installInputsDigest ?? null;
 
@@ -622,7 +792,8 @@ export function BenchmarksPage({
   useEffect(() => {
     if (hydratedExamplesRef.current || !examplesRes.data) return;
     hydratedExamplesRef.current = true;
-    const loaded = examplesRes.data.examples;
+    const now = Date.now();
+    const loaded = examplesRes.data.examples.filter((ex) => exampleExpiry(ex) > now);
     if (initialPlan.step === 2 && !initialPlan.intakeRunId && initialPlan.exampleId) {
       const resolved = resolveResumePlan({ step: 2, exampleId: initialPlan.exampleId }, loaded);
       if (resolved.step === 3 && resolved.exampleId) {
@@ -702,7 +873,8 @@ export function BenchmarksPage({
     setStep(1);
     setSourceMode('upload');
     setUploadFile(null);
-    setFileError(null);
+    setPastedExport('');
+    setUploadReviewed(false);
     setPicks([]);
     setRecentlyRegistered([]);
     setManualSessionId('');
@@ -780,28 +952,14 @@ export function BenchmarksPage({
   }, [step, model, fetchPreview]);
 
   const handleFileChange = (file: File | null) => {
-    setFileError(null);
-    if (!file) {
-      setUploadFile(null);
-      return;
-    }
-    if (file.size === 0) {
-      setFileError('The selected file is empty.');
-      setUploadFile(null);
-      return;
-    }
-    if (file.size > MAX_UPLOAD_BYTES) {
-      setFileError(`File is ${(file.size / (1024 * 1024)).toFixed(1)} MiB, which exceeds the 10 MiB staging limit.`);
-      setUploadFile(null);
-      return;
-    }
+    setPastedExport('');
+    setUploadReviewed(false);
     setUploadFile(file);
-    const stem = file.name.replace(/\.[^.]+$/, '');
-    setExampleId(slugify(stem));
+    if (file && !selectExample) setExampleId(slugify(file.name.replace(/\.[^.]+$/, '')));
   };
 
   const selectExistingExample = (ex: BenchmarkExample) => {
-    if (selectExample) return selectExample(ex.exampleId);
+    if (!(exampleExpiry(ex) > Date.now())) return;
     setPrimaryExampleId(ex.exampleId);
     setPairedIds([]);
     setTaskSlug((prev) => prev || slugify(`bench-${ex.exampleId}`));
@@ -862,7 +1020,7 @@ export function BenchmarksPage({
   // A click or a confirmed terminal run advances the queue. Re-renders never start a job.
   const advanceBatch = useCallback(
     async (rows: WorkspacePick[]) => {
-      const controller = batchController.current;
+      const controller = intakeController.current;
       if (!controller || controller.signal.aborted) return;
       setIntakeRun(null);
       const next = [...rows];
@@ -884,8 +1042,18 @@ export function BenchmarksPage({
           return;
         } catch (e) {
           if (controller.signal.aborted) return;
+          if (selectExample && e instanceof IntakeRejected && e.status === 401) {
+            window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+            next[index] = { ...pick, status: 'failed', error: 'Sign in again to register sessions.' };
+            break;
+          }
           if (e instanceof IntakeRejected && pick.status !== 'unconfirmed') {
-            next[index] = { ...pick, status: 'failed', error: e.message };
+            const error = !selectExample
+              ? e.message
+              : e.status === 403 || e.status === 404
+                ? 'Session unavailable. Choose a session you can read or upload an export.'
+                : 'Couldn’t register this session. Check the example ID and work type, then retry.';
+            next[index] = { ...pick, status: 'failed', error };
             continue;
           }
           next[index] = {
@@ -898,28 +1066,48 @@ export function BenchmarksPage({
           break;
         }
       }
-      batchController.current = null;
+      intakeController.current = null;
       setPicks(next);
       setIntakeBusy(false);
-      reload();
+      if (!selectExample) reload();
       if (next.every((pick) => pick.status === 'registered'))
         continueWithExamples(
           next.map((pick) => pick.exampleId),
           next
         );
     },
-    [workType, suiteGoal, notes, reload, continueWithExamples]
+    [workType, suiteGoal, notes, reload, selectExample, continueWithExamples]
   );
 
   const startIntake = async () => {
-    if (intakeActive || batchController.current || (batch ? pickIssues.some(Boolean) : singleIssue)) return;
+    if (
+      intakeActive ||
+      intakeController.current ||
+      !hasIntakeSource ||
+      (batch ? pickIssues.some(Boolean) : singleIssue)
+    )
+      return;
+    const controller = new AbortController();
+    intakeController.current = controller;
     setIntakeBusy(true);
     setIntakeError(null);
     setIntakeResult(null);
-    if (batch) {
-      batchController.current = new AbortController();
+    // Single and manually entered Studio sessions need the same request identity
+    // as batches. Only retry a lost submission with its original parameters.
+    if (batch || (selectExample && sourceMode === 'workspace')) {
+      const rows: WorkspacePick[] = batch
+        ? picks
+        : [
+            {
+              sourceKind: selectedSession?.sourceKind ?? manualSessionKind,
+              sessionId: selectedSession?.sessionId ?? manualSessionId.trim(),
+              exampleId: exampleId.trim(),
+              label,
+              status: 'ready',
+            },
+          ];
       return advanceBatch(
-        picks.map((pick) =>
+        rows.map((pick) =>
           pick.status === 'failed' && !unconfirmed
             ? { ...pick, status: 'ready', submission: undefined, error: undefined }
             : pick
@@ -928,39 +1116,69 @@ export function BenchmarksPage({
     }
     try {
       if (sourceMode === 'upload') {
-        if (!uploadFile) throw new Error('Choose a local session file first.');
+        if (!exportData) return;
         const qs = new URLSearchParams({
           example_id: exampleId.trim(),
           source_kind: uploadKind,
           label,
-          work_type: workType.trim(),
-          suite_goal: suiteGoal.trim(),
-          notes: notes.trim(),
+          // The upload route accepts metadata in its URL. Keep free text out
+          // of Studio upload requests, including drafts from another source.
+          ...(!selectExample && { work_type: workType.trim(), suite_goal: suiteGoal.trim(), notes: notes.trim() }),
         });
-        const buf = await uploadFile.arrayBuffer();
+        const buf = await exportData.arrayBuffer();
+        if (controller.signal.aborted) return;
         const r = await fetch(`/api/cc/benchmarks/upload?${qs.toString()}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/octet-stream', 'X-CC-Action': 'upload' },
           body: buf,
+          signal: controller.signal,
         });
         const body = (await r.json().catch(() => null)) as { run?: number; exampleId?: string; error?: string } | null;
-        if (!r.ok || !body?.run) throw new Error(body?.error ?? `HTTP ${r.status}`);
+        if (controller.signal.aborted) return;
+        if (selectExample && r.status === 401) {
+          window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+          return;
+        }
+        if (selectExample && r.status >= 400 && r.status < 500 && r.status !== 408)
+          throw new IntakeRejected('Upload refused. Check your access, file size and example ID.', r.status);
+        if (
+          !r.ok ||
+          !body?.run ||
+          !Number.isSafeInteger(body.run) ||
+          body.run < 1 ||
+          (body.exampleId !== undefined && body.exampleId !== exampleId.trim())
+        )
+          throw new Error(body?.error ?? `HTTP ${r.status}`);
         setIntakeRun(body.run);
       } else {
-        setIntakeRun(
-          await ingestSession(selectedSession ?? { sourceKind: manualSessionKind, sessionId: manualSessionId }, {
+        const run = await ingestSession(
+          selectedSession ?? { sourceKind: manualSessionKind, sessionId: manualSessionId },
+          {
             exampleId: exampleId.trim(),
             label,
             workType: workType.trim(),
             suiteGoal: suiteGoal.trim(),
             notes: notes.trim(),
-          })
+          },
+          controller.signal
         );
+        if (!controller.signal.aborted) setIntakeRun(run);
       }
     } catch (e) {
-      setIntakeError(e instanceof Error ? e.message : String(e));
+      if (controller.signal.aborted) return;
+      if (selectExample) setUploadReviewed(false);
+      setIntakeError(
+        selectExample && !(e instanceof IntakeRejected)
+          ? 'Couldn’t confirm the upload. Check Benchmarks → Recent runs before uploading again.'
+          : e instanceof Error
+            ? e.message
+            : String(e)
+      );
     } finally {
-      setIntakeBusy(false);
+      if (!controller.signal.aborted) {
+        intakeController.current = null;
+        setIntakeBusy(false);
+      }
     }
   };
 
@@ -975,27 +1193,34 @@ export function BenchmarksPage({
               : {
                   ...pick,
                   status: 'failed',
-                  error: formatRunEndedMessage('cap-benchmark-intake', status.state, status.result),
+                  error: selectExample
+                    ? `Run ${status.run} did not register this example. Retry it or continue with registered examples.`
+                    : formatRunEndedMessage('cap-benchmark-intake', status.state, status.result),
                 };
           })
         );
         return;
       }
       setIntakeRun(null);
-      reload();
-      if (status.result === 'SUCCESS') {
-        setIntakeResult(status.intakeSummary);
+      if (!selectExample) reload();
+      if (status.state === 'TERMINATED' && status.result === 'SUCCESS') {
         const resolvedId = status.intakeSummary?.exampleId || exampleId.trim();
         if (exampleIdIssue(resolvedId, [])) {
           setIntakeError('Intake finished with an invalid example ID. Check recent runs before retrying.');
           return;
         }
+        setIntakeResult(status.intakeSummary);
         continueWithExamples([resolvedId]);
       } else {
-        setIntakeError(status.error ?? formatRunEndedMessage('cap-benchmark-intake', status.state, status.result));
+        if (selectExample) setUploadReviewed(false);
+        setIntakeError(
+          selectExample
+            ? 'The session wasn’t registered. Check the export format and file contents, then try again.'
+            : (status.error ?? formatRunEndedMessage('cap-benchmark-intake', status.state, status.result))
+        );
       }
     },
-    [exampleId, reload, batch, picks, advanceBatch, continueWithExamples]
+    [exampleId, reload, batch, picks, advanceBatch, selectExample, continueWithExamples]
   );
 
   const metricErrors = useMemo(() => metrics.map((row, idx) => metricDraftRowError(row, idx, metrics)), [metrics]);
@@ -1042,6 +1267,11 @@ export function BenchmarksPage({
 
   const startGenerate = async () => {
     if (!previewState.data || !costConfirmed || hasMetricError) return;
+    const now = Date.now();
+    if (hasUnavailableSelection(now)) {
+      setExampleNow(now);
+      return;
+    }
     setGenBusy(true);
     setGenError(null);
     setGenStatus(null);
@@ -1231,18 +1461,20 @@ export function BenchmarksPage({
     adoptWorkType.trim().length > 0;
   const hasIntakeSource =
     sourceMode === 'upload'
-      ? Boolean(uploadFile) && !fileError
+      ? Boolean(exportData) && !fileError && (!selectExample || uploadReviewed)
       : sourceMode === 'workspace'
-        ? Boolean(selectedSession || manualSessionId.trim())
+        ? Boolean(selectedSession || manualSessionValid)
         : false;
 
   const intakeButtonText = () => {
-    if (sourceMode === 'upload') return 'Upload & run intake';
-    if (!batch) return 'Run intake';
+    if (sourceMode === 'upload') return selectExample ? 'Upload and register example' : 'Upload & run intake';
+    if (!batch) return selectExample ? 'Register session' : 'Run intake';
     if (intakeActive) return 'Running intake…';
     if (unconfirmed) return 'Resume with the same request';
-    if (!picks.some((pick) => pick.status === 'ready')) return 'Retry failed sessions';
+    if (!picks.some((pick) => pick.status === 'ready'))
+      return picks.length === 1 ? 'Retry failed session' : 'Retry failed sessions';
     const remaining = picks.length - registered.length;
+    if (selectExample) return `Register ${remaining} ${remaining === 1 ? 'session' : 'sessions'}`;
     return `Run intake for ${remaining} ${remaining === 1 ? 'session' : 'sessions'}`;
   };
 
@@ -1399,7 +1631,7 @@ export function BenchmarksPage({
   };
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-5" ref={picker}>
       {!embedded && (
         <>
           <div data-tour="benchmarks">
@@ -1583,8 +1815,14 @@ export function BenchmarksPage({
 
           {examplesRes.data?.problem && (
             <Alert>
-              <AlertTitle>Partial data warning</AlertTitle>
-              <AlertDescription className="text-xs break-words">{examplesRes.data.problem}</AlertDescription>
+              <AlertTitle>
+                {selectExample ? 'Some benchmark details are unavailable' : 'Partial data warning'}
+              </AlertTitle>
+              <AlertDescription className="text-xs break-words">
+                {selectExample
+                  ? 'You can still choose from the examples shown or use another source.'
+                  : examplesRes.data.problem}
+              </AlertDescription>
             </Alert>
           )}
 
@@ -1592,18 +1830,20 @@ export function BenchmarksPage({
           {step === 1 && !studyId && (
             <Panel
               title={embedded ? 'Choose a session' : '1. Choose a session source'}
-              description="Upload a local session export, pick traced workspace sessions, or reuse an already-redacted example."
+              description={
+                selectExample
+                  ? 'Reuse a registered example or register a session you have permission to share.'
+                  : 'Upload a local session export, pick traced workspace sessions, or reuse an already-redacted example.'
+              }
               source={`${kit.catalog}.cap_evals.benchmark_examples and workspace trace tables, read as you (OBO)`}
               icon={<FileUp />}
               iconTone="primary"
             >
-              {examples.length > 0 && (
+              {!selectExample && examples.length > 0 && (
                 <div className="mb-4 rounded-md border border-border/70 bg-muted/30 p-3 space-y-2">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-medium text-foreground">Resume existing example</span>
-                    <span className="text-[11px] text-muted-foreground">
-                      {embedded ? 'Select an example to add it to this study' : 'Jump straight to Step 3'}
-                    </span>
+                    <span className="text-[11px] text-muted-foreground">Jump straight to Step 3</span>
                   </div>
                   <div className="flex flex-wrap gap-1.5">
                     {examples.slice(0, 6).map((ex) => (
@@ -1621,29 +1861,57 @@ export function BenchmarksPage({
                   </div>
                 </div>
               )}
-              <Tabs value={sourceMode} onValueChange={(v) => setSourceMode(v as SourceMode)} className="space-y-4">
+              <Tabs
+                value={sourceMode}
+                onValueChange={(v) => {
+                  setSourceMode(v as SourceMode);
+                  if (v === 'workspace') setRequestedSessions(true);
+                  setIntakeError(null);
+                }}
+                className="space-y-4"
+              >
                 <TabsList className="h-auto max-w-full flex-wrap">
-                  <TabsTrigger value="upload">Upload local file</TabsTrigger>
+                  {selectExample ? (
+                    <TabsTrigger value="existing" data-testid="existing-tab">
+                      Saved examples{examplesRes.loading || examplesRes.error ? '' : ` (${examples.length})`}
+                    </TabsTrigger>
+                  ) : (
+                    <TabsTrigger value="upload">Upload local file</TabsTrigger>
+                  )}
                   <TabsTrigger value="workspace" data-testid="workspace-tab">
                     Pick from workspace
                   </TabsTrigger>
-                  <TabsTrigger value="existing">Use existing example ({examples.length})</TabsTrigger>
+                  {selectExample ? (
+                    <TabsTrigger value="upload" data-testid="upload-tab">
+                      Upload or paste
+                    </TabsTrigger>
+                  ) : (
+                    <TabsTrigger value="existing">Use existing example ({examples.length})</TabsTrigger>
+                  )}
                 </TabsList>
 
                 <TabsContent value="upload" className="space-y-4">
-                  <Alert>
-                    <AlertTitle>Raw staging lifecycle (OBO PUT only)</AlertTitle>
-                    <AlertDescription className="text-xs leading-relaxed">
-                      <p>
-                        Uploaded files are written directly under your Databricks identity to the ephemeral{' '}
-                        <code>cap_evals.upload_inbox/_staging/&lt;example_id&gt;/</code> inbox (stored trajectories in{' '}
-                        <code>benchmark_sessions</code> remain private to <code>cap-eval</code>). Raw bytes are
-                        unredacted briefly until <code>cap-benchmark-intake</code> runs immediately to redact
-                        credentials into ATIF-v1.7 and delete <code>_staging/</code>. Stale staging folders are swept
-                        automatically. Maximum size: <strong>10 MiB</strong>.
-                      </p>
-                    </AlertDescription>
-                  </Alert>
+                  {selectExample ? (
+                    <p className="text-sm">
+                      Choose a session export up to 10 MiB. Remove secrets and personal data first. Other approvers can
+                      read the raw upload in temporary storage until cleanup. You’ll review the example before
+                      uploading.
+                    </p>
+                  ) : (
+                    <Alert>
+                      <AlertTitle>Raw staging lifecycle (OBO PUT only)</AlertTitle>
+                      <AlertDescription className="text-xs leading-relaxed">
+                        <p>
+                          Uploaded files are written directly under your Databricks identity to the ephemeral{' '}
+                          <code>cap_evals.upload_inbox/_staging/&lt;example_id&gt;/</code> inbox (stored trajectories in{' '}
+                          <code>benchmark_sessions</code> remain private to <code>cap-eval</code>). Raw bytes are
+                          unredacted briefly until <code>cap-benchmark-intake</code> runs immediately to redact
+                          credentials into ATIF-v1.7 and delete <code>_staging/</code>. Stale staging folders are swept
+                          automatically. Maximum size: <strong>10 MiB</strong>.
+                        </p>
+                      </AlertDescription>
+                    </Alert>
+                  )}
 
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <label className="space-y-1.5 text-sm">
@@ -1651,6 +1919,7 @@ export function BenchmarksPage({
                       <select
                         className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
                         value={uploadKind}
+                        data-testid="session-export-format"
                         onChange={(e) => setUploadKind(e.target.value as UploadSourceKind)}
                       >
                         <option value="claude_code">Claude Code session JSONL</option>
@@ -1664,23 +1933,65 @@ export function BenchmarksPage({
                       <input
                         type="file"
                         accept=".jsonl,.json,.txt"
+                        data-testid="session-export-file"
+                        disabled={Boolean(pastedExport)}
                         className="w-full rounded-md border border-border bg-background px-3 py-1.5 text-sm file:mr-3 file:rounded file:border-0 file:bg-secondary file:px-2.5 file:py-1 file:text-xs file:font-medium"
-                        onChange={(e) => handleFileChange(e.target.files?.[0] ?? null)}
+                        onChange={(e) => {
+                          handleFileChange(e.target.files?.[0] ?? null);
+                          if (selectExample) e.target.value = '';
+                        }}
                       />
                     </label>
                   </div>
 
+                  {selectExample && !uploadFile && (
+                    <label className="block space-y-1.5 text-sm">
+                      <span className="font-medium">Or paste a session export</span>
+                      <textarea
+                        data-testid="session-export-paste"
+                        rows={4}
+                        spellCheck={false}
+                        autoComplete="off"
+                        className="block w-full min-w-0 resize-y rounded-md border bg-background px-3 py-2 font-mono text-xs"
+                        placeholder="Paste JSONL or MLflow trace JSON here. It stays out of chat."
+                        value={pastedExport}
+                        onChange={(event) => setPastedExport(event.target.value)}
+                      />
+                    </label>
+                  )}
                   {fileError && <Failed error={fileError} />}
-                  {uploadFile && (
-                    <div className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
-                      Ready to upload <strong className="text-foreground">{uploadFile.name}</strong> (
-                      {(uploadFile.size / 1024).toFixed(1)} KiB) as <code>{uploadKind}</code>.
+                  {exportData && !fileError && (
+                    <div className="break-all rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground">
+                      <strong className="text-foreground">{exportName}</strong> ({(exportData.size / 1024).toFixed(1)}{' '}
+                      KiB) · <code>{uploadKind}</code>
                     </div>
                   )}
 
-                  <div className="flex justify-end">
-                    <Button disabled={!uploadFile || !!fileError} onClick={() => setStep(2)}>
-                      {embedded ? 'Label this example' : 'Continue to Step 2: Label & Intake'}
+                  <div className="flex flex-wrap justify-end gap-2">
+                    {selectExample && (uploadFile || pastedExport) && (
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        data-testid="session-export-remove"
+                        onClick={() => handleFileChange(null)}
+                      >
+                        Remove export
+                      </Button>
+                    )}
+                    <Button
+                      type="button"
+                      data-testid="session-export-review"
+                      disabled={!exportData || !!fileError}
+                      onClick={() => {
+                        if (selectExample) {
+                          setExampleId(availableExampleId(`ex-${Date.now().toString(36)}`, existingIds));
+                          setIntakeError(null);
+                          setUploadReviewed(false);
+                        }
+                        setStep(2);
+                      }}
+                    >
+                      {embedded ? 'Review example' : 'Continue to Step 2: Label & Intake'}
                     </Button>
                   </div>
                 </TabsContent>
@@ -1730,14 +2041,31 @@ export function BenchmarksPage({
                       </Button>
                     </div>
                   )}
-                  {sessionsRes.data?.notes.map((note) => (
+                  {selectExample && sessionNotes.length > 0 && (
                     <div
-                      key={note}
-                      className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground"
+                      role="status"
+                      className="rounded-md border bg-muted/35 p-3 text-sm"
+                      data-testid="session-access"
                     >
-                      {note}
+                      {tracesDenied && 'Your account can’t read workspace traces (agent_turns). '}
+                      {reviewDenied && 'Your account can’t read sessions from the review queue (session_review). '}
+                      {!tracesDenied && !reviewDenied && 'Some workspace sessions couldn’t be loaded. '}
+                      {tracesDenied && reviewAvailable
+                        ? 'You can still select sessions from the review queue (session_review) below.'
+                        : filteredSessions.length > 0
+                          ? 'You can still select the available sessions below.'
+                          : 'You can use a saved example or upload a session export.'}
                     </div>
-                  ))}
+                  )}
+                  {!selectExample &&
+                    sessionNotes.map((note) => (
+                      <div
+                        key={note}
+                        className="rounded-md border border-border bg-muted/35 px-3 py-2 text-xs text-muted-foreground"
+                      >
+                        {note}
+                      </div>
+                    ))}
 
                   {allowMany && (filteredSessions.length > 0 || picks.length > 0) && (
                     <div className="flex flex-wrap items-center gap-2">
@@ -1769,9 +2097,30 @@ export function BenchmarksPage({
                   {sessionsRes.loading ? (
                     <Loading rows={3} />
                   ) : sessionsRes.error ? (
-                    <Failed error={sessionsRes.error} />
+                    selectExample ? (
+                      <div role="alert" className="space-y-2 text-sm">
+                        <p>Couldn’t load workspace sessions. You can still use a session ID or a local export.</p>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          data-testid="workspace-reload"
+                          onClick={sessionsRes.reload}
+                        >
+                          Retry workspace sessions
+                        </Button>
+                      </div>
+                    ) : (
+                      <Failed error={sessionsRes.error} />
+                    )
                   ) : filteredSessions.length > 0 ? (
-                    <div className="rounded-md border border-border overflow-x-auto">
+                    <div
+                      className={
+                        selectExample
+                          ? 'max-h-80 overflow-auto rounded-md border border-border'
+                          : 'rounded-md border border-border overflow-x-auto'
+                      }
+                    >
                       <Table>
                         <TableHeader>
                           <TableRow>
@@ -1819,7 +2168,11 @@ export function BenchmarksPage({
                                 </TableCell>
                                 <TableCell>
                                   <Badge variant="secondary" className="text-[11px]">
-                                    {s.sourceKind}
+                                    {selectExample
+                                      ? s.sourceKind === 'session_review'
+                                        ? 'Review queue'
+                                        : 'Workspace trace'
+                                      : s.sourceKind}
                                   </Badge>
                                 </TableCell>
                                 <TableCell className="text-xs">{s.codingAgent ?? '—'}</TableCell>
@@ -1852,6 +2205,11 @@ export function BenchmarksPage({
                         </TableBody>
                       </Table>
                     </div>
+                  ) : selectExample ? (
+                    <p className="text-sm text-muted-foreground">
+                      No sessions to show. Enter a session ID you can access, choose a saved example or upload an
+                      export.
+                    </p>
                   ) : (
                     <Nothing title="No workspace sessions are visible for this selection.">
                       If the kit cannot read Unity Gateway transcripts, this list stays empty even when usage and cost
@@ -1867,10 +2225,14 @@ export function BenchmarksPage({
                         className="w-full rounded-md border border-border bg-background px-2.5 py-2 text-sm"
                         data-testid="workspace-manual-kind"
                         value={manualSessionKind}
-                        onChange={(e) => setManualSessionKind(e.target.value as 'agent_turns' | 'session_review')}
+                        onChange={(e) => setManualSource(e.target.value as WorkspaceSessionOption['sourceKind'])}
                       >
-                        <option value="agent_turns">cap_traces.agent_turns</option>
-                        <option value="session_review">cap_evals.session_review</option>
+                        <option value="agent_turns" disabled={tracesDenied}>
+                          cap_traces.agent_turns
+                        </option>
+                        <option value="session_review" disabled={reviewDenied}>
+                          cap_evals.session_review
+                        </option>
                       </select>
                     </label>
                     <label className="space-y-1 text-xs">
@@ -1898,8 +2260,11 @@ export function BenchmarksPage({
                     </label>
                     <Button
                       data-testid="workspace-manual-review"
-                      disabled={!validSession({ sourceKind: manualSessionKind, sessionId: manualSessionId })}
-                      onClick={() => setStep(2)}
+                      disabled={!manualSessionValid}
+                      onClick={() => {
+                        setManualSource(manualSessionKind);
+                        setStep(2);
+                      }}
                     >
                       {embedded ? 'Label this example' : 'Continue to Step 2'}
                     </Button>
@@ -1909,6 +2274,21 @@ export function BenchmarksPage({
                 <TabsContent value="existing">
                   {examplesRes.loading ? (
                     <Loading rows={3} />
+                  ) : selectExample && examplesRes.error ? (
+                    <div role="alert" className="space-y-2 text-sm">
+                      <p>Couldn’t load saved examples. You can still choose a workspace session or a local export.</p>
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        data-testid="existing-reload"
+                        onClick={examplesRes.reload}
+                      >
+                        Retry saved examples
+                      </Button>
+                    </div>
+                  ) : selectExample ? (
+                    <RegisteredExamples examples={examples} onSelect={selectExample} onSelectMany={selectMany} />
                   ) : examplesRes.error ? (
                     <Failed error={examplesRes.error} />
                   ) : examples.length === 0 ? (
@@ -1953,7 +2333,7 @@ export function BenchmarksPage({
                               </TableCell>
                               <TableCell className="text-right">
                                 <Button size="sm" variant="outline" onClick={() => selectExistingExample(ex)}>
-                                  {embedded ? 'Add to study' : 'Use in Step 3'}
+                                  Use in Step 3
                                 </Button>
                               </TableCell>
                             </TableRow>
@@ -1972,15 +2352,19 @@ export function BenchmarksPage({
             <Panel
               title={
                 batch
-                  ? `Review ${picks.length} workspace sessions`
+                  ? picks.length === 1
+                    ? 'Review workspace session'
+                    : `Review ${picks.length} workspace sessions`
                   : embedded
                     ? 'Label and register your example'
                     : '2. Label example & run intake (zero model tokens)'
               }
               description={
-                batch
-                  ? 'Intake redacts credentials and registers each session under your sign-in as a reusable example. It uses no model tokens.'
-                  : 'Redacts credentials from the session, records it under your sign-in as a reusable benchmark example, and cleans up temporary upload files (zero model tokens).'
+                selectExample
+                  ? 'Registration saves a reusable example under your account and removes detected credentials. Only register sessions you’re allowed to share. This runs a job without model calls.'
+                  : batch
+                    ? 'Intake redacts credentials and registers each session under your sign-in as a reusable example. It uses no model tokens.'
+                    : 'Redacts credentials from the session, records it under your sign-in as a reusable benchmark example, and cleans up temporary upload files (zero model tokens).'
               }
               source="cap-benchmark-intake (zero tokens, no Sandbox); OBO PUT staging when uploading a file"
               icon={<Database />}
@@ -1991,10 +2375,12 @@ export function BenchmarksPage({
                   Source:{' '}
                   {sourceMode === 'upload' ? (
                     <strong className="text-foreground">
-                      Local {uploadKind} file ({uploadFile ? uploadFile.name : 'none selected'})
+                      {exportData ? exportName : 'No file selected'} · {uploadKind}
                     </strong>
                   ) : batch ? (
-                    <strong className="text-foreground">{picks.length} workspace sessions</strong>
+                    <strong className="text-foreground">
+                      {picks.length} workspace {picks.length === 1 ? 'session' : 'sessions'}
+                    </strong>
                   ) : (
                     <strong className="text-foreground">
                       {selectedSession?.sourceKind ?? manualSessionKind} ·{' '}
@@ -2056,41 +2442,60 @@ export function BenchmarksPage({
                       </>
                     )}
 
-                    <label className="space-y-1 text-sm">
-                      <span className="font-medium">Work type (optional)</span>
-                      <input
-                        type="text"
-                        className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                        value={workType}
-                        onChange={(e) => setWorkType(e.target.value)}
-                        placeholder="e.g. sql-migration, bug-fix"
-                      />
-                    </label>
+                    {!(selectExample && sourceMode === 'upload') && (
+                      <label className="space-y-1 text-sm">
+                        <span className="font-medium">Work type (optional)</span>
+                        <input
+                          type="text"
+                          className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                          value={workType}
+                          onChange={(e) => setWorkType(e.target.value)}
+                          placeholder="e.g. sql-migration, bug-fix"
+                        />
+                      </label>
+                    )}
                   </div>
 
-                  <label className="block space-y-1 text-sm">
-                    <span className="font-medium">
-                      Benchmark goal (what capability or failure mode should this test?)
-                    </span>
-                    <input
-                      type="text"
-                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                      value={suiteGoal}
-                      onChange={(e) => setSuiteGoal(e.target.value)}
-                      placeholder="e.g. Catch silent schema drift when rewriting Unity Catalog views"
-                    />
-                  </label>
+                  {selectExample && sourceMode === 'upload' ? (
+                    <label className="flex items-start gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        className="mt-1 shrink-0"
+                        data-testid="session-export-consent"
+                        checked={uploadReviewed}
+                        onChange={(event) => setUploadReviewed(event.target.checked)}
+                      />
+                      I’ve reviewed this export and can share it. Other approvers can read the raw upload until cleanup.
+                    </label>
+                  ) : (
+                    <>
+                      <label className="block space-y-1 text-sm">
+                        <span className="font-medium">
+                          {selectExample
+                            ? 'Goal to save with the example (optional)'
+                            : 'Benchmark goal (what capability or failure mode should this test?)'}
+                        </span>
+                        <input
+                          type="text"
+                          className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                          value={suiteGoal}
+                          onChange={(e) => setSuiteGoal(e.target.value)}
+                          placeholder="e.g. Catch silent schema drift when rewriting Unity Catalog views"
+                        />
+                      </label>
 
-                  <label className="block space-y-1 text-sm">
-                    <span className="font-medium">Notes (optional, credential-redacted on write)</span>
-                    <textarea
-                      rows={3}
-                      className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
-                      value={notes}
-                      onChange={(e) => setNotes(e.target.value)}
-                      placeholder="Key expectations, edge cases, or why this session was good/bad..."
-                    />
-                  </label>
+                      <label className="block space-y-1 text-sm">
+                        <span className="font-medium">Notes (optional, credential-redacted on write)</span>
+                        <textarea
+                          rows={3}
+                          className="w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+                          value={notes}
+                          onChange={(e) => setNotes(e.target.value)}
+                          placeholder="Key expectations, edge cases, or why this session was good/bad..."
+                        />
+                      </label>
+                    </>
+                  )}
                 </fieldset>
 
                 {!embedded && (
@@ -2364,17 +2769,24 @@ export function BenchmarksPage({
                 )}
 
                 {intakeError && <Failed error={intakeError} />}
+                {selectExample && intakeActive && (
+                  <p role="status" className="text-sm">
+                    Keep the picker open to attach the results. If you leave, submitted jobs may finish. Check
+                    Benchmarks → Recent runs before retrying.
+                  </p>
+                )}
                 {intakeRun !== null && (
                   <BenchmarkRunWatch
                     key={intakeRun}
                     run={intakeRun}
-                    expectedExample={currentPick?.exampleId}
+                    expectedExample={currentPick?.exampleId ?? (selectExample ? exampleId.trim() : undefined)}
+                    allowMissingSummary={batch && picks.length === 1}
                     onDone={onIntakeDone}
                     onPause={
-                      currentPick
+                      currentPick && !selectExample
                         ? () => {
-                            batchController.current?.abort();
-                            batchController.current = null;
+                            intakeController.current?.abort();
+                            intakeController.current = null;
                             setIntakeBusy(false);
                             setIntakeRun(null);
                             setPicks(
@@ -2395,7 +2807,14 @@ export function BenchmarksPage({
                 )}
 
                 <div className="flex flex-wrap gap-2 items-center justify-between pt-2">
-                  <Button variant="outline" disabled={intakeBusy || intakeRun !== null} onClick={() => setStep(1)}>
+                  <Button
+                    variant="outline"
+                    disabled={intakeBusy || intakeRun !== null}
+                    onClick={() => {
+                      setUploadReviewed(false);
+                      setStep(1);
+                    }}
+                  >
                     {embedded ? 'Change source' : 'Back to Step 1'}
                   </Button>
                   {batch && registered.length > 0 && !intakeActive && (
@@ -2414,7 +2833,7 @@ export function BenchmarksPage({
                   )}
                   {(!batch || registered.length < picks.length) && (
                     <Button
-                      data-testid={sourceMode === 'workspace' ? 'workspace-intake' : undefined}
+                      data-testid={sourceMode === 'workspace' ? 'workspace-intake' : 'session-export-upload'}
                       disabled={
                         intakeActive ||
                         !hasIntakeSource ||
@@ -2480,9 +2899,6 @@ export function BenchmarksPage({
                               {ex.exampleId} ({ex.label})
                             </option>
                           ))}
-                          {primaryExampleId && !generationExamples.some((ex) => ex.exampleId === primaryExampleId) && (
-                            <option value={primaryExampleId}>{primaryExampleId}</option>
-                          )}
                         </select>
                       </label>
 
@@ -2678,6 +3094,12 @@ export function BenchmarksPage({
                         Fix the named metric validation errors in Step 2 before starting generation.
                       </div>
                     )}
+                    {selectionUnavailable && !examplesRes.loading && (
+                      <p role="alert" className="text-xs text-destructive">
+                        A selected example is unavailable or has expired. Choose your examples again before starting
+                        generation.
+                      </p>
+                    )}
                     {genError && <Failed error={genError} />}
                     {genRun !== null && <BenchmarkRunWatch run={genRun} onDone={onGenerateDone} />}
 
@@ -2688,6 +3110,7 @@ export function BenchmarksPage({
                         genRun !== null ||
                         !costConfirmed ||
                         !previewState.data ||
+                        selectionUnavailable ||
                         !primaryExampleId.trim() ||
                         !taskSlug.trim() ||
                         !model.trim() ||

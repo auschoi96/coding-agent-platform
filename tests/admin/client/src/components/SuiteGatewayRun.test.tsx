@@ -3,8 +3,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { readSnapshot, snapshotYaml, SuiteGatewayRun } from '@/components/SuiteGatewayRun';
 import { RollbackPartDialog } from '@/components/RollbackPartDialog';
 import { KitContext } from '@/lib/kit';
-import type { ActionConfirmCardData, PrepareActionResponse } from '@app/shared/action-types';
+import { SPEND_COUNTING_NOTE, type ActionConfirmCardData, type PrepareActionResponse } from '@app/shared/action-types';
 import type { BenchmarkSuiteSummary } from '@app/shared/benchmark-types';
+import type { ConfigView } from '@app/shared/cc-types';
 import type { PartHistoryEntry } from '@app/shared/parts-types';
 import { installTestDom, mountReact } from '../lib/test-dom';
 
@@ -60,6 +61,9 @@ const current = 'a'.repeat(64);
 const first = 'b'.repeat(64);
 const older = first.slice(0, -1) + 'c';
 const archived = 'd'.repeat(64);
+const codex = 'kit.cap_gateway.coding_codex';
+const astra = 'kit.cap_gateway.coding_astra';
+const configUrl = '/api/cc/config';
 const historyUrl = '/api/cc/parts/history?partKind=';
 const prepareUrl = '/api/cc/actions/prepare';
 const previewUrl = '/api/cc/draft/quick-preview';
@@ -93,6 +97,27 @@ function history(
   partKind = 'coding_agent_config'
 ) {
   return { currentDigest, entries, partKind, partName: null, upgradeNote: null };
+}
+
+function config(service: string, models = [codex, astra]): ConfigView {
+  return {
+    updateTime: null,
+    updatedUserId: null,
+    specVersion: null,
+    defaultAgent: 'CODING_AGENT_CLAUDE_CODE',
+    agents: [
+      {
+        agent: 'CODING_AGENT_CODEX',
+        source: 'model_services',
+        location: null,
+        defaults: { default_model: service },
+        models,
+      },
+    ],
+    mcpServers: [],
+    skills: [],
+    otherFields: [],
+  };
 }
 
 function prepared(overrides: Partial<ActionConfirmCardData> = {}): PrepareActionResponse {
@@ -130,6 +155,24 @@ function prepared(overrides: Partial<ActionConfirmCardData> = {}): PrepareAction
       ...overrides,
     },
   };
+}
+
+function codexReview(service: typeof codex | typeof astra) {
+  const override = service === astra;
+  return prepared({
+    job_key: 'cap_harbor_codex',
+    gateway_config_inputs: current,
+    studio_suite_key: 'a'.repeat(64),
+    previous_suite_run_id: null,
+    params_summary:
+      `job=cap_harbor_codex suite=${suite.suitePath} gateway_config_inputs=${current} arms=current ` +
+      'attempts=1 n_concurrent=2 est_cost=unknown ' +
+      (override ? `model=openai/${astra} effort=high ` : '') +
+      'studio_suite=' +
+      'b'.repeat(64),
+    spend_counting_note:
+      SPEND_COUNTING_NOTE + (override ? ` Codex uses openai/${astra} with high reasoning effort.` : ''),
+  });
 }
 
 type Node = ReturnType<typeof installTestDom>['container'];
@@ -225,6 +268,20 @@ async function open(selected = suite) {
   expect(requests()).toEqual([{ method: 'GET', url: historyUrl + 'coding_agent_config' }]);
 }
 
+async function openGuided() {
+  reply(history());
+  await act(async () => {
+    mounted = mountReact(
+      <KitContext.Provider value={kit}>
+        <SuiteGatewayRun suite={suite} reviewedInputsDigest={current} />
+      </KitContext.Provider>,
+      dom.container
+    );
+    await Promise.resolve();
+  });
+  expect(requests()).toEqual([{ method: 'GET', url: historyUrl + 'coding_agent_config' }]);
+}
+
 beforeEach(() => {
   dom = installTestDom();
   fetchMock.mockReset().mockResolvedValue(Response.json({ error: 'Unplanned request' }, { status: 500 }));
@@ -280,40 +337,152 @@ describe('Gateway snapshot references', () => {
 });
 
 describe('Gateway cost review', () => {
-  it('shows the required runner model through guided review without requesting a model override', async () => {
-    reply(history());
-    await act(async () => {
-      mounted = mountReact(
-        <KitContext.Provider value={kit}>
-          <SuiteGatewayRun suite={suite} reviewedInputsDigest={current} />
-        </KitContext.Provider>,
-        dom.container
-      );
-      await Promise.resolve();
-    });
-    expect(dom.container.textContent).toContain('anthropic/kit.cap_gateway.coding_default');
+  it('checks the published default only for guided Codex, refreshes it and keeps Claude independent', async () => {
+    await openGuided();
+    reply(config(astra));
     await choose('cap_harbor_codex', 'Coding agent');
-    expect(dom.container.textContent).not.toContain('coding_default');
-    expect(dom.container.textContent).toContain('openai/kit.cap_gateway.coding_codex');
+    expect(requests().at(-1)).toEqual({ method: 'GET', url: configUrl });
+    expect(dom.container.textContent).toContain('openai/' + astra);
+    expect(dom.container.textContent).toContain('high reasoning effort');
+    expect(dom.container.textContent).not.toContain(codex);
+    reply(history());
+    reply(config(codex));
+    await click('Refresh');
+    expect(dom.container.textContent).toContain('openai/' + codex);
+    expect(dom.container.textContent).not.toContain('high reasoning effort');
+    expect(dom.container.textContent).not.toContain(astra);
+    await choose('cap_harbor_regression', 'Coding agent');
+    expect(dom.container.textContent).toContain('anthropic/kit.cap_gateway.coding_default');
+    expect(requests().filter((r) => r.url === configUrl)).toHaveLength(2);
     expect(posts()).toEqual([]);
-    reply({ error: 'The selected agent’s default model does not match the required runner model.' }, 409);
-    await click(verify);
-    expect(dom.container.textContent).toContain('default model does not match');
-    expect(dom.container.textContent).not.toContain('Confirm and start');
-    reply(
-      prepared({
-        job_key: 'cap_harbor_codex',
-        gateway_config_inputs: current,
-        studio_suite_key: 'a'.repeat(64),
-        previous_suite_run_id: null,
-      })
+  });
+
+  it.each([
+    ['missing', null, 200],
+    ['denied', { error: 'private body' }, 403],
+    ['malformed', { agents: {} }, 200],
+    ['unlisted', config(astra, [codex]), 200],
+    ['different catalog', config('other.cap_gateway.coding_astra', ['other.cap_gateway.coding_astra']), 200],
+    ['ambiguous', { agents: [...config(astra).agents, ...config(codex).agents] }, 200],
+  ] as const)('does not assume a model when the published Codex default is %s', async (_, body, status) => {
+    await openGuided();
+    reply(body, status);
+    await choose('cap_harbor_codex', 'Coding agent');
+    expect(dom.container.textContent).toContain('published Codex default is unavailable');
+    expect(dom.container.textContent).not.toMatch(
+      /coding_codex|coding_astra|\bSol\b|high reasoning effort|private body/
     );
+    expect(button(verify).disabled).toBe(false);
+    expect(posts()).toEqual([]);
+  });
+
+  it('discards a late Codex preview when the user switches back to Claude', async () => {
+    await openGuided();
+    const finish = deferReply();
+    await choose('cap_harbor_codex', 'Coding agent');
+    expect(dom.container.textContent).toContain('Checking the published Codex default');
+    expect(dom.container.textContent).not.toContain(codex);
+    await choose('cap_harbor_regression', 'Coding agent');
+    await finish(config(astra));
+    expect(dom.container.textContent).toContain('anthropic/kit.cap_gateway.coding_default');
+    expect(dom.container.textContent).not.toContain(astra);
+  });
+
+  it.each([codex, astra] as const)(
+    'shows the verified %s through guided review without requesting an override',
+    async (service) => {
+      await openGuided();
+      expect(dom.container.textContent).toContain('anthropic/kit.cap_gateway.coding_default');
+      reply(config(service));
+      await choose('cap_harbor_codex', 'Coding agent');
+      expect(dom.container.textContent).not.toContain('coding_default');
+      expect(dom.container.textContent).toContain('openai/' + service);
+      expect(posts()).toEqual([]);
+      reply({ error: 'The selected agent’s default model does not match the required runner model.' }, 409);
+      await click(verify);
+      expect(dom.container.textContent).toContain('default model does not match');
+      expect(dom.container.textContent).not.toContain('Confirm and start');
+      expect(dom.container.textContent).not.toContain(service);
+      reply(codexReview(service));
+      await click(verify);
+      expect(posts()).toHaveLength(2);
+      expect(posts()[1].body).toEqual({
+        action_name: 'launch_eval_run',
+        studio_suite: true,
+        params: {
+          job_key: 'cap_harbor_codex',
+          suite: suite.suitePath,
+          gateway_config_inputs: current,
+          attempts: 1,
+          n_concurrent: 2,
+          arms: [],
+        },
+      });
+      expect(dom.container.textContent).toContain('Verified Codex model for this review openai/' + service);
+      expect(dom.container.textContent.includes('high reasoning effort')).toBe(service === astra);
+      expect(button('Confirm and start').disabled).toBe(true);
+    }
+  );
+
+  it.each([
+    [codex, astra],
+    [astra, codex],
+  ] as const)(
+    'replaces a stale %s preview with the reviewed %s and reloads after cancellation',
+    async (before, reviewed) => {
+      await openGuided();
+      reply(config(before));
+      await choose('cap_harbor_codex', 'Coding agent');
+      expect(dom.container.textContent).toContain('Published Codex default openai/' + before);
+      reply(codexReview(reviewed));
+      await click(verify);
+      expect(dom.container.textContent).toContain('Verified Codex model for this review openai/' + reviewed);
+      expect(dom.container.textContent).not.toContain(before);
+      expect(dom.container.textContent.includes('high reasoning effort')).toBe(reviewed === astra);
+      reply(null);
+      await click('Cancel');
+      expect(requests().at(-1)?.url).toBe(configUrl);
+      expect(dom.container.textContent).toContain('published Codex default is unavailable');
+      expect(dom.container.textContent).not.toMatch(/coding_codex|coding_astra|high reasoning effort/);
+      expect(posts()).toHaveLength(1);
+    }
+  );
+
+  it('keeps signed Astra visible during a rerun decision even when the config preview arrives late', async () => {
+    await openGuided();
+    const finish = deferReply();
+    await choose('cap_harbor_codex', 'Coding agent');
+    const reviewed = codexReview(astra);
+    reviewed.card.previous_suite_run_id = '1234';
+    reply(reviewed);
     await click(verify);
-    expect(posts()).toHaveLength(2);
-    expect(posts()[1].body).toMatchObject({ studio_suite: true, params: { job_key: 'cap_harbor_codex' } });
-    expect(posts()[1].body).not.toHaveProperty('params.model');
-    expect(dom.container.textContent).toContain('openai/kit.cap_gateway.coding_codex');
+    await finish(config(codex));
+    expect(dom.container.textContent).toContain('Verified Codex model for this review openai/' + astra);
+    expect(dom.container.textContent).toContain('high reasoning effort');
+    expect(dom.container.textContent).not.toContain(codex);
+    await click('Review a new run');
+    expect(dom.container.textContent).toContain(`Codex uses openai/${astra} with high reasoning effort.`);
     expect(button('Confirm and start').disabled).toBe(true);
+  });
+
+  it.each([
+    { params_summary: '' },
+    { params_summary: codexReview(codex).card.params_summary },
+    { spend_counting_note: SPEND_COUNTING_NOTE },
+    { params_summary: codexReview(astra).card.params_summary.replace('effort=high', 'effort=medium') },
+    { params_summary: codexReview(astra).card.params_summary.replace(astra, 'other.cap_gateway.coding_astra') },
+    { params_summary: codexReview(astra).card.params_summary.replace('effort=high', 'effort=high effort=high') },
+    { spend_counting_note: codexReview(astra).card.spend_counting_note.replace(astra, codex) },
+  ])('withholds a conflicting or incomplete guided Codex review %#', async (patch) => {
+    await openGuided();
+    reply(config(astra));
+    await choose('cap_harbor_codex', 'Coding agent');
+    const reviewed = codexReview(astra);
+    reply({ ...reviewed, card: { ...reviewed.card, ...patch } });
+    await click(verify);
+    expect(dom.container.textContent).toContain('Refresh before trying again');
+    expect(dom.container.textContent).not.toMatch(/coding_codex|coding_astra|high reasoning effort|Confirm and start/);
+    expect(posts()).toHaveLength(1);
   });
 
   it('prepares only the selected suite and full digest, with no launch or cost acknowledgement on selection', async () => {

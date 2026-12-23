@@ -112,6 +112,7 @@ const correctionRequest = z.strictObject({
 });
 const stale = () => new JournalError(409, 'The study changed. Refresh and review the current version.');
 const conflict = () => new JournalError(409, 'The activity changed. Check its progress before continuing.');
+class OwnerRequired extends JournalError {}
 
 function normalize(study: StudySpecRevision, input: StudioOperationCommand): StudioOperationCommand {
   if (
@@ -238,7 +239,7 @@ export function registerStudioOperations(
       asUser(req, async () => {
         const actor = await resolveCurrentUserObo(sql);
         const { latest: study } = await readProposalSnapshot({ ...env, runSql: sql }, id);
-        if (study.owner_user !== actor) throw new JournalError(403, 'Only the study owner can access this activity.');
+        if (study.owner_user !== actor) throw new OwnerRequired(403, 'Only the study owner can access this activity.');
         if (revision !== undefined && study.revision_num !== revision) throw stale();
         return { actor, study };
       });
@@ -298,7 +299,9 @@ export function registerStudioOperations(
         error instanceof JournalError
           ? error.message
           : 'Could not verify study activity. Check the current study before continuing.';
-      res.status(status).json({ error: message });
+      res
+        .status(status)
+        .json({ error: message, ...(error instanceof OwnerRequired && { code: 'STUDY_OWNER_REQUIRED' }) });
     }
   }
 

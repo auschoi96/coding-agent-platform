@@ -28,7 +28,8 @@ import { HarborExamples } from '@/components/HarborExamples';
 import { getNextUnansweredInterviewQuestion, type StudyInterviewQuestion } from '@/lib/study-step-proposal';
 import { interviewQuestion } from '@/lib/interview-question';
 import { studyAttemptTextError } from '../../../../shared/study-types';
-import { assessStudioReadiness } from '../../../../shared/studio-readiness';
+import { assessStudioReadiness, unavailableStudioInventory } from '../../../../shared/studio-readiness';
+import { studioExampleIds } from '../../../../shared/benchmark-types';
 import { StudyDesignPreview } from './StudyDesignPreview';
 import { ProposalEditor, StudioProposalSummary } from './StudioProposalSummary';
 import { studioText } from '@/lib/studio-language';
@@ -36,7 +37,13 @@ import { StudyDocumentPicker } from './StudyDocumentPicker';
 import { BenchmarksPage } from '@/pages/Benchmarks';
 import { StudyStepProposalCard } from '@/components/StudyStepProposalCard';
 import type { AssistantMessage } from '../../../../shared/assistant-types';
-import type { StudyIntakeProposal, StudySpecRevision, StudyStepProposal } from '../../../../shared/study-types';
+import type { StudioSuiteReference } from '../../../../shared/studio-suites';
+import type {
+  StudyArmsPlan,
+  StudyIntakeProposal,
+  StudySpecRevision,
+  StudyStepProposal,
+} from '../../../../shared/study-types';
 
 interface Props {
   study: StudySpecRevision | null;
@@ -54,6 +61,8 @@ interface Props {
   measuring?: boolean;
   initialMessage?: string;
   savedSuiteRequest?: boolean;
+  savedSuite?: StudioSuiteReference;
+  firstPlan?: StudyArmsPlan;
   onDirtyChange?: (dirty: boolean) => void;
   onReview?: (proposal: StudyStepProposal) => void;
   onOpenEditor?: () => void;
@@ -112,8 +121,14 @@ function agentText(text: string) {
 function chatError(error: unknown) {
   if (error instanceof AssistantApiError) {
     if (error.status === 401) return 'Sign in again to continue this conversation.';
+    if (/verify this saved benchmark/i.test(error.message))
+      return 'I couldn’t verify this saved benchmark. Reopen the library to check the current version and proof, or remove it from chat. Your message is still here.';
     if (/could not check the draft/i.test(error.message))
       return 'I couldn’t check this proposal. Review it for sensitive text or shorten it before trying again.';
+    if (/verify every selected example|valid session examples/i.test(error.message))
+      return 'Check that each example is active and readable and that its labels are safe to share. Remove any unavailable examples before retrying.';
+    if (/attach evidence|workspace restrictions/i.test(error.message))
+      return 'I couldn’t check the sharing rules. Remove the attachments or ask your administrator to check access to the study configuration.';
     if (error.status === 403) {
       return /document/i.test(error.message)
         ? 'I can’t check this document. Remove it to continue or ask your administrator for access.'
@@ -174,13 +189,17 @@ export function StudioInterview({
   measuring = false,
   initialMessage,
   savedSuiteRequest,
+  savedSuite,
+  firstPlan,
   onDirtyChange,
 }: Props) {
   const availability = useAssistantAvailability();
   const [input, setInput] = useState(initialMessage ?? '');
+  const [suitePrefill, setSuitePrefill] = useState(savedSuiteRequest ? initialMessage : undefined);
   const [documentKey, setDocumentKey] = useState(0);
   const [attachment, setAttachment] = useState<{ name: string; text: string } | null>(null);
   const [documentSent, setDocumentSent] = useState(false);
+  const [selectedExamples, setSelectedExamples] = useState<string[]>([]);
   const [documentPending, setDocumentPending] = useState(false);
   const onDocumentChange = useCallback((value: { name: string; text: string } | null, pending: boolean) => {
     setAttachment(value);
@@ -192,7 +211,7 @@ export function StudioInterview({
   const reviewed = design ? attachment : null;
   const pendingReview = design && documentPending;
   const canDraft = Boolean(reviewed && !documentSent);
-  const [examples, setExamples] = useState<'closed' | 'open' | 'hidden'>('closed');
+  const [pickingSessions, setPickingSessions] = useState(false);
   const [browsing, setBrowsing] = useState(false);
   const [insertedExample, setInsertedExample] = useState('');
   const browseButton = useRef<HTMLButtonElement>(null);
@@ -218,6 +237,15 @@ export function StudioInterview({
   const request = useRef<AbortController | null>(null);
   const transcript = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
+
+  // On removal, keep edits, attachments and history. Wait for a failed send to restore its draft first.
+  if (suitePrefill && !savedSuiteRequest && !working) {
+    setSuitePrefill(undefined);
+    if (!turns.length) {
+      const text = input.replace(suitePrefill, '');
+      setInput(input.startsWith(suitePrefill + '\n') ? text.slice(1) : text);
+    }
+  }
 
   useLayoutEffect(() => {
     if (!browsing && returnFocus.current) {
@@ -266,8 +294,9 @@ export function StudioInterview({
       setSignedOut(true);
       setResumeFailed(false);
       setTurns([]);
+      setSelectedExamples([]);
       setContinuation(null);
-      setExamples('closed');
+      setPickingSessions(false);
       setBrowsing(false);
       setInsertedExample('');
       setDocumentKey((k) => k + 1);
@@ -321,20 +350,26 @@ export function StudioInterview({
   }, [linkedSession, resuming]);
 
   function attachExamples(ids: string[]) {
+    if (!pickingSessions || signedOut || request.current) return;
     setInput((prev) => {
-      const lines = prev.trim().split('\n');
-      const seen = new Set(lines.map((line) => line.trim()));
-      const added = [...new Set(ids)].map((id) => 'Example ID: ' + id).filter((line) => !seen.has(line));
-      return [prev.trim(), ...added].filter(Boolean).join('\n');
+      const seen = new Set(studioExampleIds(prev));
+      const added = [...new Set(ids)].filter((id) => !seen.has(id)).map((id) => 'Example ID: ' + id);
+      if (!added.length) return prev;
+      return prev + (prev && !prev.endsWith('\n') ? '\n' : '') + added.join('\n');
     });
-    setExamples('closed');
+    setPickingSessions(false);
     composer.current?.focus();
   }
 
   async function send(raw: string, source: 'message' | 'automatic' | 'offline' = 'message') {
-    if (pendingReview || resuming || signedOut) return;
+    if (pendingReview || pickingSessions || resuming || signedOut) return;
     const message = raw.trim() || (canDraft ? 'Draft a benchmark from this document.' : '');
     if (!message || request.current || saving.current || busy || !availability.available) return;
+    // Match the server's limit across the visible summaries and the editable draft.
+    if (design && new Set([...selectedExamples, ...studioExampleIds(message)]).size > 100) {
+      setError('Choose up to 100 session examples. Remove example IDs from this draft or the attached summaries.');
+      return;
+    }
     if (new TextEncoder().encode(message).byteLength > MAX_CHAT_MESSAGE_BYTES) {
       setError('Please shorten your message and send it in parts.');
       return;
@@ -354,6 +389,8 @@ export function StudioInterview({
         sessionId: session,
         message,
         visibleDesign: newProposal?.design,
+        ...(!study && savedSuite ? { studySuite: savedSuite } : {}),
+        ...(design && selectedExamples.length ? { studyExampleIds: selectedExamples } : {}),
         requestOffline: source === 'offline',
         ...(reviewed ? { studyDocument: reviewed } : {}),
         pageContext: {
@@ -369,7 +406,7 @@ export function StudioInterview({
           if (event.type === 'delta') {
             response += event.text;
             setPartial(response);
-          } else if (event.type === 'study_intake_proposal' && !study) {
+          } else if (event.type === 'study_intake_proposal' && !study && !savedSuite) {
             pending = event.proposal;
           } else if (
             event.type === 'study_step_proposal' &&
@@ -381,6 +418,7 @@ export function StudioInterview({
           } else if (event.type === 'done') {
             done = true;
             setSession(event.sessionId);
+            if (design) setSelectedExamples((ids) => [...new Set([...ids, ...studioExampleIds(message)])]);
             if (reviewed) setDocumentSent(true);
             const proposed = Boolean(pending);
             setTurns((prev) => [
@@ -465,9 +503,16 @@ export function StudioInterview({
       ? proposal
       : null;
   const unsaved = Boolean(
-    canDraft || pendingReview || input.trim() || newProposal || edit || working || (!study && turns.length)
+    canDraft ||
+      pendingReview ||
+      pickingSessions ||
+      input.trim() ||
+      newProposal ||
+      edit ||
+      working ||
+      (!study && turns.length)
   );
-  useEffect(() => {
+  useLayoutEffect(() => {
     onDirtyChange?.(unsaved);
   }, [onDirtyChange, unsaved]);
   useEffect(() => {
@@ -488,11 +533,13 @@ export function StudioInterview({
     if (!currentTurn || last?.role !== 'assistant' || working) return null;
     return interviewQuestion(agentText(last.text), !study);
   }, [currentTurn, last, working, study]);
-  // The saved operation owns the decision while it needs attention. Keep
-  // local edits in state, without mounting competing approval controls.
-  const choosingAttachment = pendingReview || examples === 'open';
+  // A pending change to an unlocked draft replaces the saved approval, even
+  // when the change needs manual review. Locked operations keep priority.
+  const choosingAttachment = pendingReview || pickingSessions;
   const discussing = Boolean(step === 10 && activity);
-  const showInterview = !activity && !signedOut && !choosingAttachment;
+  const correctingCriteria = Boolean(edit && study?.status === 'draft' && study.value_card && !study.value_card_digest);
+  const showInterview =
+    (!activity || correctingCriteria || (!study && savedSuite)) && !signedOut && !choosingAttachment;
   const reviewing = showInterview && Boolean(newProposal || edit);
   const showDraftChoices = newProposal?.design && clarification?.choices?.length && !edit;
   const deferQuestion = !showInterview || (reviewing && !showDraftChoices) || last?.proposed;
@@ -523,7 +570,7 @@ export function StudioInterview({
   const foldDetails =
     question && (question.details.length > 200 || question.details === last?.text || question.details.includes('?'));
   const disabled = working || resuming || signedOut || busy || !availability.available;
-  const readyToContinue = !disabled && !pendingReview && !canDraft && !input.trim();
+  const readyToContinue = !disabled && !choosingAttachment && !canDraft && !input.trim();
   const suggestChecks = Boolean(
     prompt && !question && study && step === 4 && study.value_card_digest && !study.metrics?.length
   );
@@ -531,6 +578,7 @@ export function StudioInterview({
     question?.choices ?? (suggestChecks ? ['Draft checks for me', 'Show an example first', 'I don’t know'] : undefined);
   function placeholder() {
     if (signedOut) return 'Sign in to continue…';
+    if (pickingSessions) return 'Add a goal here. Use the session picker for exports…';
     if (pendingReview) return 'Review or remove the document before sending…';
     if (canDraft) return 'What should the benchmark focus on? (optional)';
     if (choices) return 'Or write your own answer…';
@@ -540,8 +588,9 @@ export function StudioInterview({
     if (prompt) return question?.placeholder ?? interviewQuestion(prompt)?.placeholder ?? 'Write your reply…';
     return start && !study ? 'Describe a goal or a task…' : 'Write your reply…';
   }
-  const direct = reviewing && edit && canAccept(edit);
+  const direct = reviewing && !editing && edit && canAccept(edit);
   const proposedTasks = edit?.step === 5 ? edit.payload : edit?.proposedTasks;
+  const taskPlan = study?.arms_plan ?? firstPlan;
   function discardProposal() {
     setProposal(null);
     setEditing(null);
@@ -565,14 +614,21 @@ export function StudioInterview({
           proposal={current}
           onChange={(next) => {
             if (!('step' in next) && next.design) {
-              // Editing the examples or goal invalidates earlier search matches.
+              // Search results depend on the draft. Published agent settings do not.
+              const inventory = next.readiness?.inventory;
               const sameScope =
                 newProposal?.design?.purpose_brief.summary === next.design.purpose_brief.summary &&
+                newProposal.design.purpose_brief.citations === next.design.purpose_brief.citations &&
                 newProposal.design.claims_matrix === next.design.claims_matrix &&
                 newProposal.design.value_card.claims === next.design.value_card.claims;
               setProposal({
                 ...next,
-                readiness: assessStudioReadiness(next.design, sameScope ? next.readiness?.inventory : undefined),
+                readiness: assessStudioReadiness(
+                  next.design,
+                  sameScope || !inventory
+                    ? inventory
+                    : { ...unavailableStudioInventory(), published: inventory.published }
+                ),
               });
             } else setProposal(next);
             setChecked(false);
@@ -644,8 +700,8 @@ export function StudioInterview({
                 <p className="text-xs font-medium text-link">New study</p>
                 <h2 className="text-xl font-semibold tracking-tight sm:text-2xl">{guidance.question}</h2>
                 <p className="max-w-2xl text-muted-foreground">
-                  I’ll draft a reusable benchmark and metrics for your review, prepare the tests and explain the
-                  results.
+                  Describe a goal, attach a document or share a coding session. I’ll draft a reusable benchmark and
+                  metrics for your review, prepare the tests and explain the results.
                 </p>
                 <div className="flex flex-wrap gap-1 sm:gap-2 sm:pt-1" role="group" aria-label="Start with an example">
                   {suggestions.map(({ label, message }) => (
@@ -741,7 +797,7 @@ export function StudioInterview({
             <AssistantMarkdown text={question.details} />
           ))}
       </div>
-      {!signedOut && activity && !discussing && (
+      {!signedOut && activity && !discussing && !correctingCriteria && (
         <div data-testid="studio-activity" hidden={choosingAttachment} className="min-w-0 p-4 sm:px-6 text-sm">
           <ChatSetup.Provider
             value={{
@@ -804,6 +860,8 @@ export function StudioInterview({
               {!!newProposal.subject.example_ids.length && (
                 <p className="break-all">
                   Examples · {newProposal.subject.example_ids.map(escapeInvisibleChars).join(', ')}
+                  {newProposal.design?.claims_matrix.rows.every((r) => r.origin === 'uploaded') &&
+                    ' · The proposed tests use the reviewed briefs. They won’t replay the conversations.'}
                 </p>
               )}
               {newProposal.subject.byo_runtime && (
@@ -816,7 +874,7 @@ export function StudioInterview({
               )}
               {!editing && (
                 <>
-                  {blocked && readiness.execution.verification !== 'offline' && (
+                  {blocked && readiness.execution.verification !== 'offline' && readiness.execution.kind !== 'data' && (
                     <div className="flex flex-wrap gap-2">
                       <Button
                         type="button"
@@ -939,6 +997,7 @@ export function StudioInterview({
                           <li key={row.task_slug}>
                             {escapeInvisibleChars(row.prompt_goal)} ·{' '}
                             {row.claims_covered.map(escapeInvisibleChars).join(', ')}
+                            <p>Pass rule · {escapeInvisibleChars(row.gating_reward_rule)}</p>
                           </li>
                         ))}
                       </ul>
@@ -948,21 +1007,34 @@ export function StudioInterview({
                   {direct && (edit.step === 5 || edit.proposedTasks) && !study?.subject.byo_runtime && (
                     <p className="text-sm text-muted-foreground">
                       {!study?.environment && 'This saves the default Ubuntu environment. '}
-                      {!study?.arms_plan &&
-                        study?.value_card?.claims.every((c) => c.pre_registered_claim === 'baseline') &&
-                        `Current setup only · ${study.value_card.planned_attempts ?? 5} attempts per task. `}
+                      {taskPlan?.baseline_only && (
+                        <>
+                          Current setup only · {taskPlan.job_key === 'cap_harbor_codex' ? 'Codex' : 'Claude Code'}
+                          {taskPlan.current_model && ' · ' + escapeInvisibleChars(taskPlan.current_model)}
+                          {taskPlan.reasoning_effort === 'high' && ' · High reasoning'} · {taskPlan.attempts}{' '}
+                          {taskPlan.attempts === 1 ? 'attempt' : 'attempts'} per task.{' '}
+                        </>
+                      )}
                       Saving won’t start an evaluation.
                     </p>
                   )}
-                  {direct && edit.step === 3 && (
+                  {direct && edit.step === 3 && !correctingCriteria && (
                     <p className="text-sm">
                       Locking fixes these criteria for this study. You can still edit them before locking.
                     </p>
                   )}
+                  {correctingCriteria && direct && !!study?.claims_matrix?.rows.length && (
+                    <p className="text-sm">
+                      Saving updates the matching checks and focus areas (
+                      {study.metrics?.map((metric) => escapeInvisibleChars(metric.name)).join(', ')}). The tasks and
+                      setup stay the same. You’ll review the design again before locking it.
+                    </p>
+                  )}
                   {!direct && !busy && (
                     <p role="status" className="text-sm">
-                      I can’t apply this proposal to the current study. Ask for a revision or dismiss it to return to
-                      your saved work.
+                      {correctingCriteria && !!study?.claims_matrix?.rows.length
+                        ? 'I can’t safely apply this change to the saved design. Ask for a revision that keeps the same checks, tasks and setup, or reject the proposal and edit the design manually.'
+                        : 'I can’t apply this proposal to the current study. Ask for a revision or dismiss it to return to your saved work.'}
                     </p>
                   )}
                 </>
@@ -987,9 +1059,18 @@ export function StudioInterview({
                       size="sm"
                       data-testid="studio-accept-proposal"
                       disabled={!readyToContinue}
-                      onClick={() => void saveAndContinue(() => onAccept(edit), edit.proposedTasks ? 0 : edit.step + 1)}
+                      onClick={() =>
+                        void saveAndContinue(
+                          () => onAccept(edit),
+                          correctingCriteria || edit.proposedTasks ? 0 : edit.step + 1
+                        )
+                      }
                     >
-                      {edit.proposedTasks ? 'Save checks and tasks' : actionLabel[edit.step]}
+                      {correctingCriteria
+                        ? 'Save revised criteria'
+                        : edit.proposedTasks
+                          ? 'Save checks and tasks'
+                          : actionLabel[edit.step]}
                     </Button>
                   </>
                 ) : undefined
@@ -1047,16 +1128,41 @@ export function StudioInterview({
               </Button>
             </div>
           )}
-        {examples !== 'closed' && (
-          <div hidden={examples !== 'open'} className="space-y-2">
+        {design && selectedExamples.length > 0 && !signedOut && (
+          <div
+            className="flex min-w-0 flex-wrap items-center gap-2 text-xs"
+            role="group"
+            aria-label="Sessions for the next message"
+          >
+            <span>Example summaries for the next message</span>
+            {selectedExamples.map((id) => (
+              <Button
+                type="button"
+                key={id}
+                disabled={disabled}
+                size="sm"
+                variant="outline"
+                className="h-auto max-w-full whitespace-normal break-all"
+                aria-label={'Remove example ' + id}
+                onClick={() => setSelectedExamples((all) => all.filter((item) => item !== id))}
+              >
+                {escapeInvisibleChars(id)} ×
+              </Button>
+            ))}
+          </div>
+        )}
+        {pickingSessions && (
+          <div className="min-w-0 space-y-2" data-testid="studio-session-picker">
             <p className="text-xs text-muted-foreground">
-              Choose one or more sessions. Review the example IDs in your message before sending.
+              Review the example IDs in your draft before sending. The study agent can read summaries including the
+              label, goal and work type. Session transcripts stay out of chat.
             </p>
             <BenchmarksPage
               studio={{
                 kind: 'example',
                 onSelect: (id) => attachExamples([id]),
                 onSelectMany: attachExamples,
+                onClose: () => setPickingSessions(false),
               }}
             />
           </div>
@@ -1140,19 +1246,23 @@ export function StudioInterview({
           />
           <div className="flex flex-wrap items-center gap-2">
             <div hidden={!design} className={pendingReview ? 'w-full min-w-0' : 'min-w-0 max-w-full'}>
-              <StudyDocumentPicker key={documentKey} disabled={disabled || !design} onChange={onDocumentChange} />
+              <StudyDocumentPicker
+                key={documentKey}
+                disabled={disabled || !design || pickingSessions}
+                onChange={onDocumentChange}
+              />
             </div>
             <Button
               type="button"
               variant="ghost"
               size="sm"
               data-testid="chat-add-example"
-              disabled={examples !== 'open' && (disabled || pendingReview)}
-              aria-expanded={examples === 'open'}
-              onClick={() => setExamples(examples === 'open' ? 'hidden' : 'open')}
+              disabled={!pickingSessions && (disabled || pendingReview)}
+              aria-expanded={pickingSessions}
+              onClick={() => setPickingSessions(!pickingSessions)}
             >
               <Paperclip className="size-4" aria-hidden="true" />
-              {examples === 'open' ? 'Hide session picker' : 'Attach a session'}
+              {pickingSessions ? 'Close session picker' : 'Attach a session'}
             </Button>
             <div className="ml-auto">
               {working ? (
@@ -1171,7 +1281,7 @@ export function StudioInterview({
                   size="sm"
                   aria-label={canDraft && !input.trim() ? 'Draft benchmark' : 'Send to study agent'}
                   data-testid="studio-send"
-                  disabled={disabled || pendingReview || (!input.trim() && !canDraft)}
+                  disabled={disabled || choosingAttachment || (!input.trim() && !canDraft)}
                 >
                   {canDraft && !input.trim() ? 'Draft benchmark' : 'Send'}{' '}
                   <ArrowUp className="size-4" aria-hidden="true" />

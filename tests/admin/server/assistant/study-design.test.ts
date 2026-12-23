@@ -319,6 +319,14 @@ const study: StudySpecRevision = {
 const explicitTask = { ...task, claims: ['Order-2', 'Refunds'] };
 
 describe('compileRemainingDesign', () => {
+  it('keeps a reviewed summary as context across both intake routes without requesting replay', () => {
+    const subject = { ...attached, example_source: 'summary' as const };
+    const initial = compileStudyDesign(input, subject);
+    const partial = compileRemainingDesign([explicitTask], draft.metrics.slice(0, 1), { ...study, subject });
+    expect(initial.claims_matrix.rows[0].origin).toBe('uploaded');
+    expect(partial.rows[0].origin).toBe('uploaded');
+    expect(subject.example_ids).toEqual(['example-1']);
+  });
   it('maps explicit locked IDs independently of check order and leaves the revision untouched', () => {
     const before = structuredClone(study);
     const rows = [

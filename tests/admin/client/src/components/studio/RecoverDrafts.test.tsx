@@ -25,7 +25,7 @@ function studyFor(cases: string[]) {
       rows: cases.map((task_slug) => ({
         task_slug,
         prompt_goal: 'Add quantities.',
-        gating_reward_rule: 'Exact sum.',
+        gating_reward_rule: 'exact_sum == 1',
         required_metrics: ['exact_sum'],
         report_only_metrics: ['coverage'],
       })),

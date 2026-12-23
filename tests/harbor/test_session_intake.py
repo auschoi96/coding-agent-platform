@@ -256,7 +256,8 @@ def test_convert_mlflow_multi_span_parallel_tools_and_plain_fallback():
                             user_msg,
                             {"role": "tool", "parts": [{"type": "tool_call_response", "id": "tc-1a", "response": "a=1"}]},
                             {"role": "tool", "parts": [{"type": "tool_call_response", "id": "tc-1b", "response": None, "content": "b=2"}]},
-                            {"role": "tool", "parts": [{"type": "tool_call_response", "id": "tc-2", "response": "2 passed"}]},
+                            {"role": "tool", "parts": [{"type": "tool_call_response", "id": "tc-2",
+                             "response": {"status": "2 passed", "access_token": "synthetic-private-field"}}]},
                         ]),
                         "gen_ai.output.messages": json.dumps([
                             {"role": "assistant", "parts": [{"type": "text", "content": "All done."}]},
@@ -276,7 +277,9 @@ def test_convert_mlflow_multi_span_parallel_tools_and_plain_fallback():
         {"source_call_id": "tc-1b", "content": "b=2"},
     ]
     # Round 2 tool response attached to step 3 (not contaminated by replayed tc-1a/tc-1b).
-    assert traj["steps"][2]["observation"]["results"] == [{"source_call_id": "tc-2", "content": "2 passed"}]
+    results = traj["steps"][2]["observation"]["results"]
+    assert len(results) == 1 and results[0]["source_call_id"] == "tc-2"
+    assert json.loads(results[0]["content"]) == {"status": "2 passed", "access_token": "<redacted>"}
     assert traj["steps"][3]["model_name"] == "claude-haiku-5-5"
     assert "supersecretvalue123" not in json.dumps(traj) and "<redacted>" in json.dumps(traj)
 
@@ -288,6 +291,285 @@ def test_convert_mlflow_multi_span_parallel_tools_and_plain_fallback():
 
     with pytest.raises(ValueError):
         si.convert_mlflow({"info": {}, "data": {"spans": []}})
+
+
+@pytest.mark.parametrize("use_messages", [False, True])
+def test_mlflow_nested_conversation_has_one_exchange_and_keeps_child_model(use_messages):
+    # Both spans carry the prompt and reply in docs/evidence/m5-client-tracing.md.
+    prompt, reply = "Check empty CSV", f"Handled {FAKE_BEARER}"
+    io = {"mlflow.spanInputs": json.dumps(prompt), "mlflow.spanOutputs": json.dumps(reply)}
+    parent = {
+        "name": "claude_code_conversation", "span_id": "root", "start_time_unix_nano": "10",
+        "attributes": {"mlflow.spanType": json.dumps("AGENT"), **io},
+    }
+    child = {
+        "name": "llm", "span_id": "model", "parent_span_id": "root", "start_time_unix_nano": "20",
+        "attributes": {"mlflow.llm.model": json.dumps("synthetic-model"), **io},
+    }
+    if use_messages:
+        child["attributes"] = {
+            "gen_ai.response.model": "synthetic-model",
+            "gen_ai.input.messages": [{"role": "user", "content": prompt}],
+            "gen_ai.output.messages": [{"role": "assistant", "content": reply}],
+        }
+    traj = si.convert_mlflow({"data": {"spans": [child, parent]}})
+    Trajectory.model_validate(traj)
+    assert traj["steps"] == [
+        {"step_id": 1, "source": "user", "message": prompt},
+        {"step_id": 2, "source": "agent", "model_name": "synthetic-model", "message": "Handled <redacted>"},
+    ]
+
+
+@pytest.mark.parametrize("middle,leaf,answers", [
+    (None, "Found five rows", ["Found five rows"]),
+    ("5", "5", ["5", "Found five rows"]),
+    ("Intermediate", "5", ["5", "Intermediate", "Found five rows"]),
+])
+def test_mlflow_nested_nonempty_wrappers_preserve_one_exchange_and_final_reply(tmp_path, middle, leaf, answers):
+    def span(kind, sid, parent, start, end, reply):
+        attrs = {"mlflow.spanType": json.dumps(kind), "mlflow.spanInputs": json.dumps("Count rows")}
+        if reply is not None:
+            attrs["mlflow.spanOutputs"] = json.dumps(reply)
+        return {
+            "span_id": sid, "parent_span_id": parent, "start_time_unix_nano": start,
+            "end_time_unix_nano": end, "attributes": attrs,
+        }
+
+    spans = [
+        span("CHAIN", "b", "a", 20, 50, middle),
+        span("LLM", "c", "b", 30, 40, leaf),
+        span("AGENT", "a", None, 10, 60, "Found five rows"),
+    ]
+    traj = si.convert_mlflow({"data": {"spans": spans}})
+    si.save_example(tmp_path, example_id="nested", trajectory=traj, source_kind="mlflow", label="good", created_by="reader")
+    stored = json.loads((tmp_path / "nested/trajectory.json").read_text())
+    assert [(s["source"], s["message"]) for s in stored["steps"]] == [
+        ("user", "Count rows"), *(("agent", value) for value in answers)
+    ]
+
+
+def test_mlflow_deep_wrappers_preserve_repeats_and_reject_ambiguous_ancestry():
+    spans = [
+        {"span_id": str(i), "parent_span_id": str(i - 1), "inputs": "Count", "outputs": "Five"}
+        for i in range(1500)
+    ]
+    spans.append({"span_id": "other", "parent_span_id": "1498", "inputs": "Count", "outputs": "Five"})
+    result = si.convert_mlflow({"spans": list(reversed(spans))})
+    assert [s["message"] for s in result["steps"]] == ["Count", "Five", "Count", "Five"]
+    with pytest.raises(ValueError, match="duplicate span"):
+        si.convert_mlflow({"spans": [spans[0], spans[0]]})
+    with pytest.raises(ValueError, match="cycle"):
+        si.convert_mlflow({"spans": [dict(spans[0], parent_span_id="1"), spans[1]]})
+
+
+def test_mlflow_named_conversation_without_ids_keeps_independent_turns():
+    # The name-only pair is a copy. Another identical LLM exchange is a real turn.
+    caller = [{"role": "system", "content": "Be concise"}, {"role": "user", "content": "Again"}]
+    llm = {"name": "llm", "attributes": {
+        "gen_ai.input.messages": caller, "mlflow.spanOutputs": json.dumps("OK"),
+    }}
+    spans = [
+        {"name": "claude_code_conversation", "inputs": "Again", "outputs": "OK"},
+        llm, llm,
+        {"inputs": "More", "attributes": {"gen_ai.output.messages": [{"role": "assistant", "content": "Ready"}]}},
+    ]
+    steps = si.convert_mlflow({"spans": spans})["steps"]
+    assert [(s["source"], s["message"]) for s in steps] == [
+        ("user", "Again"), ("agent", "OK"), ("user", "Again"), ("agent", "OK"), ("user", "More"), ("agent", "Ready"),
+    ]
+
+
+def test_mlflow_repeated_prompt_after_replayed_history_is_new():
+    user = {"role": "user", "content": "Again"}
+    reply = {"role": "assistant", "content": "OK"}
+    spans = [
+        {"context": {"span_id": "root"}, "inputs": {"prompt": "Again"}, "outputs": {"reply": "OK"}},
+        {"context": {"span_id": "chain"}, "parent_id": "root"},
+        {"parent_id": "chain", "attributes": {"gen_ai.input.messages": [user], "gen_ai.output.messages": [reply]}},
+        {"parent_id": "chain", "attributes": {"gen_ai.input.messages": [user, reply, user], "gen_ai.output.messages": [reply]}},
+    ]
+    steps = si.convert_mlflow({"spans": spans})["steps"]
+    assert [(s["source"], s["message"]) for s in steps] == [("user", "Again"), ("agent", "OK")] * 2
+
+
+def test_mlflow_tool_before_prompt_replay_stays_between_prompt_and_answer():
+    spans = [
+        {"name": "conversation", "span_id": "root", "inputs": "Count", "outputs": "Empty"},
+        {"span_id": "read", "parent_span_id": "root", "span_type": "TOOL", "name": "Read",
+         "inputs": {"path": "a.csv"}, "outputs": "No rows"},
+        {"name": "llm", "parent_span_id": "root", "inputs": "Count", "outputs": "Empty"},
+    ]
+    steps = si.convert_mlflow({"spans": spans})["steps"]
+    assert [(s["source"], s["message"]) for s in steps] == [("user", "Count"), ("agent", ""), ("agent", "Empty")]
+    assert steps[1]["observation"]["results"] == [{"source_call_id": "read", "content": "No rows"}]
+
+
+@pytest.mark.parametrize("replay_result", [False, True])
+def test_mlflow_nested_tool_result_belongs_to_original_call_once(replay_result):
+    prompt = {"role": "user", "content": "Count rows"}
+    result = {"rows": 0, "access_token": "synthetic-private-field"}
+    spans = [
+        {"span_id": "root", "name": "conversation", "inputs": "Count rows", "outputs": "Empty"},
+        {"span_id": "model", "parent_span_id": "root", "attributes": {
+            "gen_ai.input.messages": [prompt],
+            "gen_ai.output.messages": [{"role": "assistant", "parts": [
+                {"type": "tool_call", "name": "Read", "id": "read-1"},  # Only the execution recorded arguments.
+            ]}],
+        }},
+        {"span_id": "tool", "parent_span_id": "model", "name": "Read", "attributes": {
+            "mlflow.spanType": json.dumps("TOOL"),
+            "gen_ai.tool.call.id": json.dumps("read-1"),
+            "mlflow.spanInputs": json.dumps({"path": "a.csv"}),
+            "mlflow.spanOutputs": json.dumps(result),
+        }},
+        {"span_id": "answer", "parent_span_id": "root", "attributes": {
+            "gen_ai.input.messages": [prompt, {"role": "tool", "parts": [
+                {"type": "tool_call_response", "id": "read-1", "response": result},
+            ]}] if replay_result else [],
+            "gen_ai.output.messages": [{"role": "assistant", "content": "Empty"}],
+        }},
+    ]
+    steps = si.convert_mlflow({"data": {"spans": spans}})["steps"]
+    assert [(s["source"], s["message"]) for s in steps] == [("user", "Count rows"), ("agent", ""), ("agent", "Empty")]
+    assert steps[1]["tool_calls"] == [{"tool_call_id": "read-1", "function_name": "Read", "arguments": {"path": "a.csv"}}]
+    assert steps[1]["observation"]["results"] == [
+        {"source_call_id": "read-1", "content": json.dumps({"access_token": "<redacted>", "rows": 0})},
+    ]
+
+
+@pytest.mark.parametrize("call_count", [1, 2])
+def test_mlflow_tool_without_call_id_requires_unique_parent_call(call_count):
+    args = {"path": "a.csv"}
+    calls = [{"type": "tool_call", "name": "Read", "id": f"r{i}", "arguments": args} for i in range(call_count)]
+    messages = {
+        "gen_ai.input.messages": [{"role": "user", "content": "Check CSV"}],
+        "gen_ai.output.messages": [{"role": "assistant", "parts": calls}],
+    }
+    spans = [
+        {"span_id": "root", "attributes": messages},
+        {"span_id": "model", "parent_span_id": "root", "attributes": messages},
+        {"span_id": "exec", "parent_span_id": "model", "span_type": "TOOL", "name": "Read", "inputs": args, "outputs": 0},
+    ]
+    steps = si.convert_mlflow({"spans": spans})["steps"]
+    assert steps[0]["source"] == "user"
+    assert [c["tool_call_id"] for c in steps[1]["tool_calls"]] == [c["id"] for c in calls]
+    if call_count == 1:
+        assert len(steps) == 2
+        assert steps[1]["observation"]["results"] == [{"source_call_id": "r0", "content": "0"}]
+    else:
+        assert len(steps) == 3 and "observation" not in steps[1]
+        assert steps[2]["llm_call_count"] == 0
+        assert steps[2]["observation"]["results"] == [{"source_call_id": "exec", "content": "0"}]
+
+
+@pytest.mark.parametrize("source", ["span", "otel", "mlflow_attributes"])
+def test_mlflow_tool_only_span_has_no_inferred_conversation(source):
+    private_field = "synthetic-private-field"
+    tool = {
+        "span_id": "read-1", "name": "Read", "span_type": "TOOL",
+        "inputs": {"path": "a.csv", "api_key": private_field}, "outputs": f"Empty {FAKE_BEARER}",
+    }
+    if source == "otel":
+        tool = {"attributes": {
+            "gen_ai.operation.name": "execute_tool", "gen_ai.tool.name": "Read", "gen_ai.tool.call.id": "read-1",
+            "gen_ai.tool.call.arguments": json.dumps(tool["inputs"]), "gen_ai.tool.call.result": tool["outputs"],
+        }}
+    elif source == "mlflow_attributes":
+        tool = {"name": "Read", "inputs": None, "outputs": None, "attributes": {
+            "mlflow.toolCallId": json.dumps("read-1"),
+            "mlflow.spanInputs": json.dumps(tool["inputs"]), "mlflow.spanOutputs": json.dumps(tool["outputs"]),
+        }}
+    traj = si.convert_mlflow({"spans": [tool]})
+    Trajectory.model_validate(traj)
+    assert traj["steps"] == [{
+        "step_id": 1, "source": "agent", "message": "", "llm_call_count": 0,
+        "tool_calls": [{"tool_call_id": "read-1", "function_name": "Read", "arguments": {"path": "a.csv", "api_key": "<redacted>"}}],
+        "observation": {"results": [{"source_call_id": "read-1", "content": "Empty <redacted>"}]},
+    }]
+
+
+def test_mlflow_keeps_parent_only_messages_and_repeated_sibling_exchanges():
+    spans = [
+        {"span_id": "root", "span_type": "AGENT", "inputs": "Run twice", "outputs": "Both passed"},
+        {"parent_span_id": "root", "span_id": "a", "inputs": "Run", "outputs": "OK"},
+        {"parent_span_id": "root", "span_id": "b", "inputs": "Run", "outputs": "OK"},
+    ]
+    steps = si.convert_mlflow({"spans": spans})["steps"]
+    assert [(s["source"], s["message"]) for s in steps] == [
+        ("user", "Run twice"), ("user", "Run"), ("agent", "OK"),
+        ("user", "Run"), ("agent", "OK"), ("agent", "Both passed"),
+    ]
+
+
+def test_mlflow_export_inputs_outputs_and_message_blocks(tmp_path):
+    # MLflow serializes span attributes as JSON strings. A gateway span can also
+    # carry its own JSON-encoded message array. Prefer that over the span copy.
+    trace = {
+        "info": {"trace_id": "tr-synthetic"},
+        "data": {"spans": [
+            {"start_time_unix_nano": "20", "attributes": {
+                "gen_ai.input.messages": json.dumps(json.dumps([
+                    {"role": "user", "content": [{"type": "input_text", "text": "Try an empty file"}]},
+                ])),
+                "gen_ai.output.messages": json.dumps([
+                    {"role": "assistant", "content": [{"type": "text", "text": "Handled empty files"}]},
+                ]),
+                "mlflow.spanInputs": json.dumps("duplicate input"),
+                "mlflow.spanOutputs": json.dumps("duplicate output"),
+            }},
+            {"start_time_unix_nano": "10", "attributes": {
+                "mlflow.llm.model": json.dumps("synthetic-model"),
+                "mlflow.spanInputs": json.dumps({"task": "Read CSV", "api_key": "synthetic-private-field"}),
+                "mlflow.spanOutputs": json.dumps(f"Parsed CSV {FAKE_BEARER}"),
+            }},
+        ]},
+    }
+    volume, inbox = tmp_path / "examples", tmp_path / "inbox"
+    stage = inbox / "_staging" / "example"
+    stage.mkdir(parents=True)
+    (stage / "session.jsonl").write_text(json.dumps(trace))
+    spark = _FakeIngestSpark()
+    summary = si.ingest_example(
+        volume, staging_volume=inbox, example_id="example", source_kind="mlflow",
+        notes=json.dumps({"api_key": "synthetic-private-field", "comment": "keep"}),
+        label="good", spark=spark, table=spark.examples_table,
+    )
+    assert summary["step_count"] == 4 and not stage.exists()
+    assert spark.examples[0]["source_session_id"] == "tr-synthetic"
+    assert json.loads(spark.examples[0]["notes"]) == {"api_key": "<redacted>", "comment": "keep"}
+    stored = (volume / "example" / "trajectory.json").read_text()
+    Trajectory.model_validate_json(stored)
+    steps = json.loads(stored)["steps"]
+    assert [s["source"] for s in steps] == ["user", "agent", "user", "agent"]
+    assert json.loads(steps[0]["message"]) == {"task": "Read CSV", "api_key": "<redacted>"}
+    assert steps[1]["model_name"] == "synthetic-model"
+    assert [s["message"] for s in steps[1:]] == ["Parsed CSV <redacted>", "Try an empty file", "Handled empty files"]
+    assert FAKE_BEARER not in stored and "synthetic-private-field" not in stored
+
+
+@pytest.mark.parametrize("kind", ["codex", "claude_code"])
+def test_staged_session_jsonl_scrubs_structured_and_raw_tool_arguments(tmp_path, kind):
+    args = {"file": "prices.csv", "headers": {"Authorization": "synthetic-private-field"}}
+    if kind == "codex":
+        events = _synthetic_codex_events()
+        events[2]["payload"]["arguments"] = json.dumps(args)
+    else:
+        events = _synthetic_claude_events()
+        events[1]["message"]["content"][1]["input"] = args
+    volume, inbox = tmp_path / "examples", tmp_path / "inbox"
+    stage = inbox / "_staging" / kind
+    _write_jsonl(stage / "session.jsonl", events)
+    spark = _FakeIngestSpark()
+    summary = si.ingest_example(
+        volume, staging_volume=inbox, example_id=kind, source_kind=kind,
+        label="partly", spark=spark, table=spark.examples_table,
+    )
+    assert summary["source_kind"] == kind and not stage.exists()
+    assert spark.examples[0]["source_session_id"] == events[0].get("sessionId", "syn-codex-1")
+    stored = (volume / kind / "trajectory.json").read_text()
+    Trajectory.model_validate_json(stored)
+    assert "prices.csv" in stored and "<redacted>" in stored
+    assert "synthetic-private-field" not in stored and FAKE_DAPI not in stored
 
 
 def test_convert_agent_turns_ordering_orphans_and_session_review_import():
@@ -961,16 +1243,18 @@ def test_ingest_example_agent_turns_and_session_review_query_only_named_session(
 
     vol = tmp_path / "benchmark_sessions"
     vol.mkdir()
+    private_field = "synthetic-private-field"
     turns = [
         {
             "client_session_id": "sess-target",
+            "request_id": "request-1",
             "time": "2026-11-28T10:00:00Z",
             "coding_agent": "claude-code",
             "agent_version": "2.1.312",
             "destination_model": "claude-sonnet-4-5",
             "prompt": "Fix the off-by-one",
             "reply": "Updated loop bound.",
-            "tool_calls": [],
+            "tool_calls": [{"id": "call-1", "name": "Read", "arguments": json.dumps({"api_key": private_field})}],
             "tool_results": [],
         },
         {
@@ -990,11 +1274,14 @@ def test_ingest_example_agent_turns_and_session_review_query_only_named_session(
             "inputs": {
                 "session_id": "rev-42",
                 "coding_agent": "claude-code",
-                "transcript": [{"turn": 1, "prompt": "Check PII mask", "reply": "Done."}],
+                "transcript": [{"turn": 1, "prompt": f"Check mask {FAKE_DAPI}", "reply": "Done."}],
             }
         }
     ]
     spark = _FakeIngestSpark(turns=turns, reviews=reviews)
+    inbox = tmp_path / "upload_inbox"
+    unrelated = inbox / "_staging" / "ex-turns" / "session.jsonl"
+    _write_jsonl(unrelated, _synthetic_codex_events())
 
     # Exercise CLI `main(["--ingest", ...])` Spark setup + UTC timezone for `agent_turns`.
     fake_sql = types.ModuleType("pyspark.sql")
@@ -1004,6 +1291,8 @@ def test_ingest_example_agent_turns_and_session_review_query_only_named_session(
     si.main([
         "--ingest",
         f"--volume={vol}",
+        f"--staging-volume={inbox}",
+        f"--table={spark.examples_table}",
         "--example-id=ex-turns",
         "--source-kind=agent_turns",
         "--label=good",
@@ -1012,8 +1301,13 @@ def test_ingest_example_agent_turns_and_session_review_query_only_named_session(
     ])
     s1 = json.loads(capsys.readouterr().out)
     assert s1["example_id"] == "ex-turns" and s1["step_count"] == 2
+    assert unrelated.exists(), "A workspace import must not delete someone else's staged upload"
+    query, params = next(q for q in spark.queries if "FROM cat.cap_traces.agent_turns" in q[0])
+    assert "ORDER BY time, request_id" in query and params == {"sid": "sess-target"}
     assert spark.conf_calls == [("spark.sql.session.timeZone", "UTC")]
-    assert "UNRELATED SECRET PROMPT" not in (vol / "ex-turns" / "trajectory.json").read_text(encoding="utf-8")
+    stored = (vol / "ex-turns" / "trajectory.json").read_text(encoding="utf-8")
+    assert "UNRELATED SECRET PROMPT" not in stored
+    assert private_field not in stored and "<redacted>" in stored
 
     s2 = si.ingest_example(
         vol,
@@ -1022,9 +1316,20 @@ def test_ingest_example_agent_turns_and_session_review_query_only_named_session(
         label="partly",
         source_session_id="rev-42",
         spark=spark,
+        table=spark.examples_table,
+        staging_volume=inbox,
         session_review_table="cat.cap_evals.session_review",
     )
     assert s2["example_id"] == "ex-review" and s2["step_count"] == 2
+    assert s2["harness"] == "claude-code"
+    assert FAKE_DAPI not in (vol / "ex-review" / "trajectory.json").read_text(encoding="utf-8")
+    assert [(r["source_kind"], r["source_session_id"]) for r in spark.examples] == [
+        ("agent_turns", "sess-target"), ("session_review", "rev-42"),
+    ]
+    query, params = next(q for q in spark.queries if "FROM cat.cap_evals.session_review" in q[0])
+    assert params == {"sid": "rev-42"}
+    assert "ORDER BY try_cast(get_json_object(inputs, '$.last_request_at') AS TIMESTAMP) DESC NULLS LAST" in query
+    assert "try_cast(get_json_object(inputs, '$.queued_at') AS TIMESTAMP) DESC NULLS LAST, sha2(inputs, 256) ASC LIMIT 1" in query
 
     # Missing session does NOT echo raw session_id into error message; invalid table / empty sid refused.
     secret_sid = "sensitive-sid-999"

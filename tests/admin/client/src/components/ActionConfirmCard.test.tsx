@@ -50,8 +50,8 @@ vi.mock('@databricks/appkit-ui/react', () => {
     CardFooter: passthrough('div'),
     CardHeader: passthrough('div'),
     CardTitle: passthrough('div'),
-    Checkbox: () => <input type="checkbox" />,
-    Label: passthrough('label'),
+    Checkbox: ({ id }: { id: string }) => <input id={id} type="checkbox" />,
+    Label: 'label',
   };
 });
 
@@ -93,6 +93,19 @@ function makePrepared(overrides: Partial<PrepareActionResponse['card']> = {}): P
 }
 
 describe('ActionConfirmCard', () => {
+  it('associates each unknown-cost label with its own review when two suites are open', () => {
+    const prepared = makePrepared({ arms: [], estimated_cost_usd: null, requires_unknown_cost_ack: true });
+    const html = renderToStaticMarkup(
+      <>
+        <ActionConfirmCard guidedSuite prepared={prepared} />
+        <ActionConfirmCard guidedSuite prepared={prepared} />
+      </>
+    );
+    const ids = Array.from(html.matchAll(/<input id="([^"]+)"/g), (match) => match[1]);
+    expect(new Set(ids).size).toBe(2);
+    expect(Array.from(html.matchAll(/<label for="([^"]+)"/g), (match) => match[1])).toEqual(ids);
+  });
+
   it('renders audit notice, spend summary, and enables confirm when cost is known', () => {
     const html = renderToStaticMarkup(<ActionConfirmCard prepared={makePrepared()} />);
     expect(html).toContain(APP_ACTIONS_AUDIT_NOTICE);

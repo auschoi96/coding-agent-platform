@@ -1091,7 +1091,11 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     const metricDescInput = findNodes(findByTestId(app.container, 'metric-catalog-builder')!, (n) =>
       (n.getAttribute?.('id') ?? '').startsWith('m-desc-')
     )[0];
-    if (metricNameInput) await setInputValue(metricNameInput, 'Migration Pass Rate');
+    expect(metricNameInput).toBeTruthy();
+    await setInputValue(metricNameInput, 'Migration Pass Rate');
+    expect(isButtonDisabled(findByTestId(app.container, 'save-metrics-btn')!)).toBe(true);
+    expect(findByTestId(app.container, 'metric-catalog-builder')?.textContent).toContain('migration_pass_rate');
+    await setInputValue(metricNameInput, 'migration_pass_rate');
     if (metricDescInput) await setInputValue(metricDescInput, 'Deterministic verifier pass rate.');
 
     const saveMetricsBtn = findByTestId(app.container, 'save-metrics-btn');
@@ -1125,6 +1129,12 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     // Bare suite name must keep Step 5 Save disabled; canonical suite path unlocks it.
     expect(isButtonDisabled(findByTestId(app.container, 'save-matrix-btn')!)).toBe(true);
     if (suiteNameInput) await setInputValue(suiteNameInput, 'envs/prod/suites/sql-migration.yaml');
+    // Bind the prose reminder to the required check before approving its pass rule.
+    const useChecks = findByTestId(app.container, 'link-required-0');
+    expect(useChecks).toBeTruthy();
+    await clickNode(useChecks);
+    await flushMicrotasks(4);
+    expect(findByTestId(app.container, 'claims-matrix-view')?.textContent).toContain('Pass rule on save');
     const saveMatrixBtnReady = findByTestId(app.container, 'save-matrix-btn');
     expect(saveMatrixBtnReady).toBeTruthy();
     expect(isButtonDisabled(saveMatrixBtnReady!)).toBe(false);

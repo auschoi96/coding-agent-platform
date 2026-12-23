@@ -12,9 +12,13 @@ function pdfFile(...pages: string[]) {
     '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',
   ];
   for (const page of pages) {
-    const stream = page ? `BT /F 12 Tf 20 50 Td (${page}) Tj ET` : '';
+    const lines = page
+      .split('\n')
+      .map((line) => `(${line}) Tj`)
+      .join(' T* ');
+    const stream = page ? `BT /F 10 Tf 12 TL 20 760 Td ${lines} ET` : '';
     objects.push(
-      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 220 100] /Resources << /Font << /F 3 0 R >> >> /Contents ${objects.length + 2} 0 R >>`,
+      `<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F 3 0 R >> >> /Contents ${objects.length + 2} 0 R >>`,
       `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`
     );
   }
@@ -30,8 +34,13 @@ function pdfFile(...pages: string[]) {
 }
 
 describe('study documents', () => {
-  it.each(['md', 'MARKDOWN', 'txt', 'csv', 'json'])('reads %s as UTF-8 without interpreting markup', async (ext) => {
-    const text = 'Résumé, <example>\n';
+  it.each([
+    ['md', '# Résumé\n<example>\n'],
+    ['MARKDOWN', '## Criteria\n- Keep totals\n'],
+    ['txt', 'Check totals\r\nRegion\tAmount\r\n'],
+    ['csv', 'id,amount,note\r\n001,10,"first, entry"\r\n002,=1+2,total\r\n'],
+    ['json', '{ "expected": [1, 2], "rule": "合計 < 10" }\n'],
+  ])('reads %s as UTF-8 without interpreting markup or rewriting fields', async (ext, text) => {
     await expect(extractStudyDocument(new File(['\uFEFF', text], 'notes.' + ext))).resolves.toBe(text);
   });
 
@@ -46,11 +55,24 @@ describe('study documents', () => {
     await expect(extractStudyDocument(new File(['a'], 'notes.docx'))).rejects.toThrow('Choose Markdown');
   });
 
-  it('counts UTF-8 bytes in both extracted and edited text', async () => {
-    const full = 'é'.repeat(24 * 1024);
+  it('counts UTF-8 bytes in extracted and edited text, excluding only a leading BOM', async () => {
+    const full = 'é'.repeat(48 * 1024);
     expect(documentTextError(full)).toBeNull();
-    expect(documentTextError(full + 'a')).toContain('48 KiB');
-    await expect(extractStudyDocument(new File([full + 'a'], 'a.csv'))).rejects.toThrow('48 KiB');
+    await expect(extractStudyDocument(new File(['\uFEFF', full], 'a.csv'))).resolves.toBe(full);
+    expect(documentTextError(full + 'a')).toContain('96 KiB');
+    await expect(extractStudyDocument(new File([full + 'a'], 'a.csv'))).rejects.toThrow('96 KiB');
+    const oversize = new File([full, 'more'], 'a.txt');
+    const read = vi.spyOn(oversize, 'arrayBuffer');
+    await expect(extractStudyDocument(oversize)).rejects.toThrow('96 KiB');
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('refuses invisible characters in filenames and past the old text limit, and excessive escaped markup', async () => {
+    await expect(extractStudyDocument(new File(['{}'], 'notes\u202e.json'))).rejects.toThrow('plain filename');
+    await expect(extractStudyDocument(new File(['x'.repeat(66_142), '\u200b'], 'notes.txt'))).rejects.toThrow(
+      'Unicode'
+    );
+    await expect(extractStudyDocument(new File(['<'.repeat(22_000)], 'notes.md'))).rejects.toThrow('shorter excerpt');
   });
 
   it('reads real PDF text locally, preserving page numbers through blank pages', async () => {
@@ -63,6 +85,18 @@ describe('study documents', () => {
     } finally {
       request.mockRestore();
     }
+  });
+
+  it('counts PDF page labels toward the same 96 KiB text limit', async () => {
+    // Keep every glyph inside the page bounds so the text is actually selectable.
+    const page = Array<string>(50).fill('A'.repeat(80)).join('\n');
+    const pages = Array<string>(24).fill(page);
+    const prefix = pages.map((text, i) => `[Page ${i + 1}]\n${text}\n\n`).join('') + '[Page 25]\n';
+    const tail = page.slice(0, 96 * 1024 - prefix.length);
+    const full = await extractStudyDocument(pdfFile(...pages, tail));
+    expect(full).toHaveLength(96 * 1024);
+    expect(full).toBe(prefix + tail);
+    await expect(extractStudyDocument(pdfFile(...pages, tail + 'B'))).rejects.toThrow('96 KiB');
   });
 
   it('refuses broken PDFs, scans and excessive page counts', async () => {

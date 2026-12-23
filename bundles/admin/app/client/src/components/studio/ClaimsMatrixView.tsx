@@ -15,9 +15,13 @@ import {
 import { Plus, Trash2 } from 'lucide-react';
 import { validateStep5ClaimsMatrixClient } from '@/lib/studies';
 import {
+  matchesRequiredRule,
+  requiredMetricRule,
   STUDY_TASK_ORIGINS,
+  validRequiredMetrics,
   type StudyClaimsMatrix,
   type StudyClaimsMatrixRow,
+  type StudyMetricTemplateSpec,
   type StudyTaskOrigin,
   type StudyTaskProofStatus,
   type StudyValueCard,
@@ -25,6 +29,7 @@ import {
 
 export interface ClaimsMatrixViewProps {
   matrix: StudyClaimsMatrix;
+  metrics?: readonly StudyMetricTemplateSpec[];
   valueCard: StudyValueCard | null;
   isStudyLocked: boolean;
   canEdit: boolean;
@@ -50,6 +55,7 @@ const DEFAULT_PROOF_STATUS: StudyTaskProofStatus = {
 
 export function ClaimsMatrixView({
   matrix,
+  metrics,
   valueCard,
   isStudyLocked,
   canEdit,
@@ -146,6 +152,11 @@ export function ClaimsMatrixView({
           {matrix.rows.map((row, idx) => {
             const keySlug = row.task_slug || `idx-${idx}`;
             const proof = row.proof_status ?? null;
+            const required = row.required_metrics ?? metrics?.filter((m) => m.kind === 'gating').map((m) => m.name);
+            const rule =
+              editable && metrics && validRequiredMetrics(required, row.report_only_metrics, metrics)
+                ? requiredMetricRule(required, metrics)
+                : null;
             return (
               <div
                 key={rowKeys[idx] ?? row.task_slug}
@@ -305,7 +316,9 @@ export function ClaimsMatrixView({
                   {row.required_metrics !== undefined ? (
                     <p className="self-end text-xs text-muted-foreground">
                       {editable
-                        ? 'All required checks must pass. Studio builds the rule from those checks when you save.'
+                        ? rule
+                          ? 'Pass rule on save · ' + rule
+                          : 'All required checks must pass. Studio builds the rule from those checks when you save.'
                         : row.gating_reward_rule}
                     </p>
                   ) : (
@@ -319,6 +332,22 @@ export function ClaimsMatrixView({
                         value={row.gating_reward_rule}
                         onChange={(e) => updateRowAt(idx, { gating_reward_rule: e.target.value })}
                       />
+                      {rule && metrics && !matchesRequiredRule(row, metrics) && (
+                        <div className="space-y-1 text-xs">
+                          <p>
+                            Required checks in Step 4 · <code>{rule}</code>
+                          </p>
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid={`link-required-${idx}`}
+                            onClick={() => updateRowAt(idx, { required_metrics: required, gating_reward_rule: rule })}
+                          >
+                            Use these required checks
+                          </Button>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>

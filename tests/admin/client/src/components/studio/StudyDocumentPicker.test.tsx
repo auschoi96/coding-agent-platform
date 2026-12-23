@@ -63,6 +63,9 @@ it('keeps format guidance collapsed and consent hidden until a file is selected'
     expect(p.content()).toContain('Attach document');
     expect(p.content()).toContain('Formats');
     expect(p.content()).toContain('Google Docs');
+    expect(p.content()).toContain('8 MiB');
+    expect(p.content()).toContain('30 pages');
+    expect(p.content()).toContain('96 KiB');
     expect(p.find('formats')?.tagName).toBe('DETAILS');
     expect(p.find('formats')?.getAttribute?.('open')).toBeNull();
     expect(p.find('preview')).toBeUndefined();
@@ -70,6 +73,39 @@ it('keeps format guidance collapsed and consent hidden until a file is selected'
     expect(p.content()).not.toContain('workspace traces');
     expect(p.change).not.toHaveBeenCalled();
   } finally {
+    p.cleanup();
+  }
+});
+
+it('keeps a 66,143-byte export local until the filename and all the text are reviewed', async () => {
+  const p = picker();
+  const request = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('No network'));
+  try {
+    const name = 'a'.repeat(196) + '.txt';
+    const text = 'Review rows.\n'.repeat(5100).slice(0, 66_143);
+    const exportFile = new File([text], name);
+    expect(exportFile.size).toBe(66_143);
+    await act(() => Promise.resolve(p.select(exportFile)));
+    expect(p.content()).toContain(name);
+    expect(p.content()).toContain(`${(66_143).toLocaleString()} / ${(98_304).toLocaleString()} UTF-8 bytes`);
+    expect(p.content()).toContain('original file stays in your browser');
+    expect(p.content()).toContain('reviewed the filename and text');
+    expect(p.control('preview')).toMatchObject({
+      value: text,
+      spellCheck: false,
+      autoCapitalize: 'none',
+      autoCorrect: 'off',
+      autoComplete: 'off',
+      wrap: 'soft',
+    });
+    expect(p.change.mock.calls).toEqual([[null, true]]);
+    act(() => p.control('review').onChange({ currentTarget: { checked: true } }));
+    expect(p.change).toHaveBeenLastCalledWith({ name, text }, false);
+    expect(p.find('preview')).toBeUndefined();
+    expect(p.content()).not.toContain('Review rows.');
+    expect(request).not.toHaveBeenCalled();
+  } finally {
+    request.mockRestore();
     p.cleanup();
   }
 });
@@ -102,13 +138,21 @@ it('requires review for each edit, communicates repeat sharing and clears the at
     expect(p.control('preview').value).toBe('Notes');
     expect(p.control('review').checked).toBe(false);
     expect(p.content()).toContain('workspace traces');
-    edit('é'.repeat(25 * 1024));
+    edit('é'.repeat(48 * 1024) + 'a');
+    expect(p.content()).toContain('96 KiB');
+    expect(p.control('preview')).toMatchObject({ 'aria-invalid': true });
+    review();
     expect(p.change).toHaveBeenLastCalledWith(null, true);
     expect(p.control('review').disabled).toBe(true);
     expect(p.control('review').checked).toBe(false);
     edit('Hidden\u200btext');
     expect(p.control('review').disabled).toBe(true);
+    edit('<'.repeat(22_000));
+    expect(p.control('review').disabled).toBe(true);
+    edit('  ');
+    expect(p.control('review').disabled).toBe(true);
     edit('Updated');
+    expect(p.control('review').disabled).toBe(false);
     review();
     expect(p.change).toHaveBeenLastCalledWith({ name: 'notes.md', text: 'Updated' }, false);
     act(() => p.control('remove').onClick());
@@ -118,6 +162,34 @@ it('requires review for each edit, communicates repeat sharing and clears the at
     p.disable();
     expect(p.control('input').disabled).toBe(true);
     expect(p.control('attach').disabled).toBe(true);
+  } finally {
+    p.cleanup();
+  }
+});
+
+it('requires fresh review for a same-name replacement and sends only the edited version', async () => {
+  const p = picker();
+  try {
+    const name = 'notes.csv';
+    await act(() => Promise.resolve(p.select(new File(['old,notes'], name))));
+    act(() => p.control('review').onChange({ currentTarget: { checked: true } }));
+    expect(p.control('replace').disabled).toBe(false);
+    const choose = vi.fn();
+    Object.assign(p.find('input')!, { click: choose });
+    act(() => p.control('replace').onClick());
+    expect(choose).toHaveBeenCalledOnce();
+    p.change.mockClear();
+    const target = { files: [new File(['new,notes'], name)], value: name };
+    await act(() => Promise.resolve(p.control('input').onChange({ currentTarget: target })));
+    expect(target.value).toBe('');
+    expect(p.change.mock.calls).toEqual([[null, true]]);
+    expect(p.control('preview').value).toBe('new,notes');
+    expect(p.control('review').checked).toBe(false);
+    act(() => p.control('preview').onChange({ currentTarget: { value: 'new,reviewed' } }));
+    act(() => p.control('review').onChange({ currentTarget: { checked: true } }));
+    expect(p.change).toHaveBeenLastCalledWith({ name, text: 'new,reviewed' }, false);
+    p.disable();
+    for (const id of ['input', 'edit', 'replace', 'remove']) expect(p.control(id).disabled).toBe(true);
   } finally {
     p.cleanup();
   }
@@ -137,12 +209,42 @@ it('prevents stale reads and failed replacements from reattaching text', async (
     await act(() => Promise.resolve(finish(new TextEncoder().encode('Old').buffer)));
     expect(p.control('preview').value).toBe('New');
     act(() => p.control('review').onChange({ currentTarget: { checked: true } }));
-    act(() => p.control('edit').onClick());
-    await act(() => Promise.resolve(p.select(new File([''], 'empty.txt'))));
+    const invalid = new File(['private text'], 'private name\u200b.txt');
+    await act(() => Promise.resolve(p.select(invalid)));
     expect(p.change).toHaveBeenLastCalledWith(null, true);
     expect(p.content()).toContain('Replace or remove');
+    expect(p.content()).not.toContain('private');
+    expect(p.content()).not.toContain('replacement.md');
+    expect(p.find('review')).toBeUndefined();
+    expect(p.find('preview')).toBeUndefined();
     act(() => p.control('remove').onClick());
     expect(p.change).toHaveBeenLastCalledWith(null, false);
+  } finally {
+    p.cleanup();
+  }
+});
+
+it('removes a pending read even if it completes later', async () => {
+  const p = picker();
+  try {
+    const file = new File(['Private notes'], 'pending.md');
+    let finish!: (data: ArrayBuffer) => void;
+    vi.spyOn(file, 'arrayBuffer').mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      })
+    );
+    act(() => p.select(file));
+    expect(p.content()).toContain('Reading in your browser');
+    act(() => p.control('remove').onClick());
+    await act(() => Promise.resolve(finish(new TextEncoder().encode('Private notes').buffer)));
+    expect(p.change.mock.calls).toEqual([
+      [null, true],
+      [null, false],
+    ]);
+    expect(p.find('preview')).toBeUndefined();
+    expect(p.find('review')).toBeUndefined();
+    expect(p.content()).toContain('Attach document');
   } finally {
     p.cleanup();
   }

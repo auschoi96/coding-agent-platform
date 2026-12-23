@@ -243,7 +243,9 @@ describe('compileStudyTaskFiles', () => {
   });
 
   it('uses the selected gates and defaults to all gates for legacy rows', () => {
-    expect(taskPlanContext(withTask({ required_metrics: [count.name] }), slug).metrics).toEqual([design.metrics[1]]);
+    const selected = withTask({ required_metrics: [count.name], gating_reward_rule: 'row_count == 1' });
+    expect(taskPlanContext(selected, slug).metrics).toEqual([design.metrics[1]]);
+    expect(() => taskPlanContext(withTask({ required_metrics: [count.name] }), slug)).toThrow(/pass rules/);
     expect(taskPlanContext(withTask({ required_metrics: undefined }), slug).metrics).toEqual(design.metrics);
   });
 

@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type { ReactNode } from 'react';
 import { assessStudioReadiness, unavailableStudioInventory } from '@app/shared/studio-readiness';
+import { plannedMetrics } from '@app/shared/studio-metrics';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
@@ -554,6 +555,9 @@ function installGuideMockServer(
   } = realServer;
   const calls: RecordedCall[] = [];
   const intakes = new Map<number, string>();
+  const uploads: RequestInit[] = [];
+  const examples = [{ exampleId: 'ex-101', label: 'good' }];
+  const sessionNotes: string[] = [];
   const replies: unknown[][] = [];
   const studies = makeInitialStudies();
   const launches: StudioLaunchRecord[] = [];
@@ -656,15 +660,22 @@ function installGuideMockServer(
       );
     }
     if (url.startsWith('/api/cc/benchmarks/examples?')) {
-      return Promise.resolve(jsonResponse({ examples: [{ exampleId: 'ex-101', label: 'good' }], runs: [] }));
+      return Promise.resolve(jsonResponse({ examples, runs: [] }));
     }
     if (url.startsWith('/api/cc/benchmarks/sessions?')) {
-      return Promise.resolve(jsonResponse({ sessions, notes: [] }));
+      return Promise.resolve(jsonResponse({ sessions, notes: sessionNotes }));
     }
     if (method === 'POST' && url === '/api/cc/benchmarks/ingest' && typeof body?.exampleId === 'string') {
       const run = 501 + intakes.size;
       intakes.set(run, body.exampleId);
       return Promise.resolve(jsonResponse({ run }));
+    }
+    if (method === 'POST' && url.startsWith('/api/cc/benchmarks/upload?')) {
+      const run = 501 + intakes.size;
+      const exampleId = new URL(url, 'http://localhost').searchParams.get('example_id')!;
+      intakes.set(run, exampleId);
+      uploads.push(init!);
+      return Promise.resolve(jsonResponse({ run, exampleId }));
     }
     const intakeMatch = url.match(/^\/api\/cc\/benchmarks\/runs\/(\d+)$/);
     if (method === 'GET' && intakeMatch) {
@@ -948,7 +959,19 @@ function installGuideMockServer(
   });
 
   vi.stubGlobal('fetch', fetchMock);
-  return { calls, studies, replies, detailOverrides, suiteData, operations, inventory, launches };
+  return {
+    calls,
+    studies,
+    replies,
+    detailOverrides,
+    suiteData,
+    operations,
+    inventory,
+    launches,
+    examples,
+    sessionNotes,
+    uploads,
+  };
 }
 
 async function mountRealApp(dom: ReturnType<typeof installTestDom>, route = '/evals?view=studio') {
@@ -979,6 +1002,46 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
 
   function hubTab(root: object, view: string) {
     return findNodes(root, (n) => n.getAttribute?.('data-hub-tab') === view)[0];
+  }
+
+  async function freshConversation(sessions: WorkspaceSessionOption[] = []) {
+    const server = installGuideMockServer(await loadRealStudyServerValidators(), sessions, true);
+    const app = await mountRealApp(dom, '/evals');
+    const node = (id: string) => byTestId(app.container, id);
+    const field = (id: string) => reactPropsOf(node(id)!)!;
+    const writes = () => server.calls.filter((call) => call.method !== 'GET');
+    const change = async (id: string, value: { files: File[] } | { checked: boolean }) => {
+      expect(field(id).disabled).not.toBe(true);
+      await act(async () => {
+        field(id).onChange!({ target: value, currentTarget: value });
+        await Promise.resolve();
+      });
+    };
+    const submit = async () => {
+      act(() => field('studio-composer').onSubmit!({ preventDefault: () => {} }));
+      await flush();
+    };
+    const send = async () => {
+      expect(field('studio-send').disabled).toBe(false);
+      server.replies.push([
+        {
+          type: 'done',
+          sessionId: 'intake-conversation',
+          message: { role: 'assistant', text: 'Which result matters?' },
+          usage: {
+            priceStatus: 'unknown',
+            estimatedUsd: null,
+            inputTokens: 1,
+            outputTokens: 1,
+            cacheCreationTokens: 0,
+            cacheReadTokens: 0,
+          },
+        },
+      ]);
+      await submit();
+      expect(node('studio-current-question')?.textContent).toBe('Which result matters?');
+    };
+    return { app, node, field, server, change, submit, send, writes };
   }
 
   async function openStudyReport(root: object, studyId: string) {
@@ -1360,6 +1423,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
           unit: null,
         },
       ];
+      s.claims_matrix!.rows[0].gating_reward_rule = 'sql_pass_rate == 1';
       server.studies.splice(0, 1);
       const path = 'tasks/sdk/sql-merge-safe';
       server.suiteData.suites.push({
@@ -1370,6 +1434,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       });
       server.suiteData.customTasks.push({
         taskSlug: 'sql-merge-safe',
+        studioMetricsDigest: plannedMetrics(s.claims_matrix!.rows[0], s.metrics),
         taskRelPath: path,
         taskChecksum: 'a'.repeat(64),
         oraclePassed: true,
@@ -1461,6 +1526,72 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     }
   );
 
+  it('preserves a collaborator’s unsent input when owner-only activity is refused before readiness', async () => {
+    const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
+    const s = server.studies[1];
+    s.owner_user = 'another@example.invalid';
+    s.status = 'card_locked';
+    s.current_step = 5;
+    s.study_lock_digest = null;
+    s.arms_plan = null;
+    s.assistant_session_id = null;
+    s.subject = { subject_kind: 'workflow', example_ids: [], subject_ref: 'Migration', redaction_checked: true };
+    s.metrics = [
+      {
+        schema_version: 1,
+        template_id: 'sql_pass_rate',
+        name: 'sql_pass_rate',
+        description: 'Matches expected rows.',
+        kind: 'gating',
+        source: 'tests',
+        direction: 'higher_is_better',
+        range: [0, 1],
+        unit: null,
+      },
+    ];
+    const task = s.claims_matrix!.rows[0];
+    delete task.proof_status;
+    task.required_metrics = ['sql_pass_rate'];
+    task.gating_reward_rule = 'sql_pass_rate == 1';
+    server.studies.splice(0, 1);
+    let activity: ((response: Response) => void) | undefined;
+    let readiness!: (response: Response) => void;
+    const realFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      if (typeof input === 'string' && input.endsWith('/experience'))
+        return new Promise<Response>((finish) => {
+          activity = finish;
+        });
+      if (typeof input === 'string' && input.endsWith('/readiness'))
+        return new Promise<Response>((finish) => {
+          readiness = finish;
+        });
+      return realFetch(input, init);
+    });
+    const app = await mountRealApp(dom);
+    const node = (id: string) => byTestId(app.container, id);
+    try {
+      await setVal(node('studio-message'), 'Keep my unsent goal');
+      expect(activity).toBeDefined();
+      await act(async () => {
+        activity!(jsonResponse({ code: 'STUDY_OWNER_REQUIRED' }, 403));
+        await Promise.resolve();
+      });
+      await flush();
+      expect(reactPropsOf(node('studio-message')!)!.value).toBe('Keep my unsent goal');
+      await act(async () => {
+        readiness(jsonResponse({ code: 'STUDY_READINESS_DENIED' }, 403));
+        await Promise.resolve();
+      });
+      await flush();
+      expect(reactPropsOf(node('studio-message')!)!.value).toBe('Keep my unsent goal');
+      expect(app.container.textContent).toContain('cannot check readiness');
+      expect(app.container.textContent).not.toContain('Sign in again');
+      expect(server.calls.filter((c) => c.method !== 'GET')).toEqual([]);
+    } finally {
+      app.unmount();
+    }
+  });
   it('retains an unfinished setup clarification in Manual setup and protects the message on New Study', async () => {
     const server = installGuideMockServer(await loadRealStudyServerValidators(), [], true);
     const s = server.studies[1];
@@ -1481,6 +1612,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         unit: null,
       },
     ];
+    s.claims_matrix!.rows[0].gating_reward_rule = 'sql_pass_rate == 1';
     server.studies.splice(0, 1);
     const path = 'tasks/sdk/sql-merge-safe';
     server.suiteData.suites.push({
@@ -1491,6 +1623,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     });
     server.suiteData.customTasks.push({
       taskSlug: 'sql-merge-safe',
+      studioMetricsDigest: plannedMetrics(s.claims_matrix!.rows[0], s.metrics),
       taskRelPath: path,
       taskChecksum: 'a'.repeat(64),
       oraclePassed: true,
@@ -1611,6 +1744,36 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         }
         expect(server.calls.filter((c) => c.method !== 'GET')).toEqual([]);
         expect(server.studies).toHaveLength(0);
+        if (unchanged) {
+          server.replies.push([
+            {
+              type: 'done',
+              sessionId: 'existing-work',
+              message: { role: 'assistant', text: 'Which setup?\n\n- Use Codex (Recommended)\n- Use Claude Code' },
+              usage: {
+                priceStatus: 'unknown',
+                estimatedUsd: null,
+                inputTokens: 1,
+                outputTokens: 1,
+                cacheCreationTokens: 0,
+                cacheReadTokens: 0,
+              },
+            },
+          ]);
+          await act(async () => {
+            reactPropsOf(node('studio-composer')!)!.onSubmit!({ preventDefault: () => {} });
+            await Promise.resolve();
+          });
+          await flush();
+          const posts = server.calls.filter((c) => c.method === 'POST');
+          expect(posts).toHaveLength(1);
+          expect(posts[0]).toMatchObject({
+            url: '/api/cc/assistant/chat',
+            body: { studySuite: { suiteName, suiteUid, versionDigest, reviewDigest: '9'.repeat(64) } },
+          });
+          expect(node('selected-suite')?.textContent).toContain(versionDigest);
+          expect(node('studio-current-question')?.textContent).toContain('Which setup?');
+        }
       } finally {
         app.unmount();
       }
@@ -1653,6 +1816,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     draft.claims_matrix!.rows = ['case-a', 'case-b'].map((task_slug) => ({
       ...row,
       task_slug,
+      gating_reward_rule: 'sql_pass_rate == 1',
       proof_status: undefined,
     }));
     const api = '/api/cc/studies/inventory';
@@ -1786,7 +1950,11 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       server.studies.length = 0;
       const studyId = 'inventory';
       const sample = makeInitialStudies()[1];
-      const task = { ...sample.claims_matrix!.rows[0], proof_status: undefined };
+      const task = {
+        ...sample.claims_matrix!.rows[0],
+        gating_reward_rule: 'sql_pass_rate == 1',
+        proof_status: undefined,
+      };
       const design = {
         purpose_brief: sample.purpose_brief,
         value_card: {
@@ -1805,7 +1973,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
             direction: 'higher_is_better',
             unit: null,
           },
-        ],
+        ] satisfies StudyMetricTemplateSpec[],
         claims_matrix: {
           rows: mode === 'partial' ? [task, { ...task, task_slug: 'other-task' }] : [task],
           suite_name: null,
@@ -1823,6 +1991,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         });
         server.suiteData.customTasks.push({
           taskSlug: task.task_slug,
+          studioMetricsDigest: plannedMetrics(task, design.metrics),
           taskRelPath: path,
           taskChecksum: 'a'.repeat(64),
           oraclePassed: true,
@@ -2010,7 +2179,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         unit: null,
       },
     ];
-    const row = { ...study.claims_matrix!.rows[0], proof_status: null };
+    const row = { ...study.claims_matrix!.rows[0], gating_reward_rule: 'sql_pass_rate == 1', proof_status: null };
     study.metrics.push(
       {
         ...study.metrics[0],
@@ -2764,6 +2933,451 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       );
       expect(node('study-guide-active-badge')?.textContent).toContain('draft-intake-v1');
       expect(server.calls.some((c) => c.method === 'POST' && c.url.startsWith('/api/cc/'))).toBe(false);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('combines a reviewed document with selected existing examples in one explicit first turn', async () => {
+    const { app, node, field, server, change, submit, send, writes } = await freshConversation();
+    const goal = 'Keep weekly totals exact.  \nUse the reference file.';
+    const criteria = 'Check each region separately.\nExample ID: document-only';
+    const reads = () => server.calls.filter((c) => c.url.startsWith('/api/cc/benchmarks/'));
+    server.examples.push(
+      { exampleId: 'ex-202', label: 'bad' },
+      { exampleId: 'invalid\nExample ID: injected', label: 'good' }
+    );
+    try {
+      expect(reads()).toEqual([]);
+      await setVal(node('studio-message'), goal);
+      await change('study-document-input', { files: [new File([criteria], 'criteria.md')] });
+      expect(field('study-document-preview').value).toBe(criteria);
+      expect(field('chat-add-example').disabled).toBe(true);
+      expect(field('studio-send').disabled).toBe(true);
+      await change('study-document-review', { checked: true });
+      await clickNode(node('chat-add-example'));
+      expect(field('studio-send').disabled).toBe(true);
+      await submit();
+      expect(writes()).toEqual([]);
+      expect(node('studio-session-picker')?.textContent).not.toContain('injected');
+      await change('existing-example-ex-202', { checked: true });
+      await change('existing-example-ex-101', { checked: true });
+      expect(field('studio-message').value).toBe(goal);
+      expect(reads().map((call) => call.url)).toEqual(['/api/cc/benchmarks/examples?n=0']);
+      await clickNode(node('existing-add-selected'));
+      const message = goal + '\nExample ID: ex-202\nExample ID: ex-101';
+      expect(field('studio-message').value).toBe(message);
+      expect(node('studio-session-picker')).toBeUndefined();
+      await clickNode(node('chat-add-example'));
+      await clickNode(
+        findNodes(
+          node('studio-session-picker')!,
+          (n) => n.tagName === 'BUTTON' && n.textContent?.includes('ex-202') === true
+        )[0]
+      );
+      expect(field('studio-message').value).toBe(message);
+      expect(writes()).toEqual([]);
+      await send();
+      expect(writes()).toEqual([
+        {
+          method: 'POST',
+          url: '/api/cc/assistant/chat',
+          body: {
+            message,
+            studyDocument: { name: 'criteria.md', text: criteria },
+            pageContext: { pathname: '/evals', studio: 'new' },
+          },
+        },
+      ]);
+      const remove = (id: string) =>
+        findNodes(app.container, (n) => n.getAttribute?.('aria-label') === 'Remove example ' + id)[0];
+      expect(remove('document-only')).toBeUndefined();
+      await clickNode(remove('ex-202'));
+      await setVal(node('studio-message'), 'Start with weekly accuracy.');
+      await send();
+      expect(writes()[1].body).toEqual({
+        sessionId: 'intake-conversation',
+        message: 'Start with weekly accuracy.',
+        studyExampleIds: ['ex-101'],
+        studyDocument: { name: 'criteria.md', text: criteria },
+        pageContext: { pathname: '/evals', studio: 'new' },
+      });
+      expect(routerHarness.lastRouter!.state.location.search).toBe('');
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('keeps the draft editable when the selection is too large or a summary cannot be verified', async () => {
+    const { app, node, field, submit, send, writes } = await freshConversation();
+    const originalFetch = globalThis.fetch;
+    const message = 'Check totals.\nExample ID: selected';
+    const rejected = vi.fn(() =>
+      Promise.resolve(
+        jsonResponse(
+          {
+            error: 'I couldn’t verify every selected example. Private server detail.',
+          },
+          400
+        )
+      )
+    );
+    try {
+      const tooMany = Array.from({ length: 101 }, (_, i) => 'Example ID: selected-' + i).join('\n');
+      await setVal(node('studio-message'), tooMany);
+      await submit();
+      expect(writes()).toEqual([]);
+      expect(field('studio-message').value).toBe(tooMany);
+      expect(node('studio-interview')?.textContent).toContain('up to 100 session examples');
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+        input === '/api/cc/assistant/chat' ? rejected() : originalFetch(input, init)
+      );
+      await setVal(node('studio-message'), message);
+      await submit();
+      expect(rejected).toHaveBeenCalledOnce();
+      expect(field('studio-message').value).toBe(message);
+      expect(node('studio-interview')?.textContent).toContain('Remove any unavailable examples');
+      expect(app.container.textContent).not.toContain('Private server detail');
+      vi.stubGlobal('fetch', originalFetch);
+      await setVal(node('studio-message'), 'Check totals.');
+      await send();
+      expect(writes()[0].body).toEqual({
+        message: 'Check totals.',
+        pageContext: { pathname: '/evals', studio: 'new' },
+      });
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it.each(['agent_turns', 'session_review'] as const)(
+    'registers a single %s selection in the new conversation and sends only its reviewed example ID',
+    async (sourceKind) => {
+      const sessionId = 'Private/Source.5';
+      const { app, node, field, server, send, writes } = await freshConversation([
+        { sourceKind, sessionId, codingAgent: 'codex', model: 'trace-model', turns: 9, lastTime: null },
+      ]);
+      if (sourceKind === 'session_review')
+        server.sessionNotes.push(
+          'Access denied reading prod_cat.cap_traces.agent_turns. Check transcript_readers membership.'
+        );
+      const goal = 'Test the report against our existing checks.';
+      try {
+        await setVal(node('studio-message'), goal);
+        await clickNode(node('chat-add-example'));
+        await clickNode(node('workspace-tab'));
+        if (sourceKind === 'session_review') {
+          expect(node('session-access')?.textContent).toContain('can’t read workspace traces');
+          expect(node('session-access')?.textContent).toContain('still select sessions from the review queue');
+          expect(field('workspace-manual-kind').value).toBe('session_review');
+        } else expect(node('session-access')).toBeUndefined();
+        expect(field('workspace-single-0').disabled).toBe(false);
+        await clickNode(node('workspace-single-0'));
+        await setVal(node('intake-example-id'), 'weekly-check');
+        expect(writes()).toEqual([]);
+        expect(field('studio-message').value).toBe(goal);
+        const register = field('workspace-intake');
+        expect(register.disabled).toBe(false);
+        act(() => {
+          register.onClick!({});
+          register.onClick!({});
+        });
+        await flush();
+        expect(writes()).toMatchObject([
+          {
+            method: 'POST',
+            url: '/api/cc/benchmarks/ingest',
+            body: { sourceKind, sourceSessionId: sessionId, exampleId: 'weekly-check' },
+          },
+        ]);
+        expect(writes()[0].body?.intakeRequestId).toEqual(expect.any(String));
+        expect(server.calls.filter((call) => call.url.includes('/benchmarks/runs/'))).toHaveLength(1);
+        expect(server.calls.filter((call) => call.url.includes('/benchmarks/sessions?'))).toHaveLength(1);
+        const message = goal + '\nExample ID: weekly-check';
+        expect(field('studio-message').value).toBe(message);
+        await send();
+        expect(writes()).toHaveLength(2);
+        expect(writes()[1]).toEqual({
+          method: 'POST',
+          url: '/api/cc/assistant/chat',
+          body: { message, pageContext: { pathname: '/evals', studio: 'new' } },
+        });
+      } finally {
+        app.unmount();
+      }
+    }
+  );
+
+  it.each(['pasted', 'uploaded'])(
+    'reviews a %s session and keeps the export out of chat, links and draft metadata',
+    async (source) => {
+      const { app, node, field, server, change, submit, send, writes } = await freshConversation();
+      const raw = '{"type":"response_item","payload":{"role":"user","content":"Private transcript é"}}\n';
+      const goal = 'Preserve the regional totals.';
+      try {
+        await setVal(node('studio-message'), goal);
+        await clickNode(node('chat-add-example'));
+        await clickNode(node('upload-tab'));
+        await setVal(node('session-export-format'), 'codex');
+        if (source === 'pasted') {
+          await setVal(node('session-export-paste'), '  \n');
+          expect(field('session-export-review').disabled).toBe(true);
+          await setVal(node('session-export-paste'), raw);
+        } else {
+          await change('session-export-file', { files: [new File([raw], 'private-name.jsonl')] });
+        }
+        await submit();
+        await clickNode(node('session-export-review'));
+        expect(field('intake-example-id').value).not.toContain('private-name');
+        await setVal(node('intake-example-id'), 'ex-101');
+        await change('session-export-consent', { checked: true });
+        expect(field('session-export-upload').disabled).toBe(true);
+        await change('session-export-consent', { checked: false });
+        await setVal(node('intake-example-id'), 'change-report');
+        expect(field('session-export-upload').disabled).toBe(true);
+        await clickNode(node('session-export-upload'));
+        expect(writes()).toEqual([]);
+        await change('session-export-consent', { checked: true });
+        expect(field('session-export-upload').disabled).toBe(false);
+        expect(field('studio-message').value).toBe(goal);
+        expect(writes()).toEqual([]);
+        const register = field('session-export-upload').onClick!;
+        act(() => {
+          register({});
+          register({});
+        });
+        await flush();
+        expect(writes()).toEqual([
+          {
+            method: 'POST',
+            url: '/api/cc/benchmarks/upload?example_id=change-report&source_kind=codex&label=good',
+            body: null,
+          },
+        ]);
+        expect(server.uploads).toHaveLength(1);
+        expect(server.uploads[0].headers).toMatchObject({
+          'X-CC-Action': 'upload',
+          'Content-Type': 'application/octet-stream',
+        });
+        expect(new TextDecoder().decode(server.uploads[0].body as ArrayBuffer)).toBe(raw);
+        expect(node('studio-session-picker')).toBeUndefined();
+        const message = goal + '\nExample ID: change-report';
+        expect(field('studio-message').value).toBe(message);
+        await send();
+        expect(writes()).toHaveLength(2);
+        expect(writes()[1].body).toEqual({ message, pageContext: { pathname: '/evals', studio: 'new' } });
+        expect(server.calls.some((c) => c.url.startsWith('/api/cc/benchmarks/sessions?'))).toBe(false);
+        expect(app.container.textContent).not.toContain('Private transcript');
+        expect(routerHarness.lastRouter!.state.location.search).toBe('');
+      } finally {
+        app.unmount();
+      }
+    }
+  );
+
+  it('keeps the goal and requires fresh consent to retry a failed upload without showing raw job output', async () => {
+    const { app, node, field, server, change, writes } = await freshConversation();
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/api/cc/benchmarks/runs/501') {
+        return Promise.resolve(
+          jsonResponse({
+            run: 501,
+            job: 'intake',
+            state: 'TERMINATED',
+            result: 'FAILED',
+            error: 'Unredacted job detail',
+          })
+        );
+      }
+      return originalFetch(input, init);
+    });
+    try {
+      await setVal(node('studio-message'), 'Check my report.');
+      await clickNode(node('chat-add-example'));
+      await clickNode(node('upload-tab'));
+      await setVal(node('session-export-paste'), '{"type":"message"}');
+      await clickNode(node('session-export-review'));
+      await setVal(node('intake-example-id'), 'my-report');
+      await change('session-export-consent', { checked: true });
+      await clickNode(node('session-export-upload'));
+      expect(server.uploads).toHaveLength(1);
+      expect(field('studio-message').value).toBe('Check my report.');
+      expect(field('session-export-upload').disabled).toBe(true);
+      expect(app.container.textContent).toContain('Check the export format');
+      expect(app.container.textContent).not.toContain('Unredacted job detail');
+      await setVal(node('studio-message'), 'Check my latest report.');
+      await change('session-export-consent', { checked: true });
+      await clickNode(node('session-export-upload'));
+      expect(field('studio-message').value).toBe('Check my latest report.\nExample ID: my-report');
+      expect(server.uploads).toHaveLength(2);
+      expect(writes()).toHaveLength(2);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it('discards the previous draft when the saved example list belongs to a different account', async () => {
+    const { app, node, field, writes } = await freshConversation();
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) =>
+      typeof input === 'string' && input.startsWith('/api/cc/benchmarks/examples?')
+        ? Promise.resolve(
+            jsonResponse({ user: 'another@example.com', examples: [{ exampleId: 'different-user' }], runs: [] })
+          )
+        : originalFetch(input, init)
+    );
+    try {
+      await setVal(node('studio-message'), 'Old account draft');
+      await clickNode(node('chat-add-example'));
+      await flush();
+      expect(node('studio-session-picker')).toBeUndefined();
+      expect(field('studio-message').value).toBe('');
+      expect(app.container.textContent).not.toContain('different-user');
+      expect(writes()).toEqual([]);
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it.each(['close', 'tab', 'pagehide', 'auth'] as const)(
+    'cancels both picker reads on %s and ignores late private rows',
+    async (end) => {
+      const { app, node, field, writes } = await freshConversation();
+      const originalFetch = globalThis.fetch;
+      const pending: { signal: AbortSignal; resolve: (value: Response) => void }[] = [];
+      vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+        if (typeof input === 'string' && /^\/api\/cc\/benchmarks\/(examples|sessions)\?/.test(input))
+          return new Promise<Response>((resolve) => pending.push({ signal: init!.signal!, resolve }));
+        return originalFetch(input, init);
+      });
+      try {
+        await setVal(node('studio-message'), 'Unsent goal');
+        await clickNode(node('chat-add-example'));
+        await clickNode(node('workspace-tab'));
+        await setVal(node('studio-message'), 'Edited goal');
+        expect(pending).toHaveLength(2);
+        expect(pending.every(({ signal }) => !signal.aborted)).toBe(true);
+        if (end === 'close') await clickNode(node('chat-add-example'));
+        else if (end === 'tab') await clickNode(hubTab(app.container, 'studies'));
+        else
+          act(() => {
+            dom.windowTarget.dispatchEvent(new Event(end === 'auth' ? AUTH_FAILURE_EVENT : 'pagehide'));
+          });
+        await flush();
+        expect(pending.every(({ signal }) => signal.aborted)).toBe(true);
+        expect(node('studio-session-picker')).toBeUndefined();
+        if (end === 'tab') await clickNode(hubTab(app.container, 'studio'));
+        vi.stubGlobal('fetch', originalFetch);
+        if (end !== 'auth') {
+          await clickNode(node('chat-add-example'));
+          await clickNode(node('workspace-tab'));
+        }
+        pending[0].resolve(jsonResponse({ examples: [{ exampleId: 'private-old', label: 'bad' }], runs: [] }));
+        pending[1].resolve(
+          jsonResponse({ sessions: [{ sourceKind: 'agent_turns', sessionId: 'private-row' }], notes: [] })
+        );
+        await flush();
+        expect(app.container.textContent).not.toMatch(/private-old|private-row/);
+        expect(field('studio-message').value).toBe(end === 'auth' ? '' : 'Edited goal');
+        expect(writes()).toEqual([]);
+      } finally {
+        app.unmount();
+      }
+    }
+  );
+
+  it('does not post a file that finishes loading after its picker is closed', async () => {
+    const { app, node, field, change, writes } = await freshConversation();
+    const file = new File(['private session'], 'export.jsonl');
+    let resolve!: (value: ArrayBuffer) => void;
+    const read = vi.spyOn(file, 'arrayBuffer').mockReturnValue(
+      new Promise<ArrayBuffer>((done) => {
+        resolve = done;
+      })
+    );
+    try {
+      await setVal(node('studio-message'), 'Keep this goal.');
+      await clickNode(node('chat-add-example'));
+      await clickNode(node('upload-tab'));
+      await change('session-export-file', { files: [file] });
+      await clickNode(node('session-export-review'));
+      await change('session-export-consent', { checked: true });
+      await clickNode(node('session-export-upload'));
+      expect(read).toHaveBeenCalledOnce();
+      await clickNode(node('chat-add-example'));
+      resolve(new TextEncoder().encode('private session').buffer);
+      await flush();
+      expect(writes()).toEqual([]);
+      expect(field('studio-message').value).toBe('Keep this goal.');
+      await clickNode(node('chat-add-example'));
+      await clickNode(node('upload-tab'));
+      expect(field('session-export-review').disabled).toBe(true);
+      expect(node('session-export-consent')).toBeUndefined();
+    } finally {
+      app.unmount();
+    }
+  });
+
+  it.each(['close', 'account'] as const)('stops a pending workspace queue on %s before a late success', async (end) => {
+    const metadata = { codingAgent: null, model: null, turns: 3, lastTime: null };
+    const { app, node, field, change, writes } = await freshConversation([
+      { ...metadata, sourceKind: 'agent_turns', sessionId: 'private-one' },
+      { ...metadata, sourceKind: 'session_review', sessionId: 'private-two' },
+    ]);
+    const originalFetch = globalThis.fetch;
+    let resolve!: (result: Response) => void;
+    let signal: AbortSignal | undefined;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input === '/api/cc/benchmarks/runs/501') {
+        signal = init!.signal!;
+        return new Promise<Response>((done) => {
+          resolve = done;
+        });
+      }
+      if (input === '/api/cc/context')
+        return Promise.resolve(
+          jsonResponse({ catalog: 'prod_cat', target: 'prod', user: 'another@example.com', studioConversation: true })
+        );
+      return originalFetch(input, init);
+    });
+    try {
+      await setVal(node('studio-message'), 'Original goal');
+      await clickNode(node('chat-add-example'));
+      await clickNode(node('workspace-tab'));
+      await change('workspace-session-0', { checked: true });
+      await change('workspace-session-1', { checked: true });
+      await clickNode(node('workspace-review'));
+      await clickNode(node('workspace-intake'));
+      expect(writes()).toHaveLength(1);
+      expect(signal?.aborted).toBe(false);
+      if (end === 'close') {
+        await clickNode(node('chat-add-example'));
+        await setVal(node('studio-message'), 'New goal');
+      } else {
+        vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 20000);
+        Object.defineProperty(dom.document, 'visibilityState', { value: 'visible' });
+        act(() => {
+          dom.document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await flush();
+        await act(() => new Promise<void>((done) => setTimeout(done, 0)));
+      }
+      expect(signal?.aborted).toBe(true);
+      resolve(
+        jsonResponse({
+          run: 501,
+          job: 'intake',
+          state: 'TERMINATED',
+          result: 'SUCCESS',
+          intakeSummary: { exampleId: 'private-one' },
+        })
+      );
+      await flush();
+      expect(writes()).toHaveLength(1);
+      expect(node('studio-session-picker')).toBeUndefined();
+      expect(field('studio-message').value).toBe(end === 'close' ? 'New goal' : '');
+      expect(app.container.textContent).not.toMatch(/private-one|private-two/);
     } finally {
       app.unmount();
     }

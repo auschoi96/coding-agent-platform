@@ -7,6 +7,7 @@ import { AUTH_FAILURE_EVENT, useKit } from '@/lib/kit';
 import {
   backgroundPollMs,
   CorrectionInputError,
+  installedStudyTasks,
   proveBatch,
   saveCaseCorrection,
   studioApi,
@@ -72,7 +73,8 @@ const sha = /^[0-9a-f]{64}$/;
 const validRun = (run: number) => Number.isSafeInteger(run) && run > 0;
 const api = '/api/cc/benchmarks/';
 const changed = 'The saved plan or your access changed. Reload the study and review the current tasks.';
-const conflict = 'The installed suite or task names conflict with this plan. Check the task editor before continuing.';
+const conflict =
+  'The installed cases or scoring rules conflict with this plan. Check the task editor before continuing.';
 
 function planKey(s: StudySpecRevision) {
   return JSON.stringify([
@@ -91,19 +93,15 @@ function checkSuite(
   study: StudySpecRevision,
   drafts: Props['drafts'],
   suite: string,
-  repo: string
+  repo: string,
+  prepared: Props['prepared']
 ) {
   const matrix = study.claims_matrix!;
   const rows = matrix.rows;
-  if (
-    data.problem ||
-    data.proofQueryError ||
-    !data.activeEvalSuite ||
-    !sha.test(data.installInputsDigest ?? '') ||
-    !Array.isArray(data.suites) ||
-    !Array.isArray(data.customTasks)
-  )
+  const check = installedStudyTasks(study, data);
+  if (check.state === 'unavailable' || !data.activeEvalSuite)
     throw new Error('Could not verify the installed tasks and default suite. Check again before staging.');
+  if (check.state !== 'missing' && check.state !== 'partial') throw new Error(conflict);
   const matches = data.suites.filter((s) => s.suitePath === matrix.suite_name || s.suiteName === suite);
   const existing = matches[0];
   if (
@@ -114,29 +112,15 @@ function checkSuite(
       (existing.suitePath !== matrix.suite_name ||
         existing.suiteName !== suite ||
         existing.group !== 'targeted' ||
-        existing.isActiveDefault !== false ||
-        !existing.isEditable ||
-        existing.unprovenTasks.length))
+        existing.isActiveDefault !== false))
   )
     throw new Error(conflict);
-  const installed = new Set<string>();
-  for (const path of existing ? existing.tasks : []) {
-    const task = data.customTasks.find((t) => t.taskRelPath === path);
-    if (
-      !task ||
-      installed.has(task.taskSlug) ||
-      !rows.some((r) => r.task_slug === task.taskSlug) ||
-      task.proofStatus !== 'proven' ||
-      !task.oraclePassed ||
-      !task.nopFailed ||
-      !task.taskChecksum
-    )
-      throw new Error(conflict);
-    installed.add(task.taskSlug);
-  }
+  // A saved batch covers the entire remainder. Do not silently drop an
+  // installed case that disappeared and cannot be drafted from this plan.
+  if (prepared && check.installed.size + drafts.length !== rows.length) throw new Error(conflict);
   const missing = rows.filter(
     (r) =>
-      !installed.has(r.task_slug) &&
+      !check.installed.has(r.task_slug) &&
       r.origin === 'uploaded' &&
       !r.proof_status &&
       studyTaskDraftMetrics(r, study.metrics)
@@ -709,7 +693,7 @@ function Suite({
     }
     async function installed(repo: string) {
       const data = await request<BenchmarkSuitesResponse>(signal, api + 'suites');
-      checkSuite(data, study, drafts, suiteName, repo);
+      checkSuite(data, study, drafts, suiteName, repo, prepared);
       return data.installInputsDigest;
     }
     setError('');

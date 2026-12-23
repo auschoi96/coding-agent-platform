@@ -6,6 +6,15 @@ import type { SuiteMetricLockSummary } from './metric-lock';
 /** Mirrors `evals/harbor/cap_harbor/draft_change.py:SAFE_ID_RE`. */
 export const BENCHMARK_SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
+// Only the editable lines in the Studio composer select examples. Document
+// bodies, previous chat messages and fields written by the model never do.
+export function studioExampleIds(message: string) {
+  return message.split(/\r?\n/).flatMap((line) => {
+    const match = /^Example ID: (.+)$/.exec(line.trim());
+    return match && BENCHMARK_SAFE_ID_RE.test(match[1]) ? [match[1]] : [];
+  });
+}
+
 /** Studio must be able to check the receipts for one complete import. */
 export const MAX_BATCH_IMPORT_TASKS = 25;
 
@@ -238,6 +247,8 @@ export type TaskProofStatus = 'proven' | 'not_proven';
 export type SuiteGroup = 'general' | 'targeted' | 'shipped';
 
 export interface CustomTaskEntry {
+  /** Test-backed declarations for Studio. The installed grader and proof have their own checksums. */
+  studioMetricsDigest?: string | null;
   taskRepo: string;
   taskSlug: string;
   taskRelPath: string;

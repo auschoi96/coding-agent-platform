@@ -126,6 +126,8 @@ export interface StudyByoRuntimeIntake {
 
 export interface StudySubjectInput {
   example_ids: string[];
+  /** New interview cases use the reviewed brief. Older imports replay a registered example. */
+  example_source?: 'summary';
   subject_kind?: StudySubjectKind;
   subject_ref?: string | null;
   redaction_checked?: boolean;
@@ -286,19 +288,75 @@ export function validRequiredMetrics(
   );
 }
 
+// The same rule must be reviewable before drafting and enforceable at seal.
+// A legacy row without links uses every gating metric, never the report-only ones.
+export function requiredMetricRule(
+  required: readonly string[] | undefined,
+  catalog: readonly StudyMetricTemplateSpec[]
+): string | null {
+  const names = required === undefined ? catalog.filter((m) => m.kind === 'gating').map((m) => m.name) : required;
+  if (!Array.isArray(names) || !names.length) return null;
+  const terms: string[] = [];
+  for (const name of names) {
+    const metric = catalog.find((m) => m.name === name && m.kind === 'gating');
+    if (!metric) return null;
+    if (metric.source === 'tests') terms.push(`${name} == 1`);
+    else if (metric.source === 'collector' && Number.isFinite(metric.gating_threshold)) {
+      const operator = metric.direction === 'higher_is_better' ? '>=' : '<=';
+      terms.push(`${name} ${operator} ${metric.gating_threshold}`);
+    } else return null;
+  }
+  return terms.join(' && ');
+}
+
+export function matchesRequiredRule(
+  row: Pick<StudyClaimsMatrixRow, 'required_metrics' | 'gating_reward_rule' | 'origin'>,
+  catalog: readonly StudyMetricTemplateSpec[]
+) {
+  const expected = requiredMetricRule(row.required_metrics, catalog);
+  if (!expected || typeof row.gating_reward_rule !== 'string') return false;
+  if (row.gating_reward_rule === expected) return true;
+  // Older PR collectors explicitly name Harbor's intrinsic test gate and
+  // write decimal thresholds with trailing zeroes. Accept only equivalent rules.
+  if (!expected.includes(' >= ') && !expected.includes(' <= ')) return false;
+  const terms = row.gating_reward_rule.split(' && ').map((term) => {
+    const decimal = /^([a-z0-9_]+ (?:>=|<=|==) -?\d+)\.(\d+)$/.exec(term);
+    if (!decimal) return term;
+    const fraction = decimal[2].replace(/0+$/, '');
+    return decimal[1] + (fraction ? '.' + fraction : '');
+  });
+  if (row.origin === 'from_pr' && terms[0] === 'tests_pass == 1' && !catalog.some((m) => m.name === 'tests_pass'))
+    terms.shift();
+  return terms.join(' && ') === expected;
+}
+
 export function studyTaskDraftMetrics(
   task: StudyClaimsMatrixRow,
   catalog: readonly StudyMetricTemplateSpec[] | null
 ): StudyMetricTemplateSpec[] | null {
-  if (!catalog?.length) return null;
+  if (!catalog?.length || !Array.isArray(task.report_only_metrics) || task.required_metrics === null) return null;
   const required =
     task.required_metrics ?? catalog.filter((metric) => metric.kind === 'gating').map((metric) => metric.name);
-  if (!validRequiredMetrics(required, task.report_only_metrics, catalog)) return null;
+  if (
+    !validRequiredMetrics(required, task.report_only_metrics, catalog) ||
+    task.gating_reward_rule !== requiredMetricRule(required, catalog)
+  )
+    return null;
   const linked = [...required, ...task.report_only_metrics];
   if (new Set(linked).size !== linked.length || linked.length > MAX_REQUESTED_METRICS) return null;
   const metrics = catalog.filter((metric) => linked.includes(metric.name));
   return metrics.length === linked.length &&
-    metrics.every((metric) => metric.source === 'tests' && metric.range[0] === 0 && metric.range[1] === 1)
+    new Set(metrics.map((m) => m.name)).size === metrics.length &&
+    metrics.every(
+      (m) =>
+        m.source === 'tests' &&
+        m.range[0] === 0 &&
+        m.range[1] === 1 &&
+        m.gating_threshold == null &&
+        !m.provenance &&
+        !m.command &&
+        !m.parse
+    )
     ? metrics
     : null;
 }

@@ -4,7 +4,8 @@ import { createVisibilityAwareScheduler } from './poll-visibility';
 import type { StudyTaskFilesProposal } from '../../../shared/assistant-types';
 import type { BenchmarkSuitesResponse } from '../../../shared/benchmark-types';
 import { sameStudioProof, sameStudioTask } from '../../../shared/studio-operations';
-import { studyTaskDraftMetrics, type StudySpecRevision } from '../../../shared/study-types';
+import { matchesInstalledMetrics } from '../../../shared/studio-metrics';
+import { matchesRequiredRule, studyTaskDraftMetrics, type StudySpecRevision } from '../../../shared/study-types';
 import type {
   StudioDraftPreview,
   StudioExperienceResponse,
@@ -483,38 +484,71 @@ export async function suiteChangeId(study: StudySpecRevision, receipts: readonly
   );
 }
 
+type InstalledStudyTasks =
+  | { state: 'missing' | 'partial' | 'ready'; installed: Set<string> }
+  | { state: 'unavailable' | 'manual' | 'different' | 'unproven' };
+
+const digest = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+
+// The initial review, paid preparation and subsequent staging rechecks must
+// agree on which cases are installed. A partial suite still needs full proof
+// and the reviewed scoring contract for every member it already contains.
+export function installedStudyTasks(
+  study: StudySpecRevision,
+  data: BenchmarkSuitesResponse | null
+): InstalledStudyTasks {
+  if (
+    !data ||
+    data.problem ||
+    data.proofQueryError ||
+    !digest(data.installInputsDigest) ||
+    !Array.isArray(data.suites) ||
+    !Array.isArray(data.customTasks)
+  )
+    return { state: 'unavailable' };
+  const matrix = study.claims_matrix;
+  if (!matrix?.suite_name || !matrix.rows.length) return { state: 'manual' };
+  if (matrix.rows.some((row) => !matchesRequiredRule(row, study.metrics ?? []))) return { state: 'manual' };
+  const planned = new Map(matrix.rows.map((row) => [row.task_slug, row]));
+  const matches = data.suites.filter((s) => s.suitePath === matrix.suite_name);
+  if (planned.size !== matrix.rows.length || matches.length > 1) return { state: 'different' };
+  const suite = matches[0];
+  const installed = new Set<string>();
+  if (!suite) return { state: 'missing', installed };
+  if (suite.isEditable !== true) return { state: 'manual' };
+  if (!Array.isArray(suite.tasks) || !suite.tasks.length || !Array.isArray(suite.unprovenTasks))
+    return { state: 'unavailable' };
+  if (suite.unprovenTasks.length) return { state: 'unproven' };
+  const tasks = new Map(data.customTasks.map((task) => [task.taskRelPath, task]));
+  if (tasks.size !== data.customTasks.length) return { state: 'different' };
+  for (const path of suite.tasks) {
+    const task = tasks.get(path);
+    const row = task && planned.get(task.taskSlug);
+    if (!task || !row || installed.has(task.taskSlug)) return { state: 'different' };
+    if (
+      !digest(task.taskChecksum) ||
+      task.proofStatus !== 'proven' ||
+      task.oraclePassed !== true ||
+      task.nopFailed !== true
+    )
+      return { state: 'unproven' };
+    if (!task.studioMetricsDigest) return { state: 'manual' };
+    if (!matchesInstalledMetrics(row, study.metrics, task.studioMetricsDigest)) return { state: 'different' };
+    installed.add(task.taskSlug);
+  }
+  return { state: installed.size === planned.size ? 'ready' : 'partial', installed };
+}
+
 // This is invoked only by the explicit design approval. Reading availability
 // on mount must never schedule work or recreate an installed benchmark.
 export async function prepareMissingTests(study: StudySpecRevision, signal?: AbortSignal) {
   const rows = study.claims_matrix?.rows;
   if (!rows?.length || !study.claims_matrix?.suite_name) return;
-  const installed = await request<BenchmarkSuitesResponse>('/api/cc/benchmarks/suites', signal);
-  if (
-    installed.problem ||
-    installed.proofQueryError ||
-    !Array.isArray(installed.suites) ||
-    !Array.isArray(installed.customTasks)
-  )
-    throw new Error(uncertain);
-  const suite = installed.suites.find((s) => s.suitePath === study.claims_matrix?.suite_name);
-  const existing = new Set<string>();
-  if (suite) {
-    if (!suite.isEditable || suite.unprovenTasks.length) return;
-    for (const path of suite.tasks) {
-      const t = installed.customTasks.find((t) => t.taskRelPath === path);
-      if (
-        !t ||
-        !rows.some((r) => r.task_slug === t.taskSlug) ||
-        existing.has(t.taskSlug) ||
-        !t.taskChecksum ||
-        t.proofStatus !== 'proven' ||
-        !t.oraclePassed ||
-        !t.nopFailed
-      )
-        return;
-      existing.add(t.taskSlug);
-    }
-  }
+  const data = await request<BenchmarkSuitesResponse>('/api/cc/benchmarks/suites', signal);
+  const check = installedStudyTasks(study, data);
+  if (check.state === 'unavailable') throw new Error(uncertain);
+  if (check.state !== 'partial' && check.state !== 'missing') return;
+  const existing = check.installed;
   const remaining = rows.filter((r) => !existing.has(r.task_slug));
   if (
     !remaining.length ||
@@ -524,13 +558,13 @@ export async function prepareMissingTests(study: StudySpecRevision, signal?: Abo
     return;
   // Check the caller's staged work before the first charge. A prior draft is
   // never accepted on the user's behalf, even with matching task names.
-  const data = await request<StudioExperienceResponse>(studioApi(study) + '/experience', signal);
-  taskReceipts(study, data);
+  const experience = await request<StudioExperienceResponse>(studioApi(study) + '/experience', signal);
+  taskReceipts(study, experience);
   if (
-    data.operations.length ||
-    data.draftDiscovery !== 'complete' ||
-    data.savedDraftsUnavailable ||
-    data.savedDrafts?.some((ref) => remaining.some((r) => r.task_slug === ref.taskSlug))
+    experience.operations.length ||
+    experience.draftDiscovery !== 'complete' ||
+    experience.savedDraftsUnavailable ||
+    experience.savedDrafts?.some((ref) => remaining.some((r) => r.task_slug === ref.taskSlug))
   )
     return;
   return startOperation(
