@@ -26,8 +26,16 @@ vi.mock('@databricks/appkit-ui/react', () => ({
 }));
 vi.mock('@/components/studio/StudioTaskAdoption', async (load) => ({
   ...(await load<typeof import('@/components/studio/StudioTaskAdoption')>()),
-  StudioTaskAdoption: ({ changeId, onApplied }: { changeId: string; onApplied: () => void }) => (
-    <button data-testid="adopt" onClick={onApplied}>
+  StudioTaskAdoption: ({
+    changeId,
+    onApplied,
+    preparedPlan,
+  }: {
+    changeId: string;
+    onApplied: () => void;
+    preparedPlan?: { run: number };
+  }) => (
+    <button data-testid="adopt" data-plan-run={preparedPlan?.run} onClick={onApplied}>
       {changeId}
     </button>
   ),
@@ -127,7 +135,14 @@ const saved = {
   status: 'ready',
   tasks: prepared,
 };
-const submitted = { ...saved, operationId: 'c'.repeat(64), command: 'prove', status: 'submitted', tasks: recovered };
+const submitted = {
+  ...saved,
+  operationId: 'c'.repeat(64),
+  command: 'prove',
+  version: 4,
+  status: 'submitted',
+  tasks: recovered,
+};
 const release = 'f'.repeat(64);
 const applied = vi.fn();
 const working = vi.fn();
@@ -1708,6 +1723,151 @@ it.each([0, 1])('keeps unobservable files read-only after a proof request with %
   expect(writes()).toEqual([]);
 });
 
+const visibility = (hidden: boolean) =>
+  settle(() => {
+    Object.assign(dom.document, { hidden });
+    dom.document.dispatchEvent(new Event('visibilitychange'));
+  });
+
+const backgroundMs = 6 * 60_000;
+const draftStatusPath = '/api/cc/draft/runs/72';
+
+async function startDraft() {
+  await settle(() => app.rerender(view(drafts, study, false, recovered)));
+  await click();
+  vi.useFakeTimers();
+  await act(async () => {
+    button('suite-confirm').onClick();
+    await vi.waitFor(() => expect(calls.includes(draftStatusPath)).toBe(true), { interval: 5 });
+  });
+}
+
+it.each(['foreground', 'background'])('continues a confirmed draft once in the %s', async (mode) => {
+  let complete = false;
+  respond = (path, value) =>
+    path === draftStatusPath && !complete ? { ...value, state: 'RUNNING', result: null } : value;
+  await startDraft();
+  await visibility(true);
+  complete = true;
+  await advance(60_000);
+  expect(calls.filter((p) => p === draftStatusPath)).toHaveLength(1);
+  expect(writes()).toEqual([preview, confirm]);
+  if (mode === 'foreground') await visibility(false);
+  else await advance(backgroundMs - 60_000);
+  expect(writes()).toEqual([preview, confirm, '/api/cc/change-sets/' + changeId + '/plan']);
+  await visibility(false);
+  await advance(backgroundMs);
+  expect(calls.filter((p) => p === draftStatusPath)).toHaveLength(2);
+  expect(writes()).toEqual([preview, confirm, '/api/cc/change-sets/' + changeId + '/plan']);
+  expect(find('adopt')?.textContent).toBe(changeId);
+  expect(applied).not.toHaveBeenCalled();
+});
+
+it('retains the single plan receipt after a 90s detail GET followed by a 40s plan POST', async () => {
+  respond = (path, value) => {
+    const detail = '/api/cc/change-sets/' + changeId;
+    const delay = path === detail ? 90_000 : path === detail + '/plan' ? 40_000 : 0;
+    if (!delay) return value;
+    return new Promise<Response>((resolve) => setTimeout(() => resolve(Response.json(value)), delay));
+  };
+  await startDraft();
+  const plan = '/api/cc/change-sets/' + changeId + '/plan';
+  expect(writes()).toEqual([preview, confirm]);
+  await advance(90_000);
+  expect(writes()).toEqual([preview, confirm, plan]);
+  await advance(40_000);
+  expect(find('adopt')?.getAttribute('data-plan-run')).toBe('73');
+  expect(find('suite-check-draft')).toBeUndefined();
+  expect(writes()).toEqual([preview, confirm, plan]);
+  expect(applied).not.toHaveBeenCalled();
+});
+
+it.each(['stalled', 'exhausted', 'stalled plan detail'])('rechecks only the existing draft after %s', async (mode) => {
+  let late: (() => void) | undefined;
+  let complete = false;
+  respond = (path, value) => {
+    const stalledDetail = mode === 'stalled plan detail' && path === '/api/cc/change-sets/' + changeId;
+    if (!late && (stalledDetail || (mode === 'stalled' && path === draftStatusPath)))
+      return new Promise<Response>((resolve) => {
+        late = () => resolve(Response.json(value));
+      });
+    if (path !== draftStatusPath || complete || (mode === 'stalled plan detail' && !late)) return value;
+    return { ...value, state: 'RUNNING', result: null };
+  };
+  await startDraft();
+  await visibility(true);
+  await advance(mode === 'exhausted' ? 2 * 60 * 60_000 : 120_000);
+  await visibility(false);
+  expect(find('suite-confirm')).toBeUndefined();
+  expect(find('suite-prepare')).toBeUndefined();
+  const count = calls.length;
+  await click('suite-check-draft', true);
+  expect(dom.container.textContent).toContain('draft is still running');
+  complete = true;
+  await click('suite-check-draft');
+  expect(dom.container.textContent).toContain('Draft verified');
+  await settle(() => late?.());
+  await advance(backgroundMs);
+  expect(calls.slice(count)).toEqual([draftStatusPath, draftStatusPath]);
+  expect(writes()).toEqual([preview, confirm]);
+  expect(find('adopt')).toBeUndefined();
+  expect(applied).not.toHaveBeenCalled();
+});
+
+it.each(['sequential', 'prepared'])('continues authorized %s proofs while hidden up to preview', async (mode) => {
+  if (mode === 'prepared') app.rerender(view(drafts, study, false, []));
+  vi.useFakeTimers();
+  let complete = false;
+  const status = api + 'runs/1';
+  respond = (path, value) =>
+    path.startsWith(status) && !complete ? { ...value, state: 'RUNNING', result: null } : value;
+  await act(async () => {
+    button('suite-prepare').onClick();
+    await vi.waitFor(() => expect(calls.some((p) => p.startsWith(status))).toBe(true), { interval: 5 });
+  });
+  await visibility(true);
+  complete = true;
+  const before = calls.length;
+  await advance(backgroundMs - 100);
+  expect(calls).toHaveLength(before);
+  await advance(100);
+  if (mode === 'sequential') {
+    await act(async () => {
+      await vi.waitFor(() => expect(writes()).toEqual([stage, prove, stage, prove]), { interval: 5 });
+    });
+    await advance(backgroundMs);
+  }
+  await act(async () => {
+    await vi.waitFor(() => expect(writes().at(-1)).toBe(preview), { interval: 5 });
+  });
+  expect(find('suite-confirm')).toBeDefined();
+  await visibility(false);
+  await advance(backgroundMs);
+  expect(writes()).toEqual(mode === 'prepared' ? [operations, preview] : [stage, prove, stage, prove, preview]);
+});
+
+it('pauses parallel proof reads while hidden and resumes the same Jobs without posting', async () => {
+  vi.useFakeTimers();
+  let complete = false;
+  respond = (path, value) => {
+    if (path.startsWith(api + 'runs/') && !complete) return { ...value, state: 'RUNNING', result: null };
+    return value;
+  };
+  await settle(() => app.rerender(view(drafts, study, false, recovered)));
+  const readers = () => calls.filter((path) => path.startsWith(api + 'runs/'));
+  const initial = readers();
+  expect(initial).toHaveLength(2);
+  await visibility(true);
+  await advance(3 * backgroundMs);
+  expect(readers()).toEqual(initial);
+  complete = true;
+  await visibility(false);
+  await advance(60_000);
+  expect(readers()).toEqual([...initial, ...initial]);
+  expect(find('suite-prepare')?.textContent).toBe('Review installation');
+  expect(writes()).toEqual([]);
+});
+
 it('restores a running proof across navigation, keeps another pass visible, and never requests new work', async () => {
   vi.useFakeTimers();
   let complete = false;
@@ -2004,6 +2164,98 @@ it('reconciles a lost response without another dispatch even when the journal in
   await click();
   expect(writes()).toEqual([operations]);
   respond = (path, value) => (path === experience ? { study, operations: [submitted, saved] } : value);
+  await click();
+  expect(writes()).toEqual([operations, preview]);
+});
+
+it.each([0, 1])(
+  'keeps a running proof and %i receipts seen after a lost POST across two empty reads',
+  async (count) => {
+    app.rerender(view(drafts, study, false, []));
+    const running = { ...submitted, version: 3, status: 'running', tasks: recovered.slice(0, count) };
+    let history: object[] = [saved];
+    respond = (path, value) => {
+      if (path === operations) throw new Error('Lost verification response');
+      if (path === experience) return { study, operations: history };
+      return value;
+    };
+    await click();
+    history = [running, saved];
+    await click();
+    expect(find('suite-prepare')?.textContent).toBe('Check verification');
+    history = [];
+    await click();
+    await click();
+    expect(writes()).toEqual([operations]);
+    for (const stale of [
+      { ...running, version: 2, status: 'failed' },
+      { ...running, operationId: 'b'.repeat(64), status: 'cancelled' },
+      ...(count ? [{ ...running, status: 'failed', tasks: [] }] : []),
+    ]) {
+      history = [stale, saved];
+      await click();
+      expect(find('suite-prepare')?.textContent).toBe('Check verification');
+      expect(writes()).toEqual([operations]);
+      if (count) expect(dom.container.textContent).toContain(recovered[0].proofId);
+    }
+    history = [submitted, saved];
+    await click();
+    expect(writes()).toEqual([operations, preview]);
+    expect(find('suite-confirm')).toBeDefined();
+  }
+);
+
+it.each([0, 1])('pins an accepted claim and %i receipts across failure and stale manual checks', async (count) => {
+  app.rerender(view(drafts, study, false, []));
+  vi.useFakeTimers();
+  const accepted = { ...submitted, version: count ? 1 : 3, status: 'running', tasks: [] };
+  const partial = { ...accepted, version: 3, tasks: recovered.slice(0, count) };
+  let reads = 0;
+  respond = (path, value) => {
+    if (path === operations) return Response.json({ operation: accepted, replayed: false }, { status: 202 });
+    if (path !== experience) return value;
+    if (++reads === 2 && count) return { study, operations: [partial, saved] };
+    if (reads > 1) return new Response(null, { status: 503 });
+    return value;
+  };
+  await act(async () => {
+    button('suite-prepare').onClick();
+    await vi.waitFor(() => expect(writes()).toEqual([operations]), { interval: 5 });
+  });
+  await advance(7000);
+  if (count) expect(dom.container.textContent).toContain(recovered[0].proofId);
+  for (const history of [
+    [],
+    [{ ...submitted, status: 'failed', version: 2 }],
+    [{ ...submitted, status: 'failed', operationId: 'b'.repeat(64) }],
+    ...(count ? [[{ ...submitted, status: 'cancelled', tasks: [] }]] : []),
+    [],
+  ]) {
+    respond = (path, value) => (path === experience ? { study, operations: [...history, saved] } : value);
+    await click();
+    expect(find('suite-prepare')?.textContent).toBe('Check verification');
+    expect(writes()).toEqual([operations]);
+    if (count) expect(dom.container.textContent).toContain(recovered[0].proofId);
+  }
+  respond = (path, value) => (path === experience ? { study, operations: [submitted, saved] } : value);
+  await click();
+  expect(writes()).toEqual([operations, preview]);
+  expect(find('suite-confirm')).toBeDefined();
+});
+
+it('rechecks a hung proof GET without relaunching verification', async () => {
+  app.rerender(view(drafts, study, false, []));
+  vi.useFakeTimers();
+  const status = api + 'runs/1?';
+  respond = (path, value) => (path.startsWith(status) ? new Promise<Response>(() => {}) : value);
+  await act(async () => {
+    button('suite-prepare').onClick();
+    await vi.waitFor(() => expect(calls.some((p) => p.startsWith(status))).toBe(true), { interval: 5 });
+  });
+  await advance(120_000);
+  expect(dom.container.textContent).toContain('Result unconfirmed');
+  expect(writes()).toEqual([operations]);
+  respond = (_path, value) => value;
   await click();
   expect(writes()).toEqual([operations, preview]);
 });

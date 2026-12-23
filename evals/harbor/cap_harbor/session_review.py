@@ -1018,8 +1018,9 @@ def main() -> None:
     sessions = [r.asDict(recursive=True) for r in spark.table(a.sessions_view).where(frame).collect()]
     reviewed = frozenset()
     existing_labels: dict[str, str] = {}
-    # The first run creates the dataset; any other failure to read it stops the run rather than queue everything again.
-    if a.dataset and spark.catalog.tableExists(a.dataset):
+    # An empty window needs no history. Still initialize the dataset and queue below, even on the first run.
+    # With sessions in scope, a history read failure must stop the run to avoid queuing duplicates.
+    if sessions and a.dataset and spark.catalog.tableExists(a.dataset):
         # The dataset's records keep their inputs/expectations as JSON strings (a plain Delta table, docs/evidence/m6-integrity.md).
         ds_rows = spark.table(a.dataset).select(
             F.get_json_object("inputs", "$.session_id").alias("sid"),
@@ -1140,8 +1141,9 @@ def main() -> None:
         return
 
     picked = pick(sessions, a.sample, a.seed or end.isoformat(), reviewed)
-    print(f"{len(sessions)} developer sessions ended between {start:%Y-%m-%d %H:%M} and {end:%Y-%m-%d %H:%M} UTC, {len(reviewed)} reviewed "
-          f"before; {sum(why != ['sampled'] for _, why in picked)} flagged, {len(picked)} picked")
+    history = f"{len(reviewed)} reviewed before" if sessions else "review history skipped"
+    print(f"{len(sessions)} developer sessions ended between {start:%Y-%m-%d %H:%M} and {end:%Y-%m-%d %H:%M} UTC, {history}, "
+          f"{sum(why != ['sampled'] for _, why in picked)} flagged, {len(picked)} picked")
     if a.print:
         for s, why in picked:
             print(json.dumps({"session_id": s["client_session_id"], "harness": s["coding_agent"], "reasons": why}))

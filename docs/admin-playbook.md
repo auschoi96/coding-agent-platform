@@ -297,6 +297,24 @@ has no error-code column), or the budget block (its response is undocumented). T
   that environment's `client.json` or `kit.yaml` says which version it runs.
 
 ## 7. Routine work
+- **Review running compute.** Filter Jobs by active runs. Completed runs are history. Keep the installed Job
+  definitions so upgrades, manual actions and scheduled maintenance can reuse them. Check the SQL warehouse's
+  auto-stop setting separately. The admin app has its own compute and stays available between evaluations.
+- **Check trial cleanup.** Harbor normally requests deletion at teardown, including after interrupted startup.
+  It verifies the Sandbox ID and an independent label before deletion, retries a failed request once and tries
+  to stop compute if deletion still fails. The default inactivity timeout is 15 minutes for trials and 10 minutes
+  for Ontology access checks. A stopped Sandbox retains its home directory. Check any unconfirmed deletion
+  with the trial identity's administrator, including after a hard driver failure. Preserve intentionally retained
+  Sandboxes and never use a name prefix alone to decide what to delete.
+- **Optional model-free check.** An operator and an approver can verify the cleanup path in `cap-known-answer`.
+  Leave the suite and other parameters at their defaults and set only `sandbox_check=cleanup-v1`. As soon as
+  Jobs issues the parent run ID, the approver creates `/Volumes/<catalog>/cap_evals/study_config/sandbox-cleanup-<run_id>.json`.
+  Supply exactly `purpose` (`cleanup-v1`), `workspace_id`, `job_id` and `run_id` as strings and `issued_at` and
+  `expires_at` as integer Unix seconds at most 15 minutes apart. Remove this permit when the run ends. A missing
+  or expired permit, repair or retry cannot authorize compute. This check uses Job and Sandbox compute, runs
+  no commands in the Sandbox and makes no model requests. The `CAP_SANDBOX_CHECK_V1` result counts resources
+  visible to the trial identity and confirms removal of its one new Sandbox by direct lookup. It leaves all
+  prior resources untouched. A missing result means cleanup was unconfirmed.
 - **Upgrade to a new release:** get the new release's zip and its anchor file from your Databricks account team, then choose either:
   - **Job-first path (no notebook import for ordinary releases):**
     1. Verify the downloaded release zip locally (`--verify-release --expect <to_anchor>`), build or verify `cap_kit_ops-*.whl` (`ops/build_ops_wheel.py`, checking its `RECORD` SHA-256), and upload both to `/Volumes/<catalog>/cap_ops/releases/<to_anchor>/`.

@@ -1,6 +1,8 @@
 import { useContext, useEffect, useRef, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { useJson, useKit, AUTH_FAILURE_EVENT } from '@/lib/kit';
+import { createVisibilityAwareScheduler } from '@/lib/poll-visibility';
+import { useStudioVisibility } from '@/lib/studio-visibility';
 import type { ConfigView } from '../../../../shared/cc-types';
 import { proposedSdkComparison, publishedToolComparison, studioSetupError } from '../../../../shared/studio-readiness';
 import { isOntologySetup, setupAlternatives, setupDescription } from '../../../../shared/studio-provision';
@@ -53,7 +55,9 @@ interface Props {
 export function AgentSetup(props: Props) {
   const { study, disabled } = props;
   const { target } = useKit();
-  const listing = useJson<BenchmarkSuitesResponse>(setupSuiteUrl(study, target));
+  const { opened } = useStudioVisibility(!!props.starting || !!props.initialPreparation?.selection);
+  const listing = useJson<BenchmarkSuitesResponse>(opened ? setupSuiteUrl(study, target) : null, 120_000);
+  if (!opened) return null;
   const state = taskReadiness(study, listing.data);
   const matrix = study.claims_matrix!;
   if (listing.loading && !listing.data) return <p role="status">Checking the saved benchmark…</p>;
@@ -385,62 +389,114 @@ function Preparation({
   unconfirmed,
   onApplied,
 }: Props & { names: string[]; onApplied: () => void }) {
-  const { data, error, loading, reload } = useJson<StudioExperienceResponse>(studioApi(study) + '/experience');
+  const { visible, opened } = useStudioVisibility(!!starting || !!initialPreparation?.selection);
+  const { data, error, loading, reload } = useJson<StudioExperienceResponse>(
+    opened ? studioApi(study) + '/experience' : null,
+    120_000
+  );
+  const [refreshPending, setRefreshPending] = useState(false);
+  const [paused, setPaused] = useState(false);
+  const budget = useRef({ key: '', reads: 0, failures: 0, since: 0 });
   const [posting, setPosting] = useState(false);
   const [notice, setNotice] = useState('');
   const [expired, setExpired] = useState(false);
   const [accepted, setAccepted] = useState<AcceptedOperation | null>(null);
+  const interrupted = useRef(false);
   const [startFresh, setStartFresh] = useState(false);
   useEffect(() => {
     if (!initialPreparation || !matchesStudy(study, initialPreparation)) return;
-    setAccepted(initialPreparation);
+    setAccepted(interrupted.current ? { ...initialPreparation, selection: undefined } : initialPreparation);
     onReceivedPreparation?.();
   }, [study, initialPreparation, onReceivedPreparation]);
+  let receipts;
+  try {
+    if (data) receipts = taskReceipts(study, data);
+  } catch {
+    /* Reject stale and incomplete snapshots before considering continuation. */
+  }
+  const operations = receipts ? data?.operations : undefined;
+  const interruptedRead = !!error || (!!data && !receipts);
   // A stale journal read must not re-arm Resume after we received a receipt,
   // including a terminal replay. Wait for the journal to catch up.
   const pendingReceipt =
-    accepted &&
-    !data?.operations?.some((op) => op.operationId === accepted.operationId && op.version >= accepted.version)
+    accepted && !operations?.some((op) => op.operationId === accepted.operationId && op.version >= accepted.version)
       ? accepted
       : null;
   const running = pendingReceipt
     ? pendingReceipt.status === 'running'
       ? pendingReceipt
       : undefined
-    : data?.operations?.find((op) => op.status === 'running');
-  const working = !!(posting || running || starting || pendingReceipt);
+    : operations?.find((op) => op.status === 'running');
+  const working = !!(posting || refreshPending || running || starting || pendingReceipt);
   const guard = useRef(false);
   // An interrupted read ends this page's right to continue automatically.
   // Preserve the accepted receipt so a stale GET cannot re-arm the button.
-  const interrupted = useRef(false);
   useEffect(() => {
     function stop() {
       interrupted.current = true;
       setAccepted((op) => (op?.selection ? { ...op, selection: undefined } : op));
     }
-    if (error) stop();
+    if (interruptedRead) stop();
     window.addEventListener('offline', stop);
     window.addEventListener('pagehide', stop);
     return () => {
       window.removeEventListener('offline', stop);
       window.removeEventListener('pagehide', stop);
     };
-  }, [error]);
+  }, [interruptedRead]);
   useEffect(() => {
     const reset = () => setExpired(true);
     window.addEventListener(AUTH_FAILURE_EVENT, reset);
     return () => window.removeEventListener(AUTH_FAILURE_EVENT, reset);
   }, []);
-  useEffect(() => {
-    if (!working || expired || loading) return;
-    const timer = setTimeout(reload, 3500);
-    return () => clearTimeout(timer);
-  }, [working, expired, loading, reload]);
+  const pollKey = pendingReceipt
+    ? 'missing:' + pendingReceipt.operationId
+    : running
+      ? running.operationId + ':' + running.version
+      : 'starting';
+  // Give a verified operation its full 15-minute lease, including a final
+  // reconciliation read. A missing receipt or a failed read has a shorter budget.
+  const limit = pendingReceipt ? 15 : 260;
+  // A checkpointed batch needs this tab to continue between cases. Keep
+  // only its authorized work moving at a lower cadence while out of view.
+  const continuing = !!accepted?.selection && accepted.selection.names.length > 1 && matchesStudy(study, accepted);
+  const wasVisible = useRef(visible);
   const wasStarting = useRef(starting);
   useEffect(() => {
-    if (wasStarting.current && !starting) reload();
+    if (wasStarting.current && !starting) setRefreshPending(true);
     wasStarting.current = starting;
-  }, [starting, reload]);
+  }, [starting]);
+  useEffect(() => {
+    const resumed = visible && !wasVisible.current;
+    wasVisible.current = visible;
+    if ((!visible && !continuing) || expired || paused || loading) return;
+    if (refreshPending) {
+      setRefreshPending(false);
+      reload();
+      return;
+    }
+    if (!working) return;
+    const check = () => {
+      if (budget.current.key !== pollKey) budget.current = { key: pollKey, reads: 0, failures: 0, since: Date.now() };
+      budget.current.failures = interruptedRead ? budget.current.failures + 1 : 0;
+      const unchanged = Date.now() - budget.current.since >= limit * 3500;
+      if (unchanged || ++budget.current.reads > limit || budget.current.failures > 3) {
+        interrupted.current = true;
+        setAccepted((op) => (op ? { ...op, selection: undefined } : op));
+        setPaused(true);
+        return;
+      }
+      reload();
+    };
+    if (!visible) {
+      const timer = setTimeout(check, 15_000);
+      return () => clearTimeout(timer);
+    }
+    const scheduler = createVisibilityAwareScheduler(check);
+    if (resumed) scheduler.runNow();
+    else scheduler.schedule(3500);
+    return scheduler.stop;
+  }, [visible, continuing, working, expired, loading, paused, refreshPending, reload, pollKey, limit, interruptedRead]);
   if (expired)
     return (
       <div role="alert">
@@ -450,18 +506,24 @@ function Preparation({
         </Button>
       </div>
     );
-  let receipts;
-  try {
-    if (data) receipts = taskReceipts(study, data);
-  } catch {
-    /* Reject stale and incomplete snapshots. */
-  }
-  if (!receipts || !data) {
+  if (paused || !receipts || !data) {
     if (loading) return <p role="status">Checking saved work…</p>;
     return (
       <div role="alert">
-        {error ? 'I couldn’t check saved activity.' : 'This study changed. Reopen it to continue.'}{' '}
-        <Button variant="outline" size="sm" onClick={reload}>
+        {paused
+          ? 'Automatic checks paused. Refresh to check the existing request.'
+          : error
+            ? 'I couldn’t check saved activity.'
+            : 'This study changed. Reopen it to continue.'}{' '}
+        <Button
+          variant="outline"
+          size="sm"
+          onClick={() => {
+            budget.current = { key: '', reads: 0, failures: 0, since: 0 };
+            setPaused(false);
+            reload();
+          }}
+        >
           Refresh
         </Button>
       </div>
@@ -545,7 +607,7 @@ function Preparation({
     } finally {
       guard.current = false;
       setPosting(false);
-      reload();
+      setRefreshPending(true);
     }
   }
   function command(cancel?: StudioOperation, retry?: string, selected?: string[], reuse?: StudioTaskReference[]) {
@@ -582,7 +644,9 @@ function Preparation({
     return (
       <ContinueBatch
         key={accepted!.operationId}
-        onContinue={() => void command(undefined, undefined, next)}
+        onContinue={() => {
+          if (!interrupted.current) void command(undefined, undefined, next);
+        }}
         saved={prepared.size}
         total={names.length}
       />

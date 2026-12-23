@@ -1,8 +1,9 @@
-"""cap_harbor/session_review.py, the online review Job's pure parts: the flag rules, the seeded pick, the transcript (order, cut, redaction)
-and the record, on synthetic sessions."""
+"""Offline tests for session review rules, sampling, transcripts, records and Job initialization."""
 
 import json
+import sys
 from datetime import datetime, timedelta, timezone
+from unittest.mock import Mock
 
 import pytest
 from cap_harbor import session_review as sr
@@ -102,11 +103,83 @@ class _Expr:
     def __and__(self, other):
         return _Expr(lambda row: self.fn(row) and other.fn(row))
 
+    def isNotNull(self):
+        return _Expr(lambda row: self.fn(row) is not None)
+
 
 class _RowF:
     @staticmethod
     def col(name):
         return _Expr(lambda row: row[name])
+
+
+@pytest.fixture
+def review_job(monkeypatch):
+    sql = Mock()
+    sql.functions.col.side_effect = _RowF.col
+    spark = sql.SparkSession.builder.getOrCreate.return_value
+    spark.catalog.tableExists.return_value = True
+    mlflow = Mock()
+    mlflow.set_experiment.return_value.experiment_id = "exp"
+    review = Mock()
+    monkeypatch.setitem(sys.modules, "pyspark", Mock(sql=sql))
+    monkeypatch.setitem(sys.modules, "pyspark.sql", sql)
+    monkeypatch.setitem(sys.modules, "mlflow", mlflow)
+    monkeypatch.setitem(sys.modules, "cap_harbor.review", review)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", [
+        "session_review.py", "--code-dir", "evals/harbor", "--sessions-view", "sessions", "--turns-view", "turns",
+        "--dataset", "reviews", "--experiment", "evals", "--reviewers", "reviewer@example.invalid",
+    ])
+    return spark, review
+
+
+@pytest.mark.parametrize("mode", ["online", "value_sample"])
+def test_empty_window_skips_history_but_initializes_dataset_and_queue(review_job, mode, capsys):
+    spark, review = review_job
+    if mode == "value_sample":
+        sys.argv.extend(["--mode", mode, "--value-sample-size", "1", "--seed", "seed", "--suite-name", "suite",
+                         "--start", "2025-01-01T00:00:00Z", "--end", "2025-01-02T00:00:00Z"])
+    spark.table.return_value.where.return_value.collect.return_value = []
+    spark.table.return_value.select.return_value.where.return_value.collect.side_effect = AssertionError("unexpected history read")
+    sr.main()
+
+    spark.table.assert_called_once_with("sessions")
+    spark.catalog.tableExists.assert_not_called()
+    if mode == "online":
+        assert "review history skipped" in capsys.readouterr().out
+    reviewers = ["reviewer@example.invalid"]
+    review.dataset_for.assert_called_once_with("reviews", "exp", spark, reviewers)
+    questions = sr.QUESTIONS if mode == "online" else sr.VALUE_SAMPLE_QUESTIONS
+    review.queue_for.assert_called_once_with("exp", reviewers, name=sr.QUEUE, questions=questions)
+    review.enqueue.assert_not_called()
+    review.dataset_for.return_value.merge_records.assert_not_called()
+
+
+def test_nonempty_window_still_requires_readable_history_before_queueing(review_job):
+    spark, review = review_job
+    row = Mock()
+    row.asDict.return_value = sess(1, looped=True)
+    spark.table.return_value.where.return_value.collect.return_value = [row]
+    spark.table.return_value.select.return_value.where.return_value.collect.side_effect = OSError("history unavailable")
+    with pytest.raises(OSError, match="history unavailable"):
+        sr.main()
+    review.enqueue.assert_not_called()
+
+
+def test_online_preview_still_excludes_reviewed_sessions(review_job, capsys):
+    spark, review = review_job
+    sys.argv.append("--print")
+    rows = [Mock(), Mock()]
+    for i, row in enumerate(rows):
+        row.asDict.return_value = sess(i, looped=True)
+    spark.table.return_value.where.return_value.collect.return_value = rows
+    spark.table.return_value.select.return_value.where.return_value.collect.return_value = [Mock(sid="s00", expectations="{}")]
+    sr.main()
+    picked = [json.loads(line) for line in capsys.readouterr().out.splitlines() if line.startswith("{")]
+    assert [s["session_id"] for s in picked] == ["s01"]
+    review.dataset_for.assert_not_called()
+    review.queue_for.assert_not_called()
 
 
 def _at(hour: float) -> datetime:

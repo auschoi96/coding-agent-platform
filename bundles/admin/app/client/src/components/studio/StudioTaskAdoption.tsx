@@ -4,6 +4,7 @@ import { Button } from '@databricks/appkit-ui/react';
 import { extractActionError } from '@/lib/actions';
 import { extractEvalRunIdFromNote, short, shouldKeepRunVisible } from '@/lib/changes';
 import { useKit } from '@/lib/kit';
+import { withStudioReadDeadline } from '@/lib/studio-operations';
 import type { ChangeDetail, PlanView, RunResult } from '@/lib/types';
 import { ActionError, postChangeAction, renderWithVisibleUnicode, RunWatch } from '@/pages/ChangeSet';
 import { summarizePlanCard } from '../../../../shared/plain-card';
@@ -205,7 +206,8 @@ export async function planPreparedSuite(options: {
   taskFiles: string[];
 }): Promise<PreparedPlan> {
   const { changeId, target, user, suite, repo, slugs, installedDigest, baseRelease, signal } = options;
-  const d = await readDetail(changeId, target, signal);
+  // End the read deadline before dispatch so it cannot discard the plan receipt.
+  const d = await withStudioReadDeadline(signal, (readSignal) => readDetail(changeId, target, readSignal));
   signal.throwIfAborted();
   const { change } = d;
   const suiteFile = 'evals/harbor/envs/' + target + '/suites/' + suite;

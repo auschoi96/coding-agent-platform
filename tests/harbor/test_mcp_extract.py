@@ -229,6 +229,58 @@ def test_load_cassette_detects_tampering_and_purge_expired_cassettes_sweeps_30d(
         mcp_extract.load_cassette_for_task(tmp_path, res_fresh.cassette_sha256, now=t_sweep)
 
 
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_purge_reports_read_failure_and_keeps_valid_cassette(tmp_path: Path, dry_run: bool) -> None:
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    fresh = mcp_extract.extract_cassette(
+        [_row()], tmp_path, allowed_services=["system.ai.genie_one_mcp"],
+        read_only_tools=["system-ai-genie_one_mcp.query_table"], allowed_requesters=["dev@example.invalid"],
+        now=now, secret_scanner=_clean_scanner,
+    )
+    expired = tmp_path / ("f" * 64 + ".json")
+    expired.write_text(json.dumps({"expires_at": now.isoformat()}), encoding="utf-8")
+    read_text = Path.read_text
+
+    def fail_one_read(path, *args, **kwargs):
+        if path == fresh.cassette_path:
+            raise OSError("temporary volume error")
+        return read_text(path, *args, **kwargs)
+
+    with mock.patch.object(Path, "read_text", fail_one_read), pytest.raises(OSError, match="could not read 1 file"):
+        mcp_extract.purge_expired_cassettes(tmp_path, now=now, dry_run=dry_run)
+
+    assert expired.exists() == dry_run
+    assert mcp_extract.load_cassette_for_task(tmp_path, fresh.cassette_sha256, now=now)[1] == "ok"
+
+
+@pytest.mark.parametrize("content", [
+    b"{", b"\xff", b"[]", b"{}", b'{"expires_at":"invalid"}',
+    pytest.param(b"[" * 20_000, id="deep"), b'{"expires_at":"0001-01-01T00:00:00+05:00"}',
+])
+def test_purge_still_expires_malformed_cassettes(tmp_path: Path, content: bytes) -> None:
+    path = tmp_path / ("a" * 64 + ".json")
+    path.write_bytes(content)
+    assert mcp_extract.purge_expired_cassettes(tmp_path, dry_run=True) == [path.stem]
+    assert path.read_bytes() == content
+    assert mcp_extract.purge_expired_cassettes(tmp_path) == [path.stem]
+    assert not path.exists()
+
+
+def test_purge_only_sweeps_kit_named_temporary_files_at_30_days(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    cutoff = (now - timedelta(days=30)).timestamp()
+    owned = tmp_path / ("a" * 64 + ".json.tmp")
+    others = [tmp_path / (name + ".json.tmp") for name in ("notes", "a" * 63, "C" * 64, "g" * 64, "b" * 64 + ".extra")]
+    for path in [owned, *others]:
+        path.write_bytes(b"partial")
+        os.utime(path, (cutoff, cutoff))
+    assert mcp_extract.purge_expired_cassettes(tmp_path, now=now, dry_run=True) == [owned.name]
+    assert owned.exists()
+    assert mcp_extract.purge_expired_cassettes(tmp_path, now=now) == [owned.name]
+    assert not owned.exists()
+    assert all(path.exists() for path in others)
+
+
 def test_owner_declared_mcp_read_only_tools_allowlist_and_profile_validation(tmp_path: Path) -> None:
     # Advisory mutating helper still flags camelCase and extra verbs
     for name in (

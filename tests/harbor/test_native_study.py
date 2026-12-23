@@ -230,8 +230,10 @@ def fake_sandbox(monkeypatch, tmp_path, kwargs, *, verifier=False, reported=IMAG
     paths = TrialPaths(tmp_path / ("trial-" + kwargs["trial_arm"]))
     paths.mkdir()
     api = Mock()
-    api.create_sandbox.return_value = SimpleNamespace(name="local")
-    api.get_sandbox.return_value = SimpleNamespace(status=SimpleNamespace(state="RUNNING"),
+    api.create_sandbox.side_effect = lambda sandbox, sandbox_id: SimpleNamespace(name=f"sandboxes/{sandbox_id}")
+    api.get_sandbox.side_effect = lambda name: SimpleNamespace(
+        name=name, display_name=api.create_sandbox.call_args.kwargs["sandbox"].display_name,
+        status=SimpleNamespace(state="RUNNING"),
         spec=SimpleNamespace(environment=SimpleNamespace(image_uri=reported) if reported else None))
     client = SimpleNamespace(config=SimpleNamespace(host=HOST), sandbox=api)
     monkeypatch.setenv("CAP_TRIAL_CLIENT_ID", "synthetic-trial")

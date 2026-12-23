@@ -7,6 +7,7 @@ import { studioText } from '@/lib/studio-language';
 import { ActivityNotice, CalibrationStatus, TrialAccess } from './StudioLaunchResult';
 import { MeasurementSubmitted } from './MeasurementProgress';
 import { KitContext } from '@/lib/kit';
+import { createVisibilityAwareScheduler } from '@/lib/poll-visibility';
 import { isStudyStatusLaunchable } from '@/lib/studies';
 import { resolveStep9LaunchContext } from '@/lib/study-launch-actions';
 import { selectLatestMatchingCalibrationReceipt } from '@/lib/trust-check';
@@ -286,29 +287,35 @@ function CalibrationFollowUp({
   }, [eligible, busy, onProceedStep9]);
 
   const [finished, setFinished] = useState(false);
+  const failures = useRef(0);
   const refresh = useEffectEvent(() => {
-    if (!matched && !busy && loadState.kind !== 'loading') onRefresh?.();
+    if (matched || busy || loadState.kind === 'loading') return;
+    failures.current = loadState.kind === 'error' ? failures.current + 1 : 0;
+    if (failures.current > 3) setFinished(true);
+    else onRefresh?.();
   });
   const watching = Boolean(onRefresh && jobId && !finished && !matched);
   const started = useRef(false);
   // A later manual refresh may temporarily hide the receipt. Never restart the timer budget.
   if (matched && !finished) setFinished(true);
   useEffect(() => {
-    if (finished || !jobId || waiting) return;
-    if (!started.current) {
+    if (!watching || waiting) return;
+    const scheduler = createVisibilityAwareScheduler(() => {
       started.current = true;
       refresh();
-    }
-    const timer = setInterval(refresh, 15_000);
+      scheduler.schedule(15_000);
+    });
+    if (started.current) scheduler.schedule(15_000);
+    else scheduler.runNow();
     const end = setTimeout(() => {
-      clearInterval(timer);
+      scheduler.stop();
       setFinished(true);
     }, 15 * 60_000);
     return () => {
-      clearInterval(timer);
+      scheduler.stop();
       clearTimeout(end);
     };
-  }, [finished, jobId, waiting]);
+  }, [watching, jobId, waiting]);
 
   if (waiting) return waiting;
   if (matched || (finished && loadState.kind === 'loading')) return children;

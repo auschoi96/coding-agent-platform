@@ -141,7 +141,13 @@ export async function runSqlStatement(
   statement: string,
   params: Record<string, string> = {},
   apiCall: ApiCall = databricksRequest,
-  options: { waitTimeout?: string; poll?: boolean; cancelOnTimeout?: boolean } = {}
+  options: {
+    waitTimeout?: string;
+    poll?: boolean;
+    cancelOnTimeout?: boolean;
+    /** Only for a single server-defined read owned exclusively by this request. */
+    cancelReadOnPollTimeout?: boolean;
+  } = {}
 ): Promise<string[][]> {
   const parameters = Object.entries(params).map(([name, value]) => ({ name, value, type: 'STRING' }));
   let r = (await apiCall('POST', '/api/2.0/sql/statements', undefined, {
@@ -151,7 +157,12 @@ export async function runSqlStatement(
     wait_timeout: options.waitTimeout ?? '30s',
     ...(options.cancelOnTimeout && { on_wait_timeout: 'CANCEL' }),
   })) as Json;
-  for (let i = 0; i < 20; i++) {
+  // Only the submission can supply the ID. Never follow a different ID from a poll.
+  const id = r.statement_id;
+  const path =
+    typeof id === 'string' && /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/.test(id) ? `/api/2.0/sql/statements/${id}` : null;
+  for (let polls = 0; ; polls++) {
+    if (r.statement_id !== undefined && r.statement_id !== id) throw new Error('SQL statement ID changed');
     const status = isObj(r.status) ? r.status : {};
     const state = text(status.state);
     if (state === 'SUCCEEDED') {
@@ -170,10 +181,29 @@ export async function runSqlStatement(
     if (options.poll === false) {
       return [];
     }
+    if (!path) throw new Error('Missing or invalid SQL statement ID');
+    if (polls === 20) {
+      if (options.cancelReadOnPollTimeout === true) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          // Bound the wait even if the POST stalls. The race also handles a late rejection.
+          await Promise.race([
+            apiCall('POST', `${path}/cancel`),
+            new Promise<void>((resolve) => {
+              timer = setTimeout(resolve, 1000);
+            }),
+          ]);
+        } catch {
+          // The statement may have finished since the last GET. Preserve the timeout.
+        } finally {
+          clearTimeout(timer);
+        }
+      }
+      throw new Error('a statement took over a minute: try again');
+    }
     await new Promise((ok) => setTimeout(ok, 2000));
-    r = (await apiCall('GET', `/api/2.0/sql/statements/${text(r.statement_id)}`)) as Json;
+    r = (await apiCall('GET', path)) as Json;
   }
-  throw new Error('a statement took over a minute: try again');
 }
 
 export type InstallRecordResult =

@@ -1726,7 +1726,13 @@ def _write_passed_proof_report(sessions_vol: Path, proof_id: str, manifest: dict
     return proof_dir
 
 
-def test_batch_import_task_happy_path_inline_and_manifest_digest_one_change_folder(tmp_path):
+@pytest.mark.parametrize("listing_error, walk_number", [
+    pytest.param(None, 0, id="direct"),
+    pytest.param("scandir", 1, id="retry-after-listing-error"),
+    ("directory-as-file", 1), ("directory-as-file", 2),
+    ("missing-metadata", 1), ("missing-metadata", 2),
+])
+def test_batch_import_task_happy_path_inline_and_manifest_digest_one_change_folder(tmp_path, monkeypatch, listing_error, walk_number):
     """Batch adopt: 3 proven tasks (mixing inline files_manifest and compact manifest_digest) draft into
     ONE change folder, update one suite + profile with all 3 work types, and clean up all 3 staged dirs."""
     releases_vol = tmp_path / "releases"
@@ -1754,7 +1760,7 @@ def test_batch_import_task_happy_path_inline_and_manifest_digest_one_change_fold
     d2 = draft_change._canonical_manifest_digest(m2)
     d3 = draft_change._canonical_manifest_digest(m3)
 
-    res = draft_change.draft_change(
+    params = dict(
         action="draft_benchmark_task",
         env=ENV,
         change_id="batch-adopt-3-tasks",
@@ -1809,6 +1815,46 @@ def test_batch_import_task_happy_path_inline_and_manifest_digest_one_change_fold
         code_dir=str(HARBOR_ROOT),
     )
 
+    if listing_error == "scandir":
+        # Fail one nested listing in the middle upload, leaving storage available for cleanup or retry.
+        scandir = os.scandir
+        target = str(s2 / "tests")
+
+        def fail_once(path="."):
+            if path == target:
+                monkeypatch.setattr(os, "scandir", scandir)
+                raise OSError(5, "private storage detail", path)
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", fail_once)
+    elif listing_error:
+        # Reproduce an inconclusive listing during either the bounds check or the manifest check.
+        walk = os.walk
+
+        def uncertain_walk(*args, **kwargs):
+            nonlocal walk_number
+            for top, dirs, files in walk(*args, **kwargs):
+                if top == str(s2):
+                    walk_number -= 1
+                    if walk_number == 0:
+                        if listing_error == "directory-as-file":
+                            dirs.remove("tests")
+                            files.append("tests")
+                        else:
+                            files.append("vanished.txt")  # lstat fails after the listing
+                yield top, dirs, files
+
+        monkeypatch.setattr(os, "walk", uncertain_walk)
+
+    if listing_error:
+        with pytest.raises(draft_change._DirectoryEnumerationError) as error:
+            draft_change.draft_change(**params)
+        assert list(changes_vol.iterdir()) == []
+        for folder, files in ((s1, f1), (s2, f2), (s3, f3)):
+            assert {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()} == files
+        assert str(s2) not in str(error.value) and "private storage detail" not in str(error.value)
+
+    res = draft_change.draft_change(**params)
     assert res["ok"] is True
     assert res["source"] == "uploaded_task_batch"
     assert res["task_count"] == 3

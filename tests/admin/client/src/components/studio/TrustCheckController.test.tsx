@@ -305,6 +305,7 @@ async function guidedCheck(
       })
     );
   const stage = vi.fn((init: RequestInit) => Promise.resolve(Response.json({ staged: stageResponse(init) })));
+  const refusedReservations: string[] = [];
   const history = vi.fn((url: string) =>
     Promise.resolve(
       Response.json({
@@ -313,6 +314,7 @@ async function guidedCheck(
         studyLockDigest: DIGEST_LOCK,
         valueCardDigest: DIGEST_CARD,
         launches,
+        refusedReservations,
       })
     )
   );
@@ -387,6 +389,7 @@ async function guidedCheck(
     cleanup,
     history,
     launches,
+    refusedReservations,
     container: dom.container,
   };
 }
@@ -1131,6 +1134,122 @@ describe('TrustCheckController', () => {
     check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }, { study: makeStudy({ arms_plan: null }) }));
     expect(check.onProceedStep9).not.toHaveBeenCalled();
     check.cleanup();
+  });
+
+  it('pauses receipt reads while hidden and checks once on return without another launch', async () => {
+    const check = await guidedCheck();
+    try {
+      await check.confirm();
+      const hide = (hidden: boolean) => {
+        act(() => {
+          Object.assign(document, { hidden });
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+      };
+      hide(true);
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(check.onRefresh).toHaveBeenCalledTimes(1);
+      hide(false);
+      expect(check.onRefresh).toHaveBeenCalledTimes(2);
+      check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }));
+      act(() => {
+        vi.advanceTimersByTime(60_000);
+      });
+      expect(check.onRefresh).toHaveBeenCalledTimes(2);
+      expect(check.onProceedStep9).toHaveBeenCalledTimes(1);
+      expect(check.broker).toHaveBeenCalledTimes(2);
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it.each([409, 503])('requires a matching audit refusal after a lagging reservation (%i)', async (status) => {
+    const check = await guidedCheck([complete], true);
+    try {
+      await click(check.get('launch-calibration-btn'));
+      let resolve!: (r: Response) => void;
+      const pending = new Promise<Response>((done) => {
+        resolve = done;
+      });
+      check.broker.mockReset().mockImplementationOnce(() => {
+        check.launches.push({ ...calibrationRun, status: 'pending', runId: null, reservation: 'c'.repeat(64) });
+        return pending;
+      });
+      const before = check.history.mock.calls.length;
+      await click(check.get('trust-check-confirm-btn'));
+      await flush();
+      const reads = check.history.mock.calls.length - before;
+      await act(async () => {
+        resolve(Response.json({ error: 'Capacity unavailable' }, { status }));
+        await pending;
+      });
+      await flush();
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect(check.get('study-activity')).toBeTruthy();
+      check.launches.pop();
+      check.refusedReservations.push(status === 409 ? 'c'.repeat(64) : 'd'.repeat(64));
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      await flush();
+      if (status === 409) {
+        expect(check.get('study-activity')).toBeUndefined();
+        expect(check.container.textContent).toContain('Capacity unavailable');
+      } else {
+        expect(check.get('study-activity')).toBeTruthy();
+        expect(check.get('launch-calibration-btn')).toBeUndefined();
+      }
+      expect(check.broker).toHaveBeenCalledTimes(1);
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it.each(['unknown', 'pending'] as const)('bounds %s receipts and blocks a missing launch', async (status) => {
+    const check = await guidedCheck([{ ...complete, status, runId: null }]);
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+      });
+      expect(check.get('study-activity')?.textContent).toContain('Automatic checks paused');
+      const reads = check.history.mock.calls.length;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(10 * 60_000);
+      });
+      expect(check.history).toHaveBeenCalledTimes(reads);
+      check.launches.length = 0;
+      const refresh = () => click(check.get('study-activity')?.childNodes?.at(-1) as DomNode);
+      await refresh();
+      expect(check.get('launch-known-answer-btn')).toBeUndefined();
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      check.launches.push(complete);
+      await refresh();
+      expect(check.get('launch-calibration-btn')).toBeTruthy();
+      expect(check.broker).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it('pauses automatic receipt reads after repeated errors without losing the confirmed calibration', async () => {
+    const check = await guidedCheck();
+    try {
+      await check.confirm();
+      check.rerender(check.view({ kind: 'error', error: 'HTTP 503' }));
+      act(() => {
+        vi.advanceTimersByTime(120_000);
+      });
+      expect(check.onRefresh).toHaveBeenCalledTimes(4);
+      expect(check.get('trust-check-waiting')?.textContent).toContain('Check for results');
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      check.rerender(check.view({ kind: 'ready', calibrations: [receipt()] }));
+      expect(check.onProceedStep9).toHaveBeenCalledTimes(1);
+      expect(check.broker).toHaveBeenCalledTimes(2);
+    } finally {
+      check.cleanup();
+    }
   });
 
   it('bounds reads without re-preparing, keeps manual refresh and accepts a late match', async () => {

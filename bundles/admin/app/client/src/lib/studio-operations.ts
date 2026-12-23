@@ -1,4 +1,6 @@
 import { AUTH_FAILURE_EVENT } from './kit';
+import { resolveEvalsHubView } from './navigation';
+import { createVisibilityAwareScheduler } from './poll-visibility';
 import type { StudyTaskFilesProposal } from '../../../shared/assistant-types';
 import type { BenchmarkSuitesResponse } from '../../../shared/benchmark-types';
 import { sameStudioProof, sameStudioTask } from '../../../shared/studio-operations';
@@ -321,33 +323,73 @@ export async function saveCaseCorrection(
   return operation;
 }
 
-export function waitForRun(signal: AbortSignal) {
+const dispatchPollMs = 3500;
+const maxUnchangedReads = 260;
+// Dispatch continues on the server. Allow the warehouse's five-minute idle
+// window to elapse between background reads without waiting for focus forever.
+export const backgroundPollMs = 6 * 60_000;
+
+export async function waitForRun(signal: AbortSignal) {
   signal.throwIfAborted();
-  return new Promise<void>((resolve) => {
-    const abort = () => {
-      clearTimeout(timer);
+  await new Promise<void>((resolve) => {
+    const scheduler = createVisibilityAwareScheduler(() => {
+      // Switching Evals views leaves Studio mounted. Check the URL locally
+      // so returning to Studio doesn't have to wait for the background timer.
+      const search = typeof window === 'undefined' ? '' : window.location?.search;
+      if (resolveEvalsHubView(new URLSearchParams(search)) === 'studio') finish();
+      else scheduler.schedule(dispatchPollMs);
+    });
+    const background = setTimeout(finish, backgroundPollMs);
+    function finish() {
+      scheduler.stop();
+      clearTimeout(background);
+      signal.removeEventListener('abort', finish);
       resolve();
-    };
-    const timer = setTimeout(() => {
-      signal.removeEventListener('abort', abort);
-      resolve();
-    }, 3500);
-    signal.addEventListener('abort', abort, { once: true });
+    }
+    signal.addEventListener('abort', finish, { once: true });
+    scheduler.schedule(dispatchPollMs);
   });
+  signal.throwIfAborted();
+}
+
+// Stop waiting even if a transport or a partially delivered response ignores abort.
+// Only the read gets a deadline. Never abort the caller or retry a submission.
+export async function withStudioReadDeadline<T>(signal: AbortSignal, read: (signal: AbortSignal) => Promise<T>) {
+  signal.throwIfAborted();
+  const deadline = new AbortController();
+  const readSignal = AbortSignal.any([signal, deadline.signal]);
+  const timeout = setTimeout(() => deadline.abort(new Error(uncertain)), 120_000);
+  let stop!: () => void;
+  const interrupted = new Promise<never>((_, reject) => {
+    stop = () => {
+      const cause: unknown = readSignal.reason;
+      reject(cause instanceof Error ? cause : new Error(uncertain));
+    };
+    readSignal.addEventListener('abort', stop, { once: true });
+  });
+  try {
+    return await Promise.race([read(readSignal), interrupted]);
+  } finally {
+    clearTimeout(timeout);
+    readSignal.removeEventListener('abort', stop);
+  }
+}
+
+function dispatchSnapshot(study: StudySpecRevision, signal: AbortSignal) {
+  const path = `/api/cc/studies/${encodeURIComponent(study.study_id)}/experience`;
+  return withStudioReadDeadline(signal, (readSignal) => request<StudioExperienceResponse>(path, readSignal));
 }
 
 export async function proveBatch(
   study: StudySpecRevision,
   tasks: StudioTaskReference[],
   signal: AbortSignal,
-  onProgress?: (count: number) => void
+  onProgress?: (count: number) => void,
+  onDispatch?: (operation: StudioOperation) => void
 ) {
   // First reconcile any response lost during a previous submission. Never send
   // a second proof for an input with an unknown outcome.
-  const data = await request<StudioExperienceResponse>(
-    `/api/cc/studies/${encodeURIComponent(study.study_id)}/experience`,
-    signal
-  );
+  const data = await dispatchSnapshot(study, signal);
   const { submitted, prepared } = taskReceipts(study, data);
   if (
     tasks.some((t) => {
@@ -361,25 +403,43 @@ export async function proveBatch(
   if (remaining.length) {
     if (previous && ['running', 'reconcile'].includes(previous.status)) throw new Error(uncertain);
     const resume = previous && ['cancelled', 'failed'].includes(previous.status) ? previous.operationId : undefined;
+    signal.throwIfAborted();
     let op = await startOperation(study, { kind: 'prove', tasks: remaining }, resume, signal);
+    // Pin the accepted claim before the first fallible observation.
+    onDispatch?.(op);
     // The ordered dispatch can exceed a browser request timeout. Observe the
     // same claim until it finishes. No poll or refresh submits another Job.
     let staleReads = 0;
+    let lastProgress = Date.now();
+    const deadline = lastProgress + 2 * 60 * 60_000;
     while (op.status === 'running') {
       onProgress?.(op.tasks.length);
       await waitForRun(signal);
-      signal.throwIfAborted();
-      const snapshot = await request<StudioExperienceResponse>(studioApi(study) + '/experience', signal);
+      const snapshot = await dispatchSnapshot(study, signal);
       taskReceipts(study, snapshot);
       const observed = snapshot.operations.find((o) => o.operationId === op.operationId);
-      if (!observed || observed.version < op.version) {
-        if (++staleReads > 15) throw new Error(uncertain);
-        continue;
-      }
-      if (observed.command !== 'prove' || (observed.version === op.version && ++staleReads > 260))
+      if (observed && (observed.command !== 'prove' || !Number.isSafeInteger(observed.version)))
         throw new Error(uncertain);
-      if (observed.version > op.version) staleReads = 0;
-      op = observed;
+      const stale = !observed || observed.version < op.version;
+      if (observed && !stale) {
+        onDispatch?.(observed);
+        // Reconciliation can attach the missing receipts without a version bump.
+        // A terminal snapshot still has to pass the exact checks below.
+        if (observed.status !== 'running') {
+          op = observed;
+          break;
+        }
+      }
+      if (observed && observed.version > op.version) {
+        lastProgress = Date.now();
+        staleReads = 0;
+      } else {
+        // Slower background polling must not extend the 15-minute lease by hours.
+        const stalled = Date.now() - lastProgress >= (maxUnchangedReads + 1) * dispatchPollMs;
+        if (stalled || ++staleReads > (stale ? 15 : maxUnchangedReads)) throw new Error(uncertain);
+      }
+      if (observed && !stale) op = observed;
+      if (op.status === 'running' && Date.now() >= deadline) throw new Error(uncertain);
     }
     if (op.status !== 'submitted') throw new Error(uncertain);
     for (const ref of op.tasks) if ('run' in ref) submitted.set(ref.taskSlug, ref);

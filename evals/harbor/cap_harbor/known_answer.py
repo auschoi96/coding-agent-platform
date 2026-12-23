@@ -1229,6 +1229,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--dry-run", default="false", help="true|false: plan cases and exclusions without running Sandboxes")
     p.add_argument("--ontology-access", default="", help="Trial access check (tools or a lowercase SHA-256 domain digest)")
     p.add_argument("--diagnose-lookup", default="", help="Digest of an approver-scoped request for a read-only diagnostic")
+    p.add_argument("--sandbox-check", default="", help="Run-scoped, approver-authorized Sandbox teardown check")
     return p
 
 
@@ -1248,6 +1249,11 @@ def _check_ontology_access(a: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     a = build_parser().parse_args(argv)
+    if a.sandbox_check:
+        from cap_harbor.sandbox_check import check
+
+        check(a)
+        return  # No suite, model, grader, commands, or report.
     if a.diagnose_lookup:
         from cap_harbor.lookup_diagnostic import diagnose
 

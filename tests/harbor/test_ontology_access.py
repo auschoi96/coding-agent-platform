@@ -1,7 +1,9 @@
 """Offline Job, trial identity and Sandbox contracts. No platform or harness calls."""
 
 import hashlib
+import io
 import json
+import logging
 import shlex
 import traceback
 from pathlib import Path
@@ -9,11 +11,12 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
+from databricks.sdk.errors import NotFound
 from databricks.sdk.service import jobs, sandbox as sb
 from harbor.models.task.task import Task
 
 import harbor_job
-from cap_harbor import arms, databricks_sandbox, known_answer, native_probe, ontology_access as access
+from cap_harbor import arms, databricks_sandbox, known_answer, native_probe, ontology_access as access, sandbox_check, sandbox_lifecycle
 from cap_harbor.databricks_sandbox import SANDBOX_TOKEN_COMMAND
 from conftest import HARBOR_DIR
 
@@ -30,6 +33,12 @@ COMPLETE = sb.ExecuteCommandStatus.EXECUTE_COMMAND_STATUS_COMPLETED
 
 def _markers(scope, status):
     return f"CAP_ONTOLOGY_ACCESS_V1 {scope} started\nCAP_ONTOLOGY_ACCESS_V1 {scope} {status}\n"
+
+
+def _observed(api, name, state=RUNNING, spec=None):
+    created = api.create_sandbox.call_args.kwargs["sandbox"]
+    return sb.Sandbox(name=name, display_name=created.display_name,
+                      status=sb.SandboxStatus(state=state), spec=spec or created.spec)
 
 
 def _job(w, params, name="cap-known-answer"):
@@ -54,6 +63,7 @@ def _job(w, params, name="cap-known-answer"):
 
 @pytest.fixture
 def env(monkeypatch, tmp_path):
+    monkeypatch.setattr(sandbox_lifecycle, "time", SimpleNamespace(monotonic=lambda: 0, sleep=Mock()))
     monkeypatch.setenv("DATABRICKS_RUNTIME_VERSION", "synthetic")
     w = Mock(config=Mock(host=HOST + "/", auth_type="runtime"))
     w.current_user.me.return_value.user_name = EVAL
@@ -64,12 +74,13 @@ def env(monkeypatch, tmp_path):
     runtime = Mock(return_value=w)
     client = Mock(return_value=trial)
     monkeypatch.setattr(access, "WorkspaceClient", runtime)
+    monkeypatch.setattr(access, "Config", SimpleNamespace)
     monkeypatch.setattr(harbor_job, "WorkspaceClient", client)
     monkeypatch.setattr(harbor_job, "Config", SimpleNamespace)
     monkeypatch.setattr(harbor_job.subprocess, "run", lambda *a, **k: pytest.fail("launched a process"))
     api = trial.sandbox
     api.create_sandbox.side_effect = lambda sandbox, sandbox_id: sb.Sandbox(name="sandboxes/" + sandbox_id)
-    api.get_sandbox.side_effect = lambda name: sb.Sandbox(name=name, status=sb.SandboxStatus(state=RUNNING))
+    api.get_sandbox.side_effect = lambda name: _observed(api, name)
     api.execute_command_sync.return_value = sb.ExecuteCommandSyncResponse(
         exit_code=0, stdout="verified\n", stderr="", status=COMPLETE,
     )
@@ -91,8 +102,8 @@ def _known_args(env, scope="tools", *, run_id="42", **over):
 
 @pytest.mark.parametrize("scope", ["tools", DIGEST])
 def test_standalone_one_disposable_trial_no_artifacts(env, scope, monkeypatch, capsys):
-    states = iter([PENDING, RUNNING])
-    env.api.get_sandbox.side_effect = lambda name: sb.Sandbox(name=name, status=sb.SandboxStatus(state=next(states)))
+    states = iter([PENDING, RUNNING, RUNNING])
+    env.api.get_sandbox.side_effect = lambda name: _observed(env.api, name, next(states))
     monkeypatch.setattr(access, "time", SimpleNamespace(monotonic=lambda: 0, sleep=Mock()))
     assert known_answer.main(_known_args(env, scope)) is None
     assert capsys.readouterr() == (_markers(scope, "verified"), "")
@@ -113,7 +124,7 @@ def test_standalone_one_disposable_trial_no_artifacts(env, scope, monkeypatch, c
     name = "sandboxes/" + create["sandbox_id"]
     assert create["sandbox"].display_name.startswith("ontology-access-")
     assert create["sandbox"].display_name != create["sandbox_id"]
-    assert env.api.get_sandbox.call_args_list == [call(name), call(name)]
+    assert env.api.get_sandbox.call_args_list == [call(name)] * 3  # includes the ownership check just before delete
     env.api.execute_command_sync.assert_called_once()
     args, kwargs = env.api.execute_command_sync.call_args
     assert args == (name, "/bin/bash") and set(kwargs) == {"args", "execution_timeout"}
@@ -303,22 +314,22 @@ def test_owned_cleanup_and_no_raw_exceptions(env, case, capsys, monkeypatch):
     api = env.api
     if case == "create":
         api.create_sandbox.side_effect = RuntimeError(PRIVATE)
+        api.get_sandbox.side_effect = lambda name: sb.Sandbox(name=name, display_name="unrelated")
     elif case == "collision":
         api.create_sandbox.side_effect = lambda **kw: sb.Sandbox(name="sandboxes/another")
+        api.get_sandbox.side_effect = lambda name: sb.Sandbox(name=name, display_name="unrelated")
     elif case == "poll":
         api.get_sandbox.side_effect = RuntimeError(PRIVATE)
     elif case == "foreign":
         api.get_sandbox.side_effect = lambda name: sb.Sandbox(name="sandboxes/another", status=sb.SandboxStatus(state=RUNNING))
     elif case == "stopped":
-        api.get_sandbox.side_effect = lambda name: sb.Sandbox(
-            name=name, status=sb.SandboxStatus(state=sb.SandboxState.SANDBOX_STATE_STOPPED),
-        )
+        api.get_sandbox.side_effect = lambda name: _observed(api, name, sb.SandboxState.SANDBOX_STATE_STOPPED)
     elif case == "timeout":
         monkeypatch.setattr(access, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 1, 1000]), sleep=Mock()))
-        api.get_sandbox.side_effect = lambda name: sb.Sandbox(name=name, status=sb.SandboxStatus(state=PENDING))
+        api.get_sandbox.side_effect = lambda name: _observed(api, name, PENDING)
     elif case == "custom-image":
-        api.get_sandbox.side_effect = lambda name: sb.Sandbox(
-            name=name, status=sb.SandboxStatus(state=RUNNING), spec=sb.SandboxSpec(environment=sb.EnvironmentSpec(image_uri=PRIVATE)),
+        api.get_sandbox.side_effect = lambda name: _observed(
+            api, name, spec=sb.SandboxSpec(environment=sb.EnvironmentSpec(image_uri=PRIVATE)),
         )
     elif case == "execute":
         api.execute_command_sync.side_effect = RuntimeError(PRIVATE)
@@ -333,8 +344,13 @@ def test_owned_cleanup_and_no_raw_exceptions(env, case, capsys, monkeypatch):
     assert str(failure.value) == access.ACCESS_ERROR and failure.value.__context__ is None
     assert capsys.readouterr() == (_markers("tools", "unavailable"), "")
     api.create_sandbox.assert_called_once()
-    if case in {"create", "collision"}:
+    if case in {"create", "collision", "poll", "foreign"}:
         api.delete_sandbox.assert_not_called()
+        api.stop_sandbox.assert_not_called()
+    elif case == "delete":
+        name = "sandboxes/" + api.create_sandbox.call_args.kwargs["sandbox_id"]
+        assert api.delete_sandbox.call_args_list == [call(name)] * 2
+        api.stop_sandbox.assert_called_once_with(name)
     else:
         api.delete_sandbox.assert_called_once_with("sandboxes/" + api.create_sandbox.call_args.kwargs["sandbox_id"])
     if case in {"execute", "truncated", "timed-out", "delete"}:
@@ -495,4 +511,150 @@ def test_unscoped_harbor_keeps_legacy_client_and_skips_probe(env, monkeypatch, s
     assert env.client.call_args_list[0] == call() and env.client.call_count == 2
     env.runtime.assert_not_called()
     env.trial.current_user.me.assert_called_once()
+    env.api.create_sandbox.assert_not_called()
+
+
+@pytest.fixture
+def cleanup(env, monkeypatch):
+    volume = "/Volumes/sample/cap_evals/harbor_runs"
+    env.volume = Path(volume)
+    args = _known_args(env, "", sandbox_check="cleanup-v1", diagnose_lookup="")
+    w, api = env.w, env.api
+    run = w.jobs.get_run.return_value
+    run.trigger = jobs.TriggerType.ONE_TIME
+    run.tasks = [jobs.RunTask(task_key="known_answer_check", run_id=43, status=run.status, attempt_number=0)]
+    task = w.jobs.get.return_value.settings.tasks[0]
+    task.max_retries = 0
+    task.disable_auto_optimization = True
+    task.python_wheel_task.parameters += [
+        "--volume", volume, "--sandbox-check={{job.parameters.sandbox_check}}", "--job-run-id={{job.run_id}}",
+    ]
+    w.get_workspace_id.return_value = 50
+    permit = dict(purpose="cleanup-v1", workspace_id="50", job_id="21", run_id="42", issued_at=100, expires_at=200)
+    w.files.download.side_effect = lambda _: SimpleNamespace(contents=io.BytesIO(json.dumps(permit).encode()))
+    monkeypatch.setattr(sandbox_check, "time", SimpleNamespace(time=lambda: 125, sleep=Mock(), monotonic=lambda: 0))
+    monkeypatch.setattr(known_answer, "run_known_answer_check", Mock(side_effect=AssertionError))
+    api.list_sandboxes.return_value = [
+        sb.Sandbox(name=PRIVATE, status=sb.SandboxStatus(state=RUNNING)),
+        sb.Sandbox(name="stopped", status=sb.SandboxStatus(state=sb.SandboxState.SANDBOX_STATE_STOPPED)),
+        sb.Sandbox(name="unknown"),
+    ]
+
+    def get(name):
+        if api.delete_sandbox.called and api.get_sandbox.call_count >= 4:
+            raise NotFound(PRIVATE)
+        return _observed(api, name)
+
+    api.get_sandbox.side_effect = get
+    return SimpleNamespace(args=args, permit=permit, task=task, run=run)
+
+
+@pytest.mark.parametrize("retries", [None, 0])
+def test_one_permitted_sandbox_no_commands_or_grading(env, cleanup, capsys, retries):
+    cleanup.task.max_retries = retries
+    known_answer.main(cleanup.args)
+    out, err = capsys.readouterr()
+    counts = dict(running=1, stopped=1, other=1, pending=0, stopping=0)
+    assert err == "" and out.startswith("CAP_SANDBOX_CHECK_V1 ")
+    assert json.loads(out.split(" ", 1)[1]) == dict(before=counts, after=counts, removed=1, idle_minutes=15)
+    env.w.files.download.assert_called_once_with("/Volumes/sample/cap_evals/study_config/sandbox-cleanup-42.json")
+    api = env.api
+    assert api.list_sandboxes.call_count == 2
+    api.create_sandbox.assert_called_once()
+    name = "sandboxes/" + api.create_sandbox.call_args.kwargs["sandbox_id"]
+    api.delete_sandbox.assert_called_once_with(name)
+    assert api.get_sandbox.call_args_list == [call(name)] * 4
+    api.execute_command_sync.assert_not_called()
+    api.stop_sandbox.assert_not_called()
+    env.w.sandbox.create_sandbox.assert_not_called()
+    known_answer.run_known_answer_check.assert_not_called()
+
+
+def test_unknown_scope_or_invalid_approval_cannot_read_trial_secret(env, cleanup, capsys, monkeypatch):
+    for change in (dict(job_id="45"), dict(run_id="43"), dict(workspace_id="49"), dict(issued_at=130),
+                   dict(expires_at=125), dict(expires_at=1001), dict(issued_at=True), dict(extra=PRIVATE)):
+        with monkeypatch.context() as patch:
+            for k, v in change.items():
+                patch.setitem(cleanup.permit, k, v)
+            with pytest.raises(RuntimeError, match="UNAVAILABLE: permit"):
+                known_answer.main(cleanup.args)
+    for override in ("--dry-run=true", "--suite=test", "--check-id=job-1", "--ontology-access=tools",
+                     "--diagnose-lookup=" + DIGEST, "--sandbox-check=unknown", "--code-dir=/tmp",
+                     "--job-run-id=21", "--trial-client-id=another"):
+        with pytest.raises(RuntimeError, match="UNAVAILABLE: job_binding"):
+            known_answer.main([*cleanup.args, override])
+    for obj, key, value in ((cleanup.task, "max_retries", 1), (cleanup.run, "trigger", jobs.TriggerType.RETRY),
+                            (cleanup.task, "disable_auto_optimization", False),
+                            (cleanup.run.tasks[0], "attempt_number", 1),
+                            (cleanup.run, "repair_history", [jobs.RepairHistoryItem(type=jobs.RepairHistoryItemType.REPAIR)]),
+                            (cleanup.run, "run_type", jobs.RunType.SUBMIT_RUN), (cleanup.run, "job_parameters", []),
+                            (cleanup.task.python_wheel_task, "parameters", [])):
+        with monkeypatch.context() as patch:
+            patch.setattr(obj, key, value)
+            with pytest.raises(RuntimeError, match="UNAVAILABLE"):
+                known_answer.main(cleanup.args)
+    env.w.files.download.side_effect = NotFound(PRIVATE)
+    with pytest.raises(RuntimeError, match="UNAVAILABLE: permit") as failed:
+        known_answer.main(cleanup.args)
+    assert PRIVATE not in "".join(traceback.format_exception(failed.value))
+    env.w.secrets_uc.get_secret.assert_not_called()
+    env.api.list_sandboxes.assert_not_called()
+    env.api.create_sandbox.assert_not_called()
+    known_answer.run_known_answer_check.assert_not_called()
+    assert capsys.readouterr() == ("", "")
+
+
+def test_external_disappearance_is_not_proof_of_teardown(env, cleanup, capsys):
+    def vanish(name):
+        if env.api.get_sandbox.call_count == 1:
+            return _observed(env.api, name)
+        raise NotFound(PRIVATE)
+
+    env.api.get_sandbox.side_effect = vanish
+    with pytest.raises(RuntimeError, match="UNAVAILABLE: teardown"):
+        known_answer.main(cleanup.args)
+    env.api.delete_sandbox.assert_not_called()
+    assert capsys.readouterr() == ("", "")
+
+
+def test_inconclusive_cleanup_never_reports_success(env, cleanup, capsys):
+    env.api.get_sandbox.side_effect = lambda name: _observed(env.api, name)
+    with pytest.raises(RuntimeError, match="UNAVAILABLE: teardown"):
+        known_answer.main(cleanup.args)
+    env.api.delete_sandbox.assert_called_once()
+    env.api.create_sandbox.assert_called_once()
+    assert env.api.get_sandbox.call_count == 62
+    assert capsys.readouterr() == ("", "")
+
+
+def test_cleanup_rechecks_expiry_after_inventory(env, cleanup, monkeypatch):
+    monkeypatch.setattr(sandbox_check.time, "time", Mock(side_effect=[125, 125, 200]))
+    with pytest.raises(RuntimeError, match="UNAVAILABLE: teardown"):
+        known_answer.main(cleanup.args)
+    env.api.list_sandboxes.assert_called_once()
+    env.api.create_sandbox.assert_not_called()
+
+
+def test_cleanup_rechecks_cancelled_task_and_suppresses_earlier_log_handlers(env, cleanup, caplog, capsys):
+    def inventory(**kwargs):
+        logging.getLogger("databricks.sdk").critical(PRIVATE)
+        cleanup.run.tasks[0].status = jobs.RunStatus(state=jobs.RunLifecycleStateV2State.TERMINATED)
+        return []
+
+    previous = logging.root.manager.disable
+    env.api.list_sandboxes.side_effect = inventory
+    with pytest.raises(RuntimeError, match="UNAVAILABLE: teardown"):
+        known_answer.main(cleanup.args)
+    assert previous == logging.root.manager.disable and PRIVATE not in caplog.text
+    assert capsys.readouterr() == ("", "")
+    env.api.create_sandbox.assert_not_called()
+
+
+def test_cleanup_wrong_trial_identity_never_lists_sandboxes(env, cleanup, capsys):
+    env.trial.current_user.me.return_value.user_name = PRIVATE
+    with pytest.raises(RuntimeError, match="UNAVAILABLE: trial_identity") as failed:
+        known_answer.main(cleanup.args)
+    assert PRIVATE not in "".join(traceback.format_exception(failed.value))
+    assert capsys.readouterr() == ("", "")
+    env.api.list_sandboxes.assert_not_called()
     env.api.create_sandbox.assert_not_called()

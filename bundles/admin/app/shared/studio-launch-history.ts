@@ -106,6 +106,7 @@ const record = z
     kind: z.enum(['known_answer', 'calibration', 'measurement']),
     status: z.enum(['pending', 'running', 'succeeded', 'failed', 'partial', 'unknown']),
     runId: jobId.nullable(),
+    reservation: digest.optional(),
     progress: knownAnswerProgress.optional(),
     calibration: calibrationStatus.optional(),
     measurement: measurementStatus.optional(),
@@ -135,6 +136,7 @@ export const studioLaunchHistory = z.object({
   revision: z.int().positive(),
   studyLockDigest: digest,
   valueCardDigest: digest,
+  refusedReservations: z.array(digest).max(50).optional(),
   launches: z
     .array(record)
     .max(3)

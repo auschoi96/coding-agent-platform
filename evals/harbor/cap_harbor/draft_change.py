@@ -34,6 +34,7 @@ import os
 import posixpath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -591,8 +592,23 @@ def _check_value_input_path(raw: str, sessions_volume: Path, label: str) -> Path
     return path
 
 
+class _DirectoryEnumerationError(ValueError):
+    """An incomplete listing cannot establish whether an upload violates the staging rules."""
+
+
 def _raise_walk_error(err: OSError) -> None:
-    raise ValueError(f"unreadable directory during tree check: {err.filename or err}") from None
+    raise _DirectoryEnumerationError(f"unreadable directory during tree check ({type(err).__name__})") from None
+
+
+def _walk_file_stat(path: Path) -> os.stat_result:
+    # os.walk can list a directory as a file when DirEntry.is_dir() raises OSError.
+    try:
+        info = path.lstat()
+    except OSError:
+        raise _DirectoryEnumerationError("file metadata unavailable during tree check") from None
+    if stat.S_ISDIR(info.st_mode) or not stat.S_IFMT(info.st_mode):
+        raise _DirectoryEnumerationError("inconsistent file type during tree check")
+    return info
 
 
 def _check_tree_no_symlinks_and_bounds(tree: Path, label: str) -> tuple[int, int]:
@@ -615,9 +631,10 @@ def _check_tree_no_symlinks_and_bounds(tree: Path, label: str) -> tuple[int, int
             if entries > CHANGE_ENTRIES:
                 raise ValueError(f"{label} exceeds {CHANGE_ENTRIES} entries")
             f = top_path / name
-            if f.is_symlink() or not f.is_file():
+            info = _walk_file_stat(f)
+            if not stat.S_ISREG(info.st_mode):
                 raise ValueError(f"symlink or non-regular file not allowed in {label}: {f}")
-            size = f.stat(follow_symlinks=False).st_size
+            size = info.st_size
             if size > FILE_MAX:
                 raise ValueError(f"{label} file {f.name} ({size} bytes) exceeds FILE_MAX ({FILE_MAX} bytes)")
             total_bytes += size
@@ -4669,6 +4686,8 @@ def _import_one_benchmark_task(
     )
     try:
         _check_tree_no_symlinks_and_bounds(staged_dir, "staged_task_dir")
+    except _DirectoryEnumerationError:
+        raise
     except ValueError as exc:
         raise _StagedSecurityViolation(str(exc)) from None
 
@@ -4685,7 +4704,10 @@ def _import_one_benchmark_task(
     for walk_top, _dirs, walk_files in os.walk(staged_dir, followlinks=False, onerror=_raise_walk_error):
         top_p = Path(walk_top)
         for fname in walk_files:
-            present_rels.add((top_p / fname).relative_to(staged_dir).as_posix())
+            entry = top_p / fname
+            if not stat.S_ISREG(_walk_file_stat(entry).st_mode):
+                raise _StagedSecurityViolation("symlink or non-regular file not allowed in staged_task_dir")
+            present_rels.add(entry.relative_to(staged_dir).as_posix())
     if missing_staged := sorted(set(files_manifest) - present_rels):
         raise _StagedSecurityViolation(f"staged task folder missing expected file(s): {', '.join(missing_staged)}")
     if extra_staged := sorted(present_rels - set(files_manifest)):

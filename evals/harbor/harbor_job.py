@@ -2079,18 +2079,25 @@ def build_study_labels(a) -> dict[str, str]:
 
 def verified_trial_client(w: WorkspaceClient, a) -> tuple[WorkspaceClient, str]:
     """Use the Job's configured cap-trial identity. Only Harbor needs the secret for its private file."""
+    scoped = a.ontology_access or getattr(a, "sandbox_check", "")
     try:
-        if a.ontology_access and (not os.environ.get("DATABRICKS_RUNTIME_VERSION") or w.config.auth_type != "runtime"):
+        if scoped and (not os.environ.get("DATABRICKS_RUNTIME_VERSION") or w.config.auth_type != "runtime"):
             raise ValueError
         trial_secret = w.secrets_uc.get_secret(a.trial_secret, include_value=True).effective_value
         if not trial_secret:
             raise RuntimeError(f"{a.trial_secret} returned no value: cap-eval needs READ_SECRET on it")
         host = w.config.host.rstrip("/")
         # A one-second retry budget bounds the SDK's requests during the disposable probe.
-        options = {"retry_timeout_seconds": 1} if a.ontology_access else {}
+        options = {}
+        if scoped:
+            from cap_harbor.sandbox_lifecycle import SandboxTransport
+
+            options = {"retry_timeout_seconds": 1, "http_adapter": SandboxTransport()}
+            if getattr(a, "sandbox_check", ""):
+                options["http_timeout_seconds"] = 10
         trial = WorkspaceClient(config=Config(host=host, client_id=a.trial_client_id, client_secret=trial_secret,
                                               auth_type="oauth-m2m", **options))
-        if a.ontology_access and (trial.config.host.rstrip("/") != host or trial.config.auth_type != "oauth-m2m"):
+        if scoped and (trial.config.host.rstrip("/") != host or trial.config.auth_type != "oauth-m2m"):
             raise ValueError
         if (me := trial.current_user.me().user_name) != a.trial_client_id:
             raise RuntimeError(f"the trial secret signs in as {me}, not {a.trial_client_id}")

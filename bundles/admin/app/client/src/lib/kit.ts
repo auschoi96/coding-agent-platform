@@ -67,7 +67,7 @@ class FetchError extends Error {
 export const AUTH_FAILURE_EVENT = 'cap-admin:auth-failure';
 
 // For the app's own read-only routes (/api/cc/*); warehouse queries go through useAnalyticsQuery instead.
-export function useJson<T>(path: string | null): Fetched<T> & { reload: () => void } {
+export function useJson<T>(path: string | null, timeoutMs?: number): Fetched<T> & { reload: () => void } {
   const [nonce, setNonce] = useState(0);
   // The provider remounts consumers on a scope change. Within one scope,
   // never expose the previous URL's rows under a new cache key.
@@ -80,7 +80,23 @@ export function useJson<T>(path: string | null): Fetched<T> & { reload: () => vo
   useEffect(() => {
     if (path === null) return;
     let live = true;
-    fetch(path)
+    const controller = timeoutMs ? new AbortController() : null;
+    const deadline = controller
+      ? setTimeout(() => {
+          live = false;
+          controller.abort();
+          setState({
+            request,
+            data: null,
+            loading: false,
+            error: 'Read timed out',
+            errorStatus: 408,
+            nextAction: null,
+          });
+        }, timeoutMs)
+      : undefined;
+    const response = controller ? fetch(path, { signal: controller.signal }) : fetch(path);
+    response
       .then(async (r) => {
         const body: unknown = await r.json().catch(() => null);
         if (!live) return;
@@ -97,6 +113,7 @@ export function useJson<T>(path: string | null): Fetched<T> & { reload: () => vo
           const nextAction = obj && typeof obj.nextAction === 'string' && obj.nextAction ? obj.nextAction : null;
           throw new FetchError(msg, nextAction, r.status);
         }
+        if (controller && body === null) throw new FetchError('Incomplete response', null, 502);
         setState({ request, data: body as T, loading: false, error: null, nextAction: null });
       })
       .catch(
@@ -110,11 +127,14 @@ export function useJson<T>(path: string | null): Fetched<T> & { reload: () => vo
             nextAction: e instanceof FetchError ? e.nextAction : null,
             errorStatus: e instanceof FetchError ? e.status : null,
           })
-      );
+      )
+      .finally(() => clearTimeout(deadline));
     return () => {
       live = false;
+      clearTimeout(deadline);
+      controller?.abort();
     };
-  }, [path, nonce, request]);
+  }, [path, nonce, request, timeoutMs]);
   if (path === null || state?.request !== request) {
     return { data: null, loading: path !== null, error: null, nextAction: null, reload };
   }

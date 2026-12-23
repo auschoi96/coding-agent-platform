@@ -172,7 +172,7 @@ async function readActivity(
     data.valueCardDigest !== study.value_card_digest
   )
     throw new Error('Study changed.');
-  return data.launches;
+  return data;
 }
 
 // Only the workspace can resolve an uncertain submit. A successful POST is a tracking
@@ -190,6 +190,8 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
     error?: string;
   }>();
   const active = useRef<AbortController | null>(null);
+  // A later empty history cannot clear a previously seen reservation.
+  const unresolved = useRef<{ key: string; records: LaunchRecord[] } | null>(null);
   if (!enabled && snapshot) setSnapshot(undefined);
   const { study_id, revision_num, study_lock_digest, value_card_digest } = study;
   useEffect(() => {
@@ -200,6 +202,7 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
     let reads = 0;
     let failures = 0;
     let finalReads = 0;
+    let unverifiedReads = 0;
     const scheduler = createVisibilityAwareScheduler(() => void check());
     const deadline = setTimeout(
       () => {
@@ -212,14 +215,43 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
     );
     async function check() {
       try {
-        const records = await readActivity({ study_id, revision_num, study_lock_digest, value_card_digest }, signal);
+        const { launches: records, refusedReservations } = await readActivity(
+          { study_id, revision_num, study_lock_digest, value_card_digest },
+          signal
+        );
         if (signal.aborted) return;
         const expected = records.find((r) => r.kind === requested);
         const waiting = requested && (!expected || (run && run !== expected.runId));
         if (waiting && expected?.runId) throw new Error('Another request was recorded.');
+        const prior = unresolved.current;
+        if (prior?.key === key) {
+          for (const priorRecord of prior.records) {
+            if (records.some((r) => r.kind === priorRecord.kind)) continue;
+            // Only the paired audit outcome can release a pending reservation.
+            if (
+              priorRecord.status === 'pending' &&
+              priorRecord.reservation &&
+              refusedReservations?.includes(priorRecord.reservation)
+            )
+              continue;
+            throw new Error('Missing launch receipt.');
+          }
+        }
+        const uncertain = records.some((r) => r.status === 'unknown' || r.status === 'pending');
+        unresolved.current = { key, records: records.filter((r) => r.status !== 'succeeded') };
+        // Missing dispatch receipts can lag briefly. Only a verified live Job
+        // warrants hours of automatic observation. Keep manual checks available.
+        if (waiting || uncertain) {
+          if (++unverifiedReads >= 6) {
+            clearTimeout(deadline);
+            scheduler.stop();
+            setSnapshot({ scope, error: 'Automatic checks paused. Check again before starting any other work.' });
+            return;
+          }
+        } else unverifiedReads = 0;
         failures = 0;
         setSnapshot({ scope, records, checkedAt: Date.now() });
-        if (waiting || records.some((r) => ['unknown', 'pending', 'running'].includes(r.status))) {
+        if (waiting || uncertain || records.some((r) => r.status === 'running')) {
           // Quiet during long model runs. At the end, shorten the wait for a
           // verified terminal state without polling gateway activity more often.
           const finishing = records.some(
@@ -233,7 +265,10 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
           const delay =
             finishing && finalReads <= 6 ? 5_000 : finishing || scoring ? 15_000 : nextMeasureWatchPollDelayMs(reads);
           scheduler.schedule(delay);
-        } else clearTimeout(deadline);
+        } else {
+          clearTimeout(deadline);
+          scheduler.stop();
+        }
       } catch (e) {
         if (signal.aborted) return;
         const status = e instanceof ActivityReadError ? e.status : 0;
@@ -245,6 +280,7 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
           return;
         }
         clearTimeout(deadline);
+        scheduler.stop();
         setSnapshot({ scope, error: activityReadProblem(status) });
       }
     }
@@ -254,7 +290,7 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
       scheduler.stop();
       clearTimeout(deadline);
     };
-  }, [scope, enabled, phase, requested, run, study_id, revision_num, study_lock_digest, value_card_digest]);
+  }, [scope, enabled, key, phase, requested, run, study_id, revision_num, study_lock_digest, value_card_digest]);
 
   const current = enabled && snapshot?.scope === scope ? snapshot : undefined;
   const records = current?.records;
@@ -288,7 +324,7 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
     if (!enabled) return true;
     if (!signal || signal.aborted || !records || problem || measurement) return false;
     try {
-      const latest = await readActivity(study, signal);
+      const { launches: latest } = await readActivity(study, signal);
       if (signal.aborted) return false;
       // Both reads verified the same user, revision and locks. Display-only
       // observations can lag or disappear without changing a launch receipt.
