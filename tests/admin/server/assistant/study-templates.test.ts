@@ -48,6 +48,9 @@ describe('Studio workflow templates', () => {
     expect(needsSeparateReaders('Does modeling our portfolio data improve business answers?')).toBe(true);
     for (const request of [
       'Compare the modeled and original catalogs with the same Genie and Unity Ontology tools.',
+      'Compare the modeled vs. original catalogs with identical Genie and Unity Ontology tools.',
+      'Compare current data to the modelled tables with Genie.',
+      'Are both the original and modeled portfolio data useful?',
       'Compare the raw data against the modelled data. Which gives better answers?',
       'Compare two restricted readers with the same tools.',
     ]) {
@@ -56,6 +59,15 @@ describe('Studio workflow templates', () => {
       expect(studioInstructions(request)).not.toContain('month-end-dispatch');
     }
     expect(needsSeparateReaders('Check a report built over modeled data.')).toBe(false);
+    for (const request of [
+      'How well does my current agent query modeled data and report missing rows?',
+      'Compare my current agent and a new agent on modeled data.',
+      'Does my original report use the same modeled catalog?',
+      'How well does my current agent query modeled data? Compare its answers.',
+    ]) {
+      expect(needsSeparateReaders(request)).toBe(false);
+      expect(studioInstructions(request)).not.toContain('split-orders');
+    }
     expect(needsSeparateReaders('Compare access to Unity Ontology with an offline control.')).toBe(false);
     for (const change of [{ mode: 'current' }, { execution: { kind: 'data', verification: 'offline' } }]) {
       expect(() =>

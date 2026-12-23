@@ -327,17 +327,27 @@ export function knowledgeQuestion(context: string) {
 // This check can refuse a conflicting design. It cannot authorize reads,
 // choose a suite or turn an attachment into a search query.
 export function needsSeparateReaders(text: string) {
-  const readers = /\b(?:separate|distinct|restricted|isolated|different) (?:data |catalog )?readers\b/i.test(text);
-  if (readers && /\b(?:compar\w*|versus|both|same|identical|paired|two)\b/i.test(text)) return true;
-  // Test both sides without relying on their order, or on the tool's name.
-  const data = /\b(?:data|datasets?|catalogs?|schemas?|tables?)\b/i;
-  for (const clause of text.split(/[!?\n]|\.\s/)) {
-    if (!data.test(clause) || !/\bmodell?(?:ing|ed)\b/i.test(clause)) continue;
+  // Bind adjectives to the data being compared. "Current agent" and
+  // "original report" describe neither a second data source nor a reader.
+  const normalized = text.replace(/\bvs?\.(?=\s)/gi, 'versus').replace(/[ \t]+/g, ' ');
+  for (const clause of normalized.split(/[!?\n]|\.\s/)) {
+    const comparison = /\b(?:compar\w*|versus|vs|against|both|paired|between|difference|two)\b/i.test(clause);
     if (
-      /\b(?:original|raw|current|unmodell?ed)\b/i.test(clause) &&
-      /\b(?:and|versus|vs|compar\w*|or|same|identical|against)\b/i.test(clause)
+      /\b(?:separate|distinct|restricted|isolated|different) (?:data |catalog )?readers\b/i.test(clause) &&
+      (comparison || /\b(?:same|identical)\b/i.test(clause))
     )
       return true;
+    if (!/\b(?:data|datasets?|catalogs?|schemas?|tables?)\b/i.test(clause)) continue;
+    const original = /\b(?:original|raw|current|unmodell?ed) (?:data|datasets?|catalogs?|schemas?|tables?)\b/i.test(
+      clause
+    );
+    const modeled = /\bmodell?ed (?:data|datasets?|catalogs?|schemas?|tables?)\b/i.test(clause);
+    // Shared noun in either order, e.g. "modeled vs. original catalogs".
+    const pair =
+      /\b(?:(?:original|raw|current|unmodell?ed) (?:and|or|vs|versus|against|compared (?:to|with)) (?:the )?modell?ed|modell?ed (?:and|or|vs|versus|against|compared (?:to|with)) (?:the )?(?:original|raw|current|unmodell?ed)) (?:[\w-]+ ){0,2}(?:data|datasets?|catalogs?|schemas?|tables?)\b/i.test(
+        clause
+      );
+    if (pair || (comparison && original && modeled)) return true;
     if (
       /\b(?:does|would|will|whether) modell?ing\b/i.test(clause) ||
       /\bmodell?ing (?:[\w-]+ ){0,4}(?:data|catalog|tables?) (?:helps?|improves?|changes?|increases?)\b/i.test(clause)
