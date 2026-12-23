@@ -11,6 +11,10 @@ from harbor.models.trial.error_policy import ERROR_POLICIES
 
 
 def test_the_kit_kwargs_parse():
+    assert DatabricksSandboxEnvironment.parse_options({}).inactivity_timeout_min == 15
+    for invalid in (0, -1):
+        with pytest.raises(ValueError):
+            DatabricksSandboxEnvironment.parse_options({"inactivity_timeout_min": invalid})
     o = DatabricksSandboxEnvironment.parse_options({
         "image_schema": "cat.cap_images", "claude_settings_dirs": "/tmp/a:/tmp/b", "keep_sandbox": "true",
         "inactivity_timeout_min": "30", "mcp_servers": [{"name": "genie", "url": "https://example.com/mcp"}],
@@ -78,6 +82,7 @@ class _RecordingSandbox(DatabricksSandboxEnvironment):
         self._keep_sandbox = False
         self._claude_settings = []
         self._mcp_servers = []
+        self._mcp_replay_active = False
         self._from_image = False
         self._sandbox_name = None
         self._image_env = {}
@@ -96,10 +101,11 @@ class _RecordingSandbox(DatabricksSandboxEnvironment):
         class _FakeSandboxAPI:
             def create_sandbox(self, sandbox, sandbox_id):
                 outer.created_specs.append(sandbox.spec)
+                self.label = sandbox.display_name
                 return SimpleNamespace(name=f"sandboxes/{sandbox_id}")
 
             def get_sandbox(self, name):
-                return SimpleNamespace(status=SimpleNamespace(state="STATE_RUNNING"))
+                return SimpleNamespace(name=name, display_name=self.label, status=SimpleNamespace(state="STATE_RUNNING"))
 
             def delete_sandbox(self, name):
                 outer.deleted.append(name)
@@ -141,6 +147,255 @@ class _RecordingSandbox(DatabricksSandboxEnvironment):
         # Simulate non-existent file destinations for `_replay_copy`'s `test -d <dest>` probe.
         rc = 1 if command.startswith("test -d ") else 0
         return ExecResult(stdout="", stderr="", return_code=rc)
+
+
+def _fresh_trial(tmp_path):
+    from harbor.environments.snowflake.dockerfile_replay import ReplayPlan
+
+    (tmp_path / "Dockerfile").write_text("FROM ubuntu:24.04\n")
+    return _RecordingSandbox(tmp_path, plan=ReplayPlan(base_image="ubuntu:24.04", workdir="/app", steps=[]))
+
+
+@pytest.mark.parametrize("delete", [True, False])
+def test_cancel_during_create_respects_harbor_finalizer_delete_policy(tmp_path, delete):
+    import threading
+
+    env = _fresh_trial(tmp_path)
+    api = env._client.sandbox
+    api_create = api.create_sandbox
+    started, finish = threading.Event(), threading.Event()
+
+    def create(**kwargs):
+        started.set()
+        assert finish.wait(5)
+        response = api_create(**kwargs)
+        completed.set()
+        return response
+
+    async def run():
+        task = asyncio.create_task(env.start(False))
+        assert await asyncio.to_thread(started.wait, 5)
+        task.cancel()
+        await asyncio.sleep(0)
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert env._lease is not None and not env.deleted
+        finish.set()
+        await asyncio.shield(env.stop(delete))
+        assert await asyncio.to_thread(completed.wait, 5)
+
+    completed = threading.Event()
+    api.create_sandbox = create
+    asyncio.run(run())
+    assert len(env.created_specs) == 1 and len(env.deleted) == int(delete)
+    assert env._sandbox_name is None and env._lease is None
+
+
+def test_cancellation_before_first_identity_check_exposes_no_command_target(tmp_path):
+    import threading
+    from unittest.mock import Mock
+
+    env = _fresh_trial(tmp_path)
+    api = env._client.sandbox
+    api.execute_command_sync = Mock()
+    env._raw = DatabricksSandboxEnvironment._raw.__get__(env)
+    get = api.get_sandbox
+    started, finish = threading.Event(), threading.Event()
+
+    def suspended(name):
+        started.set()
+        assert finish.wait(5)
+        return get(name)
+
+    async def run():
+        pending = asyncio.create_task(env.start(False))
+        assert await asyncio.to_thread(started.wait, 5)
+        pending.cancel()
+        try:
+            with pytest.raises(asyncio.CancelledError):
+                await pending
+            with pytest.raises(HealthcheckError):
+                await env._raw("pwd")
+        finally:
+            finish.set()
+            await env.stop(True)
+
+    api.get_sandbox = suspended
+    asyncio.run(run())
+    api.execute_command_sync.assert_not_called()
+    assert len(env.deleted) == 1
+
+
+def test_uncertain_create_only_reclaims_matching_id_and_label(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from harbor.environments.base import SandboxBuildFailedError
+
+    for own in (True, False):
+        env = _fresh_trial(tmp_path)
+        api = env._client.sandbox
+        api.create_sandbox = Mock(side_effect=TimeoutError())
+        api.get_sandbox = lambda name: SimpleNamespace(name=name, display_name=(
+            api.create_sandbox.call_args.kwargs["sandbox"].display_name if own else "unrelated"
+        ))
+        with pytest.raises(SandboxBuildFailedError):
+            asyncio.run(env.start(False))
+        args = api.create_sandbox.call_args.kwargs
+        assert args["sandbox_id"] != args["sandbox"].display_name
+        assert env.deleted == (["sandboxes/" + args["sandbox_id"]] if own else [])
+        assert not env.exec_calls
+
+
+@pytest.mark.parametrize("outcome", ["ours", "other", "absent"])
+def test_uncertain_create_reconciles_late_visibility_without_guessing(monkeypatch, outcome):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from databricks.sdk.errors import NotFound
+    from databricks.sdk.service import sandbox as sb
+    from cap_harbor import sandbox_lifecycle as lifecycle
+
+    clock = Mock(return_value=0)
+    monkeypatch.setattr(lifecycle, "time", SimpleNamespace(monotonic=clock, sleep=Mock()))
+    api = Mock()
+    selected = lifecycle.TrialSandbox(api)
+    api.create_sandbox.side_effect = TimeoutError()
+    with pytest.raises(TimeoutError):
+        selected.create(sb.SandboxSpec())
+    observed = sb.Sandbox(name=selected.name, display_name=selected.label if outcome == "ours" else "unrelated")
+    api.get_sandbox.side_effect = [NotFound("not yet")] * (15 if outcome == "absent" else 4) + [observed]
+    result = selected.release()
+    if outcome == "ours":
+        assert result == "released"
+        api.delete_sandbox.assert_called_once_with(selected.name)
+    else:
+        assert result == ("cleanup_unconfirmed" if outcome == "absent" else "identity_unverified")
+        api.delete_sandbox.assert_not_called()
+    api.stop_sandbox.assert_not_called()
+    api.create_sandbox.assert_called_once()
+    if outcome == "absent":
+        api.get_sandbox.side_effect = None
+        api.get_sandbox.return_value = sb.Sandbox(name=selected.name, display_name=selected.label)
+        assert selected.release() == "released"
+        api.delete_sandbox.assert_called_once_with(selected.name)
+
+
+def test_lost_delete_does_not_transparently_retry_against_replacement(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    import requests
+    from databricks.sdk.core import ApiClient
+    from databricks.sdk.service import sandbox as sb
+    from cap_harbor import sandbox_lifecycle as lifecycle
+
+    # Exercise the pinned SDK's real retry loop over an offline HTTP transport.
+    clock = SimpleNamespace(time=lambda: 0, sleep=Mock())
+    options = SimpleNamespace(host="https://example.invalid", workspace_id=None, debug_truncate_bytes=100,
+                              retry_timeout_seconds=300, http_timeout_seconds=60, user_agent="test",
+                              authenticate=dict, _custom_headers={}, max_connection_pools=1,
+                              max_connections_per_pool=1, clock=clock, http_adapter=lifecycle.SandboxTransport())
+    api = sb.SandboxAPI(ApiClient(options))
+    lease = lifecycle.TrialSandbox(api)
+    times = ["2026-12-22T00:00:00Z", "2026-12-22T00:00:01Z"]
+    sent = []
+
+    def reply(self, request, **kwargs):
+        sent.append(request.method)
+        if request.method == "DELETE":
+            assert kwargs["timeout"] == 10
+            if sent.count("DELETE") != 1:
+                pytest.fail("SDK issued a second deletion without verifying identity")
+            times.pop(0)
+            raise requests.ConnectionError("synthetic lost reply")
+        response = requests.Response()
+        response.status_code = 200
+        response.request, response.url = request, request.url
+        response.headers["Content-Type"] = "application/json"
+        response._content = json.dumps({"name": lease.name, "display_name": lease.label, "create_time": times[0]}).encode()
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", reply)
+    assert lease.create(sb.SandboxSpec()) == lease.name
+    assert lease.release() == "identity_unverified"
+    assert sent == ["POST", "GET", "DELETE", "GET"]
+    clock.sleep.assert_called_once()
+
+    def throttled(self, request, **kwargs):
+        assert request.method == "GET" and kwargs["timeout"] == 10
+        response = requests.Response()
+        response.status_code = 429
+        response.headers["Retry-After"] = "600"
+        response._content_consumed = True
+        return response
+
+    monkeypatch.setattr(requests.adapters.HTTPAdapter, "send", throttled)
+    with pytest.raises(RuntimeError, match="throttled"):
+        lease.get()
+    clock.sleep.assert_called_once()
+
+
+def test_stopped_during_provisioning_fails_promptly_and_cleans_up(tmp_path):
+    from types import SimpleNamespace
+    from harbor.environments.base import SandboxBuildFailedError
+
+    env = _fresh_trial(tmp_path)
+    api = env._client.sandbox
+    api.get_sandbox = lambda name: SimpleNamespace(name=name, display_name=api.label,
+                                                 status=SimpleNamespace(state="SANDBOX_STATE_STOPPED"))
+    with pytest.raises(SandboxBuildFailedError, match="STOPPED"):
+        asyncio.run(env.start(False))
+    assert len(env.deleted) == 1
+
+
+def test_cleanup_rechecks_ownership_before_retry_or_stop(tmp_path, caplog, monkeypatch):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from databricks.sdk.errors import NotFound
+    from cap_harbor import sandbox_lifecycle
+
+    monkeypatch.setattr(sandbox_lifecycle, "time", SimpleNamespace(monotonic=lambda: 0, sleep=Mock()))
+
+    for outcome in ("transient", "gone", "replaced", "stop", "unavailable"):
+        env = _fresh_trial(tmp_path)
+        api = env._client.sandbox
+        asyncio.run(env.start(False))
+        name = env._sandbox_name
+        def delete(target):
+            assert target == name
+            if outcome == "gone":
+                raise NotFound("already removed")
+            if outcome == "replaced":
+                api.label = "unrelated"
+            if outcome == "transient" and api.delete_sandbox.call_count == 2:
+                return
+            raise TimeoutError("private error")
+        api.delete_sandbox = Mock(side_effect=delete)
+        api.stop_sandbox = Mock(side_effect=RuntimeError("private error") if outcome == "unavailable" else None)
+        asyncio.run(env.stop(True))
+        assert api.delete_sandbox.call_count == (1 if outcome in {"gone", "replaced"} else 2)
+        assert api.stop_sandbox.call_count == int(outcome in {"stop", "unavailable"})
+        if outcome in {"stop", "unavailable"}:
+            api.stop_sandbox.assert_called_with(name)
+            assert env._lease is not None
+            api.delete_sandbox = Mock()
+            asyncio.run(env.stop(True))
+            api.delete_sandbox.assert_called_once_with(name)
+        assert env._sandbox_name is None
+    assert "private error" not in caplog.text
+
+
+def test_cleanup_respects_keep_and_cleans_on_interrupted_replay_capture(tmp_path):
+    from unittest.mock import AsyncMock
+
+    for delete, keep in [(False, False), (True, True), (True, False)]:
+        env = _fresh_trial(tmp_path)
+        env._keep_sandbox = keep
+        asyncio.run(env.start(False))
+        env._mcp_replay_active = True
+        env._collect_replay_log = AsyncMock(side_effect=asyncio.CancelledError())
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(env.stop(delete))
+        assert len(env.deleted) == int(delete and not keep)
 
 
 def test_shared_base_dockerfile_boots_sandbox_image_and_replays_overlay(tmp_path, caplog):
@@ -262,6 +517,7 @@ def test_missing_shared_base_error_names_image_uri(tmp_path):
     env = _RecordingSandbox(tmp_path, plan=plan, image_schema="cat.cap_images")
 
     def boom(sandbox, sandbox_id):
+        env._client.sandbox.label = "unrelated"
         raise RuntimeError("image not found")
 
     env._client.sandbox.create_sandbox = boom
@@ -370,7 +626,7 @@ def test_apt_get_transient_failure_exhausts_three_attempts_and_raises(tmp_path, 
             ExecResult(stdout="", stderr="File has unexpected size", return_code=100),
         ],
     )
-    with pytest.raises(SandboxBuildFailedError, match=r"Dockerfile RUN failed \(100\): apt-get update && apt-get install -y python3"):
+    with pytest.raises(SandboxBuildFailedError, match=r"Dockerfile RUN failed \(100\): package mirror temporarily unavailable"):
         asyncio.run(env.start(force_build=False))
     run_calls = [c["command"] for c in env.exec_calls if "apt-get update" in c["command"]]
     assert len(run_calls) == 3
@@ -433,8 +689,9 @@ def test_transient_then_deterministic_apt_failure_stops_immediately(tmp_path, mo
             ExecResult(stdout="", stderr="E: Unable to locate package missing-pkg", return_code=100),
         ],
     )
-    with pytest.raises(SandboxBuildFailedError, match="Unable to locate package missing-pkg"):
+    with pytest.raises(SandboxBuildFailedError, match="package not found") as failure:
         asyncio.run(env.start(force_build=False))
+    assert "missing-pkg" not in str(failure.value)
     assert sleeps == [5]
     assert len(env.exec_calls) == 2
 

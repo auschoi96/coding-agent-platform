@@ -19,7 +19,7 @@ import {
 import { runSqlStatement, type ApiCall, type SqlRunner } from '@app/server/install-record';
 import { EXPLICIT_COMPONENTS, type LaunchEvalRunInput } from '@app/shared/action-types';
 import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
-import type { StudioLaunchRecord } from '@app/shared/studio-launch-history';
+import { studioLaunchHistory, type StudioLaunchRecord } from '@app/shared/studio-launch-history';
 
 const env = {
   catalog: 'demo',
@@ -469,6 +469,17 @@ describe('Recover Studio launches from the signed-in user’s action history', (
     expect(result.status).toBe(200);
     expect(result.body).toMatchObject({ launches: status === 'absent' ? [] : [{ status, runId: null }] });
     expect(result.spApiCall).not.toHaveBeenCalled();
+  });
+  it('pairs a pending launch only with its own refusal without returning audit identifiers', async () => {
+    const id = '12345678901234';
+    const started = await request(launch('measurement', '', id));
+    const refused = await request(launch('measurement', 'refused', id));
+    const other = await request(launch('measurement', 'refused', id + '1'));
+    const [pending] = studioLaunchHistory.parse(started.body).launches;
+    expect(pending.reservation).toMatch(/^[a-f0-9]{64}$/);
+    expect(studioLaunchHistory.parse(refused.body).refusedReservations).toEqual([pending.reservation]);
+    expect(studioLaunchHistory.parse(other.body).refusedReservations).not.toContain(pending.reservation);
+    expect(JSON.stringify([started.body, refused.body])).not.toContain('a' + id);
   });
   it('refuses ambiguous or truncated history and a mismatched study', async () => {
     const ambiguous = launch();

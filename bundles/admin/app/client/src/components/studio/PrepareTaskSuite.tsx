@@ -5,19 +5,21 @@ import { DraftRunWatch } from '@/components/DraftRunWatch';
 import { escapeInvisibleChars, safeRelativeChangeUrl } from '@/lib/assistant';
 import { AUTH_FAILURE_EVENT, useKit } from '@/lib/kit';
 import {
+  backgroundPollMs,
   CorrectionInputError,
   proveBatch,
   saveCaseCorrection,
   studioApi,
   taskReceipts,
   suiteChangeId,
-  waitForRun,
+  withStudioReadDeadline,
 } from '@/lib/studio-operations';
+import { useStudioPoll } from '@/lib/studio-visibility';
 import { inspectFixture } from '@/lib/studio-fixtures';
 import { studioText } from '@/lib/studio-language';
 import { buildQuickConfirmPayload } from '@/lib/quick-edit-payloads';
 import { ACTIVE_PROOF_STATES } from '@/lib/staged-tasks';
-import { getStudy, StudyApiError } from '@/lib/studies';
+import { StudyApiError, type StudyDetailResponse } from '@/lib/studies';
 import type { ContextView } from '@/lib/types';
 import type { PendingDraftProposal, StudyTaskFilesProposal } from '../../../../shared/assistant-types';
 import {
@@ -29,7 +31,7 @@ import {
 } from '../../../../shared/benchmark-types';
 import { studyTaskDraftMetrics, type StudySpecRevision } from '../../../../shared/study-types';
 import type { DraftRunStatusResponse } from '../../../../shared/draft-types';
-import { failedProofResult } from '../../../../shared/studio-operations';
+import { failedProofResult, sameStudioProof } from '../../../../shared/studio-operations';
 import type {
   StudioExperienceResponse,
   StudioOperation,
@@ -154,7 +156,12 @@ function checkSuite(
     throw new Error(conflict);
 }
 
-async function request<T>(signal: AbortSignal, path: string, body?: unknown, action?: string): Promise<T> {
+function request<T>(signal: AbortSignal, path: string, body?: unknown, action?: string): Promise<T> {
+  if (body) return send<T>(signal, path, body, action);
+  return withStudioReadDeadline(signal, (readSignal) => send<T>(readSignal, path));
+}
+
+async function send<T>(signal: AbortSignal, path: string, body?: unknown, action?: string): Promise<T> {
   signal.throwIfAborted();
   const response = await fetch(path, {
     signal,
@@ -168,7 +175,7 @@ async function request<T>(signal: AbortSignal, path: string, body?: unknown, act
           },
           body: JSON.stringify(body),
         }
-      : {}),
+      : { headers: { 'X-CAP-Request': '1', 'X-Requested-With': 'fetch' } }),
   });
   signal.throwIfAborted();
   if (response.status === 401 || response.status === 403) throw new StudyApiError(response.status, changed);
@@ -215,12 +222,35 @@ async function verifyFiles(draft: StudyTaskFilesProposal, staged: StagedBenchmar
 
 class FailedProof extends Error {}
 
-async function watchProof(signal: AbortSignal, proof: Proof, stagingId: string, taskChecksum?: string) {
+type Poll = ReturnType<typeof useStudioPoll>;
+const runPollMs = 3500;
+const runWatchMs = 2 * 60 * 60_000;
+const maxRunReads = Math.ceil(runWatchMs / runPollMs);
+
+async function draftReady(signal: AbortSignal, launch: Launch) {
+  const status = await request<DraftRunStatusResponse>(signal, '/api/cc/draft/runs/' + launch.runId);
+  if (status.run !== launch.runId || status.refusedReason) throw new Error('I couldn’t confirm the draft.');
+  if (ACTIVE_PROOF_STATES.has(status.state)) return false;
+  if (
+    status.state !== 'TERMINATED' ||
+    status.result !== 'SUCCESS' ||
+    status.changeId !== launch.changeId ||
+    safeRelativeChangeUrl(status.changeUrl) !== '/change-sets/' + launch.changeId
+  )
+    throw new Error('The draft run did not match this installation.');
+  return true;
+}
+
+async function watchProof(signal: AbortSignal, poll: Poll, proof: Proof, stagingId: string, taskChecksum?: string) {
   const scope = taskChecksum
     ? '?' +
       new URLSearchParams({ stagingId, taskChecksum, taskSlug: proof.taskSlug, proofId: proof.proofId }).toString()
     : '';
-  while (true) {
+  const deadline = Date.now() + runWatchMs;
+  for (let reads = 0; ; reads++) {
+    if (reads >= maxRunReads || Date.now() >= deadline)
+      throw new Error('Automatic checks paused. Check this proof run again.');
+    await poll(signal, reads ? runPollMs : 0);
     const status = await request<
       BenchmarkRunStatusResponse & { studioVerified?: boolean; studioCorrectable?: boolean }
     >(signal, api + 'runs/' + proof.run + scope);
@@ -280,7 +310,6 @@ async function watchProof(signal: AbortSignal, proof: Proof, stagingId: string, 
       if (scope) return;
       break;
     }
-    await waitForRun(signal);
   }
   // The run log lacks a staging ID. Cross-check the caller-scoped Job parameters too.
   const list = await request<UploadedProofRunsResponse>(signal, api + 'proof-runs');
@@ -329,6 +358,7 @@ function checkProofs(tasks: readonly PreparedTask[], proofs: readonly RecoveredP
  * hide subsequent outcomes or block later results from appearing. */
 async function observeProofs(
   signal: AbortSignal,
+  poll: Poll,
   tasks: readonly PreparedTask[],
   receipts: readonly RecoveredProof[],
   next: Map<string, Progress>,
@@ -349,7 +379,7 @@ async function observeProofs(
       const task = pending[cursor++];
       const item = next.get(task.taskSlug)!;
       try {
-        await watchProof(signal, proofs.get(task.taskSlug)!, task.stagingId, task.taskChecksum);
+        await watchProof(signal, poll, proofs.get(task.taskSlug)!, task.stagingId, task.taskChecksum);
         signal.throwIfAborted();
         next.set(task.taskSlug, { ...item, passed: true, unresolved: undefined });
       } catch (error) {
@@ -492,9 +522,11 @@ function Suite({
     previewHeading.current?.scrollIntoView?.({ block: 'nearest' });
   }, [preview]);
   const [launch, setLaunch] = useState<Launch>();
+  const [draftCheck, setDraftCheck] = useState<'running' | 'ready'>();
   const [drafted, setDrafted] = useState(false);
   const [preparedPlan, setPreparedPlan] = useState<Awaited<ReturnType<typeof planPreparedSuite>>>();
   const [checking, setChecking] = useState(false);
+  const acceptedProof = useRef<StudioOperation | null>(null);
   const [editing, setEditing] = useState('');
   const [saveIssue, setSaveIssue] = useState('');
   const recoveryMessage = useRef<HTMLParagraphElement>(null);
@@ -504,6 +536,7 @@ function Suite({
     recoveryMessage.current?.scrollIntoView?.({ block: 'center' });
   }, [saveIssue, error]);
   const current = useRef<AbortController | null>(null);
+  const passivePoll = useStudioPoll();
   const notify = useRef(onWorkingChange);
   useLayoutEffect(() => {
     notify.current = onWorkingChange;
@@ -571,7 +604,7 @@ function Suite({
     if (invalid || expired || !prepared || !savedProofs.length) return;
     const controller = new AbortController();
     current.current = controller;
-    void observeProofs(controller.signal, prepared, savedProofs, new Map(), setProgress)
+    void observeProofs(controller.signal, passivePoll, prepared, savedProofs, new Map(), setProgress)
       .catch((error: unknown) => {
         if (!controller.signal.aborted && error instanceof StudyApiError) {
           window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
@@ -587,7 +620,7 @@ function Suite({
         }
       });
     return () => controller.abort();
-  }, [expired, invalid]);
+  }, [expired, invalid, passivePoll]);
   if (expired) return <p role="alert">{changed}</p>;
   if (invalid)
     return (
@@ -620,11 +653,36 @@ function Suite({
     }
   }
 
+  // This path has no proposal or plan continuation. A late response can only
+  // verify the existing run and point to its change set.
+  async function checkDraft() {
+    if (!launch || current.current || disabled || !blocked) return;
+    const controller = new AbortController();
+    current.current = controller;
+    setBusy('Checking the existing draft…');
+    setError('');
+    setDraftCheck(undefined);
+    try {
+      const ready = await draftReady(controller.signal, launch);
+      if (!controller.signal.aborted) setDraftCheck(ready ? 'ready' : 'running');
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error instanceof StudyApiError) window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+      else setError('I couldn’t verify this draft run. Check the existing change set before continuing.');
+    } finally {
+      if (current.current === controller) {
+        current.current = null;
+        setBusy('');
+      }
+    }
+  }
+
   async function run(confirm?: PendingDraftProposal) {
     if (disabled || restoring || current.current || blocked || launch || editing) return;
     const controller = new AbortController();
     current.current = controller;
     const { signal } = controller;
+    const poll: Poll = (signal, delay) => passivePoll(signal, delay, backgroundPollMs);
     const next = new Map(progress);
     let uncertain = '';
     let requestingProof = false;
@@ -636,7 +694,7 @@ function Suite({
     async function recheck() {
       const [context, detail] = await Promise.all([
         request<ContextView>(signal, '/api/cc/context'),
-        getStudy(study.study_id),
+        request<StudyDetailResponse>(signal, studioApi(study)),
       ]);
       signal.throwIfAborted();
       if (
@@ -686,17 +744,53 @@ function Suite({
             if (item.proof && item.staged) known.set(item.proof.taskSlug, { ...item.staged, ...item.proof });
           }
           let receipts = [...known.values()];
-          if (remaining.length) {
+          if (remaining.length || (checking && acceptedProof.current)) {
+            // Remember dispatch separately from the verdict. Empty or older
+            // journal reads must never turn an accepted request into a new POST.
+            const remember = (op: StudioOperation) => {
+              const prior = acceptedProof.current;
+              if (!prior) acceptedProof.current = op;
+              if (
+                !validRun(op.version) ||
+                (prior && (op.operationId !== prior.operationId || op.version < prior.version))
+              )
+                throw new Error('Waiting for the saved verification request.');
+              const partial = checkProofs(
+                prepared,
+                op.tasks.filter((ref): ref is RecoveredProof => 'run' in ref)
+              );
+              for (const ref of prior?.tasks ?? []) {
+                const current = partial.get(ref.taskSlug);
+                if ('run' in ref && (!current || !sameStudioProof(ref, current))) throw new Error(changed);
+              }
+              const size = next.size;
+              for (const [name, proof] of partial) {
+                const previous = known.get(name);
+                if (previous && !sameStudioProof(previous, proof)) throw new Error(changed);
+                if (!next.has(name)) next.set(name, { staged: proof, proof, submitted: true });
+              }
+              acceptedProof.current = op;
+              if (next.size !== size) setProgress(new Map(next));
+            };
             if (checking) {
               // An interrupted POST can have committed some or all receipts. A status check never dispatches.
               setBusy('Checking saved verification requests…');
               const data = await request<StudioExperienceResponse>(signal, studioApi(study) + '/experience');
               const { submitted, prepared: saved } = taskReceipts(study, data);
+              const previous = data.operations.find((op) => op.command === 'prove');
+              if (acceptedProof.current && !previous) throw new Error('Waiting for the saved verification request.');
+              // After a lost POST reply the journal may be our first evidence of dispatch.
+              if (
+                previous &&
+                (acceptedProof.current || previous.status === 'running' || previous.status === 'reconcile')
+              )
+                remember(previous);
+              // An earlier operation may already cover part of this batch.
+              // Check every receipt against the staged bytes before observing it.
               for (const task of remaining) {
                 const proof = submitted.get(task.taskSlug);
                 if (proof) receipts.push(proof);
               }
-              const previous = data.operations.find((op) => op.command === 'prove');
               // An older submission does not cover a newer copy. Only a
               // separate explicit click may ask for verification again.
               const newerCopy =
@@ -711,21 +805,29 @@ function Suite({
                     data.operations.indexOf(current.op) < data.operations.indexOf(previous)
                   );
                 });
-              if (!previous || ['failed', 'cancelled'].includes(previous.status) || newerCopy) setChecking(false);
+              const stopped = previous?.status === 'failed' || previous?.status === 'cancelled';
+              if (stopped || (!acceptedProof.current && (!previous || newerCopy))) {
+                acceptedProof.current = null;
+                setChecking(false);
+              }
             } else {
               setBusy('Requesting verification…');
               setChecking(true);
               requestingProof = true;
               receipts = receipts.concat(
-                await proveBatch(study, remaining, signal, (n) =>
-                  setBusy('Requesting verification · ' + n + ' of ' + remaining.length + ' submitted')
+                await proveBatch(
+                  study,
+                  remaining,
+                  signal,
+                  (n) => setBusy('Requesting verification · ' + n + ' of ' + remaining.length + ' submitted'),
+                  remember
                 )
               );
               requestingProof = false;
             }
           }
           setBusy('Checking verification results…');
-          const proofs = await observeProofs(signal, prepared, receipts, next, setProgress);
+          const proofs = await observeProofs(signal, poll, prepared, receipts, next, setProgress);
           signal.throwIfAborted();
           if (proofs.size !== prepared.length) {
             const missing = slugs.filter((name) => !proofs.has(name));
@@ -733,6 +835,10 @@ function Suite({
               'No confirmed verification request for ' + missing.join(', ') + '. Check Activity before continuing.'
             );
           }
+          if (acceptedProof.current && acceptedProof.current.status !== 'submitted')
+            throw new Error('Waiting for the saved verification request.');
+          acceptedProof.current = null;
+          setChecking(false);
           if ([...next.values()].some((t) => !t.passed)) return;
         } else {
           for (const [index, draft] of drafts.entries()) {
@@ -789,7 +895,7 @@ function Suite({
               item = { ...item, proof };
               save(item);
             }
-            await watchProof(signal, item.proof!, stagingId);
+            await watchProof(signal, poll, item.proof!, stagingId);
             signal.throwIfAborted();
             save({ ...item, passed: true });
           }
@@ -859,20 +965,11 @@ function Suite({
           uncertain = 'Check the existing draft ' + result.changeId + ' before continuing.';
           setBusy('Preparing the reviewed tests for installation…');
           // Only this explicit confirmation can continue to a plan. A watcher remount must never start one.
-          while (true) {
-            const status = await request<DraftRunStatusResponse>(signal, '/api/cc/draft/runs/' + result.runId);
-            if (status.run !== result.runId || status.refusedReason) throw new Error('I couldn’t confirm the draft.');
-            if (!ACTIVE_PROOF_STATES.has(status.state)) {
-              if (
-                status.state !== 'TERMINATED' ||
-                status.result !== 'SUCCESS' ||
-                status.changeId !== result.changeId ||
-                safeRelativeChangeUrl(status.changeUrl) !== '/change-sets/' + result.changeId
-              )
-                throw new Error('The draft run did not match this installation.');
-              break;
-            }
-            await waitForRun(signal);
+          const deadline = Date.now() + runWatchMs;
+          for (let reads = 0; ; reads++) {
+            if (reads >= maxRunReads || Date.now() >= deadline) throw new Error('Automatic draft checks paused.');
+            await poll(signal, reads ? runPollMs : 0);
+            if (await draftReady(signal, result)) break;
           }
           await recheck();
           if ((await installed(repo)) !== digest || !digest || !kit.user || !confirm.baseRelease)
@@ -1061,6 +1158,31 @@ function Suite({
         </p>
       )}
       {prepared && (!!progress.size || !!error) && action}
+      {prepared && launch && blocked && !drafted && (
+        <div className="space-y-2">
+          {draftCheck === 'ready' ? (
+            <p role="status">
+              Draft verified.{' '}
+              <a className="underline" href={'/change-sets/' + encodeURIComponent(launch.changeId)}>
+                Review change set {launch.changeId}
+              </a>
+            </p>
+          ) : (
+            <>
+              {draftCheck === 'running' && <p role="status">The draft is still running.</p>}
+              <Button
+                type="button"
+                variant="outline"
+                data-testid="suite-check-draft"
+                disabled={disabled || !!busy}
+                onClick={() => void checkDraft()}
+              >
+                Check draft status
+              </Button>
+            </>
+          )}
+        </div>
+      )}
       {!prepared && (
         <p className="break-all">
           Target suite · {path} · Revision {study.revision_num}

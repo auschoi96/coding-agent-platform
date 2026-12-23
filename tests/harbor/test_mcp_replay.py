@@ -310,4 +310,4 @@ def test_install_mcp_replay_checks_python3_and_records_fail_closed_log_meta(tmp_
     meta = json.loads((verifier_dir / "mcp-replay-meta.json").read_text(encoding="utf-8"))
     assert meta["replay_active"] is True
     assert meta["log_present"] is False
-    assert "RuntimeError: missing log" in meta["log_error"]
+    assert meta["log_error"] == "RuntimeError"

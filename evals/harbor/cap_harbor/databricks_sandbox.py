@@ -38,7 +38,7 @@ from databricks.sdk.core import Config
 from databricks.sdk.errors import DatabricksError
 from databricks.sdk.service import sandbox as sb
 from google.protobuf.duration_pb2 import Duration
-from pydantic import model_validator
+from pydantic import Field, model_validator
 
 from harbor.environments.base import BaseEnvironment, ExecResult, HealthcheckError, SandboxBuildFailedError
 from harbor.environments.capabilities import EnvironmentCapabilities
@@ -55,6 +55,7 @@ from harbor.environments.tar_transfer import (
 from harbor.models.environment_type import EnvironmentType
 
 from cap_harbor import arms
+from cap_harbor.sandbox_lifecycle import IDLE_MINUTES, SandboxTransport, TrialSandbox
 
 # Linux caps one argv string at 128 KiB; exec-sync returns at most 512 KiB of stdout.
 _ARG_CHUNK = 96 * 1024
@@ -151,8 +152,8 @@ def trial_client(profile: str | None = None) -> WorkspaceClient:
         secret = _read_secret_file(os.environ.get("CAP_TRIAL_CLIENT_SECRET_FILE", ""))
         # An explicit auth type: another credential in the environment must not win (the SDK then skips its one-method check).
         return WorkspaceClient(config=Config(host=os.environ["DATABRICKS_HOST"], client_id=client_id,
-                                             client_secret=secret, auth_type="oauth-m2m"))
-    return WorkspaceClient(profile=profile) if profile else WorkspaceClient()
+                                             client_secret=secret, auth_type="oauth-m2m", http_adapter=SandboxTransport()))
+    return WorkspaceClient(profile=profile, http_adapter=SandboxTransport())
 
 
 def managed_mcp(servers: list[dict[str, Any]]) -> dict:
@@ -453,7 +454,7 @@ class DatabricksSandboxOptions(EnvironmentOptions):
     instead of being ignored."""
 
     profile: str | None = None
-    inactivity_timeout_min: int = 60
+    inactivity_timeout_min: int = Field(default=IDLE_MINUTES, ge=1)
     keep_sandbox: bool = False
     image_schema: str | None = None
     image_tag_suffix: str = "-sandbox"
@@ -533,7 +534,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         task_env_config,
         *args,
         profile: str | None = None,
-        inactivity_timeout_min: int = 60,
+        inactivity_timeout_min: int = IDLE_MINUTES,
         keep_sandbox: bool = False,
         image_schema: str | None = None,
         image_tag_suffix: str = "-sandbox",
@@ -596,6 +597,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         self._inactivity_timeout_min = o.inactivity_timeout_min
         self._keep_sandbox = o.keep_sandbox
         self._sandbox_name: str | None = None
+        self._lease: TrialSandbox | None = None
         self._image_env: dict[str, str] = {}
         self._workdir: str | None = None
         super().__init__(
@@ -651,9 +653,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
 
     @override
     async def start(self, force_build: bool) -> None:
-        # Sandbox IDs follow AIP-122: lowercase letters, digits and hyphens, starting with a letter.
-        slug = re.sub(r"[^a-z0-9]+", "-", self.session_id.lower()).strip("-")[:40].rstrip("-")
-        sandbox_id = f"harbor-{slug}-{uuid.uuid4().hex[:6]}"
+        if getattr(self, "_lease", None) is not None:
+            raise SandboxBuildFailedError("A previous trial Sandbox has not been released")
         boot_uri = None
         try:
             native = self._native
@@ -680,17 +681,17 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=self._inactivity_timeout_min * 60)),
                 environment=sb.EnvironmentSpec(image_uri=boot_uri) if boot_uri else None,
             )
-            created = await asyncio.to_thread(
-                self._client.sandbox.create_sandbox,
-                sandbox=sb.Sandbox(display_name=sandbox_id, spec=spec),
-                sandbox_id=sandbox_id,
-            )
-            self._sandbox_name = created.name
-            running = await self._wait_running()
+            self._lease = TrialSandbox(self._client.sandbox)
+            lease = self._lease
+            await asyncio.to_thread(lease.create, spec)
+            running = await self._wait_running(lease)
             if native:
                 environment = getattr(running.spec, "environment", None)
                 if (getattr(environment, "image_uri", None) or None) != boot_uri:
                     raise SandboxBuildFailedError("running Sandbox image digest could not be verified")
+            # Harbor may attempt log recovery before stop on cancellation.
+            # Do not expose a command target until identity and image are verified.
+            self._sandbox_name = lease.name
             await self._raw(f"mkdir -p {_SCRATCH}")
             if image_uri:
                 self.logger.info(f"Started {self._sandbox_name} from {image_uri}")
@@ -725,15 +726,18 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             await self._install_codex_settings()
             if native:
                 await self._verify_native(native)
+        # Harbor shields stop(delete=config.environment.delete) in both the agent
+        # and verifier finalizers, even when start is cancelled. Leave the lease
+        # available for that call so cancellation also honors --no-delete.
         except Exception as exc:
-            await self.stop(delete=True)
+            await asyncio.shield(self.stop(delete=True))
             if isinstance(exc, SandboxBuildFailedError):
                 raise
             # Harbor classifies a failure by its exception class name. Anything that keeps the sandbox from getting ready is
             # the sandbox's failure (excluded and re-run), not an unlisted type Harbor grades as the agent's; a 504 from create_sandbox was
             # recorded as DeadlineExceeded.
             img = f" (image {boot_uri})" if boot_uri else ""
-            raise SandboxBuildFailedError(f"Sandbox {sandbox_id}{img} did not get ready: {type(exc).__name__}: {exc}") from exc
+            raise SandboxBuildFailedError(f"Sandbox{img} did not get ready: {type(exc).__name__}") from None
 
     async def _verify_native(self, native: DatabricksSandboxOptions) -> None:
         """Record only validated observations on the driver outside agent-writable artifacts."""
@@ -1002,48 +1006,57 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
     def _plan(self):
         return _replay_plan(self.environment_dir)
 
-    async def _wait_running(self, timeout_s: int = 600) -> sb.Sandbox:
+    async def _wait_running(self, lease: TrialSandbox, timeout_s: int = 600) -> sb.Sandbox:
         deadline = time.monotonic() + timeout_s
         while True:
-            s = await asyncio.to_thread(self._client.sandbox.get_sandbox, self._sandbox_name)
+            s = await asyncio.to_thread(lease.get)
+            if self._lease is not lease or not lease.matches(s):
+                raise SandboxBuildFailedError("Could not verify the running trial Sandbox")
             state = str(s.status.state if s.status else "")
+            if "FAIL" in state or "ERROR" in state or "STOP" in state or time.monotonic() > deadline:
+                raise SandboxBuildFailedError(f"Sandbox {lease.name} did not start: {state}")
             if state.endswith("RUNNING"):
                 return s
-            if "FAIL" in state or "ERROR" in state or time.monotonic() > deadline:
-                raise SandboxBuildFailedError(f"Sandbox {self._sandbox_name} did not start: {state}")
             await asyncio.sleep(3)
 
     @override
     async def stop(self, delete: bool) -> None:
-        if self._sandbox_name is None:
+        lease = getattr(self, "_lease", None)
+        try:
+            if self._sandbox_name is not None and self._mcp_replay_active:
+                await self._collect_replay_log()
+        except Exception:
+            self.logger.warning("Could not collect MCP replay evidence before Sandbox cleanup")
+        finally:
+            self._sandbox_name = None
+            if lease is not None and delete and not self._keep_sandbox:
+                status = await asyncio.shield(asyncio.to_thread(lease.release))
+                if status != "released":
+                    # Keep the handle so a later stop can try again. The
+                    # platform idle timeout remains in force if the Job exits.
+                    self.logger.error("Trial Sandbox deletion not confirmed: %s", status)
+                elif self._lease is lease:
+                    self._lease = None
+            elif lease is not None:
+                self._lease = None
+
+    async def _collect_replay_log(self) -> None:
+        verifier_dir = getattr(self.trial_paths, "verifier_dir", None)
+        if verifier_dir is None:
             return
-        if self._mcp_replay_active:
-            verifier_dir = getattr(self.trial_paths, "verifier_dir", None)
-            meta = dict(getattr(self, "_mcp_replay_meta", None) or {"replay_active": True})
-            try:
-                if verifier_dir is not None:
-                    Path(verifier_dir).mkdir(parents=True, exist_ok=True)
-                    await self.download_file("/tmp/cap-mcp-replay.jsonl", Path(verifier_dir) / "mcp-replay.jsonl")
-                    meta["log_present"] = True
-            except Exception as exc:  # noqa: BLE001 - record failure explicitly so gate fails closed (Incomplete)
-                meta["log_present"] = False
-                meta["log_error"] = f"{type(exc).__name__}: {exc}"
-                self.logger.warning(f"Could not copy MCP replay log before stop: {exc}")
-            if verifier_dir is not None:
-                try:
-                    Path(verifier_dir).mkdir(parents=True, exist_ok=True)
-                    (Path(verifier_dir) / "mcp-replay-meta.json").write_text(
-                        json.dumps(meta, indent=2, sort_keys=True) + "\n",
-                        encoding="utf-8",
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    self.logger.warning(f"Could not write mcp-replay-meta.json before stop: {exc}")
-        name, self._sandbox_name = self._sandbox_name, None
-        if delete and not self._keep_sandbox:
-            try:
-                await asyncio.to_thread(self._client.sandbox.delete_sandbox, name)
-            except Exception as exc:  # noqa: BLE001 - cleanup must not mask the trial result
-                self.logger.error(f"Failed to delete sandbox {name}: {exc}")
+        meta = dict(getattr(self, "_mcp_replay_meta", None) or {"replay_active": True})
+        directory = Path(verifier_dir)
+        directory.mkdir(parents=True, exist_ok=True)
+        try:
+            await self.download_file("/tmp/cap-mcp-replay.jsonl", directory / "mcp-replay.jsonl")
+            meta["log_present"] = True
+        except Exception as exc:  # Missing evidence makes the gate Incomplete. Keep raw SDK errors out of logs.
+            meta["log_present"] = False
+            meta["log_error"] = type(exc).__name__
+            self.logger.warning("Could not copy MCP replay log before stop")
+        (directory / "mcp-replay-meta.json").write_text(
+            json.dumps(meta, indent=2, sort_keys=True) + "\n", encoding="utf-8",
+        )
 
     async def _replay(self, plan) -> None:
         self._image_env = dict(plan.env)
@@ -1074,10 +1087,16 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 )
                 await asyncio.sleep(delay)
                 continue
-            raise SandboxBuildFailedError(
-                f"Dockerfile RUN failed ({result.return_code}): {step.command[:200]}\n"
-                f"{(result.stderr or result.stdout or '')[-2000:]}"
-            )
+            # Untrusted commands and process output can contain credentials or private data.
+            reason = ""
+            if is_apt:
+                reason = "package installation failed"
+                if _is_transient_apt_failure(step.command, result):
+                    reason = "package mirror temporarily unavailable"
+                elif "Unable to locate package" in (result.stderr or ""):
+                    reason = "package not found"
+            detail = f": {reason}" if reason else ""
+            raise SandboxBuildFailedError(f"Dockerfile RUN failed ({result.return_code}){detail}")
 
     async def _replay_copy(self, step: CopyStep) -> None:
         context = self.environment_dir.resolve()

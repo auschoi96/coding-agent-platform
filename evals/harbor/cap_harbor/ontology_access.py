@@ -9,11 +9,13 @@ from pathlib import Path
 from typing import NoReturn
 
 from databricks.sdk import WorkspaceClient
+from databricks.sdk.core import Config
 from databricks.sdk.service import jobs, sandbox as sb
 from google.protobuf.duration_pb2 import Duration
 
 from cap_harbor import arms, native_probe
 from cap_harbor.databricks_sandbox import SANDBOX_TOKEN_COMMAND
+from cap_harbor.sandbox_lifecycle import TrialSandbox
 
 ACCESS_ERROR = "Could not verify Ontology access as the trial identity"
 _FAILURES = {
@@ -56,11 +58,17 @@ def job_workspace(run_id: str, job_name: str, *, parameters: dict[str, str],
     caller's own runtime credentials, and the deployed wheel's fixed trial arguments.
     """
     scope = parameters["ontology_access"]
-    validate_scope(scope)
-    if not os.environ.get("DATABRICKS_RUNTIME_VERSION") or not re.fullmatch(r"[1-9][0-9]{0,18}", run_id):
-        failed_setup(scope)
+    maintenance = parameters.get("sandbox_check") == "cleanup-v1" and not scope and job_name == "cap-known-answer"
+    if not maintenance:
+        validate_scope(scope)
     try:
-        w = WorkspaceClient(auth_type="runtime")  # No laptop profile, token or auth fallback.
+        if not os.environ.get("DATABRICKS_RUNTIME_VERSION") or not re.fullmatch(r"[1-9][0-9]{0,18}", run_id):
+            raise ValueError
+        # No laptop profile, token or auth fallback.
+        if maintenance:
+            w = WorkspaceClient(config=Config(auth_type="runtime", http_timeout_seconds=10, retry_timeout_seconds=1))
+        else:
+            w = WorkspaceClient(auth_type="runtime")
         if w.config.auth_type != "runtime":
             raise ValueError
         _host(w)
@@ -74,6 +82,8 @@ def job_workspace(run_id: str, job_name: str, *, parameters: dict[str, str],
             raise ValueError
         params = {p.name: p.value if p.value is not None else p.default for p in run.job_parameters}
         if len(params) != len(run.job_parameters) or any(params.get(k) != v for k, v in parameters.items()):
+            raise ValueError
+        if maintenance and params != parameters:
             raise ValueError
         job = w.jobs.get(job_id=run.job_id)
         settings = job.settings
@@ -103,6 +113,8 @@ def job_workspace(run_id: str, job_name: str, *, parameters: dict[str, str],
                 raise ValueError
         return w
     except Exception:
+        if maintenance:
+            raise RuntimeError("Unverified Sandbox maintenance Job") from None
         failed_setup(scope)
 
 
@@ -118,27 +130,14 @@ def _probe(trial: WorkspaceClient, scope: str) -> str:
     script = ("set -o pipefail\ncd / || exit 1\nmkdir /tmp/cap-ontology-access || exit 1\n"
               f"{SANDBOX_TOKEN_COMMAND} | {command}")
     api = trial.sandbox
-    sandbox_id = f"harbor-ontology-{uuid.uuid4().hex}"
-    name = f"sandboxes/{sandbox_id}"
-    label = f"ontology-access-{uuid.uuid4().hex}"
+    lease = TrialSandbox(api, ontology=True)
     spec = sb.SandboxSpec(compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=600)))
     try:
-        created = api.create_sandbox(sandbox=sb.Sandbox(display_name=label, spec=spec), sandbox_id=sandbox_id)
-    except Exception:
-        # A lost response can hide a successful create. Reconcile only our own
-        # unique resource ID plus an independent label, without retrying creation.
-        observed = api.get_sandbox(name)
-        if observed.name == name and observed.display_name == label:
-            api.delete_sandbox(name)
-        return "unavailable"
-    if created.name != name:
-        # A failed create, collision or foreign name never grants ownership.
-        return "unavailable"
-    try:
+        name = lease.create(spec)
         deadline = time.monotonic() + 180
         while True:
-            current = api.get_sandbox(name)
-            if current.name != name or time.monotonic() >= deadline:
+            current = lease.get()
+            if not lease.matches(current) or time.monotonic() >= deadline:
                 return "unavailable"
             state = current.status.state
             if state == sb.SandboxState.SANDBOX_STATE_RUNNING:
@@ -159,7 +158,8 @@ def _probe(trial: WorkspaceClient, scope: str) -> str:
         return "unavailable"
     finally:
         # A failed deletion invalidates even a successful probe.
-        api.delete_sandbox(name)
+        if lease.release() != "released":
+            raise RuntimeError("Unconfirmed Ontology Sandbox deletion")
 
 
 def require_access(scope: str, trial: WorkspaceClient) -> None:

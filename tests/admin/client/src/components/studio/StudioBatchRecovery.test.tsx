@@ -1,7 +1,8 @@
 import { act } from 'react';
-import { MemoryRouter } from 'react-router';
+import { createMemoryRouter, MemoryRouter, RouterProvider } from 'react-router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { AgentSetup } from '@/components/studio/AgentSetup';
+import { StudioActivity } from '@/components/studio/StudioActivity';
 import type { StudioExperienceResponse, StudioOperation, StudioOperationRequest } from '@app/shared/studio-operations';
 import type { StudySpecRevision } from '@app/shared/study-types';
 import { installTestDom, mountReact } from '../../lib/test-dom';
@@ -261,6 +262,98 @@ async function expectIdle(count: number) {
   expect(find('suite-confirm')).toBeUndefined();
 }
 
+async function hide(hidden: boolean) {
+  await act(async () => {
+    Object.assign(dom.document, { hidden });
+    dom.document.dispatchEvent(new Event('visibilitychange'));
+    await Promise.resolve();
+  });
+}
+
+it('keeps only the approved batch moving at a lower cadence while hidden', async () => {
+  await prepare();
+  const reads = read.mock.calls.length;
+  await hide(true);
+  publish(saved[0]);
+  await advance(14_999);
+  expect(read).toHaveBeenCalledTimes(reads);
+  expectPost(0);
+  await advance(1);
+  expectPost(1);
+  await hide(false);
+  await expectIdle(2);
+});
+
+it('suspends observation of a recovered batch without a current authorization while hidden', async () => {
+  publish(running[0]);
+  await open();
+  const reads = read.mock.calls.length;
+  await hide(true);
+  publish(saved[0]);
+  await advance(60_000);
+  expect(read).toHaveBeenCalledTimes(reads);
+  await hide(false);
+  expectProgress(1, 'Preparation paused');
+  await expectIdle(0);
+});
+
+it('a slower background check never extends an unchanged draft indefinitely', async () => {
+  await prepare();
+  await hide(true);
+  for (let i = 0; i < 64; i++) await advance(15_000);
+  const reads = read.mock.calls.length;
+  publish(saved[0]);
+  await hide(false);
+  await advance(60_000);
+  expect(dom.container.textContent).toContain('Automatic checks paused');
+  expect(read).toHaveBeenCalledTimes(reads);
+  expectPost(0);
+});
+
+it.each(['503', 'missing receipt'])('bounds repeated %s reads without rearming the batch', async (problem) => {
+  await prepare();
+  if (problem === '503') read.mockImplementation(() => Promise.resolve(new Response(null, { status: 503 })));
+  else publish();
+  for (let i = 0; i < 20; i++) await advance();
+  expect(dom.container.textContent).toContain('Automatic checks paused');
+  const reads = read.mock.calls.length;
+  await hide(true);
+  await hide(false);
+  await advance();
+  expect(read).toHaveBeenCalledTimes(reads);
+  expect(find('guided-draft-all')).toBeUndefined();
+  expectPost(0);
+});
+
+it('pauses the retained Activity sidebar outside Studio and resumes with one read', async () => {
+  const router = createMemoryRouter([{ path: '/evals', element: <StudioActivity study={study} /> }], {
+    initialEntries: ['/evals'],
+  });
+  publish(running[0]);
+  await act(async () => {
+    app = mountReact(<RouterProvider router={router} />, dom.container);
+    await Promise.resolve();
+  });
+  expect(read).toHaveBeenCalledTimes(1);
+  await act(async () => {
+    await router.navigate('/evals?view=benchmarks');
+  });
+  await advance(60_000);
+  await hide(true);
+  await act(async () => {
+    await router.navigate('/evals?view=studio');
+  });
+  await advance(60_000);
+  expect(read).toHaveBeenCalledTimes(1);
+  publish(saved[0]);
+  await hide(false);
+  await advance(60_000);
+  await hide(true);
+  await hide(false);
+  expect(read).toHaveBeenCalledTimes(2);
+  expect(posts).toEqual([]);
+});
+
 it('saves 14 cases from one click, renewing only the untouched selection and leaving verification to the user', async () => {
   await prepare();
   for (let i = 0; i < slugs.length; i++) {
@@ -309,6 +402,46 @@ it('observes running and paused work after remount and renews only on explicit R
   expectPost(2);
   expectProgress(2);
 });
+
+it.each(['503', 'stalled', 'truncated', 'malformed'])(
+  'requires a click after a %s read before handoff, even with a late acceptance',
+  async (kind) => {
+    const handedOff = { ...running[0], selection: { names: slugs, reuse: [] } };
+    const page = (starting: boolean) => (
+      <MemoryRouter>
+        <AgentSetup
+          study={study}
+          disabled={false}
+          canPrepare
+          onSeal={vi.fn()}
+          starting={starting}
+          initialPreparation={starting ? undefined : handedOff}
+        />
+      </MemoryRouter>
+    );
+    if (kind === '503') read.mockResolvedValueOnce(Response.json({}, { status: 503 }));
+    else if (kind === 'truncated') read.mockResolvedValueOnce(new Response('{"operations":['));
+    else if (kind === 'malformed') read.mockResolvedValueOnce(Response.json({ study, operations: {} }));
+    else read.mockImplementationOnce(() => new Promise<Response>(() => {}));
+    await act(async () => {
+      app = mountReact(page(true), dom.container);
+      await Promise.resolve();
+    });
+    if (kind === 'stalled') await advance(120_000);
+    expect(dom.container.textContent).toContain(
+      kind === 'malformed' ? 'This study changed' : 'I couldn’t check saved activity'
+    );
+    publish(saved[0]);
+    app.rerender(page(false));
+    await advance();
+    expectProgress(1, 'Preparation paused');
+    await expectIdle(0);
+    expect(find('guided-draft-all')?.textContent).toBe('Resume preparation');
+    await click('Resume preparation');
+    expect(posts).toHaveLength(1);
+    expect(posts[0].body.resumeFrom).toBe(saved[0].operationId);
+  }
+);
 
 it('does not repeat a continuation when polls return the preceding checkpoint', async () => {
   await prepare();

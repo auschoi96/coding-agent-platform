@@ -437,9 +437,10 @@ def purge_expired_cassettes(
     now: datetime | None = None,
     dry_run: bool = False,
 ) -> list[str]:
-    """Delete cassettes in `<cassettes_dir>` whose `expires_at <= now` and stale `*.json.tmp` leftovers >30d.
+    """Delete expired or malformed cassettes and `<sha256>.json.tmp` leftovers at least 30 days old.
 
-    Returns purged cassette SHA-256s (and stale `.json.tmp` filenames).
+    Returns purged cassette SHA-256s and stale temporary filenames. A read failure leaves the file
+    in place and fails maintenance after the other files have been checked.
     """
     if not cassettes_dir.exists():
         return []
@@ -448,6 +449,7 @@ def purge_expired_cassettes(
     cutoff = _utc_now(now)
     stale_tmp_cutoff = cutoff - timedelta(days=CASSETTE_RETENTION_DAYS)
     purged: list[str] = []
+    read_errors = 0
     for path in sorted(cassettes_dir.glob("*.json")):
         if path.is_symlink() or not path.is_file():
             continue
@@ -456,14 +458,19 @@ def purge_expired_cassettes(
             continue
         try:
             doc = json.loads(path.read_text(encoding="utf-8"))
-            exp = _parse_iso_utc(doc.get("expires_at"))
-        except Exception:  # noqa: BLE001 - unreadable/malformed cassette is treated as expired
+            exp = _parse_iso_utc(doc.get("expires_at")) if isinstance(doc, dict) else None
+        except OSError:
+            read_errors += 1
+            continue
+        except (ValueError, OverflowError, RecursionError):
             exp = None
         if exp is None or exp <= cutoff:
             if not dry_run:
                 path.unlink(missing_ok=True)
             purged.append(stem)
     for tmp in sorted(cassettes_dir.glob("*.json.tmp")):
+        if not CASSETTE_SHA_RE.fullmatch(tmp.name.removesuffix(".json.tmp")):
+            continue
         if tmp.is_symlink() or not tmp.is_file():
             continue
         mtime = datetime.fromtimestamp(tmp.stat().st_mtime, tz=timezone.utc)
@@ -471,6 +478,8 @@ def purge_expired_cassettes(
             if not dry_run:
                 tmp.unlink(missing_ok=True)
             purged.append(tmp.name)
+    if read_errors:
+        raise OSError(f"MCP cassette retention could not read {read_errors} file(s). Those files were kept.")
     return purged
 
 

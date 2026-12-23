@@ -1254,6 +1254,8 @@ resources:
         (cap-eval-only WRITE_VOLUME), which gate.py provenance-verifies against this Job and reads into card.known_answer. Manual only;
         pass dry_run=true to inspect planned cases and pre-run exclusions without starting Sandboxes. The optional
         diagnose_lookup request is read-only. It requires a matching short-lived request in the protected study_config volume.
+        sandbox_check=cleanup-v1 uses a separate per-run permit there to count visible Sandboxes and create and
+        remove one temporary Sandbox. It runs no commands and cannot be combined with a suite or another check.
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
@@ -1269,6 +1271,8 @@ resources:
         - name: ontology_access
           default: ""
         - name: diagnose_lookup
+          default: ""
+        - name: sandbox_check
           default: ""
       environments:
         - environment_key: harbor
@@ -1295,6 +1299,7 @@ resources:
               - --dry-run={{job.parameters.dry_run}}
               - "--ontology-access={{job.parameters.ontology_access}}"
               - "--diagnose-lookup={{job.parameters.diagnose_lookup}}"
+              - "--sandbox-check={{job.parameters.sandbox_check}}"
               - --image-schema
               - ${var.catalog}.cap_images
               - --trial-secret

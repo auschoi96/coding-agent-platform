@@ -66,6 +66,7 @@ import {
   INPUTS_UPGRADE_HINT,
   installRecordPath,
   readInstallRecord,
+  runSqlStatement,
   type ApiCall,
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
@@ -381,36 +382,6 @@ async function call(method: Method, path: string, query?: Record<string, string>
     query,
     payload,
   });
-}
-
-async function sql(warehouse: string, statement: string, params: Record<string, string> = {}): Promise<SqlCell[][]> {
-  const parameters = Object.entries(params).map(([name, value]) => ({ name, value, type: 'STRING' }));
-  let r = (await call('POST', '/api/2.0/sql/statements', undefined, {
-    warehouse_id: warehouse,
-    statement,
-    parameters,
-    wait_timeout: '30s',
-  })) as Json;
-  for (let i = 0; i < 20; i++) {
-    const status = isObj(r.status) ? r.status : {};
-    const state = text(status.state);
-    if (state === 'SUCCEEDED') {
-      const result = isObj(r.result) ? r.result : {};
-      return (Array.isArray(result.data_array) ? result.data_array : []) as SqlCell[][];
-    }
-    if (state !== 'PENDING' && state !== 'RUNNING') {
-      const error = isObj(status.error) ? status.error : {};
-      throw new Error(
-        `a statement ${state.toLowerCase() || 'failed'}: ${text(error.error_code)} ${text(error.message).split('\n')[0]}`.slice(
-          0,
-          300
-        )
-      );
-    }
-    await new Promise((ok) => setTimeout(ok, 2000));
-    r = (await call('GET', `/api/2.0/sql/statements/${text(r.statement_id)}`)) as Json;
-  }
-  throw new Error('a statement took over a minute: try again');
 }
 
 // Streams raw binary upload bytes with a strict byte ceiling so oversized bodies are rejected with 413 without unbounded buffering.
@@ -1026,9 +997,14 @@ export function registerBenchmarks(
   };
 
   // ---- as the signed-in user (OBO) ----
+  const runSql: SqlRunner = (statement, params) => runSqlStatement(env.warehouse, statement, params);
+  // Opt in only at the request's own benchmark SELECTs. Identity and approval checks use runSql.
+  const readBenchmark: SqlRunner = (statement, params) =>
+    runSqlStatement(env.warehouse, statement, params, databricksRequest, { cancelReadOnPollTimeout: true });
+
   const currentUser = async (req: Request): Promise<string | null> => {
     try {
-      const rows = await sql(env.warehouse, 'SELECT current_user()');
+      const rows = await runSql('SELECT current_user()');
       const who = nullableText(rows[0]?.[0]);
       if (who) return who;
     } catch {
@@ -1037,7 +1013,6 @@ export function registerBenchmarks(
     return nullableText(req.header('x-forwarded-email'));
   };
 
-  const runSql: SqlRunner = (statement, params) => sql(env.warehouse, statement, params);
   const assertBenchmarkApproverObo = async (): Promise<void> => {
     const groupLabel =
       env.workspaceId?.trim() && env.target?.trim()
@@ -1065,8 +1040,7 @@ export function registerBenchmarks(
     opts: { model: string; suite: string | null; tasks: number; attempts: number }
   ): Promise<CostPreviewResponse> => {
     const [historyRows, priceResult] = await asUser(req, async () => {
-      const rows = await sql(
-        env.warehouse,
+      const rows = await readBenchmark(
         'SELECT model, suite, to_json(destination_models), CAST(reward_valid AS STRING), CAST(reward AS STRING), ' +
           'CAST(input_tokens AS STRING), CAST(cache_tokens AS STRING), CAST(output_tokens AS STRING), ' +
           'CAST(started_at AS STRING), CAST(finished_at AS STRING) ' +
@@ -1077,7 +1051,7 @@ export function registerBenchmarks(
         catalog: env.catalog,
         target: env.target,
         kitFolder: env.kitFolder,
-        runSql,
+        runSql: readBenchmark,
         exportWorkspace,
       });
       return [rows.map(toHistoryRow), p] as const;
@@ -1143,7 +1117,7 @@ export function registerBenchmarks(
         const who = await currentUser(req);
         let rows: BenchmarkExample[] = [];
         try {
-          rows = await listActiveExamples(runSql, examplesTable);
+          rows = await listActiveExamples(readBenchmark, examplesTable);
           examplesOk = true;
         } catch (e) {
           problems.push(`Could not read ${examplesTable}: ${errorMessage(e)}`);
@@ -1242,7 +1216,7 @@ export function registerBenchmarks(
               ? ' GROUP BY client_session_id ORDER BY max(time) DESC, client_session_id ASC LIMIT 40'
               : ' GROUP BY client_session_id ORDER BY max(time) DESC LIMIT 40';
 
-            const rows = await sql(env.warehouse, turnsSql, turnsParams);
+            const rows = await readBenchmark(turnsSql, turnsParams);
             for (const r of rows) {
               const sid = nullableText(r[0]);
               if (!sid) continue;
@@ -1304,7 +1278,7 @@ export function registerBenchmarks(
               `FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') IS NOT NULL AND ${filters.join(' AND ')} ` +
               orderClause;
           }
-          const rows = await sql(env.warehouse, reviewSql, reviewParams);
+          const rows = await readBenchmark(reviewSql, reviewParams);
           for (const r of rows) {
             const sid = nullableText(r[0]);
             if (!sid) continue;
@@ -1373,7 +1347,7 @@ export function registerBenchmarks(
         const who = await currentUser(req);
         if (!who) throw new Refused('cannot determine signed-in user identity for upload', 401);
         await assertBenchmarkApproverObo();
-        await assertExampleIdAvailable(runSql, { table: examplesTable, exampleId: v.exampleId });
+        await assertExampleIdAvailable(readBenchmark, { table: examplesTable, exampleId: v.exampleId });
         const caller = getCallerContext();
         if (!caller || caller.principal?.type !== 'user') {
           throw new Refused('signed-in user context is required for volume upload', 401);
@@ -1429,7 +1403,7 @@ export function registerBenchmarks(
         const who = await currentUser(req);
         if (!who) throw new Refused('cannot determine signed-in user identity for ingest', 401);
         await assertBenchmarkApproverObo();
-        await assertCanReadSession((stmt, params) => sql(env.warehouse, stmt, params), {
+        await assertCanReadSession(readBenchmark, {
           sourceKind: v.sourceKind,
           table: sourceTable,
           sessionId: v.sourceSessionId,
@@ -1464,7 +1438,7 @@ export function registerBenchmarks(
 
       await asUser(req, async () => {
         await assertBenchmarkApproverObo();
-        await assertCanReadActiveExamples((stmt, params) => sql(env.warehouse, stmt, params), {
+        await assertCanReadActiveExamples(readBenchmark, {
           table: examplesTable,
           exampleIds: v.exampleIds,
         });
@@ -1762,7 +1736,7 @@ export function registerBenchmarks(
   ) {
     const expected = scope?.expected;
     const owner = await asUser(req, async () => {
-      await assertCanAccessBenchmarks(runSql, examplesTable);
+      await assertCanAccessBenchmarks(readBenchmark, examplesTable);
       if (!expected) return null;
       if (scope?.purpose === 'correct') await assertBenchmarkApproverObo();
       const user = await currentUser(req);
@@ -1946,7 +1920,7 @@ export function registerBenchmarks(
   app.get('/api/cc/benchmarks/proof-runs', (req, res) =>
     send(res, async (): Promise<UploadedProofRunsResponse> => {
       const caller = await asUser(req, async () => {
-        await assertCanAccessBenchmarks(runSql, examplesTable);
+        await assertCanAccessBenchmarks(readBenchmark, examplesTable);
         const who = await currentUser(req);
         if (!who) throw new Refused('cannot determine signed-in user identity', 401);
         return who;
@@ -2085,7 +2059,7 @@ export function registerBenchmarks(
       const taskDir = `${genDir}/task`;
 
       return asUser(req, async () => {
-        await assertCanAccessBenchmarks(runSql, examplesTable);
+        await assertCanAccessBenchmarks(readBenchmark, examplesTable);
         let reader = deps?.benchmarkSessionsVolumeReader;
         if (!reader) {
           const caller = getCallerContext();

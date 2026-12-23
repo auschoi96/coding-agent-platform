@@ -1292,9 +1292,76 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
   };
 
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     getExecutionContextMock.mockReset();
     getCallerContextMock.mockReset();
+  });
+
+  it.each(['RUNNING', 'FAILED'])('checks the last benchmark access poll (%s) in the caller context', async (state) => {
+    vi.useFakeTimers();
+    const id = '01ef1234-5678-9abc-def0-123456789abc';
+    const path = `/api/2.0/sql/statements/${id}`;
+    let polls = 0;
+    const userRequest = vi.fn(({ method }: { method: string; path: string }) => {
+      if (method === 'GET' && ++polls === 20 && state === 'FAILED') {
+        return sqlFailed('PERMISSION_DENIED', 'denied');
+      }
+      return { status: { state: 'RUNNING' }, statement_id: id };
+    });
+    const appRequest = vi.fn();
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(
+      app,
+      async (_req, fn) => {
+        getExecutionContextMock.mockReturnValue({ client: { apiClient: { request: userRequest } } });
+        try {
+          return await fn();
+        } finally {
+          getExecutionContextMock.mockReturnValue({ client: { apiClient: { request: appRequest } } });
+        }
+      },
+      env
+    );
+
+    const response = invoke('GET', '/api/cc/benchmarks/runs/:run', { params: { run: '777' } });
+    await vi.advanceTimersByTimeAsync(40_000);
+    const result = await response;
+    expect(polls).toBe(20);
+    expect(appRequest).not.toHaveBeenCalled();
+    expect(userRequest.mock.calls[0][0]).toMatchObject({
+      method: 'POST',
+      path: '/api/2.0/sql/statements',
+      payload: { statement: 'SELECT 1 FROM IDENTIFIER(:tbl) LIMIT 1', wait_timeout: '30s' },
+    });
+    if (state === 'FAILED') {
+      expect(result.status).toBe(403);
+      expect(userRequest).toHaveBeenCalledTimes(21);
+    } else {
+      expect(result).toEqual({ status: 502, json: { error: 'a statement took over a minute: try again' } });
+      expect(userRequest).toHaveBeenCalledTimes(22);
+      expect(userRequest).toHaveBeenLastCalledWith(expect.objectContaining({ method: 'POST', path: `${path}/cancel` }));
+    }
+  });
+
+  it('leaves a pending approver check alone on timeout', async () => {
+    vi.useFakeTimers();
+    const request = vi
+      .fn<(arg: MockRequestArg) => Promise<unknown>>()
+      .mockResolvedValueOnce(sqlSucceeded([['alice@example.invalid']]))
+      .mockResolvedValue({ status: { state: 'PENDING' }, statement_id: '01ef1234-5678-9abc-def0-123456789abc' });
+    getExecutionContextMock.mockReturnValue({ client: { apiClient: { request } } });
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+    const response = invoke('POST', '/api/cc/benchmarks/ingest', {
+      headers: { 'x-cc-action': 'ingest' },
+      body: { exampleId: 'ex-1', sourceKind: 'agent_turns', sourceSessionId: 's1', label: 'good' },
+    });
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect((await response).status).toBe(503);
+    expect(request.mock.calls[1][0].payload?.statement).toContain('is_account_group_member');
+    expect(request).toHaveBeenCalledTimes(22);
+    expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ method: 'GET' }));
   });
 
   it('recovers a lost /ingest response through Jobs and rechecks OBO access on every attempt', async () => {

@@ -1673,12 +1673,15 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       if (
         typeof input === 'string' &&
         input.startsWith('/api/cc/benchmarks/suites?studySuite=') &&
-        !init &&
+        init?.cache !== 'no-store' &&
         scenario === 'before handoff'
       )
         await pending;
-      if (input === api + '/experience' && !init && scenario.endsWith('after handoff')) await pending;
-      if (input === api + '/experience' && init?.signal && scenario === 'checking drafts') {
+      // Both observers and preflight reads can have an AbortSignal. Only
+      // the action's explicit preflight uses a no-store request.
+      if (input === api + '/experience' && init?.cache !== 'no-store' && scenario.endsWith('after handoff'))
+        await pending;
+      if (input === api + '/experience' && init?.cache === 'no-store' && scenario === 'checking drafts') {
         signal = init.signal;
         await pending;
       }

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Application, Request } from 'express';
 import { z } from 'zod';
@@ -385,6 +386,7 @@ const jobIdentity = z.object({
   settings: z.object({ name: z.string(), run_as: z.object({ service_principal_name: z.string() }) }),
 });
 type Audit = {
+  reservation: string;
   kind: Kind;
   start: string;
   target: string;
@@ -468,7 +470,12 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       throw new Error('Wrong configuration');
     const prev = byAction.get(action);
     if (status === 'started' && !prev) {
-      byAction.set(action, { kind, start: at, target, hash, estimate });
+      // Correlate only the observed reservation and its verified refusal.
+      // Keep the raw action identifier and caller out of the response.
+      const reservation = createHash('sha256')
+        .update(JSON.stringify([user, study_lock_digest, action, at, kind, hash]))
+        .digest('hex');
+      byAction.set(action, { kind, start: at, target, hash, estimate, reservation });
     } else if (
       prev &&
       !prev.terminal &&
@@ -488,8 +495,12 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
     } else throw new Error('Mismatched outcome');
   }
   const latest = new Map<Kind, Audit>();
+  const refusedReservations: string[] = [];
   for (const action of byAction.values()) {
-    if (action.terminal === 'refused') continue;
+    if (action.terminal === 'refused') {
+      refusedReservations.push(action.reservation);
+      continue;
+    }
     const prior = latest.get(action.kind);
     if (prior && (prior.start === action.start || prior.terminal !== 'succeeded'))
       throw new Error('Conflicting launches');
@@ -501,6 +512,7 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       revision: study.revision_num,
       studyLockDigest: study_lock_digest,
       valueCardDigest: value_card_digest,
+      ...(refusedReservations.length ? { refusedReservations } : {}),
     },
     suite: claims_matrix.suite_name,
     cases: claims_matrix.rows.length,
@@ -521,7 +533,8 @@ async function statusOf(
 ): Promise<StudioLaunchRecord> {
   const { kind, terminal, runId } = action;
   if (terminal === 'partial') return { kind, status: 'partial', runId: null };
-  if (terminal !== 'succeeded' || !runId) return { kind, status: terminal ? 'unknown' : 'pending', runId: null };
+  if (!terminal) return { kind, status: 'pending', runId: null, reservation: action.reservation };
+  if (terminal !== 'succeeded' || !runId) return { kind, status: 'unknown', runId: null };
   const { identity, suite } = history;
   const key = kind === 'known_answer' ? 'cap_known_answer' : history.job;
   const [jobKey, jobId, extra] = action.target.split(':');
