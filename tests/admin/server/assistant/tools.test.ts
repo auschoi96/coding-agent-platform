@@ -1455,6 +1455,10 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       { ...combined, alsoAddTo: ['eval_readers', 'eval_readers'] },
       { ...combined, remove: ['old-group'] },
       { ...combined, users: ['old-group'] },
+      { ...combined, users: ['old-group'], remove: [] },
+      { ...combined, users: [], remove: ['old-group'] },
+      { changeId: 'ambiguous', add: [], users: [], remove: [] },
+      { changeId: 'blank-replacement', users: [] },
       { ...combined, add: Array.from({ length: 26 }, (_, i) => `u${i}@example.com`) },
     ]) {
       expect((await callTool(usersTools, usersTool.name, attempt)).isError).toBe(true);
@@ -1469,6 +1473,33 @@ describe('PR-8 Assistant Tools Catalog & Subagents', () => {
       'terraform.model_service_users',
       'terraform.eval_readers',
     ]);
+    const placeholders = { changeId: 'add-models', add: ['bob@example.com'], remove: [], users: [], alsoAddTo: [] };
+    expect(schema.safeParse(placeholders).success).toBe(true);
+    expect((await callTool(usersTools, usersTool.name, placeholders)).isError).toBeUndefined();
+    expect(JSON.parse(okRun.proposals[2].editsJson!)).toEqual([
+      { file: 'kit.yaml', path: ['terraform', 'model_service_users'], op: 'add_unique', value: 'bob@example.com' },
+    ]);
+    expect(okRun.proposals[2].params).toEqual({ changeId: 'add-models', add: ['bob@example.com'] });
+
+    scimOkSp.mockClear();
+    const requested = [
+      'missing-one@example.invalid',
+      'bob@example.com',
+      'missing-two@example.invalid',
+      'x'.repeat(256),
+    ];
+    const unmatched = await callTool(usersTools, usersTool.name, { ...placeholders, ...combined, add: requested });
+    expect(unmatched.isError).toBe(true);
+    const message = String(unwrapUntrusted(unmatched, usersTool.name).error);
+    expect(message).toContain(requested[0]);
+    expect(message).toContain(requested[2]);
+    expect(message).not.toContain(requested[1]);
+    expect(message).toContain('3 of 4 not found in workspace SCIM');
+    expect(message).toContain('1 omitted');
+    expect(message).not.toContain('xxx');
+    expect(message.length).toBeLessThanOrEqual(300);
+    expect(scimOkSp).toHaveBeenCalledTimes(2 * requested.length);
+    expect(okRun.proposals).toHaveLength(3);
     const tooMany = Array.from({ length: 51 }, (_, i) => `u${i}@example.com`);
     expect(schema.safeParse({ changeId: 'users-cap', add: tooMany }).success).toBe(false);
     expect(schema.safeParse({ changeId: 'users-cap', remove: tooMany }).success).toBe(false);

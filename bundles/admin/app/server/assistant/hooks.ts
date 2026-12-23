@@ -142,3 +142,26 @@ export function createPostToolUseHook(options: PostToolUseHookOptions = {}): Hoo
     ],
   };
 }
+
+// The SDK reports rejected MCP calls separately from successful calls.
+// Arguments and failure text can include identities and workspace details.
+export function createFailedToolAudit(
+  allowed: readonly string[],
+  onAudit: (event: AssistantToolEvent) => void
+): HookCallbackMatcher {
+  return {
+    hooks: [
+      (input) => {
+        if (input.hook_event_name === 'PostToolUseFailure' && allowed.includes(input.tool_name)) {
+          onAudit({
+            toolName: input.tool_name,
+            kind: classifyToolKind(input.tool_name),
+            ok: false,
+            durationMs: input.duration_ms,
+          });
+        }
+        return Promise.resolve({ continue: true });
+      },
+    ],
+  };
+}

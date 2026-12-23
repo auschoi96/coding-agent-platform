@@ -1120,7 +1120,7 @@ describe('AssistantDrawer optimistic writes (II-2)', () => {
     act(() => clickNode(button('Check kit install status')));
     emit({ type: 'session', ...summary });
     emit({ type: 'delta', text: claim });
-    emit({ type: 'tool', event: { toolName: 'propose_draft_edit_inputs', kind: 'draft_proposal', ok: true } });
+    emit({ type: 'tool', event: { toolName: 'check_viewer_readiness', kind: 'read', ok: false } });
     emit({ type: 'usage', usage });
     emit({ type: 'draft_proposal', proposal: draft });
     emit({
@@ -1139,7 +1139,7 @@ describe('AssistantDrawer optimistic writes (II-2)', () => {
     });
     await flushMicrotasks();
     expect(dom.container.textContent).toContain(claim);
-    expect(dom.container.textContent).toContain('1 tool call');
+    expect(dom.container.textContent).toContain('1 tool call · 1 failed');
     expect(dom.container.textContent).not.toMatch(/Confirm & Draft|Review in Studio|Reject/);
 
     if (end === 'abort') act(() => clickNode(button('Stop response')));

@@ -1038,6 +1038,40 @@ describe('runtime: assistant turn limits', () => {
     expect((await turn).message.text).toBe('Final answer');
   });
 
+  it('reports rejected admin tools once without publishing their arguments, error text or a card', async () => {
+    const toolName = 'mcp__cap-kit__propose_draft_set_model_service_users';
+    const { turn, events } = startTurn(
+      async function* ({ options }) {
+        const hook = options.hooks?.PostToolUseFailure?.[0].hooks[0];
+        if (!hook) throw new Error('Missing failure audit');
+        for (const name of ['private-tool', toolName]) {
+          await hook(
+            {
+              hook_event_name: 'PostToolUseFailure',
+              cwd: '/tmp',
+              transcript_path: '',
+              session_id: result.session_id,
+              tool_name: name,
+              tool_use_id: 'private-id',
+              tool_input: { add: ['private-input'] },
+              error: 'private-error',
+              duration_ms: 37,
+            },
+            'private-id',
+            { signal: new AbortController().signal }
+          );
+        }
+        yield { ...success, result: 'No exact match.' };
+      },
+      { pageContext: undefined, allowedMcpTools: [toolName] }
+    );
+    const { message, pendingDrafts } = await turn;
+    expect(message.toolEvents).toEqual([{ toolName, kind: 'draft_proposal', ok: false, durationMs: 37 }]);
+    expect(events.map((e) => e.type)).toEqual(['tool', 'usage', 'done']);
+    expect(JSON.stringify(events)).not.toContain('private-');
+    expect(pendingDrafts).toEqual([]);
+  });
+
   it('never completes an aborted Studio turn on a yielded limit', async () => {
     const controller = new AbortController();
     const { turn, events } = startTurn(

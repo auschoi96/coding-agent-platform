@@ -1718,7 +1718,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
   const proposeDraftSetModelServiceUsers = tool(
     'propose_draft_set_model_service_users',
     'Propose drafting a change set that updates kit.yaml terraform.model_service_users (requires human click-to-confirm; never runs cap-draft-change directly). ' +
-      'Accepts add/remove principal lists or a target users list (compiled to add_unique/remove ops). ' +
+      'For additions use add and omit remove and users. Only use users for an explicit full replacement. Never combine replacement with additions or removals. ' +
       'With add alone, alsoAddTo combines explicitly requested dashboard (obs_readers) or evaluation (eval_readers) access for the exact same principals on one card. Omit it for models only. ' +
       'Verifies every added principal exists in workspace SCIM Users or Groups after OBO validation.',
     {
@@ -1728,7 +1728,6 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
       users: z.array(z.string().min(1).max(256)).max(50).optional(),
       alsoAddTo: z
         .array(z.enum(['obs_readers', 'eval_readers']))
-        .min(1)
         .max(2)
         .optional(),
       note: z.string().max(500).optional(),
@@ -1736,6 +1735,17 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     async (args) => {
       try {
         assertCatalog(deps.catalog);
+        // A model can fill unused list fields with []. Only a nonempty add
+        // with no other operation may discard those placeholders. Never
+        // reinterpret a real conflict or turn a blank list into a revocation.
+        const unused = (value: unknown) => value === undefined || (Array.isArray(value) && value.length === 0);
+        const adding = Array.isArray(args.add) && args.add.length > 0 && unused(args.remove) && unused(args.users);
+        if (!adding && Array.isArray(args.users) && args.users.length === 0) {
+          throw new Error('No replacement users were supplied. To remove access, name the exact principals in remove.');
+        }
+        const changes = adding
+          ? { add: args.add, ...(unused(args.alsoAddTo) ? {} : { alsoAddTo: args.alsoAddTo }) }
+          : { add: args.add, remove: args.remove, users: args.users, alsoAddTo: args.alsoAddTo };
         const prepared = await prepareSetModelServiceUsersDraft({
           catalog: deps.catalog,
           target: deps.target,
@@ -1744,10 +1754,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           runSql: deps.runSql,
           spApiCall: deps.spApiCall ?? databricksRequest,
           changeId: args.changeId,
-          add: args.add,
-          remove: args.remove,
-          users: args.users,
-          alsoAddTo: args.alsoAddTo,
+          ...changes,
           note: args.note,
         });
         const proposal = await deps.proposeDraft({
@@ -1758,10 +1765,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
           touchesAccess: prepared.touchesAccess,
           params: {
             changeId: prepared.changeId,
-            ...(args.add?.length ? { add: args.add } : {}),
-            ...(args.alsoAddTo ? { alsoAddTo: args.alsoAddTo } : {}),
-            ...(args.remove?.length ? { remove: args.remove } : {}),
-            ...(args.users ? { users: args.users } : {}),
+            ...changes,
             ...(prepared.note ? { note: prepared.note } : {}),
           },
           editsJson: prepared.editsJson,

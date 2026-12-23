@@ -4785,6 +4785,7 @@ function validatePrincipalList(raw: unknown, label: string): string[] {
  * using cap-admin's SP `apiCall` (read-only GET).
  */
 export async function verifyPrincipalsExistScim(spApiCall: ApiCall, principals: readonly string[]): Promise<void> {
+  const missing: string[] = [];
   for (const rawPrincipal of principals) {
     const principal = validateScimPrincipal(rawPrincipal, 'principal');
     const escaped = escapeScimFilterValue(principal);
@@ -4825,13 +4826,23 @@ export async function verifyPrincipalsExistScim(spApiCall: ApiCall, principals: 
       (r) => isObj(r) && typeof r.displayName === 'string' && r.displayName === principal
     );
 
-    if (!userMatch && !groupMatch) {
-      throw new DraftRefused(
-        `principal ${JSON.stringify(principal)} was not found in workspace SCIM Users or Groups`,
-        400,
-        'Enter an existing Databricks user email (userName) or workspace group (displayName) and retry.'
-      );
+    if (!userMatch && !groupMatch) missing.push(principal);
+  }
+  if (missing.length) {
+    // errorMessage clips at 300 characters. Keep the outcome and only
+    // complete names so a truncated name can never be mistaken for an ID.
+    let message = `${missing.length} of ${principals.length} not found in workspace SCIM Users or Groups. No proposal was prepared.`;
+    let omitted = 0;
+    for (const name of missing) {
+      const next = `${message} ${JSON.stringify(name)}`;
+      if (next.length <= 270) message = next;
+      else omitted++;
     }
+    throw new DraftRefused(
+      omitted ? `${message} (${omitted} omitted)` : message,
+      400,
+      'Enter an existing Databricks user email (userName) or workspace group (displayName) and retry.'
+    );
   }
 }
 
