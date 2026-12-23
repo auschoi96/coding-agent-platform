@@ -108,6 +108,11 @@ export interface HarnessAgentDefaultsInput {
 
 export type InstalledHarnessDefaults = Partial<Record<EvalJobKey, string | null>>;
 
+// An ordinary comparison that omits the model uses the physical Job default.
+export function jobDefaultService(jobKey: EvalJobKey) {
+  return jobKey === 'cap_harbor_codex' ? 'coding_codex' : 'coding_default';
+}
+
 /**
  * Formats a model service FQN as Harbor's `<provider>/<catalog>.cap_gateway.<service>`
  * job parameter. Leaves already-prefixed values untouched.
@@ -214,7 +219,7 @@ export function resolveInstalledHarnessDefaultModel(opts: {
     return { fqn: normalized, pricingDestinationModel: null };
   }
 
-  const fallbackShort = opts.jobKey === 'cap_harbor_codex' ? 'coding_codex' : 'coding_default';
+  const fallbackShort = jobDefaultService(opts.jobKey);
   const fallbackRow = findRow(fallbackShort);
   if (fallbackRow) {
     return { fqn: fallbackRow.fqn, pricingDestinationModel: fallbackRow.pricingDestinationModel };
@@ -235,7 +240,7 @@ export function describeArmModels(opts: {
   jobKey: EvalJobKey;
   currentModel: string | null | undefined;
 }): { currentModelLabel: string; candidateModelLabel: string } {
-  const currentNorm = opts.currentModel?.trim() || 'job default (coding_default)';
+  const currentNorm = opts.currentModel?.trim() || `job default (${jobDefaultService(opts.jobKey)})`;
   if (opts.target.kind === 'model') {
     return {
       currentModelLabel: currentNorm,

@@ -16,6 +16,7 @@ const BASE_TEMPLATE_IDS = [
   'sdk_factory_comparison_v1',
   'first_measurement_v1',
   'source_lookup_v1',
+  'data_comparison_v1',
 ] as const;
 
 export const STUDY_TEMPLATE_IDS = [...BASE_TEMPLATE_IDS, ...benchmarkPatterns.map((pattern) => pattern.id)] as const;
@@ -57,6 +58,63 @@ export const STEP_7_GUIDE =
 const exampleHarness = ALLOWED_ARM_AGENTS[0];
 
 const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTemplateAsset>> = {
+  data_comparison_v1: {
+    id: 'data_comparison_v1',
+    version: '1.0',
+    title: 'Does modeling the same facts improve answer accuracy?',
+    summary:
+      'Design only. Hold tools and questions fixed. Vary the data representation under separate readers. Use the customer’s own questions and metrics. These examples establish no access, expected answers or results.',
+    body: {
+      subject_kind: 'workflow',
+      subject_ref: 'Compare the accuracy of order backlog reports from original and modeled data with identical tools.',
+      example_ids: [],
+      design: {
+        mode: 'compare',
+        harness: 'codex',
+        attempts: 3,
+        execution: { kind: 'data', verification: 'live_workspace' },
+        evidence: 'Synthetic example. Original and modeled catalogs represent the same orders at one cutoff.',
+        checks: [
+          {
+            name: 'correct_backlog',
+            description: 'Return the correct count of distinct open orders at the requested cutoff.',
+            required: true,
+            verify:
+              'Independently compute the count from the frozen event ledger in a verifier isolated from both readers.',
+            fail: 'An order with multiple shipments is counted twice.',
+          },
+          {
+            name: 'supported_answer',
+            description: 'Identify the cutoff and support each reported count with an authorized source.',
+            required: true,
+            verify:
+              'Compare the cited snapshot and population with the independent ledger. Review unsupported claims separately.',
+            fail: 'The total is right but refers to a different month or discloses a restricted customer ID.',
+          },
+        ],
+        tasks: [
+          {
+            slug: 'open-orders',
+            work: 'Control',
+            goal: 'Report open orders for one site at month end.',
+            checks: ['correct_backlog', 'supported_answer'],
+          },
+          {
+            slug: 'split-orders',
+            work: 'Duplicate risk',
+            goal: 'Report open orders across sites with split shipments at the same cutoff.',
+            checks: ['correct_backlog', 'supported_answer'],
+          },
+          {
+            slug: 'reopened-orders',
+            work: 'Held out',
+            goal: 'Report next month’s backlog after partial returns and reopened orders.',
+            checks: ['correct_backlog', 'supported_answer'],
+          },
+        ],
+      },
+    },
+  },
   source_lookup_v1: {
     id: 'source_lookup_v1',
     version: '1.0',

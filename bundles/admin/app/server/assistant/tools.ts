@@ -266,6 +266,8 @@ export interface AssistantToolDeps {
   studio?: StudyToolDeps['studio'];
   readLaunchHistory?: StudyToolDeps['readLaunchHistory'];
   visibleDraft?: StudyToolDeps['visibleDraft'];
+  selectedExampleIds?: StudyToolDeps['selectedExampleIds'];
+  published?: StudyToolDeps['published'];
   revisionOnly?: boolean;
   attachedDocument?: boolean;
   onStudyIntake?: StudyToolDeps['onStudyIntake'];
@@ -2989,8 +2991,11 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     requestRawVolume: deps.requestRawVolume,
     readDenylistObo: deps.readDenylistObo,
     studio: deps.studio,
+    evidenceOnly: deps.attachedDocument,
     readLaunchHistory: deps.readLaunchHistory,
     visibleDraft: deps.visibleDraft,
+    selectedExampleIds: deps.selectedExampleIds,
+    published: deps.published,
     onStudyIntake: deps.onStudyIntake,
     onStudyProposal: deps.onStudyProposal,
     taskDraft: deps.taskDraft,
@@ -3002,6 +3007,18 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
 
   if (deps.revisionOnly) return [proposeStudyStep];
   if (deps.taskDraft) return [proposeStudyTaskFiles];
+  if (deps.attachedDocument && deps.studio)
+    return [getStudyTemplate, proposeStudyStep, ...(deps.studio === 'new' ? [] : [getStudyState])];
+  if (deps.studio === 'new')
+    return [
+      getStudyTemplate,
+      proposeStudyStep,
+      inspectVolumeArtifactObo,
+      readWorkspaceFileObo,
+      listMcpServices,
+      getModelsAndAccess,
+      readEvalPrices,
+    ];
   return [
     getInstallStatus,
     getReleaseStatus,
@@ -3025,7 +3042,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     inspectVolumeArtifactObo,
     readUploadedSessionSummary,
     getStudyState,
-    ...(deps.studio && deps.studio !== 'new' && !deps.attachedDocument ? [listStudyCases, getStudyCase] : []),
+    ...(deps.studio ? [listStudyCases, getStudyCase] : []),
     proposeDraftAdopt,
     proposeDraftPromoteBaseline,
     proposeDraftEditInputs,

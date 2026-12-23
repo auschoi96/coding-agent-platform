@@ -40,6 +40,16 @@ it.each(['Test a clean install.', 'Connect to a live workspace.'])(
   }
 );
 
+it('blocks a noncanonical legacy rule before a paid claim, even when another case is eligible', async () => {
+  const { dispatch, state, files, calls } = fixture(true);
+  state.unresolvedRule = true;
+  for (const taskSlugs of [undefined, ['one'], ['two']]) {
+    expect((await dispatch(submit, { revision: 4, command: { kind: 'prepare', taskSlugs } })).code).toBe(409);
+  }
+  expect(calls).toEqual([]);
+  expect(files.size).toBe(0);
+});
+
 it('requires a checkpoint header for new preparations and continuations, but allows replay without it', async () => {
   const { dispatch, calls, files } = fixture(true);
   const oldClient = { checkpoint: false };
@@ -164,10 +174,11 @@ it('prevents cross-user access, CSRF, stale approvals, malformed input and ambig
   state.badDigest = false;
   state.user = 'someone@example.invalid';
   expect((await dispatch(submit, prepare)).code).toBe(403);
-  expect((await dispatch('experience')).code).toBe(403);
+  expect(await dispatch('experience')).toMatchObject({ code: 403, body: { code: 'STUDY_OWNER_REQUIRED' } });
   state.user = user;
   state.allowed = false;
   expect((await dispatch(submit, prepare)).code).toBe(403);
+  expect((await dispatch('experience')).body).not.toHaveProperty('code', 'STUDY_OWNER_REQUIRED');
   state.allowed = true;
   state.ambiguous = true;
   expect((await dispatch(submit, prepare)).code).toBe(503);

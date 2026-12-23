@@ -160,6 +160,22 @@ describe('measure-candidate: current arm follows installed harness default', () 
     });
   });
 
+  it('labels an inherited baseline with the selected job default and preserves a selected Astra service', () => {
+    const codex = { target: SKILL_TARGET, jobKey: 'cap_harbor_codex' } as const;
+    expect(describeArmModels({ ...codex, currentModel: null })).toEqual({
+      currentModelLabel: 'job default (coding_codex)',
+      candidateModelLabel: 'job default (coding_codex) + skill release-notes',
+    });
+    const astra = 'my_cat.cap_gateway.coding_astra';
+    expect(describeArmModels({ ...codex, currentModel: astra })).toEqual({
+      currentModelLabel: astra,
+      candidateModelLabel: astra + ' + skill release-notes',
+    });
+    expect(
+      describeArmModels({ target: MODEL_TARGET, jobKey: 'cap_harbor_regression', currentModel: ' ' }).currentModelLabel
+    ).toBe('job default (coding_default)');
+  });
+
   it('M1: prefers default_model over default_opus_model / default_sonnet_model / default_haiku_model regardless of key order', () => {
     const modelRows = [
       {

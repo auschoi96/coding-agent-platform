@@ -5,7 +5,7 @@
 // - Raw uploads and caller-owned task-staging reads use OBO `files.files` scope via verified
 //   getExecutionContext().client.config.authenticate(headers) + global fetch, NEVER falling back to the app SP
 //   and NEVER logging or returning auth headers or payloads. Zero volume grants on cap-admin's SP.
-// - Never passes `?overwrite=true` on GET calls (Databricks Files API accepts `overwrite` on PUT only).
+// - Never passes `overwrite` on GET calls (Databricks Files API accepts it on PUT only).
 // - `created_by` comes strictly from verified OBO identity (SELECT current_user(), fallback x-forwarded-email), never client input.
 // - Starting and watching cap-benchmark-intake / cap-benchmark-generate runs uses cap-admin's SP (CAN_MANAGE_RUN via
 //   cap-benchmark-runners-<env>, S6a), strictly scoped to those two Job names only.
@@ -34,6 +34,7 @@ import {
   parsePricesYaml,
   previewDigestOf,
   scrubAndBoundPreviewFile,
+  scrubIntakeMetadata,
   stagingVolumePath,
   validateGenerateInput,
   validateIngestInput,
@@ -70,6 +71,7 @@ import {
   type ApiCall,
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
+import { redactSecrets } from './redact';
 import { previewCost, type HistoryRow, type PriceEntry } from '../shared/cost-preview';
 import type { RecordView } from '../shared/change-types';
 import { BENCHMARK_SAFE_ID_RE } from '../shared/benchmark-types';
@@ -106,6 +108,7 @@ const nullableText = (v: unknown): string | null => {
   const s = text(v).trim();
   return s ? s : null;
 };
+const redactedText = (v: unknown): string | null => scrubIntakeMetadata(v) || null;
 const nullableNum = (v: unknown): number | null => {
   if (v === null || v === undefined || v === '') return null;
   const n = Number(v);
@@ -140,12 +143,31 @@ export interface LoadPricesResult {
   warning: string | null;
 }
 
-export const SESSION_REVIEW_LIST_SQL =
-  "SELECT get_json_object(inputs, '$.session_id') AS sid, " +
-  "max(coalesce(get_json_object(inputs, '$.harness'), get_json_object(inputs, '$.coding_agent'))), " +
-  "max(coalesce(get_json_object(inputs, '$.signals.models[0]'), get_json_object(inputs, '$.model'))), " +
-  'CAST(count(*) AS STRING) ' +
-  "FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') IS NOT NULL GROUP BY 1 LIMIT 40";
+// Include the SQL session's UTC offset so the browser can display the correct age.
+const sessionTimeSql = (expr: string) => `replace(date_format(${expr}, 'yyyy-MM-dd HH:mm:ss.SSSXXX'), ' ', 'T')`;
+
+function sessionReviewListSql(filters: string[]): string {
+  // A dataset record is a snapshot of a session. Pick the same one as Harbor's
+  // _load_session_review before filtering, and only return its metadata.
+  const last = "try_cast(get_json_object(inputs, '$.last_request_at') AS TIMESTAMP)";
+  return (
+    "SELECT get_json_object(inputs, '$.session_id') AS sid, " +
+    "coalesce(get_json_object(inputs, '$.harness'), get_json_object(inputs, '$.coding_agent')), " +
+    "coalesce(get_json_object(inputs, '$.signals.models[0]'), get_json_object(inputs, '$.model')), " +
+    // Count only the turns Harbor can import. A skipped-turn marker stands
+    // for omitted history. The request counter can be absent or non-numeric.
+    "CAST(array_size(filter(from_json(get_json_object(inputs, '$.transcript'), 'ARRAY<STRUCT<skipped_turns:BIGINT>>'), " +
+    `t -> t IS NOT NULL AND t.skipped_turns IS NULL)) AS STRING), ${sessionTimeSql(last)} ` +
+    "FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') IS NOT NULL " +
+    "QUALIFY row_number() OVER (PARTITION BY get_json_object(inputs, '$.session_id') " +
+    `ORDER BY ${last} DESC NULLS LAST, ` +
+    "try_cast(get_json_object(inputs, '$.queued_at') AS TIMESTAMP) DESC NULLS LAST, sha2(inputs, 256) ASC) = 1" +
+    (filters.length ? ' AND ' + filters.join(' AND ') : '') +
+    ` ORDER BY ${last} DESC NULLS LAST, sid ASC LIMIT 40`
+  );
+}
+
+export const SESSION_REVIEW_LIST_SQL = sessionReviewListSql([]);
 
 function isPermissionError(e: unknown): boolean {
   return classifyDatabricksError(e) === 'permission_denied';
@@ -271,7 +293,7 @@ export async function assertCanAccessBenchmarks(runSql: SqlRunner, table: string
   }
 }
 
-// Verifies inside asUser that example_id is not already registered as an active row before staging a raw upload.
+// Even an expired row owns its ID and volume path until retention marks it inactive.
 export async function assertExampleIdAvailable(
   runSql: SqlRunner,
   opts: { table: string; exampleId: string }
@@ -319,24 +341,28 @@ export async function assertCanReadSession(
     throw e;
   }
   if (rows.length === 0) {
-    throw new Refused(`session ${opts.sessionId} was not found in ${opts.table}`, 404);
+    throw new Refused(`The selected session was not found in ${opts.table}.`, 404);
   }
 }
 
-// Lists active registered examples for the Benchmarks page as the signed-in user (OBO SQL).
+// Match the assistant's selected-example check before the daily retention job runs.
+const SELECTABLE_EXAMPLE_SQL =
+  'active = true AND (retention_expires_at IS NULL OR retention_expires_at > current_timestamp())';
+
+// Lists reusable examples for the Benchmarks page as the signed-in user (OBO SQL).
 export async function listActiveExamples(runSql: SqlRunner, table: string): Promise<BenchmarkExample[]> {
   const raw = await runSql(
     'SELECT example_id, source_kind, harness, label, suite_goal, work_type, notes, volume_path, ' +
       'CAST(step_count AS STRING), CAST(created_at AS STRING), created_by, ' +
-      'CAST(adopted_at AS STRING), CAST(retention_expires_at AS STRING) ' +
-      'FROM IDENTIFIER(:tbl) WHERE active = true ORDER BY created_at DESC LIMIT 200',
+      `CAST(adopted_at AS STRING), ${sessionTimeSql('retention_expires_at')} ` +
+      `FROM IDENTIFIER(:tbl) WHERE ${SELECTABLE_EXAMPLE_SQL} ORDER BY created_at DESC LIMIT 200`,
     { tbl: table }
   );
   return raw.map(toBenchmarkExample);
 }
 
 // Verifies inside asUser that the signed-in person can SELECT benchmark_examples and that every requested id is an active row.
-// Refuses the entire request with 404 if any id is missing or inactive, or 403 if SELECT is denied.
+// Refuses the entire request with 404 if any id is missing, inactive or expired, or 403 if SELECT is denied.
 export async function assertCanReadActiveExamples(
   runSql: SqlRunner,
   opts: { table: string; exampleIds: string[] }
@@ -354,7 +380,7 @@ export async function assertCanReadActiveExamples(
   let rows: SqlCell[][];
   try {
     rows = await runSql(
-      `SELECT example_id FROM IDENTIFIER(:tbl) WHERE active = true AND example_id IN (${placeholders.join(', ')})`,
+      `SELECT example_id FROM IDENTIFIER(:tbl) WHERE ${SELECTABLE_EXAMPLE_SQL} AND example_id IN (${placeholders.join(', ')})`,
       params
     );
   } catch (e) {
@@ -437,7 +463,7 @@ export function sanitizeUploadErrorMessage(raw: string): string {
     const code = withoutTags.charCodeAt(i);
     clean += code < 0x20 || code === 0x7f ? ' ' : withoutTags[i];
   }
-  const redacted = clean.trim().replace(REDACT_SECRET_RE, '[redacted]');
+  const redacted = redactSecrets(clean.trim().replace(REDACT_SECRET_RE, '[redacted]'), '[redacted]');
   return redacted
     .replace(/\s{2,}/g, ' ')
     .trim()
@@ -481,10 +507,7 @@ export function classifyUploadFailure(status: number, bodyText: string): UploadF
 }
 
 // OBO Files API PUT using the signed-in user's caller-context authenticator and global fetch (SDK's apiClient JSON.stringifies Buffers).
-// Uses overwrite=true by default because assertExampleIdAvailable already proves the example_id is new, avoiding a server-side
-// existence check that may require READ_VOLUME when approvers hold WRITE_VOLUME only.
-// Concurrency note: two concurrent uploads of the same new example_id could overwrite each other's staged file under overwrite=true,
-// because assertExampleIdAvailable checks only the examples table.
+// Callers that need create-only writes pass overwrite=false.
 // Never logs or returns Authorization headers, tokens, or upload payloads; server logs include only principal_kind, auth_type,
 // status, sanitized error_code, and sanitized server message.
 export async function putVolumeFileAsUser(options: {
@@ -810,11 +833,11 @@ function toBenchmarkExample(row: SqlCell[]): BenchmarkExample {
   return {
     exampleId: text(row[0]),
     sourceKind: text(row[1]),
-    harness: nullableText(row[2]),
+    harness: redactedText(row[2]),
     label: text(row[3]),
-    suiteGoal: nullableText(row[4]),
-    workType: nullableText(row[5]),
-    notes: nullableText(row[6]),
+    suiteGoal: redactedText(row[4]),
+    workType: redactedText(row[5]),
+    notes: redactedText(row[6]),
     volumePath: text(row[7]),
     stepCount: nullableNum(row[8]),
     createdAt: text(row[9]),
@@ -844,7 +867,7 @@ const SCRUBBED_RUN_PARAMS = new Set(['notes', 'source_session_id']);
 export function scrubRunParams(params: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(params)) {
-    if (!SCRUBBED_RUN_PARAMS.has(k)) out[k] = v;
+    if (!SCRUBBED_RUN_PARAMS.has(k)) out[k] = k === 'suite_goal' ? scrubIntakeMetadata(v) : redactSecrets(v);
   }
   return out;
 }
@@ -1164,6 +1187,20 @@ export function registerBenchmarks(
   app.get('/api/cc/benchmarks/sessions', (req, res) =>
     send(res, async (): Promise<WorkspaceSessionsResponse> => {
       const sessions: WorkspaceSessionOption[] = [];
+      const addSessions = (sourceKind: WorkspaceSessionOption['sourceKind'], rows: SqlCell[][]) => {
+        for (const [sessionId, harness, model, turns, lastTime] of rows) {
+          // Trimming a source ID could point ingest at a different session.
+          if (!sessionId || sessionId.trim() !== sessionId || redactSecrets(sessionId) !== sessionId) continue;
+          sessions.push({
+            sourceKind,
+            sessionId,
+            codingAgent: redactedText(harness),
+            model: redactedText(model),
+            turns: nullableNum(turns),
+            lastTime: nullableText(lastTime),
+          });
+        }
+      };
       const notes: string[] = [];
       const rawRule = typeof req.query.rule === 'string' ? req.query.rule.trim() : '';
       const rawHarness = typeof req.query.harness === 'string' ? req.query.harness.trim() : '';
@@ -1193,42 +1230,32 @@ export function registerBenchmarks(
         if (!ruleFilter) {
           try {
             let turnsSql =
-              'SELECT client_session_id, max(coding_agent), max(destination_model), CAST(count(*) AS STRING), CAST(max(time) AS STRING) ' +
-              'FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL';
+              'SELECT client_session_id, max_by(coding_agent, struct(time, request_id)), ' +
+              'max_by(destination_model, struct(time, request_id)), CAST(count(*) AS STRING), ' +
+              `${sessionTimeSql('max(time)')} FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL`;
             const turnsParams: Record<string, string> = { tbl: turnsView };
             if (harnessFilter) {
               turnsSql += ' AND lower(coding_agent) = lower(:harness)';
               turnsParams.harness = harnessFilter;
             }
+            // A part selects a session. Count and date all its turns, including
+            // turns after the one that used the part.
+            turnsSql += ' GROUP BY client_session_id';
             if (parsedPart?.kind === 'skill') {
-              turnsSql += ' AND exists(tool_calls, c -> c.skill = :partName)';
+              turnsSql += ' HAVING bool_or(exists(tool_calls, c -> c.skill = :partName))';
               turnsParams.partName = parsedPart.name;
             } else if (parsedPart?.kind === 'mcp') {
-              turnsSql += ' AND exists(tool_calls, c -> c.name LIKE :mcpPrefix)';
-              turnsParams.mcpPrefix = `mcp__${parsedPart.shortName.replace(/([%_\\])/g, '\\$1')}__%`;
+              turnsSql += ' HAVING bool_or(exists(tool_calls, c -> startswith(c.name, :mcpPrefix)))';
+              turnsParams.mcpPrefix = `mcp__${parsedPart.shortName}__`;
             } else if (parsedPart?.kind === 'model') {
               turnsSql +=
-                ' AND (service_name = :partName OR service_name LIKE :svcSuffix OR destination_model = :partName)';
+                ' HAVING bool_or(service_name = :partName OR service_name LIKE :svcSuffix OR destination_model = :partName)';
               turnsParams.partName = parsedPart.name;
               turnsParams.svcSuffix = `%.${parsedPart.shortName.replace(/([%_\\])/g, '\\$1')}`;
             }
-            turnsSql += parsedPart
-              ? ' GROUP BY client_session_id ORDER BY max(time) DESC, client_session_id ASC LIMIT 40'
-              : ' GROUP BY client_session_id ORDER BY max(time) DESC LIMIT 40';
+            turnsSql += ' ORDER BY max(time) DESC, client_session_id ASC LIMIT 40';
 
-            const rows = await readBenchmark(turnsSql, turnsParams);
-            for (const r of rows) {
-              const sid = nullableText(r[0]);
-              if (!sid) continue;
-              sessions.push({
-                sourceKind: 'agent_turns',
-                sessionId: sid,
-                codingAgent: nullableText(r[1]),
-                model: nullableText(r[2]),
-                turns: nullableNum(r[3]),
-                lastTime: nullableText(r[4]),
-              });
-            }
+            addSessions('agent_turns', await readBenchmark(turnsSql, turnsParams));
           } catch (e) {
             notes.push(
               isPermissionError(e)
@@ -1260,37 +1287,15 @@ export function registerBenchmarks(
               reviewParams.partLike = safeLike;
               const filterExpr =
                 parsedPart.kind === 'skill'
-                  ? "coalesce(get_json_object(inputs, '$.signals.skills'), inputs, '') LIKE :partLike"
+                  ? "get_json_object(inputs, '$.signals.skills') LIKE :partLike"
                   : parsedPart.kind === 'mcp'
-                    ? "coalesce(get_json_object(inputs, '$.signals.tools'), inputs, '') LIKE :partLike"
+                    ? "get_json_object(inputs, '$.signals.tools') LIKE :partLike"
                     : "coalesce(get_json_object(inputs, '$.signals.models'), get_json_object(inputs, '$.model'), '') LIKE :partLike";
               filters.push(`(${filterExpr})`);
             }
-            const orderClause =
-              ruleFilter || harnessFilter
-                ? "GROUP BY 1 ORDER BY max(CAST(get_json_object(inputs, '$.last_request_at') AS TIMESTAMP)) DESC NULLS LAST, sid ASC LIMIT 40"
-                : 'GROUP BY 1 ORDER BY sid ASC LIMIT 40';
-            reviewSql =
-              "SELECT get_json_object(inputs, '$.session_id') AS sid, " +
-              "max(coalesce(get_json_object(inputs, '$.harness'), get_json_object(inputs, '$.coding_agent'))), " +
-              "max(coalesce(get_json_object(inputs, '$.signals.models[0]'), get_json_object(inputs, '$.model'))), " +
-              'CAST(count(*) AS STRING) ' +
-              `FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') IS NOT NULL AND ${filters.join(' AND ')} ` +
-              orderClause;
+            reviewSql = sessionReviewListSql(filters);
           }
-          const rows = await readBenchmark(reviewSql, reviewParams);
-          for (const r of rows) {
-            const sid = nullableText(r[0]);
-            if (!sid) continue;
-            sessions.push({
-              sourceKind: 'session_review',
-              sessionId: sid,
-              codingAgent: nullableText(r[1]),
-              model: nullableText(r[2]),
-              turns: nullableNum(r[3]),
-              lastTime: null,
-            });
-          }
+          addSessions('session_review', await readBenchmark(reviewSql, reviewParams));
         } catch (e) {
           notes.push(
             isPermissionError(e)
@@ -1300,6 +1305,10 @@ export function registerBenchmarks(
         }
       });
 
+      // Merge the independently authorized lists. Stable ties keep direct
+      // traces first and retain each query's session ID order.
+      const lastSeen = (s: WorkspaceSessionOption) => Date.parse(s.lastTime ?? '') || 0;
+      sessions.sort((a, b) => lastSeen(b) - lastSeen(a));
       return { sessions, notes };
     })
   );
@@ -1366,7 +1375,8 @@ export function registerBenchmarks(
           volumePath: stagePath,
           catalog: env.catalog,
           body: v.body,
-          overwrite: true,
+          // Another upload may still be staged with no active example row yet.
+          overwrite: false,
           principalKind: caller.principal.type,
           authType,
           orgId,
@@ -1403,6 +1413,9 @@ export function registerBenchmarks(
         const who = await currentUser(req);
         if (!who) throw new Refused('cannot determine signed-in user identity for ingest', 401);
         await assertBenchmarkApproverObo();
+        // Watching this run and reusing the result both require SELECT. A retry
+        // can recover an already registered example through Jobs idempotency.
+        await assertCanAccessBenchmarks(readBenchmark, examplesTable);
         await assertCanReadSession(readBenchmark, {
           sourceKind: v.sourceKind,
           table: sourceTable,
@@ -1864,7 +1877,10 @@ export function registerBenchmarks(
       let generateSummary = null;
       let proofIssue: ProofRunIssue | undefined;
       let error: string | null = null;
-      if (taskRun !== null) {
+      if (job === 'intake' && result !== 'SUCCESS' && !ACTIVE_STATES.includes(state)) {
+        // Conversion errors can quote the original upload or trace.
+        error = 'Session intake did not complete. Check the session source and example ID.';
+      } else if (taskRun !== null) {
         const params = runParams(run);
         const uploaded = job === 'generate' && params.mode === 'prove_uploaded';
         let output: Json;

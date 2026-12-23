@@ -1,4 +1,5 @@
 import { MAX_EVAL_ATTEMPTS } from '../../../../shared/action-types';
+import { codexDefaults } from '../../../../shared/studio-provision';
 import { escapeInvisibleChars } from '@/lib/assistant';
 
 import {
@@ -9,6 +10,7 @@ import {
   type StudyIntakeProposal,
   type StudyMetricTemplateSpec,
   type StudyStepProposal,
+  type StudyValueCard,
 } from '../../../../shared/study-types';
 
 function SummaryLine({ label, text }: { label: string; text: string }) {
@@ -62,6 +64,34 @@ function MetricGroup({ title, metrics }: { title: string; metrics: StudyMetricTe
   );
 }
 
+export function CriteriaSummary({ card }: { card: StudyValueCard }) {
+  return (
+    <>
+      {isBaselineCard(card) && (
+        <p>This measures the current setup only. It cannot show a gain and leaves the accepted baseline unchanged.</p>
+      )}
+      {card.claims.map((claim) => (
+        <div key={claim.claim_id}>
+          <p className="font-medium">
+            {escapeInvisibleChars(claim.claim_id)} ·{' '}
+            {claim.estimand === 'fixed_suite' ? 'These tasks only' : 'Estimate for similar work'}
+            {comparisonGoal(claim)}
+          </p>
+          <SummaryLine label="Pass" text={claim.claim_text} />
+          <SummaryLine label="Fail" text={claim.falsifier_rule} />
+          <SummaryLine label="Check" text={claim.ground_truth_ref} />
+        </div>
+      ))}
+      {card.planned_attempts != null && (
+        <p>
+          {card.planned_attempts} {card.planned_attempts === 1 ? 'attempt' : 'attempts'} per task
+        </p>
+      )}
+      {card.non_productivity_caveat && <SummaryLine label="Limits" text={card.non_productivity_caveat} />}
+    </>
+  );
+}
+
 export function StudioProposalSummary({ proposal }: { proposal: StudyStepProposal }) {
   let summary;
   switch (proposal.step) {
@@ -77,34 +107,7 @@ export function StudioProposalSummary({ proposal }: { proposal: StudyStepProposa
       break;
     }
     case 3: {
-      const card = proposal.payload;
-      summary = (
-        <>
-          {isBaselineCard(card) && (
-            <p>
-              This measures the current setup only. It cannot show a gain and leaves the accepted baseline unchanged.
-            </p>
-          )}
-          {card.claims.map((claim) => (
-            <div key={claim.claim_id}>
-              <p className="font-medium">
-                {escapeInvisibleChars(claim.claim_id)} ·{' '}
-                {claim.estimand === 'fixed_suite' ? 'These tasks only' : 'Estimate for similar work'}
-                {comparisonGoal(claim)}
-              </p>
-              <SummaryLine label="Pass" text={claim.claim_text} />
-              <SummaryLine label="Fail" text={claim.falsifier_rule} />
-              <SummaryLine label="Check" text={claim.ground_truth_ref} />
-            </div>
-          ))}
-          {card.planned_attempts != null && (
-            <p>
-              {card.planned_attempts} {card.planned_attempts === 1 ? 'attempt' : 'attempts'} per task
-            </p>
-          )}
-          {card.non_productivity_caveat && <SummaryLine label="Limits" text={card.non_productivity_caveat} />}
-        </>
-      );
+      summary = <CriteriaSummary card={proposal.payload} />;
       break;
     }
     case 4: {
@@ -208,14 +211,18 @@ function field(label: string, value: string, change: (value: string) => void) {
   );
 }
 
-function criteria(claims: StudyClaimSpec[], change: (claims: StudyClaimSpec[]) => void) {
+function criteria(claims: StudyClaimSpec[], change: (claims: StudyClaimSpec[]) => void, editPass = true) {
   return claims.map((claim, i) => {
     const update = (patch: Partial<StudyClaimSpec>) =>
       change(claims.map((item, index) => (index === i ? { ...item, ...patch } : item)));
     return (
       <fieldset key={claim.claim_id} className="space-y-2 border-l-2 border-border pl-3">
         <legend className="text-muted-foreground">Criterion {i + 1}</legend>
-        {field('Pass condition', claim.claim_text, (claim_text) => update({ claim_text }))}
+        {editPass ? (
+          field('Pass condition', claim.claim_text, (claim_text) => update({ claim_text }))
+        ) : (
+          <SummaryLine label="Pass condition" text={claim.claim_text} />
+        )}
         {field('Failure case', claim.falsifier_rule, (falsifier_rule) => update({ falsifier_rule }))}
         {field('Independent check', claim.ground_truth_ref, (ground_truth_ref) => update({ ground_truth_ref }))}
       </fieldset>
@@ -260,12 +267,26 @@ function attemptSelector(attempts: number | null | undefined, change: (value: nu
   );
 }
 
-function setup(plan: StudyArmsPlan, change: (plan: StudyArmsPlan) => void) {
-  // Only a plain current-only draft can switch agents without invalidating
-  // model choices, comparison settings or other agent-specific configuration.
-  const chooseAgent = plan.baseline_only && !plan.arms.length && !plan.current_model && !plan.reasoning_effort;
+function setup(
+  plan: StudyArmsPlan,
+  change: (plan: StudyArmsPlan) => void,
+  defaults?: ReturnType<typeof codexDefaults>
+) {
+  // Permit switching back from the proposed default without dropping a custom model or effort.
+  const defaultCodex =
+    defaults &&
+    plan.job_key === 'cap_harbor_codex' &&
+    plan.current_model === defaults.current_model &&
+    plan.reasoning_effort === defaults.reasoning_effort;
+  const chooseAgent =
+    plan.baseline_only && !plan.arms.length && (defaultCodex || (!plan.current_model && !plan.reasoning_effort));
   function update(patch: Partial<StudyArmsPlan>) {
     const next = { ...plan, ...patch };
+    if (patch.job_key === 'cap_harbor_codex') Object.assign(next, defaults);
+    if (patch.job_key === 'cap_harbor_regression') {
+      delete next.current_model;
+      delete next.reasoning_effort;
+    }
     delete next.estimated_cost_usd;
     change(next);
   }
@@ -311,6 +332,17 @@ export function ProposalEditor({
     );
     if (!design) return goal;
     const { value_card, purpose_brief, metrics, arms_plan } = design;
+    // An intake pass condition is shared by the claim, named test and focus area.
+    const linked =
+      metrics.length === value_card.claims.length &&
+      metrics.length === purpose_brief.pillars.length &&
+      metrics.every(
+        (metric, i) =>
+          metric.source === 'tests' &&
+          metric.description === value_card.claims[i].claim_text &&
+          metric.name === purpose_brief.pillars[i].title &&
+          metric.description === purpose_brief.pillars[i].description
+      );
     return (
       <>
         {goal}
@@ -332,53 +364,58 @@ export function ProposalEditor({
             </div>
           ) : null
         )}
-        {criteria(value_card.claims, (claims) => {
-          // The intake compiler mirrors each claim into a check and a focus
-          // area. Only update those mirrors when the original values agree.
-          const mirrored =
-            metrics.length === claims.length &&
-            metrics.every((metric, i) => metric.description === value_card.claims[i].claim_text);
-          onChange({
-            ...proposal,
-            design: {
-              ...design,
-              value_card: { ...value_card, claims },
-              ...(mirrored && {
-                metrics: metrics.map((metric, i) => ({ ...metric, description: claims[i].claim_text })),
-                purpose_brief: {
-                  ...purpose_brief,
-                  pillars: purpose_brief.pillars.map((pillar, i) =>
-                    pillar.title === metrics[i]?.name && pillar.description === metrics[i]?.description
-                      ? { ...pillar, description: claims[i].claim_text }
-                      : pillar
-                  ),
-                },
-              }),
-            },
-          });
-        })}
+        {!linked && (
+          <p role="status">
+            These checks don’t match the pass conditions one to one. Ask for a revised draft to change them together.
+          </p>
+        )}
+        {criteria(
+          value_card.claims,
+          (claims) =>
+            onChange({
+              ...proposal,
+              design: {
+                ...design,
+                value_card: { ...value_card, claims },
+                ...(linked && {
+                  metrics: metrics.map((metric, i) => ({ ...metric, description: claims[i].claim_text })),
+                  purpose_brief: {
+                    ...purpose_brief,
+                    pillars: purpose_brief.pillars.map((pillar, i) => ({
+                      ...pillar,
+                      description: claims[i].claim_text,
+                    })),
+                  },
+                }),
+              },
+            }),
+          linked
+        )}
         {cases(design.claims_matrix, (claims_matrix) =>
           onChange({ ...proposal, design: { ...design, claims_matrix } })
         )}
         {arms_plan
-          ? setup(arms_plan, (updated) =>
-              onChange({
-                ...proposal,
-                design: {
-                  ...design,
-                  arms_plan: updated,
-                  ...(purpose_brief.execution && {
-                    purpose_brief: {
-                      ...purpose_brief,
-                      execution: {
-                        ...purpose_brief.execution,
-                        harness: updated.job_key === 'cap_harbor_codex' ? 'codex' : 'claude-code',
+          ? setup(
+              arms_plan,
+              (updated) =>
+                onChange({
+                  ...proposal,
+                  design: {
+                    ...design,
+                    arms_plan: updated,
+                    ...(purpose_brief.execution && {
+                      purpose_brief: {
+                        ...purpose_brief,
+                        execution: {
+                          ...purpose_brief.execution,
+                          harness: updated.job_key === 'cap_harbor_codex' ? 'codex' : 'claude-code',
+                        },
                       },
-                    },
-                  }),
-                  value_card: { ...value_card, planned_attempts: updated.attempts },
-                },
-              })
+                    }),
+                    value_card: { ...value_card, planned_attempts: updated.attempts },
+                  },
+                }),
+              codexDefaults(proposal.readiness?.inventory.published)
             )
           : attemptSelector(value_card.planned_attempts, (planned_attempts) =>
               onChange({

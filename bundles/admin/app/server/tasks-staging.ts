@@ -39,6 +39,7 @@ import {
 } from '../shared/metric-lock';
 import { hasContinuousMetricInMetricsJson } from '../shared/pilot-shakedown';
 import { isStudioTaskRepo } from '../shared/studio-task-repo';
+import { installedMetrics } from './assistant/installed-metrics';
 import { ActionRefused } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
 import {
@@ -1669,7 +1670,12 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   }
 
   const installedDigest = recRes.record.inputsDigest;
-  if (!installedDigest || !SHA256_RE.test(installedDigest)) {
+  if (
+    !installedDigest ||
+    !SHA256_RE.test(installedDigest) ||
+    !SHA256_RE.test(recRes.record.release) ||
+    (opts.readInputBytes && recRes.record.status !== 'finished')
+  ) {
     return {
       activeEvalSuite: 'suites/calibrated.yaml',
       suites: SHIPPED_DEFAULT_SUITES.map((s) => ({
@@ -1684,7 +1690,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       customTasks: [],
       installInputsDigest: null,
       proofQueryError: null,
-      problem: null,
+      problem: 'Could not verify the installed benchmark inputs. Check the installation before preparing tests.',
     };
   }
 
@@ -1966,6 +1972,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     const oraclePassed = (proof?.oraclePassed ?? false) || receiptMatched;
     const nopFailed = (proof?.nopFailed ?? false) || receiptMatched;
     const entry: CustomTaskEntry = {
+      studioMetricsDigest: index && taskName === key ? installedMetrics(metrics) : null,
       taskRepo: bucket.taskRepo,
       taskSlug: bucket.taskSlug,
       taskRelPath,

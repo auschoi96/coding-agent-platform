@@ -28,9 +28,11 @@ import {
   findProductivityClaimViolations,
   isBannedG3Executable,
   isBaselineCard,
+  matchesRequiredRule,
   MAX_STUDY_DENYLIST_BYTES,
   parseDenylistText,
   projectStudyArmsPlanToBrokerArms,
+  requiredMetricRule,
   studyAttemptTextError,
   studyModeError,
   scanFileContentLineByLineForSensitiveTerms,
@@ -185,6 +187,8 @@ export function validateStudySubject(raw: unknown): StudySubjectInput {
     throw new StudyRefused('subject.example_ids must be an array of non-empty session example IDs.', 400);
   }
   const exampleIds: string[] = Array.from(new Set(exampleIdsRaw.map((v) => v.trim())));
+  if (raw.example_source !== undefined && raw.example_source !== 'summary')
+    throw new StudyRefused('Unsupported session example source.', 400);
   let subjectKind: StudySubjectKind | undefined;
   if (raw.subject_kind !== undefined) {
     if (typeof raw.subject_kind !== 'string' || !VALID_SUBJECT_KIND_SET.has(raw.subject_kind)) {
@@ -217,6 +221,7 @@ export function validateStudySubject(raw: unknown): StudySubjectInput {
   }
   return {
     example_ids: exampleIds,
+    ...(raw.example_source === 'summary' && exampleIds.length ? { example_source: 'summary' as const } : {}),
     ...(subjectKind !== undefined ? { subject_kind: subjectKind } : {}),
     ...(subjectRef !== undefined ? { subject_ref: subjectRef } : {}),
     ...(typeof raw.redaction_checked === 'boolean' ? { redaction_checked: raw.redaction_checked } : {}),
@@ -400,25 +405,11 @@ function initialWorkflowDesign(raw: unknown, subject: StudySubjectInput, studyId
   };
 }
 
-function requiredMetricRule(names: readonly string[], catalog: readonly MetricTemplateSpec[]): string {
-  return names
-    .map((name) => {
-      const metric = catalog.find((m) => m.name === name && m.kind === 'gating');
-      if (!metric) throw new StudyRefused('A required gating metric is missing from the catalog.', 400);
-      if (metric.source === 'tests') return `${name} == 1`;
-      if (!Number.isFinite(metric.gating_threshold)) {
-        throw new StudyRefused('A required collector needs a finite gating threshold.', 400);
-      }
-      const operator = metric.direction === 'higher_is_better' ? '>=' : '<=';
-      return `${name} ${operator} ${metric.gating_threshold}`;
-    })
-    .join(' && ');
-}
-
 export function validateClaimsMatrix(
   raw: unknown,
   requiredClaimIds?: ReadonlySet<string>,
-  catalog?: readonly MetricTemplateSpec[]
+  catalog?: readonly MetricTemplateSpec[],
+  mode: 'draft' | 'new_proposal' | 'seal' = 'draft'
 ): StudyClaimsMatrix {
   if (!isPlainObject(raw) || !Array.isArray(raw.rows) || raw.rows.length === 0) {
     throw new StudyRefused('claims_matrix.rows must include at least one task row.', 400);
@@ -447,7 +438,12 @@ export function validateClaimsMatrix(
           .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
           .map((v) => v.trim())
       : [];
-    const required = item.required_metrics;
+    // Make the legacy default explicit in a new proposal, before review.
+    // Never retrofit links onto a saved case or infer them from prose.
+    const required =
+      mode === 'new_proposal' && item.required_metrics === undefined && catalog?.length
+        ? catalog.filter((m) => m.kind === 'gating').map((m) => m.name)
+        : item.required_metrics;
     if (required !== undefined && !validRequiredMetrics(required, reportOnly, catalog)) {
       throw new StudyRefused(
         `claims_matrix.rows[${i}].required_metrics must list distinct gating names. Include at least one and check for missing or misclassified metrics.`,
@@ -465,13 +461,26 @@ export function validateClaimsMatrix(
         `claims_matrix.rows[${i}] needs a required lookup metric, reference source, rule and distinct plausible alternative.`
       );
     }
-    // A linked row's saved rule follows its current catalog, including threshold-only edits.
-    const gatingRule =
-      required !== undefined && catalog
-        ? requiredMetricRule(required, catalog)
-        : typeof item.gating_reward_rule === 'string'
-          ? item.gating_reward_rule.trim()
-          : '';
+    const reviewed = typeof item.gating_reward_rule === 'string' ? item.gating_reward_rule.trim() : '';
+    // Saving a draft can refresh a linked rule. Sealing cannot replace what
+    // the reviewer saw with a different threshold, operator or set of gates.
+    if (
+      mode === 'seal' &&
+      catalog &&
+      !matchesRequiredRule(
+        {
+          required_metrics: required,
+          gating_reward_rule: reviewed,
+          origin: origin as StudyClaimsMatrix['rows'][number]['origin'],
+        },
+        catalog
+      )
+    )
+      throw new StudyRefused(
+        'The pass rule differs from the required checks. Review and save the scoring rules in Step 5 before locking.',
+        409
+      );
+    const gatingRule = required !== undefined && catalog ? requiredMetricRule(required, catalog) : reviewed;
 
     if (!claimId) throw new StudyRefused(`claims_matrix.rows[${i}].claim_id is required.`, 400);
     if (!taskSlug || !STUDY_TASK_SLUG_RE.test(taskSlug)) {
@@ -1879,7 +1888,8 @@ export function registerStudyRoutes(
         const claimsMatrix = validateClaimsMatrix(
           body.claims_matrix !== undefined ? body.claims_matrix : latest.claims_matrix,
           lockedClaimIds,
-          metricsCheck.value
+          metricsCheck.value,
+          'seal'
         );
         const armsPlan = validateArmsPlan(
           body.arms_plan !== undefined ? body.arms_plan : latest.arms_plan,
@@ -1932,23 +1942,24 @@ export function registerStudyRoutes(
             'The saved plan contains lookup cases. Review a revised plan before removing all of them.'
           );
         }
-        if (claimsMatrix.rows.some((row) => row.lookup)) {
-          try {
-            await verifyInstalledLookups(
-              {
-                ...env,
-                apiCall: (method, path, query, body) => asUser(req, () => databricksRequest(method, path, query, body)),
-                readVolumeFileBytesObo: (path, limit) => asUser(req, () => readVolumeStreamBounded(path, limit)),
-              },
-              claimsMatrix,
-              Boolean(armsPlan.arms[0]?.mcp_tools)
-            );
-          } catch {
-            throw new StudyRefused(
-              'I could not match the installed lookup cases to the reviewed rules. Check the suite and installation before locking.',
-              409
-            );
-          }
+        try {
+          await verifyInstalledLookups(
+            {
+              ...env,
+              apiCall: (method, path, query, body) => asUser(req, () => databricksRequest(method, path, query, body)),
+              readVolumeFileBytesObo: (path, limit) => asUser(req, () => readVolumeStreamBounded(path, limit)),
+            },
+            claimsMatrix,
+            Boolean(armsPlan.arms[0]?.mcp_tools),
+            metricsCheck.value,
+            environment.allowed_cli_executables
+          );
+        } catch {
+          throw new StudyRefused(
+            'I could not match the installed cases to the reviewed scoring rules. Check the suite version, metrics and lookup rules before locking.',
+            409,
+            'In Manual setup, check each case’s required and report-only metrics. Recompile and prove changed task files before installing them.'
+          );
         }
         const image = armsPlan.arms[0]?.runtime_image;
         if (image) {

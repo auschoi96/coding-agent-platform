@@ -605,7 +605,7 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
 
     const ackCheckbox = findElements(
       dom.container,
-      (el) => el.tagName === 'INPUT' && el.getAttribute?.('id') === 'ack-unknown-cost'
+      (el) => el.tagName === 'INPUT' && el.getAttribute?.('id')?.startsWith('ack-unknown-cost-') === true
     )[0];
     expect(ackCheckbox).toBeDefined();
 
@@ -1078,6 +1078,111 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
 
     mounted.unmount();
   });
+
+  it('does not reuse Claude or a prior Codex price when the selected Codex route is unpriced', async () => {
+    const h = await mountRealBrokerFetch({ costPreviewUsd: 3 });
+    const astra = 'cap_cat.cap_gateway.coding_astra';
+    const codex = 'cap_cat.cap_gateway.coding_codex';
+    const sol = 'system.ai.databricks-gpt-6-2-sol';
+    const mounted = mountReact(
+      <MemoryRouter>
+        <MeasureCandidateModal
+          open
+          onOpenChange={vi.fn()}
+          target={pricedTarget}
+          defaultSuite="suites/smoke.yaml"
+          allowEvalLaunch
+          workspaceUrl="https://workspace.example.invalid"
+          regressionJobId="100"
+          codexJobId="200"
+          modelOptions={[
+            { fqn: codex, shortName: 'coding_codex', pricingDestinationModel: sol },
+            { fqn: astra, shortName: 'coding_astra', pricingDestinationModel: null },
+          ]}
+          enabledAgents={[
+            { agent: 'CODING_AGENT_CLAUDE_CODE', defaults: {}, models: [] },
+            { agent: 'CODING_AGENT_CODEX', defaults: { default_model: astra }, models: [codex, astra] },
+          ]}
+          installedHarnessDefaults={{ cap_harbor_codex: astra }}
+        />
+      </MemoryRouter>,
+      dom.container
+    );
+    const control = (label: string) =>
+      findElements(dom.container, (el) => el.getAttribute?.('aria-label') === label)[0];
+    const choose = (label: string, value: string) =>
+      act(async () => {
+        changeInputValue(control(label), value);
+        await flushMicrotasks();
+      });
+    await act(flushMicrotasks);
+    expect(dom.container.textContent).toContain(pricedTarget.currentLivePricingModel);
+    const start = h.fetchedRequests.length;
+    await choose('Evaluation Job harness', 'cap_harbor_codex');
+    expect(reactPropsOf(control('Current baseline model')).value).toBe(astra);
+    expect(dom.container.textContent).toContain('unknown (list price unavailable');
+    expect(dom.container.textContent).not.toContain(pricedTarget.currentLivePricingModel);
+    await choose('Current baseline model', codex);
+    expect(dom.container.textContent).toContain('$6.00 across 2 arms');
+    await choose('Current baseline model', astra);
+    expect(dom.container.textContent).not.toContain('$6.00 across 2 arms');
+    expect(dom.container.textContent).toContain('live destination unavailable');
+    const models = h.fetchedRequests
+      .slice(start)
+      .filter((r) => r.url.startsWith('/api/cc/benchmarks/cost-preview'))
+      .map((r) => new URL(r.url, 'https://workspace.example.invalid').searchParams.get('model'));
+    expect(models).toEqual([sol, sol]);
+    mounted.unmount();
+  });
+
+  it.each(['empty', 'Claude only'])(
+    'keeps the Codex job default and cost unknown when options are %s',
+    async (list) => {
+      await mountRealBrokerFetch({ costPreviewUsd: 3 });
+      const mounted = mountReact(
+        <MemoryRouter>
+          <MeasureCandidateModal
+            open
+            onOpenChange={vi.fn()}
+            target={pricedTarget}
+            defaultSuite="suites/smoke.yaml"
+            allowEvalLaunch
+            workspaceUrl="https://workspace.example.invalid"
+            regressionJobId="100"
+            codexJobId="200"
+            modelOptions={
+              list === 'empty'
+                ? []
+                : [
+                    {
+                      fqn: 'cap_cat.cap_gateway.coding_default',
+                      shortName: 'coding_default',
+                      pricingDestinationModel: pricedTarget.currentLivePricingModel,
+                    },
+                  ]
+            }
+          />
+        </MemoryRouter>,
+        dom.container
+      );
+      await act(flushMicrotasks);
+      await act(async () => {
+        const job = findElements(
+          dom.container,
+          (el) => el.getAttribute?.('aria-label') === 'Evaluation Job harness'
+        )[0];
+        changeInputValue(job, 'cap_harbor_codex');
+        await flushMicrotasks();
+      });
+      expect(dom.container.textContent).toContain('Job default (coding_codex)');
+      expect(dom.container.textContent).toContain('job default (coding_codex) + skill team-bundle-guide');
+      expect(dom.container.textContent).not.toContain('job default (coding_default)');
+      expect(dom.container.textContent).not.toContain('openai/cap_cat.cap_gateway.coding_default');
+      expect(dom.container.textContent).not.toContain(pricedTarget.currentLivePricingModel);
+      expect(dom.container.textContent).toContain('unknown (list price unavailable');
+      mounted.unmount();
+    }
+  );
 
   it('Q-3 (M5 + applied-config filter): excludes admin-only models and models not offered by the harness applied config from the current-arm dropdown', async () => {
     await mountRealBrokerFetch();
@@ -1855,7 +1960,7 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     });
     const ackBox1 = findElements(
       dom.container,
-      (el) => el.tagName === 'INPUT' && el.getAttribute?.('id') === 'ack-unknown-cost'
+      (el) => el.tagName === 'INPUT' && el.getAttribute?.('id')?.startsWith('ack-unknown-cost-') === true
     )[0];
     if (ackBox1) {
       await act(async () => {
@@ -2037,7 +2142,7 @@ describe('E5 end-to-end: MeasureCandidateModal <-> real registerActionRoutes (/a
     expect(dom.container.textContent).toContain('skip-pilot: already shakedown-checked yesterday');
     const ackBox2 = findElements(
       dom.container,
-      (el) => el.tagName === 'INPUT' && el.getAttribute?.('id') === 'ack-unknown-cost'
+      (el) => el.tagName === 'INPUT' && el.getAttribute?.('id')?.startsWith('ack-unknown-cost-') === true
     )[0];
     if (ackBox2) {
       await act(async () => {

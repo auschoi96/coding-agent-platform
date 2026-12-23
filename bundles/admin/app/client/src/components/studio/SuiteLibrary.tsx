@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { Button, Empty, EmptyDescription, EmptyHeader, EmptyTitle, Skeleton } from '@databricks/appkit-ui/react';
 import { useJson, useKit } from '@/lib/kit';
 import type { BenchmarkSuiteSummary, BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
@@ -186,7 +186,12 @@ function Review({
   const [selected, select] = useState('');
   const [review, setReview] = useState<'checking' | 'changed' | 'run' | null>(null);
   const pending = useRef<AbortController | null>(null);
-  useEffect(() => () => pending.current?.abort(), []);
+  // The user can start typing while the recheck runs. Consult the current draft guard.
+  const choose = useRef(onChoose);
+  useLayoutEffect(() => {
+    choose.current = onChoose;
+  }, [onChoose]);
+  useLayoutEffect(() => () => pending.current?.abort(), []);
   if (history.loading)
     return (
       <div role="status">
@@ -250,6 +255,7 @@ function Review({
   const ready =
     data.readiness === 'ready' &&
     current.suiteDigest !== null &&
+    suite.isEditable === true &&
     listing.proofQueryError === null &&
     Array.isArray(suite.unprovenTasks) &&
     !suite.unprovenTasks.length &&
@@ -282,7 +288,7 @@ function Review({
       if (action === 'run') setReview('run');
       else {
         setReview(null);
-        onChoose?.(reviewed);
+        choose.current?.(reviewed);
       }
     } catch {
       if (!controller.signal.aborted) setReview('changed');
@@ -333,7 +339,9 @@ function Review({
             ? 'The exact set of scored tasks could not be established. Reuse is paused.'
             : data.readiness === 'quarantined'
               ? 'A task is under review. Reuse is paused.'
-              : 'Every installed task needs matching proof and a current quality check before reuse.'}
+              : listing.proofQueryError !== null || data.readiness === 'unknown'
+                ? 'The current proof or quality check is unavailable. Reuse is paused.'
+                : 'Every installed task needs matching proof and a current quality check before reuse.'}
         </p>
       ) : review === 'run' ? (
         <SuiteGatewayRun suite={suite} reviewedInputsDigest={current.inputsDigest} />
@@ -385,8 +393,7 @@ function Library({ onClose, onChoose }: Props) {
   const data = listing.data;
   const suites = (Array.isArray(data?.suites) ? data.suites : []).filter(
     (s) =>
-      s?.isEditable === true &&
-      Array.isArray(s.tasks) &&
+      Array.isArray(s?.tasks) &&
       typeof s.suiteName === 'string' &&
       BENCHMARK_SAFE_ID_RE.test(s.suiteName) &&
       s.suitePath === `envs/${target}/suites/${s.suiteName}.yaml`
@@ -397,7 +404,7 @@ function Library({ onClose, onChoose }: Props) {
       .toLowerCase()
       .includes(query.trim().toLowerCase())
   );
-  const suite = matches.find((s) => s.suitePath === selected);
+  const suite = matches.find((s) => s.suitePath === selected && s.isEditable === true);
   return (
     <section aria-label="Saved suites" className="min-w-0 space-y-3 rounded-xl border bg-card p-4">
       <div className="flex items-center justify-between gap-2">
@@ -446,13 +453,16 @@ function Library({ onClose, onChoose }: Props) {
               <button
                 key={s.suitePath}
                 type="button"
-                className="flex w-full items-center justify-between gap-2 rounded-md border p-2 text-left text-sm hover:bg-muted aria-pressed:bg-muted"
+                className="flex w-full items-center justify-between gap-2 rounded-md border p-2 text-left text-sm enabled:hover:bg-muted aria-pressed:bg-muted"
+                disabled={s.isEditable !== true}
                 aria-pressed={selected === s.suitePath}
                 onClick={() => setSelected(s.suitePath)}
               >
                 <span className="min-w-0 break-words font-medium">{title(s.suiteName)}</span>
                 <span className="shrink-0 text-xs text-muted-foreground">
-                  {s.tasks.length} {s.tasks.length === 1 ? 'task' : 'tasks'}
+                  {s.isEditable === true
+                    ? s.tasks.length + (s.tasks.length === 1 ? ' task' : ' tasks')
+                    : 'Unavailable for reuse'}
                 </span>
               </button>
             ))}
@@ -472,22 +482,29 @@ function Library({ onClose, onChoose }: Props) {
 export function SelectedSuite({ selected, onClear }: { selected: ReviewedSuite; onClear: () => void }) {
   const kit = useKit();
   const [open, setOpen] = useState(false);
-  const listing = useJson<BenchmarkSuitesResponse>(open ? root : null);
   const { scope } = selected;
-  if (
-    scope.workspaceId !== kit.workspaceId ||
-    scope.catalog !== kit.catalog ||
-    scope.target !== kit.target ||
-    scope.user.toLowerCase() !== kit.user?.trim().toLowerCase()
-  )
-    return <p role="alert">Select a benchmark for this workspace and account.</p>;
-  const suite = listing.data?.suites?.find((s) => s.suitePath === selected.suitePath);
+  const inScope =
+    scope.workspaceId === kit.workspaceId &&
+    scope.catalog === kit.catalog &&
+    scope.target === kit.target &&
+    scope.user.toLowerCase() === kit.user?.trim().toLowerCase();
+  const listing = useJson<BenchmarkSuitesResponse>(open && inScope ? root : null);
+  const remove = (
+    <Button type="button" size="sm" variant="ghost" onClick={onClear}>
+      Remove from chat
+    </Button>
+  );
+  if (!inScope) return <div role="alert">Select a benchmark for this workspace and account. {remove}</div>;
+  const matches = Array.isArray(listing.data?.suites)
+    ? listing.data.suites.filter((s) => s?.suitePath === selected.suitePath)
+    : [];
+  const suite = matches.length === 1 ? matches[0] : undefined;
   return (
     <section className="space-y-2" data-testid="selected-suite">
       <h3 className="font-semibold">
-        {title(selected.suiteName)} · {selected.tasks.length} verified {selected.tasks.length === 1 ? 'case' : 'cases'}
+        {title(selected.suiteName)} · {selected.tasks.length} selected {selected.tasks.length === 1 ? 'case' : 'cases'}
       </h3>
-      <p>Use the installed tests and scoring rules. You’ll review cost before starting.</p>
+      <p>Review the installation and cost before starting.</p>
       <details>
         <summary className="cursor-pointer">Cases and scoring</summary>
         <ul>
@@ -505,7 +522,14 @@ export function SelectedSuite({ selected, onClear }: { selected: ReviewedSuite; 
       {open ? (
         listing.loading ? (
           <p role="status">Checking the installed suite…</p>
-        ) : listing.error || !suite || !listing.data || listing.data.installInputsDigest !== selected.inputsDigest ? (
+        ) : listing.error ||
+          !suite ||
+          suite.suiteName !== selected.suiteName ||
+          suite.isEditable !== true ||
+          !Array.isArray(suite.tasks) ||
+          listing.data?.problem !== null ||
+          !Array.isArray(listing.data.customTasks) ||
+          listing.data.installInputsDigest !== selected.inputsDigest ? (
           <p role="alert">
             I couldn’t verify this version. Reopen the suite library to select the installed benchmark.
           </p>
@@ -519,13 +543,11 @@ export function SelectedSuite({ selected, onClear }: { selected: ReviewedSuite; 
           />
         )
       ) : (
-        <Button size="sm" onClick={() => setOpen(true)}>
+        <Button type="button" size="sm" onClick={() => setOpen(true)}>
           Review run options
         </Button>
       )}
-      <Button size="sm" variant="ghost" onClick={onClear}>
-        Remove from chat
-      </Button>
+      {remove}
     </section>
   );
 }

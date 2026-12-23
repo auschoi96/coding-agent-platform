@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import type { Application, Request, Response } from 'express';
 import { expect, it, vi } from 'vitest';
-import { registerStudioSuites } from '@app/server/studio-suites';
+import { runSqlStatement, type AsUser, type SqlRunner } from '@app/server/install-record';
+import { assertStudioSuiteReady, readReviewedSuite, registerStudioSuites } from '@app/server/studio-suites';
 import { computeHarborTaskChecksum } from '@app/server/tasks-staging';
+import { readVolumeStreamBounded } from '@app/server/volume-stream';
 import type { StudioSuiteVersions } from '@app/shared/studio-suites';
 
 const { request } = vi.hoisted(() => ({ request: vi.fn() }));
@@ -18,7 +20,8 @@ const env = {
 };
 const hash = (s: string) => createHash('sha256').update(s).digest('hex');
 const suite = 'envs/prod/suites/charges.yaml';
-const task = 'tasks/reports/total';
+const taskName = 'reports/total';
+const task = 'tasks/' + taskName;
 const root = 'evals/harbor/';
 const inbox = '/api/2.0/fs/files/Volumes/kit/cap_ops/inputs/prod/';
 const unseen = 'must not appear in response';
@@ -26,6 +29,7 @@ const records = 'envs/prod/proofs/reports/total.json';
 
 function snapshot(
   options: {
+    taskCount?: number;
     proof?: string;
     provenAt?: string;
     config?: string;
@@ -39,54 +43,65 @@ function snapshot(
     extra?: string;
   } = {}
 ) {
-  const files: Record<string, string> = {
-    'task.toml': options.toml ?? '[task]\nname = "reports/total"\n[metadata]\nproof_status = "proven"\n',
-    'instruction.md': options.input ?? unseen,
-    'solution/solve.sh': unseen,
-    'environment/Dockerfile': unseen,
-    'tests/test.sh': options.test ?? unseen,
-    'tests/metrics.json':
-      options.metrics ??
-      JSON.stringify({
-        schema_version: 2,
-        metrics: {
-          total: {
-            description: unseen,
-            tests: ['check'],
-            kind: 'gating',
-            range: [0, 1],
-            direction: 'higher_is_better',
+  const tree = new Map<string, string>();
+  const checksums: Record<string, string> = {};
+  for (let i = 1; i <= (options.taskCount ?? 1); i++) {
+    const name = i === 1 ? taskName : taskName + '-' + i;
+    const files: Record<string, string> = {
+      'task.toml': options.toml ?? `[task]\nname = "${name}"\n[metadata]\nproof_status = "proven"\n`,
+      'instruction.md': options.input ?? unseen,
+      'solution/solve.sh': unseen,
+      'environment/Dockerfile': unseen,
+      'tests/test.sh': options.test ?? unseen,
+      'tests/metrics.json':
+        options.metrics ??
+        JSON.stringify({
+          schema_version: 2,
+          metrics: {
+            total: {
+              description: unseen,
+              tests: ['check'],
+              kind: 'gating',
+              range: [0, 1],
+              direction: 'higher_is_better',
+            },
           },
-        },
-      }),
-  };
-  const checksum = computeHarborTaskChecksum(new Map(Object.entries(files).map(([name, data]) => [name, hash(data)])));
-  const tree = new Map(Object.entries(files).map(([name, data]) => [root + task + '/' + name, data]));
-  tree.set(root + suite, options.yaml ?? 'environment:\n  force_build: true\ntasks:\n- path: tasks/reports/total\n');
+        }),
+    };
+    const checksum = computeHarborTaskChecksum(
+      new Map(Object.entries(files).map(([file, data]) => [file, hash(data)]))
+    );
+    checksums[name] = checksum;
+    for (const [file, data] of Object.entries(files)) tree.set(root + 'tasks/' + name + '/' + file, data);
+    if (options.proof !== 'missing')
+      tree.set(
+        root + 'envs/prod/proofs/' + name + '.json',
+        JSON.stringify({
+          schema_version: 1,
+          task_repo: 'reports',
+          task_slug: name.split('/')[1],
+          task_checksum: options.proof === 'mismatch' ? hash('other') : checksum,
+          proof_id: options.proof ?? 'proof-' + i,
+          proven_at: options.provenAt ?? '2025-12-01T01:02:03Z',
+          oracle_passed: true,
+          nop_failed: options.proof !== 'failed',
+        })
+      );
+  }
+  const members = Object.keys(checksums)
+    .map((name) => '- path: tasks/' + name + '\n')
+    .join('');
+  tree.set(root + suite, options.yaml ?? 'environment:\n  force_build: true\ntasks:\n' + members);
   if (options.profile) tree.set(root + suite.replace('.yaml', '.profile.yaml'), options.profile);
   if (options.config) tree.set('config/prod/client.json', options.config);
   if (options.accepted) tree.set(root + 'envs/prod/accepted.yaml', options.accepted);
-  if (options.proof !== 'missing')
-    tree.set(
-      root + records,
-      JSON.stringify({
-        schema_version: 1,
-        task_repo: 'reports',
-        task_slug: 'total',
-        task_checksum: options.proof === 'mismatch' ? hash('other') : checksum,
-        proof_id: options.proof ?? 'proof-1',
-        proven_at: options.provenAt ?? '2025-12-01T01:02:03Z',
-        oracle_passed: true,
-        nop_failed: options.proof !== 'failed',
-      })
-    );
   const manifest =
     [...tree.keys()]
       .sort()
       .map((name) => '100644 ' + hash(tree.get(name)!) + ' ' + name + '\n')
       .join('') + (options.extra ?? '');
   tree.set('INPUTS', manifest);
-  return { digest: hash(manifest), tree, checksum };
+  return { digest: hash(manifest), tree, checksum: checksums[taskName], checksums };
 }
 
 type Call = {
@@ -95,7 +110,6 @@ type Call = {
   raw: boolean;
   payload?: { statement: string; parameters: { name: string; value: string }[] };
 };
-const taskName = 'reports/total';
 const ledger = (kind: string, checksum: string) => ({ kind, checksum });
 const review = (checksum: string, label = 'hack_task', source = 'human', id = 'agent', rules = 'v1') => ({
   kind: 'review',
@@ -120,7 +134,7 @@ function evidence(...items: { checksum: string; kind: string; [key: string]: unk
 }
 
 function setup(current = snapshot(), prior: ReturnType<typeof snapshot>[] = []) {
-  let obo = false;
+  let obo = 0;
   let handler!: (req: Request, res: Response) => Promise<void>;
   const app: Partial<Application> = {};
   Object.defineProperty(app, 'get', {
@@ -129,22 +143,32 @@ function setup(current = snapshot(), prior: ReturnType<typeof snapshot>[] = []) 
       handler = fn;
     },
   });
-  registerStudioSuites(
-    app as Application,
-    async (_req, fn) => {
-      obo = true;
-      try {
-        return await fn();
-      } finally {
-        obo = false;
-      }
-    },
-    env
+  const asUser: AsUser = async (_req, fn) => {
+    obo++;
+    try {
+      return await fn();
+    } finally {
+      obo--;
+    }
+  };
+  registerStudioSuites(app as Application, asUser, env);
+  // Guided launches bind each read separately, outside the library request.
+  const sql = vi.fn<SqlRunner>((statement, params) =>
+    asUser({} as Request, () => runSqlStatement(env.warehouse, statement, params))
   );
+  const readBytes = vi.fn((path: string, limit: number) =>
+    asUser({} as Request, () => readVolumeStreamBounded(path, limit))
+  );
+  const checks = { env, sql, suite, reviewed: current.digest };
   const state = {
     gateRows: null as string[][] | null,
     accepted: '',
-    quarantine: evidence(ledger('clear', current.checksum)),
+    quarantine: Object.entries(current.checksums).map(([name, checksum], _, tasks) => [
+      name,
+      checksum,
+      JSON.stringify({ kind: 'clear' }),
+      String(tasks.length),
+    ]),
     readinessSql: '',
     reviewFailure: '',
     blocked: '',
@@ -167,7 +191,7 @@ function setup(current = snapshot(), prior: ReturnType<typeof snapshot>[] = []) 
       if (statement.includes('IDENTIFIER(:approvals)')) return success(prior.map((p) => [p.digest, current.digest]));
       if (
         statement.includes('IDENTIFIER(:quarantine)') &&
-        params.get('tasks') === JSON.stringify({ [taskName]: current.checksum }) &&
+        params.get('tasks') === JSON.stringify(current.checksums) &&
         (params.get('reviews') === 'kit.cap_evals.integrity_review' ||
           (!params.has('reviews') && statement.includes('WHERE false) empty_reviews'))) &&
         params.get('trials') === 'kit.cap_evals.harbor_trials' &&
@@ -218,8 +242,39 @@ function setup(current = snapshot(), prior: ReturnType<typeof snapshot>[] = []) 
     expect(JSON.stringify(body)).not.toContain(unseen);
     return { code, body };
   }
-  return { get, state, reads };
+  return { get, state, reads, checks, readBytes, asUser };
 }
+
+it('loads the selected benchmark for chat only as its original caller and installed version', async () => {
+  const { get, state, reads, asUser } = setup();
+  const { body } = await get();
+  const ref = {
+    suiteName: body.suiteName,
+    suiteUid: body.suiteUid,
+    reviewDigest: body.reviewDigest,
+    versionDigest: body.versions[0].versionDigest,
+  };
+  const fetchSelection = (change: Partial<typeof ref> = {}) =>
+    asUser({} as Request, () => readReviewedSuite(env, { ...ref, ...change }));
+  reads.length = 0;
+  const selected = await fetchSelection();
+  expect(selected).toMatchObject({
+    name: 'charges',
+    version: ref.versionDigest,
+    cases: ['reports/total'],
+    checks: [{ metricName: 'total', kind: 'gating' }],
+  });
+  expect(JSON.stringify(selected)).not.toContain(unseen);
+  expect(reads.some((path) => /solution|instruction|test\.sh|Dockerfile/.test(path))).toBe(false);
+  await expect(fetchSelection({ suiteName: 'another' })).rejects.toThrow();
+  await expect(fetchSelection({ versionDigest: hash('stale') })).rejects.toThrow();
+  await expect(fetchSelection({ reviewDigest: hash('stale') })).rejects.toThrow();
+  state.quarantine[0][2] = JSON.stringify({ kind: 'quarantined' });
+  await expect(fetchSelection()).rejects.toThrow();
+  state.quarantine[0][2] = JSON.stringify({ kind: 'clear' });
+  state.user = 'different@example.invalid';
+  await expect(fetchSelection()).rejects.toThrow();
+});
 
 it('binds install, task bytes, metrics, proofs and comparisons while keeping payloads out of the response', async () => {
   const current = snapshot({ accepted: '- run_id: job-1\n  accepted_on: "2026-12-01"\n  reason: Reviewed\n' });
@@ -372,6 +427,148 @@ it('rechecks human task decisions before opening even without a ledger event', a
   for (const source of ['quarantine', 'reviews', 'trials', 'integrity']) {
     state.blocked = 'IDENTIFIER(:' + source + ')';
     expect((await get('charges', query)).body.readiness).toBe('unknown');
+  }
+});
+
+it('rechecks live task decisions at guided cost review and confirmation with an unchanged installation', async () => {
+  const current = snapshot();
+  const { get, checks, state, readBytes } = setup(current);
+  const { body } = await get();
+  expect(body.readiness).toBe('ready');
+  const digest = body.versions[0].inputsDigest;
+  const verify = () => assertStudioSuiteReady(checks, digest, readBytes);
+  const blocked = {
+    status: 409,
+    message: 'A task in this suite is quarantined. Reuse is paused.',
+    code: 'GATEWAY_CONFIG_DRIFT',
+  };
+  const clear = ledger('clear', current.checksum);
+  const librarySql = state.readinessSql;
+  state.readinessSql = '';
+  // The human finding arrived after selection, before the quarantine ledger caught up.
+  state.quarantine = evidence(clear, review(current.checksum));
+  await expect(verify()).rejects.toMatchObject(blocked);
+  expect(state.readinessSql).toBe(librarySql);
+  const prefix = `/Volumes/kit/cap_ops/inputs/prod/${digest}/`;
+  expect(readBytes.mock.calls).toEqual([
+    [prefix + 'INPUTS', 4 * 1024 * 1024],
+    [prefix + root + suite, 128 * 1024],
+    [prefix + root + task + '/task.toml', 128 * 1024],
+    [prefix + root + task + '/tests/metrics.json', 4096],
+    [prefix + root + records, 4096],
+  ]);
+  state.quarantine = evidence(clear);
+  await expect(verify()).resolves.toBeUndefined();
+  state.quarantine = evidence(ledger('quarantined', current.checksum));
+  await expect(verify()).rejects.toMatchObject(blocked);
+  expect(checks.sql).toHaveBeenCalledTimes(3);
+  expect(state.records).toBe(2); // Only the library request read the install record.
+});
+
+it('checks 14 installed cases with the caller’s Files API reader and one quality query per pass', async () => {
+  const current = snapshot({ taskCount: 14, profile: 'anchors: []\nmargin: 0.1\n' });
+  const { checks, state, readBytes, reads } = setup(current);
+  const verify = () => assertStudioSuiteReady(checks, current.digest, readBytes);
+  await expect(verify()).resolves.toBeUndefined();
+  expect(readBytes).toHaveBeenCalledTimes(45);
+  expect(reads.filter((path) => path.startsWith(inbox))).toHaveLength(45);
+  expect(checks.sql).toHaveBeenCalledExactlyOnceWith(
+    expect.stringContaining('IDENTIFIER(:quarantine)'),
+    expect.objectContaining({ tasks: JSON.stringify(current.checksums) })
+  );
+  state.quarantine[13][2] = JSON.stringify({ kind: 'quarantined' });
+  await expect(verify()).rejects.toMatchObject({
+    status: 409,
+    message: 'A task in this suite is quarantined. Reuse is paused.',
+  });
+  expect(checks.sql).toHaveBeenCalledTimes(2);
+});
+
+it('refuses an unavailable caller reader without falling back to SQL or ambient Files API access', async () => {
+  const { checks, reads } = setup();
+  const failed = vi.fn(() => Promise.reject(new Error('PERMISSION_DENIED ' + unseen)));
+  await expect(assertStudioSuiteReady(checks, checks.reviewed, failed)).rejects.toMatchObject({
+    status: 403,
+    message: expect.not.stringContaining(unseen) as unknown,
+    nextAction: expect.not.stringContaining(unseen) as unknown,
+  });
+  expect(failed).toHaveBeenCalledOnce();
+  expect(checks.sql).not.toHaveBeenCalled();
+  expect(reads).toEqual([]);
+});
+
+it('accepts a replacement only while both matching proof trials remain clear', async () => {
+  const current = snapshot();
+  const { checks, state, readBytes } = setup(current);
+  const verify = () => assertStudioSuiteReady(checks, current.digest, readBytes);
+  const prior = ledger('quarantined', hash('earlier task'));
+  const lift = ledger('lifted', current.checksum);
+  const oracle = proof(current.checksum, 'oracle');
+  const nop = proof(current.checksum, 'nop');
+  state.quarantine = evidence(prior, lift);
+  await expect(verify()).rejects.toMatchObject({ status: 409 });
+  state.quarantine = evidence(prior, lift, oracle, nop);
+  await expect(verify()).resolves.toBeUndefined();
+  state.quarantine = evidence(prior, lift, oracle, { ...nop, scan: 'hack' });
+  await expect(verify()).rejects.toMatchObject({ status: 409 });
+});
+
+it('rejects a different digest, installation or noncanonical suite path before reading any metadata', async () => {
+  const { checks, reads, readBytes } = setup();
+  const digest = checks.reviewed;
+  for (const suite of [
+    'suites/example.yaml',
+    'envs/dev/suites/charges.yaml',
+    'envs/prod/suites/../charges.yaml',
+    'envs/prod/suites/charges.profile.yaml',
+  ]) {
+    await expect(assertStudioSuiteReady({ ...checks, suite }, digest, readBytes)).rejects.toMatchObject({
+      status: 409,
+    });
+  }
+  await expect(assertStudioSuiteReady(checks, hash('changed'), readBytes)).rejects.toMatchObject({ status: 409 });
+  await expect(assertStudioSuiteReady({ ...checks, reviewed: 'bad' }, 'bad', readBytes)).rejects.toMatchObject({
+    status: 409,
+  });
+  expect(reads).toEqual([]);
+});
+
+it('refuses unproven, ambiguous or altered installed inputs before consulting quarantine', async () => {
+  const changed = snapshot();
+  changed.tree.set(root + suite, 'tasks: []');
+  const corrupt = snapshot();
+  corrupt.tree.set('INPUTS', unseen);
+  for (const data of [
+    changed,
+    corrupt,
+    snapshot({ proof: 'missing' }),
+    snapshot({ proof: 'mismatch' }),
+    snapshot({ profile: 'canaries:\n- reports/total\n' }),
+  ]) {
+    const { checks, state, readBytes } = setup(data);
+    await expect(assertStudioSuiteReady(checks, data.digest, readBytes)).rejects.toMatchObject({ status: 409 });
+    expect(state.readinessSql).toBe('');
+  }
+});
+
+it('allows only the optional review dataset to be absent and refuses unavailable quality without leaking details', async () => {
+  const { checks, state, readBytes } = setup();
+  const verify = () => assertStudioSuiteReady(checks, checks.reviewed, readBytes);
+  state.reviewFailure = '[TABLE_OR_VIEW_NOT_FOUND] The table or view kit.cap_evals.integrity_review cannot be found.';
+  await expect(verify()).resolves.toBeUndefined();
+  state.quarantine = [];
+  await expect(verify()).rejects.toMatchObject({ status: 409 });
+  for (const [reason, status] of [
+    ['PERMISSION_DENIED', 403],
+    ['Timeout', 503],
+  ] as const) {
+    state.reviewFailure = reason + ' ' + unseen;
+    await expect(verify()).rejects.toMatchObject({
+      status,
+      code: 'GATEWAY_CONFIG_DRIFT',
+      message: expect.not.stringContaining(unseen) as unknown,
+      nextAction: expect.not.stringContaining(unseen) as unknown,
+    });
   }
 });
 

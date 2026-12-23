@@ -1,10 +1,10 @@
 import { act } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { SuiteLibrary } from '@/components/studio/SuiteLibrary';
+import { SelectedSuite, SuiteLibrary } from '@/components/studio/SuiteLibrary';
 import { KitContext } from '@/lib/kit';
 import type { PrepareActionResponse } from '@app/shared/action-types';
 import type { BenchmarkSuiteSummary, BenchmarkSuitesResponse } from '@app/shared/benchmark-types';
-import type { StudioSuiteVersion, StudioSuiteVersions } from '@app/shared/studio-suites';
+import type { ReviewedSuite, StudioSuiteVersion, StudioSuiteVersions } from '@app/shared/studio-suites';
 import { installTestDom, mountReact } from '../../lib/test-dom';
 
 vi.mock('@databricks/appkit-ui/js', () => ({ sql: {} }));
@@ -155,7 +155,7 @@ const choose = 'Use in chat';
 const review = 'Review run options';
 const cost = 'Verify settings and review cost';
 const start = 'Confirm and start';
-const chooseSuite = vi.fn();
+const chooseSuite = vi.fn<(selection: ReviewedSuite) => void>();
 const request = vi.fn<typeof fetch>();
 const paths = () => request.mock.calls.map(([url]) => url);
 const reply = (json: unknown) => request.mockResolvedValueOnce(Response.json(json));
@@ -192,10 +192,10 @@ async function click(name: string) {
     await Promise.resolve();
   });
 }
-function library(context = kit) {
+function library(context = kit, onChoose = chooseSuite) {
   return (
     <KitContext.Provider value={context}>
-      <SuiteLibrary onChoose={chooseSuite} onClose={() => mounted?.unmount()} />
+      <SuiteLibrary onChoose={onChoose} onClose={() => mounted?.unmount()} />
     </KitContext.Provider>
   );
 }
@@ -239,6 +239,69 @@ afterEach(() => {
       });
     }
   }
+});
+
+it('distinguishes an installed suite that cannot be reused from an empty library', async () => {
+  reply({ ...listing, suites: [{ ...suite, isEditable: false }] });
+  await act(async () => {
+    mounted = mountReact(library(), dom.container);
+    await Promise.resolve();
+  });
+  expect(dom.container.textContent).not.toContain('No saved custom suites');
+  expect(button('Charges').disabled).toBe(true);
+  expect(dom.container.textContent).toContain('Unavailable for reuse');
+  expect(paths()).toEqual([root]);
+});
+
+it.each(['changed', 'unavailable', 'quarantined', 'unknown'] as const)(
+  'does not call a selection verified after its recheck is %s',
+  async (outcome) => {
+    await open();
+    reply({ ...details, versions: [current] });
+    await click(choose);
+    const clear = vi.fn();
+    mounted!.rerender(
+      <KitContext.Provider value={kit}>
+        <SelectedSuite selected={chooseSuite.mock.calls[0][0]} onClear={clear} />
+      </KitContext.Provider>
+    );
+    expect(dom.container.textContent).toContain('1 selected case');
+    reply({
+      ...listing,
+      ...(outcome === 'changed' && { installInputsDigest: previous.inputsDigest }),
+      ...(outcome === 'unavailable' && { suites: [{ ...suite, isEditable: false }] }),
+    });
+    if (outcome === 'quarantined' || outcome === 'unknown')
+      reply({ ...details, versions: [current], readiness: outcome });
+    await click(review);
+    expect(dom.container.textContent).not.toMatch(/verified case|Verify settings and review cost/);
+    expect(dom.container.textContent).toMatch(
+      outcome === 'quarantined'
+        ? /under review/
+        : outcome === 'unknown'
+          ? /quality check is unavailable/i
+          : /couldn’t verify/i
+    );
+    await click('Remove from chat');
+    expect(clear).toHaveBeenCalledOnce();
+    expect(paths().includes(history)).toBe(false);
+  }
+);
+
+it('allows clearing a selection from a different account without displaying or querying its cases', async () => {
+  await open();
+  reply({ ...details, versions: [current] });
+  await click(choose);
+  const clear = vi.fn();
+  mounted!.rerender(
+    <KitContext.Provider value={{ ...kit, user: 'other' }}>
+      <SelectedSuite selected={chooseSuite.mock.calls[0][0]} onClear={clear} />
+    </KitContext.Provider>
+  );
+  expect(dom.container.textContent).not.toMatch(/Charges|Cases and scoring|Review run options/);
+  await click('Remove from chat');
+  expect(clear).toHaveBeenCalledOnce();
+  expect(paths()).toEqual([root, versions, verify]);
 });
 
 it('filters installed custom suites by task and shows matching evidence only for the selected version', async () => {
@@ -352,6 +415,26 @@ it('rejects ambiguous task matches in the listing', async () => {
   await open(details, { ...listing, customTasks: [...listing.customTasks, ...listing.customTasks] });
   expect(dom.container.textContent).not.toContain(choose);
   expect(dom.container.textContent).not.toContain(review);
+});
+
+it('checks the latest unsaved work before switching chats after a slow suite recheck', async () => {
+  await open();
+  let finish!: (response: Response) => void;
+  request.mockReturnValueOnce(
+    new Promise<Response>((resolve) => {
+      finish = resolve;
+    })
+  );
+  await click(choose);
+  const guardEdits = vi.fn<(selection: ReviewedSuite) => void>();
+  mounted!.rerender(library(kit, guardEdits));
+  await act(async () => {
+    finish(Response.json({ ...details, versions: [current] }));
+    await Promise.resolve();
+  });
+  expect(chooseSuite).not.toHaveBeenCalled();
+  expect(guardEdits).toHaveBeenCalledOnce();
+  expect(paths()).toEqual([root, versions, verify]);
 });
 
 it('drops an in-flight selection when changing workspace', async () => {

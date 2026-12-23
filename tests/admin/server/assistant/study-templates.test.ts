@@ -2,10 +2,10 @@ import { describe, expect, it } from 'vitest';
 import { compileStudyDesign } from '@app/server/assistant/study-design';
 import { getStudyTemplateAsset, STUDY_TEMPLATE_IDS } from '@app/server/assistant/study-templates';
 import { validateArmsPlan, validateStudySubject } from '@app/server/studies';
-import { assessStudioReadiness } from '@app/shared/studio-readiness';
+import { assessStudioReadiness, offlineBlocker, studioSetupError } from '@app/shared/studio-readiness';
 import { findProductivityClaimViolations } from '@app/shared/study-types';
 import { benchmarkPatterns, benchmarkPrompt } from '@app/shared/benchmark-patterns';
-import { benchmarkReference, studioInstructions } from '@app/server/assistant/studio-skills';
+import { benchmarkReference, needsSeparateReaders, studioInstructions } from '@app/server/assistant/studio-skills';
 
 function example(id: string) {
   expect(STUDY_TEMPLATE_IDS).toContain(id);
@@ -23,6 +23,58 @@ function example(id: string) {
 }
 
 describe('Studio workflow templates', () => {
+  it('keeps both readers on the same tools and allows review while the runner cannot isolate them', () => {
+    const { draft, readiness } = example('data_comparison_v1');
+    expect(draft.arms_plan).toBeNull();
+    expect(readiness).toMatchObject({
+      canPrepare: false,
+      setups: null,
+      trials: null,
+      execution: { kind: 'data', verification: 'live_workspace' },
+    });
+    expect(readiness.suggestedPlan).toBeUndefined();
+    expect(readiness.nextAction).toContain('independent answers private');
+    expect(offlineBlocker(draft)).toMatch(/separate data readers/);
+    expect(
+      studioSetupError(draft, { job_key: 'cap_harbor_codex', attempts: 3, arms: [{ name: 'only-one-tool' }] })
+    ).toMatch(/Design only/);
+    const prompt = studioInstructions(
+      'Does modeling our portfolio data improve answers with Unity Ontology on both sides?'
+    );
+    expect(prompt).toContain('split-orders');
+    expect(prompt).not.toContain('month-end-dispatch');
+    const sample = getStudyTemplateAsset('data_comparison_v1')!.body;
+    expect(needsSeparateReaders(String(sample.subject_ref))).toBe(true);
+    expect(needsSeparateReaders('Does modeling our portfolio data improve business answers?')).toBe(true);
+    for (const request of [
+      'Compare the modeled and original catalogs with the same Genie and Unity Ontology tools.',
+      'Compare the modeled vs. original catalogs with identical Genie and Unity Ontology tools.',
+      'Compare current data to the modelled tables with Genie.',
+      'Are both the original and modeled portfolio data useful?',
+      'Compare the raw data against the modelled data. Which gives better answers?',
+      'Compare two restricted readers with the same tools.',
+    ]) {
+      expect(needsSeparateReaders(request)).toBe(true);
+      expect(studioInstructions(request)).toContain('split-orders');
+      expect(studioInstructions(request)).not.toContain('month-end-dispatch');
+    }
+    expect(needsSeparateReaders('Check a report built over modeled data.')).toBe(false);
+    for (const request of [
+      'How well does my current agent query modeled data and report missing rows?',
+      'Compare my current agent and a new agent on modeled data.',
+      'Does my original report use the same modeled catalog?',
+      'How well does my current agent query modeled data? Compare its answers.',
+    ]) {
+      expect(needsSeparateReaders(request)).toBe(false);
+      expect(studioInstructions(request)).not.toContain('split-orders');
+    }
+    expect(needsSeparateReaders('Compare access to Unity Ontology with an offline control.')).toBe(false);
+    for (const change of [{ mode: 'current' }, { execution: { kind: 'data', verification: 'offline' } }]) {
+      expect(() =>
+        compileStudyDesign({ ...(sample.design as object), ...change }, validateStudySubject(sample))
+      ).toThrow(/matched data/);
+    }
+  });
   it.each(benchmarkPatterns)(
     'compiles $id into a reviewable local pilot with independent acceptance checks',
     (pattern) => {

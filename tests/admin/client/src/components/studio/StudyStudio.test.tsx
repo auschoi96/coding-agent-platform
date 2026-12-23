@@ -992,6 +992,507 @@ describe('StudyStudio interactive editing and navigation', () => {
     user: 'approver@example.com',
   };
 
+  const partialWorkflow = () => {
+    const study = makeStudy({
+      subject: {
+        subject_kind: 'workflow',
+        subject_ref: 'Check migrated rows.',
+        example_ids: [],
+        redaction_checked: true,
+      },
+      environment: null,
+      value_card: makeValidCard({ planned_attempts: 2 }),
+    });
+    study.purpose_brief!.execution = { kind: 'offline', verification: 'offline', harness: 'codex' };
+    Object.assign(study.value_card!.claims[0], {
+      pre_registered_claim: 'baseline',
+      claim_text: 'The migrated rows match.',
+      falsifier_rule: 'One row is missing.',
+    });
+    return study;
+  };
+
+  function mountConversation(dom: ReturnType<typeof installTestDom>, study: StudySpecRevision) {
+    return mountReact(
+      <KitContext.Provider value={{ ...kit, studioConversation: true }}>
+        <AssistantAvailabilityProvider initialStatus="available">
+          <StudyStudio
+            initialState={{
+              kind: 'ready',
+              studies: [study],
+              canEdit: true,
+              activeStudyId: study.study_id,
+              activeStep: study.current_step,
+            }}
+          />
+        </AssistantAvailabilityProvider>
+      </KitContext.Provider>,
+      dom.container
+    );
+  }
+
+  it('lets the user review and explicitly lock saved criteria without a matrix or any automatic preparation', async () => {
+    const study = partialWorkflow();
+    const locked = {
+      ...study,
+      revision_num: 2,
+      status: 'card_locked' as const,
+      value_card_digest: 'a'.repeat(64),
+      current_step: 4,
+    };
+    const writes: unknown[] = [];
+    vi.stubGlobal('fetch', (path: string, init?: RequestInit) => {
+      if (init?.method === 'POST') writes.push([path, typeof init.body === 'string' && JSON.parse(init.body)]);
+      if (path.endsWith('/lock-card')) return Promise.resolve(Response.json({ study: locked }));
+      return Promise.resolve(Response.json({ error: 'No inventory' }, { status: 503 }));
+    });
+    const dom = installTestDom();
+    const mounted = mountConversation(dom, study);
+    const node = (id: string) => byTestId(dom.container, id);
+    try {
+      await act(async () => {});
+      expect(node('studio-activity')?.textContent).toContain('The migrated rows match.');
+      expect(node('studio-activity')?.textContent).toContain(study.value_card!.claims[0].ground_truth_ref);
+      expect(node('studio-continue')).toBeUndefined();
+      expect(writes).toEqual([]);
+      await changeVal(node('studio-message'), 'Wait for this edit.');
+      expect(propsOf(node('studio-lock-saved-criteria')!)?.disabled).toBe(true);
+      await changeVal(node('studio-message'), '');
+      expect(propsOf(node('studio-lock-saved-criteria')!)?.disabled).toBe(false);
+      await clickBtn(node('studio-lock-saved-criteria'));
+      expect(writes).toEqual([
+        [
+          '/api/cc/studies/sql-migration-study/lock-card',
+          {
+            expected_revision: 1,
+            value_card: study.value_card,
+          },
+        ],
+      ]);
+      expect(node('studio-choice-0')?.textContent).toContain('Draft checks for me');
+      expect(node('studio-lock-saved-criteria')).toBeUndefined();
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it.each([true, false])(
+    'keeps a criteria correction separate from locking and checks the original card (matches %s)',
+    async (matches) => {
+      const study = partialWorkflow();
+      const revised = { ...study.value_card!, planned_attempts: 3 };
+      const events = [
+        {
+          type: 'study_step_proposal',
+          proposal: {
+            proposalKind: 'study_step_proposal',
+            studyId: study.study_id,
+            expectedRevision: study.revision_num,
+            persisted: false,
+            guardrailsChecked: [],
+            step: 3,
+            field: 'value_card',
+            before: matches ? study.value_card : null,
+            payload: revised,
+          },
+        },
+        {
+          type: 'done',
+          sessionId: 'sess-edit',
+          message: { role: 'assistant', text: 'Review the attempt count.' },
+          usage: { priceStatus: 'unknown', inputTokens: 1, outputTokens: 1 },
+        },
+      ];
+      const writes: string[] = [];
+      vi.stubGlobal('fetch', (path: string, init?: RequestInit) => {
+        if (init?.method === 'POST') writes.push(path);
+        if (path.endsWith('/chat'))
+          return Promise.resolve(new Response(events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('')));
+        if (path.endsWith('/revisions') && typeof init?.body === 'string') {
+          expect(JSON.parse(init.body)).toEqual({ current_step: 3, value_card: revised, expected_revision: 1 });
+          return Promise.resolve(Response.json({ study: { ...study, value_card: revised, revision_num: 2 } }));
+        }
+        return Promise.resolve(Response.json({}, { status: 503 }));
+      });
+      const dom = installTestDom();
+      const mounted = mountConversation(dom, study);
+      const node = (id: string) => byTestId(dom.container, id);
+      try {
+        await changeVal(node('studio-message'), 'Change to three attempts.');
+        await act(async () => {
+          propsOf(node('studio-composer')!)!.onSubmit!({ preventDefault: vi.fn() });
+          await Promise.resolve();
+        });
+        expect(node('studio-lock-saved-criteria')).toBeUndefined();
+        expect(writes).toEqual(['/api/cc/assistant/chat']);
+        if (matches) {
+          expect(node('studio-accept-proposal')?.textContent).toContain('Save revised criteria');
+          await clickBtn(node('studio-accept-proposal'));
+          expect(writes).toEqual(['/api/cc/assistant/chat', '/api/cc/studies/sql-migration-study/revisions']);
+          expect(node('studio-activity')?.textContent).toContain('3 attempts per task');
+        } else {
+          expect(node('studio-accept-proposal')).toBeUndefined();
+          await clickBtn(node('study-proposal-reject-btn'));
+          expect(writes).toEqual(['/api/cc/assistant/chat']);
+        }
+        expect(propsOf(node('studio-lock-saved-criteria')!)?.disabled).toBe(false);
+      } finally {
+        mounted.unmount();
+        dom.cleanup();
+      }
+    }
+  );
+
+  function completeWorkflow() {
+    const study = partialWorkflow();
+    const description = study.value_card!.claims[0].claim_text;
+    study.purpose_brief!.citations = [{ source: 'Study intake', ref: 'Check the rows after migration.' }];
+    study.purpose_brief!.pillars = [{ id: 'P1', title: 'rows', description }];
+    study.environment = { mode: 'default_ubuntu' };
+    study.arms_plan = { job_key: 'cap_harbor_codex', baseline_only: true, attempts: 2, arms: [] };
+    study.metrics = [
+      {
+        schema_version: 1,
+        template_id: 'rows',
+        name: 'rows',
+        kind: 'gating',
+        source: 'tests',
+        description,
+        direction: 'higher_is_better',
+        range: [0, 1],
+        unit: null,
+      },
+    ];
+    study.claims_matrix = makeValidMatrix();
+    study.claims_matrix.rows[0] = {
+      ...study.claims_matrix.rows[0],
+      origin: 'uploaded',
+      proof_status: null,
+      required_metrics: ['rows'],
+      gating_reward_rule: 'rows == 1',
+      report_only_metrics: [],
+    };
+    return study;
+  }
+
+  it.each(['linked', 'different check', 'changed claim', 'changed attempts', 'proof', 'refused save', 'stale checks'])(
+    'reviews corrections before approving a saved design and only saves matching criteria and checks together (%s)',
+    async (scenario) => {
+      const study = completeWorkflow();
+      const revised = structuredClone(study.value_card!);
+      revised.claims[0].claim_text = 'The migrated rows and column types match.';
+      if (scenario === 'different check') study.metrics![0].description = 'Count rows only.';
+      if (scenario === 'changed claim') revised.claims[0].claim_id = 'C2';
+      if (scenario === 'changed attempts') revised.planned_attempts = 4;
+      if (scenario === 'proof') study.claims_matrix!.rows[0].proof_status = makeValidMatrix().rows[0].proof_status;
+      const proposal = {
+        proposalKind: 'study_step_proposal',
+        studyId: study.study_id,
+        expectedRevision: study.revision_num,
+        persisted: false,
+        guardrailsChecked: [],
+        step: 3,
+        field: 'value_card',
+        before: study.value_card,
+        payload: revised,
+      };
+      const events = [
+        { type: 'study_step_proposal', proposal },
+        {
+          type: 'done',
+          sessionId: 'sess-edit',
+          message: { role: 'assistant', text: 'Review the new pass condition.' },
+          usage: { priceStatus: 'unknown', inputTokens: 1, outputTokens: 1 },
+        },
+      ];
+      const writes: string[] = [];
+      let saved = study;
+      let patch: Partial<StudySpecRevision> | undefined;
+      vi.stubGlobal('fetch', (path: string, init?: RequestInit) => {
+        if (init?.method === 'POST') writes.push(path);
+        if (path.endsWith('/readiness'))
+          return Promise.resolve(
+            Response.json({
+              studyId: saved.study_id,
+              revision: saved.revision_num,
+              readiness: assessStudioReadiness(saved),
+            })
+          );
+        if (path.endsWith('/chat'))
+          return Promise.resolve(new Response(events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('')));
+        if (path.endsWith('/revisions') && typeof init?.body === 'string') {
+          patch = JSON.parse(init.body) as Partial<StudySpecRevision>;
+          if (scenario === 'refused save') return Promise.resolve(Response.json({ error: 'Refused' }, { status: 400 }));
+          saved = { ...study, ...patch, revision_num: 2 };
+          if (scenario === 'stale checks') saved.metrics = study.metrics;
+          return Promise.resolve(Response.json({ study: saved }));
+        }
+        return Promise.resolve(Response.json({}, { status: 503 }));
+      });
+      const dom = installTestDom();
+      const mounted = mountConversation(dom, study);
+      const node = (id: string) => byTestId(dom.container, id);
+      const approve = () =>
+        findAll(
+          dom.container,
+          (n) => n.tagName === 'BUTTON' && n.textContent === 'Approve design and prepare tests'
+        )[0];
+      try {
+        await act(async () => {});
+        if (scenario !== 'proof') expect(propsOf(approve())?.disabled).toBe(false);
+        await changeVal(node('studio-message'), 'Check types too.');
+        if (scenario !== 'proof') expect(propsOf(approve())?.disabled).toBe(true);
+        await act(async () => {
+          propsOf(node('studio-composer')!)!.onSubmit!({ preventDefault: vi.fn() });
+          await Promise.resolve();
+        });
+        expect(node('studio-proposal-summary')?.textContent).toContain(revised.claims[0].claim_text);
+        expect(node('studio-activity')).toBeUndefined();
+        expect(approve()).toBeUndefined();
+        expect(writes).toEqual(['/api/cc/assistant/chat']);
+        if (!['linked', 'refused save', 'stale checks'].includes(scenario)) {
+          expect(node('studio-accept-proposal')).toBeUndefined();
+          expect(node('study-step-proposal-card')?.textContent).toContain('saved design');
+          await clickBtn(node('study-proposal-reject-btn'));
+          expect(node('studio-activity')?.textContent).toContain(study.value_card!.claims[0].claim_text);
+          expect(writes).toEqual(['/api/cc/assistant/chat']);
+          return;
+        }
+
+        await clickBtn(node('study-proposal-review-btn'));
+        const field = findAll(node('studio-inline-editor')!, (n) => n.tagName === 'TEXTAREA')[0];
+        const description = 'Each migrated row matches, including column types.';
+        act(() => propsOf(field)!.onChange!({ currentTarget: { value: description } }));
+        expect(approve()).toBeUndefined();
+        await clickBtn(node('studio-manual-mode'));
+        expect(propsOf(node('lock-value-card-btn')!)?.disabled).toBe(true);
+        expect(propsOf(node('save-value-card-btn')!)?.disabled).toBe(true);
+        await clickBtn(node('studio-chat-mode'));
+        expect(propsOf(field)?.value).toBe(description);
+        await clickBtn(node('studio-review-edits'));
+        expect(node('study-step-proposal-card')?.textContent).toContain('matching checks and focus areas (rows)');
+        expect(node('studio-accept-proposal')?.textContent).toContain('Save revised criteria');
+        await clickBtn(node('studio-accept-proposal'));
+        expect(writes).toEqual(['/api/cc/assistant/chat', '/api/cc/studies/sql-migration-study/revisions']);
+        expect(patch).toEqual({
+          current_step: 3,
+          expected_revision: 1,
+          value_card: { ...revised, claims: [{ ...revised.claims[0], claim_text: description }] },
+          metrics: [{ ...study.metrics![0], description }],
+          purpose_brief: {
+            ...study.purpose_brief,
+            pillars: [{ ...study.purpose_brief!.pillars[0], description }],
+          },
+        });
+        if (scenario !== 'linked') {
+          expect(node('studio-proposal-summary')?.textContent).toContain(description);
+          expect(approve()).toBeUndefined();
+          if (scenario === 'stale checks') expect(dom.container.textContent).toContain('Could not verify');
+        } else {
+          expect(node('study-step-proposal-card')).toBeUndefined();
+          expect(node('studio-activity')?.textContent).toContain(description);
+          expect(propsOf(approve())?.disabled).toBe(false);
+        }
+      } finally {
+        mounted.unmount();
+        dom.cleanup();
+      }
+    }
+  );
+
+  it('resumes at tasks when the locked revision already has checks despite its saved cursor', async () => {
+    const study = partialWorkflow();
+    study.current_step = 4;
+    study.status = 'card_locked';
+    study.value_card_digest = 'a'.repeat(64);
+    study.metrics = makeValidMetrics();
+    vi.spyOn(studies, 'listStudies').mockResolvedValue({ studies: [study], canEdit: true });
+    const requests = vi.fn((_path: string, _init?: RequestInit) => Promise.resolve(Response.json({}, { status: 503 })));
+    vi.stubGlobal('fetch', requests);
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <KitContext.Provider value={{ ...kit, studioConversation: true }}>
+        <AssistantAvailabilityProvider initialStatus="available">
+          <StudyStudio />
+        </AssistantAvailabilityProvider>
+      </KitContext.Provider>,
+      dom.container
+    );
+    try {
+      await act(async () => {});
+      expect(byTestId(dom.container, 'studio-current-question')?.textContent).toContain('draft different tasks');
+      expect(requests.mock.calls.every(([, init]) => !init?.method || init.method === 'GET')).toBe(true);
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it('keeps manual card saves in sync with the baseline editor and returns to chat without a false unsaved change', async () => {
+    const study = partialWorkflow();
+    study.value_card = null;
+    const requests = vi.fn((path: string, init?: RequestInit) => {
+      if (path.endsWith('/revisions') && typeof init?.body === 'string') {
+        const patch = JSON.parse(init.body) as Partial<StudySpecRevision>;
+        return Promise.resolve(Response.json({ study: { ...study, ...patch, revision_num: 2 } }));
+      }
+      return Promise.resolve(Response.json({}));
+    });
+    vi.stubGlobal('fetch', requests);
+    const dom = installTestDom();
+    const mounted = mountConversation(dom, study);
+    const node = (id: string) => byTestId(dom.container, id);
+    try {
+      await clickBtn(node('studio-manual-mode'));
+      await changeVal(byId(dom.container, 'claim-text-C1'), 'Every row matches.');
+      await changeVal(byId(dom.container, 'claim-gt-ref-C1'), 'Compare two sorted tables.');
+      await changeVal(byId(dom.container, 'claim-falsifier-C1'), 'A row is missing.');
+      await changeVal(byId(dom.container, 'value-card-attempts'), '2');
+      expect(propsOf(node('save-value-card-btn')!)?.disabled).toBe(false);
+      await clickBtn(node('save-value-card-btn'));
+      await clickBtn(node('studio-step-btn-7'));
+      expect(propsOf(byId(dom.container, 'step7-job-key')!)?.value).toBe('cap_harbor_codex');
+      expect(propsOf(byId(dom.container, 'step7-attempts')!)?.value).toBe(2);
+      expect(node('study-step-7')?.textContent).toContain('Measure the current harness');
+      await clickBtn(node('studio-step-btn-3'));
+      await clickBtn(node('studio-chat-mode'));
+      expect(propsOf(node('studio-lock-saved-criteria')!)?.disabled).toBe(false);
+      expect(requests.mock.calls.filter(([, init]) => init?.method === 'POST')).toHaveLength(1);
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
+
+  it.each(['combined', 'tasks', 'missing', 'stale', 'existing'] as const)(
+    'keeps a partial Codex baseline consistent from review through save (%s)',
+    async (mode) => {
+      const study = partialWorkflow();
+      const step = mode === 'combined' ? 4 : 5;
+      study.current_step = step;
+      study.status = 'card_locked';
+      study.value_card_digest = 'a'.repeat(64);
+      if (mode === 'existing') {
+        study.arms_plan = {
+          job_key: 'cap_harbor_codex',
+          current_model: 'openai/demo_kit.cap_gateway.custom',
+          baseline_only: true,
+          attempts: 2,
+          arms: [],
+        };
+        study.environment = { mode: 'default_ubuntu', allowed_cli_executables: ['pytest'] };
+      }
+      const metrics: StudyMetricTemplateSpec[] = [
+        {
+          schema_version: 1,
+          template_id: 'rows',
+          name: 'rows',
+          kind: 'gating',
+          source: 'tests',
+          description: 'All rows match.',
+          direction: 'higher_is_better',
+          range: [0, 1],
+          unit: null,
+        },
+      ];
+      if (step === 5) study.metrics = metrics;
+      const matrix = makeValidMatrix();
+      matrix.rows[0] = {
+        ...matrix.rows[0],
+        origin: 'uploaded',
+        proof_status: null,
+        required_metrics: ['rows'],
+        gating_reward_rule: 'rows == 1',
+        report_only_metrics: [],
+      };
+      const service = 'demo_kit.cap_gateway.coding_astra';
+      const readiness = assessStudioReadiness(study);
+      readiness.inventory.published = {
+        state: 'checked',
+        skills: [],
+        tools: [],
+        agents: [{ harness: 'codex', model: service }],
+        models: [{ harness: 'codex', service, destinations: [], fallbacks: [] }],
+      };
+      const proposal = {
+        proposalKind: 'study_step_proposal',
+        studyId: study.study_id,
+        expectedRevision: 1,
+        persisted: false,
+        guardrailsChecked: [],
+        step,
+        before: null,
+        ...(step === 4
+          ? { field: 'metrics', payload: metrics, proposedTasks: matrix }
+          : { field: 'claims_matrix', payload: matrix }),
+      };
+      const events = [
+        { type: 'study_step_proposal', proposal },
+        {
+          type: 'done',
+          sessionId: 'sess-partial',
+          message: { role: 'assistant', text: 'Review these cases.' },
+          usage: { priceStatus: 'unknown', inputTokens: 1, outputTokens: 1 },
+        },
+      ];
+      const writes: string[] = [];
+      let saved: Partial<StudySpecRevision> | undefined;
+      vi.stubGlobal('fetch', (path: string, init?: RequestInit) => {
+        if (init?.method === 'POST') writes.push(path);
+        if (path.endsWith('/readiness') && mode !== 'missing')
+          return Promise.resolve(
+            Response.json({ studyId: study.study_id, revision: mode === 'stale' ? 2 : 1, readiness })
+          );
+        if (path.endsWith('/chat'))
+          return Promise.resolve(new Response(events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('')));
+        if (path.endsWith('/revisions') && typeof init?.body === 'string') {
+          saved = JSON.parse(init.body) as Partial<StudySpecRevision>;
+          return Promise.resolve(Response.json({ study: { ...study, ...saved, revision_num: 2 } }));
+        }
+        return Promise.resolve(Response.json({ error: 'Unavailable' }, { status: 503 }));
+      });
+      const dom = installTestDom();
+      const mounted = mountConversation(dom, study);
+      const node = (id: string) => byTestId(dom.container, id);
+      try {
+        await act(async () => {});
+        expect(writes).toEqual([]);
+        await clickBtn(node(step === 4 ? 'studio-choice-0' : 'studio-continue'));
+        const review = node('study-step-proposal-card')?.textContent;
+        expect(review).toContain('Codex');
+        expect(review).toContain('Pass rule · rows == 1');
+        const offered = mode === 'combined' || mode === 'tasks';
+        expect(review?.includes('coding_astra')).toBe(offered);
+        expect(review?.includes('High reasoning')).toBe(offered);
+        expect(writes).toEqual(['/api/cc/assistant/chat']);
+        expect(propsOf(node('studio-accept-proposal')!)?.disabled).toBe(false);
+        await clickBtn(node('studio-accept-proposal'));
+        expect(writes).toEqual(['/api/cc/assistant/chat', '/api/cc/studies/sql-migration-study/revisions']);
+        expect(saved).toEqual({
+          current_step: 6,
+          expected_revision: 1,
+          claims_matrix: matrix,
+          ...(step === 4 && { metrics }),
+          ...(mode !== 'existing' && {
+            environment: { mode: 'default_ubuntu', allowed_cli_executables: [] },
+            arms_plan: {
+              job_key: 'cap_harbor_codex',
+              attempts: 2,
+              n_concurrent: 2,
+              baseline_only: true,
+              arms: [],
+              ...(offered && { current_model: 'openai/' + service, reasoning_effort: 'high' }),
+            },
+          }),
+        });
+      } finally {
+        mounted.unmount();
+        dom.cleanup();
+      }
+    }
+  );
+
   it('opens a staged case directly from Manual Step 7 and returns to chat without writes or starting proof', async () => {
     const matrix = makeValidMatrix();
     const row = { ...matrix.rows[0], origin: 'uploaded' as const };
@@ -1154,7 +1655,13 @@ describe('StudyStudio interactive editing and navigation', () => {
     'checks readiness only for the saved revision after conversational creation (%s)',
     async (outcome) => {
       const matrix = makeValidMatrix();
-      matrix.rows[0] = { ...matrix.rows[0], origin: 'uploaded', proof_status: null, report_only_metrics: [] };
+      matrix.rows[0] = {
+        ...matrix.rows[0],
+        origin: 'uploaded',
+        proof_status: null,
+        report_only_metrics: [],
+        gating_reward_rule: 'sql == 1',
+      };
       const draft = makeStudy({
         subject: {
           subject_kind: 'workflow',

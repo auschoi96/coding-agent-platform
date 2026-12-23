@@ -4,7 +4,11 @@ import {
   rowToStudyRevision,
   validateClaimsMatrix,
 } from '@app/server/studies';
-import { validateMetricTemplates } from '@app/server/metric-template';
+import { compileMetricTemplatesToTaskArtifacts, validateMetricTemplates } from '@app/server/metric-template';
+import { installedMetrics } from '@app/server/assistant/installed-metrics';
+import { taskPlanContext } from '@app/server/assistant/study-task-files';
+import { matchesInstalledMetrics } from '@app/shared/studio-metrics';
+import { assessStudioReadiness } from '@app/shared/studio-readiness';
 import { createHash } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
 import { describe, expect, it, vi } from 'vitest';
@@ -677,6 +681,85 @@ describe('study step proposal authority', () => {
     };
   }
 
+  it('rejects cross-study or stale design-field reads before returning any evidence', async () => {
+    const row = studySnapshot({
+      study_id: 'study-1',
+      revision_num: '6',
+      purpose_brief_json: JSON.stringify({ summary: 'elsewhere' }),
+    });
+    for (const step of [undefined, 1, 2, 3, 4, 5, 6, 7]) {
+      const { read, calls } = setup({ studio: { studyId: 'study-1', revision: 5, step: 2 }, rows: [row] });
+      const ask = (studyId: string) => read.handler({ studyId, ...(step && { step }) }, {});
+      const foreign = await ask('another');
+      expect(foreign.isError).toBe(true);
+      expect(calls).toHaveLength(0);
+      const stale = await ask('study-1');
+      expect(stale.isError).toBe(true);
+      expect(JSON.stringify([foreign, stale])).not.toContain('elsewhere');
+    }
+  });
+  it('assigns a proposed destination for remaining tasks while keeping selected summary provenance', async () => {
+    const metrics = validateMetricTemplates([
+      { schema_version: 1, template_id: 'rows', name: 'rows', description: 'Every row matches.', source: 'tests' },
+    ]);
+    if (!metrics.ok) throw new Error('Invalid test metric');
+    const fixture = studySnapshot({
+      study_id: 'study-1',
+      revision_num: '1',
+      status: 'card_locked',
+      metrics_json: JSON.stringify(metrics.value),
+      environment_json: JSON.stringify({ mode: 'default_ubuntu' }),
+      subject_json: JSON.stringify({ example_ids: ['abc'], example_source: 'summary', subject_kind: 'workflow' }),
+    });
+    const { propose, onStudyProposal } = setup({
+      studio: { studyId: 'study-1', revision: 1, step: 5 },
+      rows: [fixture],
+    });
+    const result = await propose.handler(
+      {
+        studyId: 'study-1',
+        step: 5,
+        payloadJson: JSON.stringify({
+          rows: [
+            {
+              task_slug: 'report',
+              origin: 'from_session',
+              claim_id: 'C1',
+              claims_covered: ['C1'],
+              work_type: 'reports',
+              prompt_goal: 'Calculate balances',
+              gating_reward_rule: 'all required checks pass',
+              report_only_metrics: [],
+            },
+          ],
+        }),
+      },
+      {}
+    );
+    expect(result.isError).toBeFalsy();
+    const proposal = onStudyProposal.mock.calls[0][0];
+    if (proposal.step !== 5) throw new Error('Expected Step 5');
+    expect(proposal.payload).toMatchObject({
+      suite_name: 'envs/prod/suites/study-1.yaml',
+      rows: [
+        {
+          origin: 'uploaded',
+          prompt_goal: 'Calculate balances',
+          required_metrics: ['rows'],
+          gating_reward_rule: 'rows == 1',
+        },
+      ],
+    });
+    const study = { ...rowToStudyRevision(fixture), claims_matrix: proposal.payload };
+    expect(assessStudioReadiness(study).canPrepare).toBe(true);
+    const task = taskPlanContext(study, 'report');
+    const compiled = compileMetricTemplatesToTaskArtifacts(task.metrics, { testIdsByMetric: { rows: ['test_rows'] } });
+    if (!compiled.ok) throw new Error('Expected executable metrics');
+    expect(matchesInstalledMetrics(task.task, study.metrics, installedMetrics(compiled.value.metricsJsonText))).toBe(
+      true
+    );
+    expect(validateClaimsMatrix(proposal.payload, undefined, metrics.value, 'seal')).toEqual(proposal.payload);
+  });
   it('proposes a full workflow in one call and screens all sections before preview', async () => {
     const onStudyIntake = vi.fn<NonNullable<AssistantToolDeps['onStudyIntake']>>();
     const deps = makeBaseDeps({

@@ -127,6 +127,64 @@ describe('ClaimsMatrixView (lossless Step 5 editor)', () => {
     dom.cleanup();
   });
 
+  it('keeps the original legacy rule until the reviewer links the displayed checks and saves', () => {
+    const initial: StudyClaimsMatrix = {
+      suite_name: 'envs/prod/suites/reports.yaml',
+      rows: [
+        {
+          task_slug: 'balances',
+          claim_id: 'C1',
+          claims_covered: ['C1', 'C2'],
+          work_type: 'reports',
+          origin: 'uploaded',
+          prompt_goal: 'Calculate balances',
+          gating_reward_rule: 'all required checks pass',
+          report_only_metrics: [],
+        },
+      ],
+    };
+    const save = vi.fn<(matrix: StudyClaimsMatrix) => void>();
+    function Harness() {
+      const [matrix, setMatrix] = useState(initial);
+      return (
+        <ClaimsMatrixView
+          matrix={matrix}
+          metrics={[
+            {
+              schema_version: 1,
+              template_id: 'rows',
+              name: 'rows',
+              kind: 'gating',
+              source: 'tests',
+              description: 'All rows match.',
+              direction: 'higher_is_better',
+              range: [0, 1],
+              unit: null,
+            },
+          ]}
+          valueCard={VALUE_CARD}
+          canEdit
+          isStudyLocked={false}
+          busy={false}
+          onChange={setMatrix}
+          onSave={() => save(matrix)}
+        />
+      );
+    }
+    const mounted = mountReact(<Harness />, dom.container);
+    expect(reactPropsOf(byId(dom.container, 'row-rule-balances')!)?.value).toBe('all required checks pass');
+    expect(dom.container.textContent).toContain('rows == 1');
+    act(() => reactPropsOf(byTestId(dom.container, 'link-required-0')!)?.onClick?.({}));
+    expect(save).not.toHaveBeenCalled();
+    expect(byId(dom.container, 'row-rule-balances')).toBeUndefined();
+    reactPropsOf(byTestId(dom.container, 'save-matrix-btn')!)?.onClick?.({});
+    expect(save).toHaveBeenCalledExactlyOnceWith({
+      ...initial,
+      rows: [{ ...initial.rows[0], required_metrics: ['rows'], gating_reward_rule: 'rows == 1' }],
+    });
+    mounted.unmount();
+  });
+
   it('edits linked names without retaining a stale rule and refuses blank entries before save', async () => {
     const initial: StudyClaimsMatrix = {
       suite_name: 'envs/prod/suites/sql-migration.yaml',

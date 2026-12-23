@@ -4,8 +4,14 @@ import { z } from 'zod';
 import { parseMetricsJsonDeclarations, type LockedMetricDeclaration } from '../shared/metric-lock';
 import { MAX_METRICS_JSON_BYTES, METRIC_NAME_RE, validateRequestedMetricsSpec } from '../shared/metric-spec-contract';
 import { canonicalJsonStringify } from '../shared/study-types';
-import type { StudioSuiteVersion, StudioSuiteVersions, SuiteTaskVersion } from '../shared/studio-suites';
-import { ActionRefused, resolveCurrentUserObo } from './actions/broker';
+import type {
+  StudioSuiteReference,
+  StudioSuiteVersion,
+  StudioSuiteVersions,
+  SuiteTaskVersion,
+} from '../shared/studio-suites';
+import { resolveCurrentUserObo } from './actions/broker';
+import { ActionRefused } from './actions/refusal';
 import { mapWithConcurrency } from './changes';
 import {
   ENV_NAME_RE,
@@ -71,15 +77,17 @@ async function installed(env: KitEnv) {
   return { inputs: record.inputs_digest, release: record.release };
 }
 
+type SuiteInputReader = (path: string, limit: number) => Promise<Uint8Array>;
+
 // Only read listed metadata. Hidden checks, references, task instructions and payloads stay in the volume.
-function snapshotReader(env: KitEnv) {
+function snapshotReader(env: KitEnv, readBytes: SuiteInputReader) {
   let reads = 0;
   let remaining = 16 * 1024 * KIB;
   async function checked(path: string, expected: string, limit: number) {
     if (++reads > 700 || remaining <= 0) throw new Unavailable();
-    const bytes = await readVolumeStreamBounded(path, Math.min(limit, remaining));
+    const bytes = await readBytes(path, Math.min(limit, remaining));
     remaining -= bytes.byteLength;
-    if (remaining < 0 || hash(bytes) !== expected) throw new Unavailable();
+    if (bytes.byteLength > limit || remaining < 0 || hash(bytes) !== expected) throw new Unavailable();
     return new TextDecoder('utf-8', { fatal: true }).decode(bytes);
   }
   return async (inputs: string) => {
@@ -447,8 +455,10 @@ type Answer = Extract<Evidence, { kind: 'review' }>;
 async function readiness(
   sql: SqlRunner,
   env: KitEnv,
-  tasks: SuiteTaskVersion[]
+  version: StudioSuiteVersion
 ): Promise<StudioSuiteVersions['readiness']> {
+  if (!version.suiteDigest) return 'unknown';
+  const tasks = version.taskVersions;
   if (tasks.some((task) => task.proof !== 'matched')) return 'unproven';
   const requested = new Map(tasks.map((t) => [t.path.slice('tasks/'.length), t.checksum]));
   const statement = `
@@ -620,11 +630,60 @@ async function readiness(
   return 'ready';
 }
 
+// The gateway checks the installation and release on each pass. The installed
+// digest pins the suite files, but a new quarantine or review need not change it.
+// The caller must bind both the Files API reader and quality SQL to the signed-in user.
+export async function assertStudioSuiteReady(
+  { env, sql, suite, reviewed }: { env: KitEnv; sql: SqlRunner; suite: string; reviewed: string },
+  installedInputsDigest: string,
+  readBytes: SuiteInputReader
+): Promise<void> {
+  const refusal = (message: string, status = 409) =>
+    new ActionRefused(
+      message,
+      status,
+      'Reopen the saved suite in Study Studio and check its proof and quality before reviewing the cost again.',
+      'GATEWAY_CONFIG_DRIFT'
+    );
+  if (typeof readBytes !== 'function') throw refusal('Could not check the saved suite with your account.', 503);
+  const prefix = `envs/${env.target}/suites/`;
+  if (
+    !PLAIN_CATALOG_RE.test(env.catalog) ||
+    !ENV_NAME_RE.test(env.target) ||
+    !SHA256_RE.test(installedInputsDigest) ||
+    reviewed !== installedInputsDigest ||
+    typeof suite !== 'string' ||
+    !suite.startsWith(prefix) ||
+    !suite.endsWith('.yaml') ||
+    !SUITE_NAME_RE.test(suite.slice(prefix.length, -5))
+  )
+    throw refusal('The selected suite does not match the current installation.');
+
+  let status: StudioSuiteVersions['readiness'];
+  try {
+    const snapshot = snapshotReader(env, readBytes);
+    const version = await versionOf(await snapshot(installedInputsDigest), env, suite, true);
+    if (!version) throw new Unavailable();
+    status = await readiness(sql, env, version);
+  } catch (error) {
+    // SQL, input parsing and proof errors may include private suite or review content.
+    const kind = classifyDatabricksError(error);
+    if (kind === 'permission_denied') throw refusal('Your account cannot verify this saved suite.', 403);
+    throw refusal(
+      'Could not verify the installed suite and its current quality.',
+      error instanceof Unavailable || kind === 'not_found' ? 409 : 503
+    );
+  }
+  if (status === 'quarantined') throw refusal('A task in this suite is quarantined. Reuse is paused.');
+  if (status === 'unproven') throw refusal('A task in this suite is missing matching proof.');
+  if (status !== 'ready') throw refusal('Could not verify the current quality of every task in this suite.');
+}
+
 async function loadVersions(env: KitEnv & { warehouse: string }, id: string, uid: string, expected?: string) {
   const sql: SqlRunner = (statement, params) => runSqlStatement(env.warehouse, statement, params);
   const user = await resolveCurrentUserObo(sql);
   const first = await installed(env);
-  const snapshot = snapshotReader(env);
+  const snapshot = snapshotReader(env, readVolumeStreamBounded);
   const current = await snapshot(first.inputs);
   const suitePath = `envs/${env.target}/suites/${id}.yaml`;
   const version = await versionOf(current, env, suitePath, true);
@@ -639,9 +698,7 @@ async function loadVersions(env: KitEnv & { warehouse: string }, id: string, uid
     suitePath,
     versions: [version],
     partialHistory: false,
-    readiness: version.suiteDigest
-      ? await readiness(sql, env, version.taskVersions).catch(() => 'unknown' as const)
-      : 'unknown',
+    readiness: await readiness(sql, env, version).catch(() => 'unknown' as const),
   };
 
   if (!expected) {
@@ -673,6 +730,43 @@ async function loadVersions(env: KitEnv & { warehouse: string }, id: string, uid
   const last = await installed(env);
   if (last.inputs !== first.inputs || last.release !== first.release) throw new Unavailable();
   return response;
+}
+
+export const suiteReference = z.strictObject({
+  suiteName: z.string().regex(SUITE_NAME_RE),
+  suiteUid: z.string().regex(SHA256_RE),
+  reviewDigest: z.string().regex(SHA256_RE),
+  versionDigest: z.string().regex(SHA256_RE),
+});
+
+// Runs inside the request's signed-in user context. A review is scoped to
+// one installation and viewer. Never read a historical run or task body.
+export async function readReviewedSuite(env: KitEnv & { warehouse: string }, ref: StudioSuiteReference) {
+  if (
+    !env.workspaceId ||
+    !PLAIN_CATALOG_RE.test(env.catalog) ||
+    !ENV_NAME_RE.test(env.target) ||
+    !suiteReference.safeParse(ref).success ||
+    digest([env.workspaceId, env.catalog, env.target, ref.suiteName]) !== ref.suiteUid
+  )
+    throw new Unavailable();
+  const verified = await loadVersions(env, ref.suiteName, ref.suiteUid, ref.reviewDigest);
+  const version = verified.versions[0];
+  if (verified.readiness !== 'ready' || !version?.current || version.versionDigest !== ref.versionDigest)
+    throw new Unavailable();
+  return {
+    name: verified.suiteName,
+    version: version.versionDigest,
+    cases: version.taskVersions.map((t) => t.path.slice('tasks/'.length)),
+    checks: version.metrics.map(({ metricName, kind, direction, rangeMin, rangeMax, unit }) => ({
+      metricName,
+      kind,
+      direction,
+      rangeMin,
+      rangeMax,
+      unit,
+    })),
+  };
 }
 
 export function registerStudioSuites(app: Application, asUser: AsUser, env: KitEnv & { warehouse: string }) {

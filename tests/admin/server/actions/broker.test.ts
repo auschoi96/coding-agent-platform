@@ -33,6 +33,7 @@ import {
   yamlDeclaresNonEmptyDatasets,
 } from '@app/server/actions/broker';
 import { ActionConfirmStore } from '@app/server/actions/confirm';
+import { ActionRefused } from '@app/server/actions/refusal';
 import { registerActionRoutes } from '@app/server/actions/routes';
 
 const REPO_ROOT = path.resolve(process.cwd(), '../../..');
@@ -369,6 +370,9 @@ function startHarness(opts: HarnessOptions = {}) {
     if (apiPath === '/api/2.2/jobs/get') {
       const idx = jobGetCount++;
       const id = Number(query?.job_id ?? 11111);
+      const args = ['--model', '{{job.parameters.model}}'];
+      if (id === 22222) args.push('--agent-kwarg', 'reasoning_effort={{job.parameters.reasoning_effort}}');
+      if (opts.gateway) args.push(...opts.gateway.extraArgs);
       const defaultName = id === 22222 ? 'cap-harbor-codex' : 'cap-harbor-regression';
       const nameOverride = Array.isArray(opts.jobGetNameOverride)
         ? opts.jobGetNameOverride[Math.min(idx, opts.jobGetNameOverride.length - 1)]
@@ -388,8 +392,9 @@ function startHarness(opts: HarnessOptions = {}) {
                   ? 'openai/test_cat.cap_gateway.coding_codex'
                   : 'anthropic/test_cat.cap_gateway.coding_default',
             },
+            ...(id === 22222 ? [{ name: 'reasoning_effort', default: opts.gateway?.codexEffort ?? 'medium' }] : []),
           ],
-          tasks: [{ task_key: 'harbor', python_wheel_task: { parameters: ['--model', '{{job.parameters.model}}'] } }],
+          tasks: [{ task_key: 'harbor', python_wheel_task: { parameters: args } }],
           run_as: {
             service_principal_name: spOverride ?? EVAL_APP_ID,
           },
@@ -416,6 +421,11 @@ function startHarness(opts: HarnessOptions = {}) {
   };
 
   registerActionRoutes(app, asUser, opts.env ?? TEST_ENV, {
+    assertSuiteReady: (checks, digest) => {
+      if (!opts.gateway || checks.suite !== OWN_SUITE || digest !== checks.reviewed || opts.gateway.quarantined)
+        throw new ActionRefused('Suite quarantined or changed.', 409, 'Review it again.', 'GATEWAY_CONFIG_DRIFT');
+      return Promise.resolve();
+    },
     putStudioClaim: opts.putStudioClaim,
     actionsEnv: opts.actionsEnv ?? ENABLED_ACTIONS_ENV,
     oboRunSql,
@@ -439,8 +449,12 @@ function startHarness(opts: HarnessOptions = {}) {
 
 const OWN_SUITE = 'envs/dev/suites/my-work.yaml';
 const PRIVATE_SETTING = 'private-setting-must-stay-server-side';
+const SOL_SERVICE = 'test_cat.cap_gateway.coding_codex';
+const ASTRA_SERVICE = 'test_cat.cap_gateway.coding_astra';
+const ASTRA_MODEL = 'openai/' + ASTRA_SERVICE;
+const ASTRA_DESTINATION = 'models/system.ai.databricks-gpt-6-3-astra';
 
-function gatewayFixture() {
+function gatewayFixture(codexDefault = SOL_SERVICE) {
   const files = new Map<string, string>();
   const hash = (text: string) => createHash('sha256').update(text).digest('hex');
   const config = {
@@ -456,8 +470,8 @@ function gatewayFixture() {
       {
         agent: 'CODING_AGENT_CODEX',
         config: {
-          models: { model_services: ['test_cat.cap_gateway.coding_codex'] },
-          default_models: { default_model: 'test_cat.cap_gateway.coding_codex' },
+          models: { model_services: [SOL_SERVICE, ASTRA_SERVICE] },
+          default_models: { default_model: codexDefault },
         },
       },
     ],
@@ -480,6 +494,8 @@ function gatewayFixture() {
   });
   const release = 'a'.repeat(64);
   return {
+    codexEffort: 'medium',
+    extraArgs: [] as string[],
     config,
     current,
     historical,
@@ -498,6 +514,7 @@ function gatewayFixture() {
     error: null as Error | null,
     active: { runs: [] } as unknown,
     afterStarted: undefined as (() => void) | undefined,
+    quarantined: false,
   };
 }
 
@@ -520,6 +537,233 @@ describe('Benchmark launches with a reviewed Gateway snapshot', () => {
       },
     };
   }
+
+  function guidedCodex(gateway: ReturnType<typeof gatewayFixture>) {
+    const request = guided(gateway);
+    request.params.job_key = 'cap_harbor_codex';
+    return request;
+  }
+
+  it('rechecks eligibility when the installed suite is unchanged but a reviewer quarantines a task', async () => {
+    const gateway = gatewayFixture();
+    const putStudioClaim = vi.fn(async () => {});
+    const h = startHarness({ gateway, putStudioClaim });
+    gateway.quarantined = true;
+    expect((await h.request('POST', prepare, guided(gateway))).status).toBe(409);
+    gateway.quarantined = false;
+    const ready = await h.request('POST', prepare, guided(gateway));
+    expect(ready.status).toBe(200);
+    gateway.afterStarted = () => {
+      gateway.quarantined = true;
+    };
+    const refused = await h.request('POST', confirm, {
+      confirm_token: ready.body.confirm_token,
+      acknowledge_unknown_cost: true,
+    });
+    expect(refused.status).toBe(409);
+    expect(refused.body).toHaveProperty('error', expect.stringMatching(/quarantined/));
+    expect(h.calls.spApi.some((c) => c.method === 'POST')).toBe(false);
+    expect(putStudioClaim).not.toHaveBeenCalled();
+  });
+
+  it('prices, reserves, signs, shows and launches exactly the reviewed guided Astra setup', async () => {
+    const gateway = gatewayFixture(ASTRA_SERVICE);
+    const putStudioClaim = vi.fn(async () => {});
+    const confirmStore = new ActionConfirmStore();
+    const sign = vi.spyOn(confirmStore, 'sign');
+    const h = startHarness({
+      gateway,
+      putStudioClaim,
+      confirmStore,
+      killSwitchJson: JSON.stringify({ killed_model_services: ['coding_codex'] }),
+      modelDestinations: { [ASTRA_SERVICE]: ASTRA_DESTINATION },
+      pricesYaml: [
+        DEFAULT_PRICES_YAML,
+        'gpt-6-3-astra:',
+        '  input: 10',
+        '  cache_read: 1',
+        '  output: 20',
+        '  kind: list',
+        '  source: "Test fixture"',
+      ].join('\n'),
+    });
+    const request = guidedCodex(gateway);
+    const prep = await h.request('POST', prepare, request);
+    expect(prep.status).toBe(200);
+    const [signed] = sign.mock.calls[0];
+    const params = {
+      ...request.params,
+      job_key: 'cap_harbor_codex' as const,
+      model: ASTRA_MODEL,
+      reasoning_effort: 'high' as const,
+    };
+    expect(signed.validated_params).toEqual(params);
+    expect(signed.params_sha256).toBe(computeParamsSha256(params, 0.6));
+    expect(signed.params_summary).toContain(`model=${ASTRA_MODEL} effort=high studio_suite=`);
+    expect(prep.body.card).toHaveProperty(
+      'spend_counting_note',
+      expect.stringContaining(`${ASTRA_MODEL} with high reasoning effort`)
+    );
+    expect(prep.body.card).toMatchObject({
+      estimated_cost_usd: 0.6,
+      requires_unknown_cost_ack: false,
+      params_summary: signed.params_summary,
+      studio_suite_key: signed.studio_suite_key,
+    });
+    expect(JSON.stringify(prep.body)).not.toContain(PRIVATE_SETTING);
+    expect(h.calls.spApi.some((c) => c.path.endsWith('/' + ASTRA_SERVICE))).toBe(true);
+    expect(h.calls.spApi.some((c) => c.path.endsWith('/' + SOL_SERVICE))).toBe(false);
+    expect(putStudioClaim).not.toHaveBeenCalled();
+    const result = await h.request('POST', confirm, { confirm_token: prep.body.confirm_token });
+    expect(result.status).toBe(200);
+    expect(putStudioClaim).toHaveBeenCalledTimes(1);
+    expect(h.calls.spApi.filter((c) => c.method === 'POST').map((c) => c.payload)).toEqual([
+      {
+        job_id: 22222,
+        idempotency_token: signed.studio_suite_key,
+        job_parameters: {
+          suite: OWN_SUITE,
+          attempts: '1',
+          n_concurrent: '2',
+          model: ASTRA_MODEL,
+          reasoning_effort: 'high',
+        },
+      },
+    ]);
+    const rows = h.calls.oboSql.filter((c) => c.params.status);
+    expect(rows.map((c) => c.params.status)).toEqual(['started', 'succeeded']);
+    for (const { params } of rows) {
+      expect(params.params_summary).toBe(signed.params_summary);
+      expect(params.params_sha256).toBe(signed.params_sha256);
+    }
+  });
+
+  it('keeps Sol implicit when it is the default or the Codex launch is outside guided Studio', async () => {
+    for (const guidedSuite of [true, false]) {
+      const gateway = gatewayFixture(guidedSuite ? SOL_SERVICE : ASTRA_SERVICE);
+      const h = startHarness({ gateway, putStudioClaim: async () => {} });
+      const request = guidedCodex(gateway);
+      const prep = await h.request(
+        'POST',
+        prepare,
+        guidedSuite ? request : { action_name: request.action_name, params: request.params }
+      );
+      expect(prep.status).toBe(200);
+      expect((prep.body.card as { params_summary: string }).params_summary).not.toMatch(/model=|effort=/);
+      const result = await h.request('POST', confirm, {
+        confirm_token: prep.body.confirm_token,
+        acknowledge_unknown_cost: true,
+      });
+      expect(result.status).toBe(200);
+      const run = h.calls.spApi.find((c) => c.method === 'POST')?.payload as { job_parameters: Record<string, string> };
+      expect(run.job_parameters).toEqual({ suite: OWN_SUITE, attempts: '1', n_concurrent: '2' });
+    }
+  });
+
+  it('checks the Astra kill switch and requires acknowledgement when only Sol is priced', async () => {
+    const gateway = gatewayFixture(ASTRA_SERVICE);
+    const request = guidedCodex(gateway);
+    const killed = startHarness({
+      gateway,
+      killSwitchJson: JSON.stringify({ killed_model_services: ['coding_astra'] }),
+    });
+    const blocked = await killed.request('POST', prepare, request);
+    expect(blocked.status).toBe(400);
+    expect(blocked.body.error).toContain(ASTRA_SERVICE + ' is switched off');
+    expect(killed.calls.oboSql.some((c) => c.params.marker)).toBe(false);
+    const h = startHarness({ gateway, modelDestinations: { [ASTRA_SERVICE]: ASTRA_DESTINATION } });
+    const prep = await h.request('POST', prepare, request);
+    expect(prep.body.card).toMatchObject({ estimated_cost_usd: null, requires_unknown_cost_ack: true });
+    expect((await h.request('POST', confirm, { confirm_token: prep.body.confirm_token })).status).toBe(400);
+    expect(h.calls.spApi.some((c) => c.method === 'POST')).toBe(false);
+  });
+
+  it('keeps guided Astra fields closed to the browser on prepare and confirmation', async () => {
+    const gateway = gatewayFixture(ASTRA_SERVICE);
+    const request = guidedCodex(gateway);
+    const h = startHarness({ gateway, modelDestination: ASTRA_DESTINATION });
+    const overrides = [{ model: ASTRA_MODEL }, { reasoning_effort: 'high' }, { reasoning_effort: 'medium' }];
+    for (const patch of overrides) {
+      const res = await h.request('POST', prepare, { ...request, params: { ...request.params, ...patch } });
+      expect(res.status).toBe(400);
+    }
+    expect(h.calls).toEqual({ oboSql: [], spApi: [] });
+    const prep = await h.request('POST', prepare, request);
+    expect(prep.status).toBe(200);
+    for (const patch of overrides) {
+      const res = await h.request('POST', confirm, {
+        confirm_token: prep.body.confirm_token,
+        acknowledge_unknown_cost: true,
+        ...patch,
+      });
+      expect(res.status).toBe(400);
+    }
+    expect(h.calls.spApi.some((c) => c.method === 'POST')).toBe(false);
+  });
+
+  it('requires the exact rederived settings even for internally signed parameters with a matching hash', async () => {
+    const gateway = gatewayFixture(ASTRA_SERVICE);
+    const confirmStore = new ActionConfirmStore();
+    const sign = vi.spyOn(confirmStore, 'sign');
+    const h = startHarness({ gateway, confirmStore, modelDestination: ASTRA_DESTINATION });
+    const prep = await h.request('POST', prepare, guidedCodex(gateway));
+    expect(prep.status).toBe(200);
+    const [signed] = sign.mock.calls[0];
+    const { model, reasoning_effort, ...original } = signed.validated_params!;
+    for (const altered of [
+      original,
+      { ...original, model },
+      { ...original, reasoning_effort },
+      { ...original, model: 'openai/' + SOL_SERVICE, reasoning_effort },
+      { ...original, model, reasoning_effort: 'medium' as const },
+    ]) {
+      const { confirmToken } = confirmStore.sign({
+        ...signed,
+        validated_params: altered,
+        params_sha256: computeParamsSha256(altered, signed.estimated_cost_usd),
+        params_summary: buildParamsSummary(altered, signed.estimated_cost_usd).summary,
+      });
+      const res = await h.request('POST', confirm, { confirm_token: confirmToken, acknowledge_unknown_cost: true });
+      expect(res.status).toBe(409);
+      expect(res.body.code).toBe('GATEWAY_CONFIG_DRIFT');
+    }
+    expect(h.calls.oboSql.filter((c) => c.params.marker)).toHaveLength(1);
+    expect(h.calls.oboSql.some((c) => c.params.status)).toBe(false);
+    expect(h.calls.spApi.some((c) => c.method === 'POST')).toBe(false);
+  });
+
+  it.each(['config', 'job', 'abbreviated model', 'inline abbreviated model', 'abbreviated agent kwarg'] as const)(
+    'refuses guided Astra %s drift before and after spend reservation',
+    async (source) => {
+      for (const afterAudit of [false, true]) {
+        const gateway = gatewayFixture(ASTRA_SERVICE);
+        const putStudioClaim = vi.fn(async () => {});
+        const h = startHarness({ gateway, putStudioClaim, modelDestination: ASTRA_DESTINATION });
+        const prep = await h.request('POST', prepare, guidedCodex(gateway));
+        expect(prep.status).toBe(200);
+        const drift = () => {
+          if (source === 'config') gateway.live = gatewayFixture().live;
+          else if (source === 'job') gateway.codexEffort = 'low';
+          else if (source === 'abbreviated model') gateway.extraArgs.push('--mod', 'openai/' + SOL_SERVICE);
+          else if (source === 'inline abbreviated model') gateway.extraArgs.push('--mo=openai/' + SOL_SERVICE);
+          else gateway.extraArgs.push('--agent-kw=reasoning_effort=low');
+        };
+        if (afterAudit) gateway.afterStarted = drift;
+        else drift();
+        const res = await h.request('POST', confirm, {
+          confirm_token: prep.body.confirm_token,
+          acknowledge_unknown_cost: true,
+        });
+        expect(res.status).toBe(409);
+        expect(res.body.code).toBe('GATEWAY_CONFIG_DRIFT');
+        expect(h.calls.oboSql.filter((c) => c.params.status).map((c) => c.params.status)).toEqual(
+          afterAudit ? ['started', 'refused'] : []
+        );
+        expect(putStudioClaim).not.toHaveBeenCalled();
+        expect(h.calls.spApi.some((c) => c.method === 'POST')).toBe(false);
+      }
+    }
+  );
 
   it('reserves one paid launch across two tabs with independent signers and a shared create-only claim', async () => {
     const gateway = gatewayFixture();

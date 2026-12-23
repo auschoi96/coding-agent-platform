@@ -3,11 +3,19 @@ import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { PrepareTaskSuite } from '@/components/studio/PrepareTaskSuite';
 import { AgentSetup } from '@/components/studio/AgentSetup';
+import { taskReadiness } from '@/components/studio/GuidedSetup';
 import { ChatSetup } from '@/lib/studio-setup';
 import { prepareMissingTests, proveBatch } from '@/lib/studio-operations';
+import { sanitizeArmsPlanForServer } from '@/lib/studies';
+import { buildCalibrationPrepareRequest } from '@/lib/trust-check-actions';
+import { buildStep9MeasurementRequest, resolveStep9LaunchContext } from '@/lib/study-launch-actions';
+import type { LaunchEvalRunInput } from '@app/shared/action-types';
 import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
+import { plannedMetrics } from '@app/shared/studio-metrics';
+import type { BenchmarkSuitesResponse } from '@app/shared/benchmark-types';
+import { studioSetupError, unavailableStudioInventory } from '@app/shared/studio-readiness';
 import type { StudioOperation } from '@app/shared/studio-operations';
-import type { StudyArmsPlan, StudySpecRevision } from '@app/shared/study-types';
+import type { StudyArmsPlan, StudySpecRevision, StudyValueCard } from '@app/shared/study-types';
 import { installTestDom, mountReact } from '../../lib/test-dom';
 
 const kit = { user: 'one@example.invalid', target: 'prod', catalog: 'kit' };
@@ -85,7 +93,7 @@ const study: StudySpecRevision = {
       work_type: 'Check ' + task_slug,
       claims_covered: [],
       prompt_goal: task_slug,
-      gating_reward_rule: 'Pass',
+      gating_reward_rule: 'gap == 1',
       report_only_metrics: [],
     })),
   },
@@ -406,10 +414,11 @@ function setupReview() {
       ? {
           ...value,
           suites: [{ suitePath, isEditable: true, tasks: slugs, unprovenTasks: [] }],
-          customTasks: slugs.map((taskSlug) => ({
+          customTasks: slugs.map((taskSlug, i) => ({
             taskSlug,
             taskRelPath: taskSlug,
             taskChecksum: digest,
+            studioMetricsDigest: plannedMetrics(study.claims_matrix!.rows[i], study.metrics),
             oraclePassed: true,
             nopFailed: true,
             proofStatus: 'proven',
@@ -500,6 +509,136 @@ it('keeps edits scoped to the study, revision and proposal', async () => {
   enterDomain('Retail');
   await open({ ...ontologyStudy, revision_num: 8, study_id: 'another-study' }, { ...ontologyPlan, attempts: 3 });
   expect(find(domainId)?.value).toBe('');
+});
+
+it('keeps the reviewed Astra MCP comparison through sealing, calibration and measurement', async () => {
+  const { onSeal } = setupReview();
+  const target = 'kit.tools.search';
+  const service = 'kit.cap_gateway.coding_astra';
+  const suiteReply = respond;
+  respond = (path, value) => (path === '/api/cc/config' ? { mcpServers: [target] } : suiteReply(path, value));
+  // Run the real server validators in Vitest without bundling them into the client project.
+  const { validateArmsPlan, computeValueCardDigest, computeStudyLockDigest } = await vi.importActual<{
+    validateArmsPlan: (raw: unknown, catalog: string) => StudyArmsPlan;
+    computeValueCardDigest: (card: StudyValueCard) => string;
+    computeStudyLockDigest: (input: typeof lock) => string;
+  }>('@app/server/studies');
+  const value_card: StudyValueCard = {
+    planned_attempts: 2,
+    claims: slugs.map((claim_id, i) => ({
+      claim_id,
+      claim_text: 'Search improves forecast accuracy for ' + claim_id,
+      estimand: 'fixed_suite',
+      pre_registered_claim: 'better',
+      ground_truth_source: 'independent_test_suite',
+      ground_truth_ref: 'Held-out totals',
+      falsifier_rule: 'Forecast error increases',
+      sequence_order: i + 1,
+    })),
+  };
+  const saved: StudySpecRevision = {
+    ...study,
+    subject: { subject_kind: 'workflow', subject_ref: 'Compare search access', example_ids: [] },
+    purpose_brief: {
+      ...ontologyStudy.purpose_brief!,
+      summary: 'Compare search access',
+      execution: { kind: 'tool', harness: 'codex', target, verification: 'offline' },
+    },
+    value_card,
+    value_card_digest: computeValueCardDigest(value_card),
+  };
+  const inventory = unavailableStudioInventory();
+  inventory.published = {
+    state: 'checked',
+    agents: [{ harness: 'codex', model: service }],
+    models: [{ harness: 'codex', service, destinations: [], fallbacks: [] }],
+    tools: [target],
+    skills: [],
+  };
+  await act(async () => {
+    app.rerender(<AgentSetup study={saved} disabled={false} onSeal={onSeal} />);
+    await Promise.resolve();
+  });
+  expect(dom.container.textContent).toContain('published Codex settings');
+  expect(find('guided-seal')).toBeUndefined();
+  await act(async () => {
+    app.rerender(<AgentSetup study={saved} inventory={inventory} disabled={false} onSeal={onSeal} />);
+    await Promise.resolve();
+  });
+  expect(dom.container.textContent).toContain('Current model · openai/' + service + ' · High reasoning');
+  expect(onSeal).not.toHaveBeenCalled();
+  await click('guided-seal');
+  expect(onSeal).toHaveBeenCalledExactlyOnceWith({
+    job_key: 'cap_harbor_codex',
+    current_model: 'openai/' + service,
+    reasoning_effort: 'high',
+    shipped_components: 'none',
+    attempts: 2,
+    n_concurrent: 2,
+    arms: [{ name: 'with-tool', mcp_servers: target }],
+  });
+  const arms_plan: StudyArmsPlan = validateArmsPlan(sanitizeArmsPlanForServer(onSeal.mock.calls[0][0]), kit.catalog);
+  expect(studioSetupError(saved, arms_plan)).toBeNull();
+  expect(arms_plan).toStrictEqual(onSeal.mock.calls[0][0]);
+  const lock = {
+    value_card_digest: saved.value_card_digest!,
+    metrics: saved.metrics!,
+    claims_matrix: saved.claims_matrix!,
+    environment: saved.environment!,
+    arms_plan,
+  };
+  const sealed = {
+    ...saved,
+    ...lock,
+    status: 'study_locked' as const,
+    revision_num: saved.revision_num + 1,
+    study_lock_digest: computeStudyLockDigest(lock),
+  };
+  const calibration = buildCalibrationPrepareRequest(sealed);
+  expect(resolveStep9LaunchContext(sealed, [], true).ok).toBe(false);
+  const receipt = {
+    study_id: sealed.study_id,
+    value_card_digest: sealed.value_card_digest,
+    study_lock_digest: sealed.study_lock_digest,
+    suite_digest: 'a'.repeat(64),
+    calibration_id: 'cal-search',
+    recorded_at: '2026-01-02T00:00:00Z',
+    recorded_by: sealed.owner_user,
+    known_answer_job_run_id: 1,
+    known_answer_reference_pass: 1,
+    known_answer_nop_pass: 0,
+    known_answer_fp_upper_bound: 0.05,
+    gate_cal_run_id: 'job-2',
+    aa_verdict: 'no_detectable_change',
+    known_bad_verdict: 'no_detectable_change',
+    known_good_verdict: null,
+    overall_trust_status: 'warn' as const,
+  };
+  const result = resolveStep9LaunchContext(sealed, [receipt], true, kit.catalog);
+  if (!result.ok) throw new Error(result.reason);
+  const measurement = buildStep9MeasurementRequest(result.context);
+  const { buildJobParameters, validatePrepareRequest } = await vi.importActual<{
+    buildJobParameters: (params: LaunchEvalRunInput) => Record<string, string>;
+    validatePrepareRequest: (body: unknown, catalog: string, target: string) => { params: LaunchEvalRunInput };
+  }>('@app/server/actions/broker');
+  const job = (params: LaunchEvalRunInput) =>
+    buildJobParameters(
+      validatePrepareRequest({ action_name: 'launch_eval_run', params }, kit.catalog, kit.target).params
+    );
+  const common = {
+    model: 'openai/' + service,
+    reasoning_effort: 'high',
+    study_lock_digest: sealed.study_lock_digest,
+    shipped_components: 'none',
+  };
+  expect(job(calibration.params)).toMatchObject({ ...common, study_run_kind: 'calibration' });
+  expect(calibration.params.arms.map((arm) => arm.name)).toEqual(['aa-null', 'known-bad']);
+  expect(job(measurement)).toMatchObject({
+    ...common,
+    study_run_kind: 'measurement',
+    arms: JSON.stringify([{ name: 'with-tool', mcp_servers: target }]),
+  });
+  expect(writes()).toEqual([]);
 });
 
 it.each(['tool', 'skill', 'sdk'] as const)('leaves the ordinary %s setup unchanged', async (kind) => {
@@ -1129,39 +1268,171 @@ it('ignores another suite’s legacy path with the same slug and uses the scoped
   expect(find('suite-confirm')).toBeDefined();
 });
 
+function partialSuite(): BenchmarkSuitesResponse {
+  return {
+    installInputsDigest: digest,
+    activeEvalSuite: 'suites/calibrated.yaml',
+    problem: null,
+    proofQueryError: null,
+    suites: [
+      {
+        suiteName: 'forecast',
+        suitePath,
+        group: 'targeted',
+        isEditable: true,
+        isActiveDefault: false,
+        unprovenTasks: [],
+        tasks: ['tasks/study/north'],
+      },
+    ],
+    customTasks: [
+      {
+        taskRelPath: 'tasks/study/north',
+        taskSlug: 'north',
+        taskRepo: 'study',
+        taskName: 'study/north',
+        lastOracleAt: null,
+        lastNopAt: null,
+        suites: [suitePath],
+        studioMetricsDigest: plannedMetrics(study.claims_matrix!.rows[0], study.metrics),
+        taskChecksum: digest,
+        proofStatus: 'proven',
+        oraclePassed: true,
+        nopFailed: true,
+      },
+    ],
+  };
+}
+
+it.each([null, '', 'invalid', undefined])(
+  'does not interpret installation digest %s as an empty library',
+  async (value) => {
+    const listing = { ...partialSuite(), suites: [], customTasks: [], installInputsDigest: value ?? null };
+    respond = (path, v) => (path === api + 'suites' ? { ...listing, installInputsDigest: value } : v);
+    expect(taskReadiness(study, listing)).toBe('unavailable');
+    await expect(prepareMissingTests(study)).rejects.toThrow();
+    expect(calls).toEqual([api + 'suites']);
+    expect(writes()).toEqual([]);
+  }
+);
+
+it.each([
+  'unproven suite',
+  'unproven member',
+  'no oracle',
+  'no negative control',
+  'invalid checksum',
+  'missing scoring',
+  'changed scoring',
+])('stops partial reuse with %s before paid preparation or staging', async (mode) => {
+  const listing = partialSuite();
+  const task = listing.customTasks[0];
+  if (mode === 'unproven suite') listing.suites[0].unprovenTasks = [task.taskRelPath];
+  if (mode === 'unproven member') task.proofStatus = 'not_proven';
+  if (mode === 'no oracle') task.oraclePassed = false;
+  if (mode === 'no negative control') task.nopFailed = false;
+  if (mode === 'invalid checksum') task.taskChecksum = 'invalid';
+  if (mode === 'missing scoring') task.studioMetricsDigest = null;
+  if (mode === 'changed scoring') task.studioMetricsDigest = release;
+  respond = (path, v) => (path === api + 'suites' ? listing : v);
+  const expected = mode === 'missing scoring' ? 'manual' : mode === 'changed scoring' ? 'different' : 'unproven';
+  expect(taskReadiness(study, listing)).toBe(expected);
+  await prepareMissingTests(study);
+  expect(calls).toEqual([api + 'suites']);
+  app.rerender(view(drafts.slice(1)));
+  await click();
+  expect(writes()).toEqual([]);
+});
+
+it.each([true, false])('withholds paid preparation for an unresolved saved rule (linked %s)', async (linked) => {
+  const plan = structuredClone(study);
+  const row = plan.claims_matrix!.rows[1];
+  row.gating_reward_rule = 'all required checks pass';
+  if (linked) row.required_metrics = ['gap'];
+  const listing = partialSuite();
+  respond = (path, v) =>
+    path.startsWith(api + 'suites')
+      ? listing
+      : path === experience
+        ? { study: plan, operations: [], draftDiscovery: 'complete' }
+        : v;
+  expect(taskReadiness(plan, listing)).toBe('manual');
+  await prepareMissingTests(plan);
+  await act(async () => {
+    app.rerender(<AgentSetup study={plan} disabled={false} onSeal={vi.fn()} />);
+    await Promise.resolve();
+  });
+  expect(find('guided-draft-all')).toBeUndefined();
+  expect(calls.includes(experience)).toBe(false);
+  expect(writes()).toEqual([]);
+  expect(row.gating_reward_rule).toBe('all required checks pass');
+});
+
+it('requests only the missing case after verifying a proven partial suite', async () => {
+  const listing = partialSuite();
+  respond = (path, v) => {
+    if (path === api + 'suites') return listing;
+    if (path === experience) return { study, operations: [], draftDiscovery: 'complete' };
+    if (path === operations) return { operation: { ...saved, tasks: prepared.slice(1) }, replayed: false };
+    return v;
+  };
+  expect(taskReadiness(study, listing)).toBe('partial');
+  await prepareMissingTests(study);
+  expect(writes()).toEqual([operations]);
+  expect(posts[0].body.command).toEqual({ kind: 'prepare', taskSlugs: ['south'] });
+});
+
 it('adds only the missing task when the existing suite contains a proven planned task', async () => {
   app.rerender(view(drafts.slice(1)));
-  respond = (path, v) =>
-    path === api + 'suites'
-      ? {
-          ...v,
-          suites: [
-            {
-              suiteName: 'forecast',
-              suitePath,
-              group: 'targeted',
-              isEditable: true,
-              isActiveDefault: false,
-              unprovenTasks: [],
-              tasks: ['tasks/study/north'],
-            },
-          ],
-          customTasks: [
-            {
-              taskRelPath: 'tasks/study/north',
-              taskSlug: 'north',
-              taskChecksum: digest,
-              proofStatus: 'proven',
-              oraclePassed: true,
-              nopFailed: true,
-            },
-          ],
-        }
-      : v;
+  respond = (path, v) => (path === api + 'suites' ? partialSuite() : v);
   await click();
   expect(writes()).toEqual([stage, prove, preview]);
   expect(posts[1].body.taskSlug).toBe('south');
 });
+
+it.each(['before proof', 'before preview', 'before confirmation', 'lost member'])(
+  'rechecks installed scoring for a saved batch (%s)',
+  async (when) => {
+    const plan = structuredClone(study);
+    plan.claims_matrix!.rows[0].origin = 'from_session';
+    const listing = partialSuite();
+    expect(taskReadiness(plan, listing)).toBe('partial');
+    app.rerender(
+      <MemoryRouter>
+        <PrepareTaskSuite
+          study={plan}
+          drafts={drafts.slice(1)}
+          prepared={prepared.slice(1)}
+          disabled={false}
+          onWorkingChange={working}
+          onApplied={applied}
+        />
+      </MemoryRouter>
+    );
+    respond = (path, v) => {
+      if (path === studyApi) return { ...v, study: plan };
+      if (path === api + 'suites') {
+        if (when === 'lost member') return v;
+        if (
+          when === 'before proof' ||
+          (when === 'before preview' && writes().includes(operations)) ||
+          writes().includes(preview)
+        )
+          listing.customTasks[0].studioMetricsDigest = release;
+        return listing;
+      }
+      if (path === experience) return { study: plan, operations: [{ ...saved, tasks: prepared.slice(1) }] };
+      if (path === operations) return { operation: { ...submitted, tasks: recovered.slice(1) } };
+      return v;
+    };
+    await click();
+    if (when === 'before confirmation') await click('suite-confirm');
+    expect(writes()).toEqual(
+      when === 'before confirmation' ? [operations, preview] : when === 'before preview' ? [operations] : []
+    );
+    expect(find('adopt')).toBeUndefined();
+  }
+);
 
 it.each([
   'access',

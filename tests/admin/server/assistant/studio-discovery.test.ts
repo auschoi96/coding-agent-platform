@@ -2,6 +2,12 @@ import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
 import { discoverStudioAssets, verifyInstalledLookups } from '@app/server/assistant/studio-discovery';
 import { lookupMetadata, lookupNotice } from '@app/server/assistant/study-lookup';
+import { compileStudyDesign } from '@app/server/assistant/study-design';
+import { getStudyTemplateAsset } from '@app/server/assistant/study-templates';
+import { compileMetricTemplatesToTaskArtifacts, validateMetricTemplate } from '@app/server/metric-template';
+import { installedMetrics } from '@app/server/assistant/installed-metrics';
+import { matchesInstalledMetrics } from '@app/shared/studio-metrics';
+import { studyTaskDraftMetrics } from '@app/shared/study-types';
 import { computeHarborTaskChecksum } from '@app/server/tasks-staging';
 import type { ApiCall, SqlRunner } from '@app/server/install-record';
 
@@ -92,6 +98,139 @@ function fixture(extra: Record<string, string> = {}) {
 }
 
 describe('current Studio inventory', () => {
+  it('does not match unrelated studies just because of a shared setup, tool, or benchmark category', async () => {
+    const { deps } = fixture({
+      [suiteRoot + 'telecom-ontology.yaml']: yaml('telecom-accuracy-control'),
+      [suiteRoot + 'portfolio-risk.yaml']: yaml('exposure-lookup'),
+    });
+    deps.query = 'Compare portfolio risk with Codex using the same Unity Ontology tools and business metrics';
+    expect((await discoverStudioAssets(deps)).suites.matches.map((s) => s.name)).toEqual(['portfolio-risk']);
+    deps.query = 'Test telecom on Genie and Unity Ontology';
+    expect((await discoverStudioAssets(deps)).suites.matches.map((s) => s.name)).toEqual(['telecom-ontology']);
+  });
+  it.each(['uploaded', 'from_session', 'from_pr'] as const)(
+    'checks installed scoring before locking a %s case even if all task names match',
+    async (origin) => {
+      const sample = getStudyTemplateAsset('first_measurement_v1')!.body;
+      const design = compileStudyDesign(sample.design, { subject_ref: String(sample.subject_ref), example_ids: [] });
+      const row = { ...design.claims_matrix.rows[0], task_slug: example, origin };
+      const metrics = studyTaskDraftMetrics(row, design.metrics)!;
+      const compiled = compileMetricTemplatesToTaskArtifacts(metrics, {
+        testIdsByMetric: Object.fromEntries(metrics.map((m) => [m.name, ['checks.test_task.Work.test_' + m.name]])),
+      });
+      if (!compiled.ok) throw new Error('Bad fixture.');
+      const make = (text: string) =>
+        fixture({ [suiteRoot + 'clients.yaml']: yaml(example), [taskRoot + example + '/tests/metrics.json']: text })
+          .deps;
+      const matrix = { rows: [row], suite_name: 'envs/prod/suites/clients.yaml' };
+      const valid = compiled.value.metricsJsonText;
+      expect(matchesInstalledMetrics(row, design.metrics, installedMetrics(valid))).toBe(true);
+      await verifyInstalledLookups(make(valid), matrix, false, design.metrics);
+      const legacy = { ...row, required_metrics: undefined };
+      expect(matchesInstalledMetrics(legacy, design.metrics, installedMetrics(valid))).toBe(true);
+      await verifyInstalledLookups(make(valid), { ...matrix, rows: [legacy] }, false, design.metrics);
+      for (const altered of [
+        valid.replace(metrics[0].description, 'All cases pass'),
+        valid.replace('"gating"', '"side"'),
+        valid.replace('"side"', '"gating"'),
+        valid.replace('"higher_is_better"', '"lower_is_better"'),
+        valid.replace('"source": "tests"', '"source": "tests", "gating_threshold": 0.5'),
+        '{}',
+      ]) {
+        expect(matchesInstalledMetrics(row, design.metrics, installedMetrics(altered))).toBe(false);
+        await expect(verifyInstalledLookups(make(altered), matrix, false, design.metrics)).rejects.toThrow();
+      }
+      for (const changed of [
+        { ...row, report_only_metrics: [] },
+        { ...row, required_metrics: [metrics[1].name] },
+        { ...legacy, gating_reward_rule: metrics[0].name + ' >= 0.9' },
+      ]) {
+        expect(matchesInstalledMetrics(changed, design.metrics, installedMetrics(valid))).toBe(false);
+        await expect(
+          verifyInstalledLookups(make(valid), { ...matrix, rows: [changed] }, false, design.metrics)
+        ).rejects.toThrow();
+      }
+      expect(matchesInstalledMetrics(row, design.metrics, null)).toBe(false);
+      expect(matchesInstalledMetrics(row, null, installedMetrics(valid))).toBe(false);
+      await expect(verifyInstalledLookups(make(valid), matrix, false, null)).rejects.toThrow();
+      await expect(verifyInstalledLookups(make(''), matrix, false, design.metrics)).rejects.toThrow();
+    }
+  );
+  it('uses Harbor defaults only for valid session test declarations', () => {
+    const sample = getStudyTemplateAsset('first_measurement_v1')!.body;
+    const design = compileStudyDesign(sample.design, {
+      subject_ref: String(sample.subject_ref),
+      example_ids: ['ex-1'],
+    });
+    const row = { ...design.claims_matrix.rows[0], report_only_metrics: [] };
+    const [gate] = design.metrics;
+    const test = { description: gate.description, tests: ['test_result'] };
+    const flat = JSON.stringify({ [gate.name]: test });
+    const v2 = JSON.stringify({ schema_version: 2, metrics: { [gate.name]: { ...test, kind: 'gating' } } });
+    expect(matchesInstalledMetrics(row, design.metrics, installedMetrics(flat))).toBe(true);
+    expect(installedMetrics(v2)).toBe(installedMetrics(flat));
+    expect(matchesInstalledMetrics(design.claims_matrix.rows[0], design.metrics, installedMetrics(flat))).toBe(false);
+    for (const invalid of [
+      flat.replace('["test_result"]', '[]'),
+      flat.replace('["test_result"]', '["same","same"]'),
+      flat.replace('"tests"', '"kind":"side","tests"'),
+      v2.replace('"metrics"', '"other":false,"metrics"'),
+      v2.replace('"kind"', '"kind":"side","kind"'),
+    ])
+      expect(installedMetrics(invalid)).toBeNull();
+  });
+  it('never treats a linked collector or a changed threshold as a verified test-only match', async () => {
+    const sample = getStudyTemplateAsset('first_measurement_v1')!.body;
+    const design = compileStudyDesign(sample.design, { subject_ref: String(sample.subject_ref), example_ids: [] });
+    const collector = validateMetricTemplate(getStudyTemplateAsset('metric_template_v1')!.body);
+    if (!collector.ok) throw new Error('Bad collector fixture.');
+    const [gate] = design.metrics;
+    const row = { ...design.claims_matrix.rows[0], task_slug: example, report_only_metrics: [] };
+    const valid = JSON.stringify({ [gate.name]: { description: gate.description, tests: ['test_result'] } });
+    const digest = installedMetrics(valid);
+    const mixed = {
+      ...row,
+      required_metrics: [gate.name, collector.value.name],
+      gating_reward_rule: row.gating_reward_rule + ' && ' + collector.value.name + ' >= 1',
+    };
+    const matrix = { rows: [mixed], suite_name: 'envs/prod/suites/clients.yaml' };
+    const { deps } = fixture({
+      [suiteRoot + 'clients.yaml']: yaml(example),
+      [taskRoot + example + '/tests/metrics.json']: valid,
+    });
+    expect(matchesInstalledMetrics(row, [gate, collector.value], digest)).toBe(true);
+    expect(matchesInstalledMetrics(row, [{ ...gate, gating_threshold: 0.9 }], digest)).toBe(false);
+    for (const gating_threshold of [1, 0.9]) {
+      const catalog = [gate, { ...collector.value, gating_threshold }];
+      expect(matchesInstalledMetrics(mixed, catalog, digest)).toBe(false);
+      expect(matchesInstalledMetrics(mixed, catalog, null)).toBe(false);
+      await expect(verifyInstalledLookups(deps, matrix, false, catalog)).rejects.toThrow();
+    }
+    const catalog = [gate, collector.value];
+    const compiled = compileMetricTemplatesToTaskArtifacts(catalog, {
+      testIdsByMetric: { [gate.name]: ['test_result'] },
+    });
+    if (!compiled.ok || !compiled.value.collectorsJsonText) throw new Error('Bad mixed fixture.');
+    const { metricsJsonText, collectorsJsonText } = compiled.value;
+    const make = (metrics: string, collectors: string) =>
+      fixture({
+        [suiteRoot + 'clients.yaml']: yaml(example),
+        [taskRoot + example + '/tests/metrics.json']: metrics,
+        [taskRoot + example + '/tests/collectors.json']: collectors,
+      }).deps;
+    expect(installedMetrics(metricsJsonText)).toBeNull();
+    for (const required_metrics of [mixed.required_metrics, undefined]) {
+      const manual = { ...matrix, rows: [{ ...mixed, required_metrics }] };
+      await verifyInstalledLookups(make(metricsJsonText, collectorsJsonText), manual, false, catalog);
+      for (const changed of [
+        make(metricsJsonText, collectorsJsonText.replace('"ruff"', '"other"')),
+        make(metricsJsonText, collectorsJsonText.replace('"fail_closed"', '"null"')),
+        make(metricsJsonText.replace('"gating_threshold": 1', '"gating_threshold": 0.9'), collectorsJsonText),
+        make(metricsJsonText.replace('"gating"', '"side"'), collectorsJsonText),
+      ])
+        await expect(verifyInstalledLookups(changed, manual, false, catalog)).rejects.toThrow();
+    }
+  });
   it('matches the reviewed rule to the installed task and rejects stale or contradictory lookups', async () => {
     const lookup = {
       metric: 'correct_scope',

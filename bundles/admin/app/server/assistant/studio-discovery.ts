@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { MAX_BATCH_IMPORT_TASKS } from '../../shared/benchmark-types';
+import type { StudyMetricTemplateSpec } from '../../shared/study-types';
+import { matchesInstalledScoring } from './installed-metrics';
 import { unavailableStudioInventory, type StudioInventory } from '../../shared/studio-readiness';
 import { scanTextForSensitiveTerms, type StudyClaimsMatrix } from '../../shared/study-types';
 import { checkLookupDraft, lookupMetadata, lookupNotice } from './study-lookup';
@@ -25,6 +27,7 @@ import {
   TASK_SAFE_ID_RE,
   validateTaskRelPath,
 } from '../tasks-staging';
+import { discoverCodexModels } from './studio-models';
 import { discoverRegistryImages } from './studio-registry';
 
 interface DiscoveryInput {
@@ -51,7 +54,12 @@ const generic = new Set(
     'using our this that from does my to an in it is of on as at or do we are what which have has want please ' +
     'only pilot current control comparison new try start fresh offline run runs task tasks example examples ' +
     'data project projects customer customers team checks work settings build builds results output outputs files ' +
-    'draft separate attempts each case per same setup version install installing package testing'
+    'draft separate attempts each case per same setup version install installing package testing ' +
+    'ontology genie unity mcp codex claude astra gpt access tools tool service workspace model models ' +
+    'evaluation evaluations agent existing design document reviewed controlled compare comparing study studies ' +
+    'available setup original baseline summary attached file common question questions answers answer accuracy ' +
+    'source sources definitions rule rules lookup control controls approved missing business measure verified ' +
+    'report reporting evidence quality metric metrics launch code assistant catalog published domain'
   ).split(' ')
 );
 const runtimeTerms = new Set(
@@ -59,7 +67,7 @@ const runtimeTerms = new Set(
 );
 
 function filters({ query, denylist }: DiscoveryInput) {
-  const words = tokens(query.slice(0, 1024));
+  const words = tokens(query.slice(0, 1024)).filter((word) => !/^\d+$/.test(word));
   const terms = new Set(words);
   // A product named in the request anchors matching, even if a follow-up
   // also says "pilot", "offline" or "output only".
@@ -172,8 +180,16 @@ const suiteSchema = z.strictObject({
 
 // A reused suite must carry the exact reviewed lookup contracts. A proof for
 // a local-only task with the same slug would otherwise authorize paid work.
-export async function verifyInstalledLookups(input: InstallReader, matrix: StudyClaimsMatrix, ontology: boolean) {
-  if (!matrix.rows.some((row) => row.lookup)) return;
+export async function verifyInstalledLookups(
+  input: InstallReader,
+  matrix: StudyClaimsMatrix,
+  ontology: boolean,
+  metrics?: StudyMetricTemplateSpec[] | null,
+  allowedExecutables?: readonly string[]
+) {
+  // The lookup-only check has no catalog. Sealing always supplies one and
+  // requires a verified scoring match for every case, regardless of origin.
+  if (metrics === undefined && !matrix.rows.some((row) => row.lookup)) return;
   const path = matrix.suite_name ?? '';
   const prefix = `envs/${input.target}/suites/`;
   if (!path.startsWith(prefix) || !path.endsWith('.yaml') || !SUITE_NAME_RE.test(path.slice(prefix.length, -5)))
@@ -182,11 +198,28 @@ export async function verifyInstalledLookups(input: InstallReader, matrix: Study
   const snap = await snapshot(input, record.inputs);
   const suite = suiteSchema.parse(parsePlainKitYaml(await snap.read('evals/harbor/' + path, 64 * 1024)));
   const entries = new Map(suite.tasks.map(({ path }) => [path.split('/')[2], path]));
-  if (entries.size !== suite.tasks.length || entries.size !== matrix.rows.length) throw new Error();
+  if (
+    entries.size !== suite.tasks.length ||
+    entries.size !== matrix.rows.length ||
+    new Set(matrix.rows.map((row) => row.task_slug)).size !== entries.size
+  )
+    throw new Error();
   await mapWithConcurrency(matrix.rows, 4, async (row) => {
     const member = entries.get(row.task_slug);
     if (!member) throw new Error();
     const task = 'evals/harbor/' + member + '/';
+    const collectors = task + 'tests/collectors.json';
+    if (
+      metrics !== undefined &&
+      !matchesInstalledScoring(
+        row,
+        metrics,
+        await snap.read(task + 'tests/metrics.json', 64 * 1024),
+        snap.index.has(collectors) ? await snap.read(collectors, 64 * 1024) : undefined,
+        allowedExecutables
+      )
+    )
+      throw new Error('Installed metrics differ from the study.');
     const toml = await snap.read(task + 'task.toml', 64 * 1024);
     const expected = row.lookup ? lookupMetadata(row.lookup) : [];
     const actual = toml.split(/\r?\n/).filter((line) => /^\s*studio_lookup_/.test(line));
@@ -395,9 +428,12 @@ async function runtime(
   return { state: partial || matches.length > 8 ? 'partial' : 'checked', matches: matches.slice(0, 8) };
 }
 
-async function published({ apiCall }: DiscoveryInput, { safe }: Filters): Promise<StudioInventory['published']> {
+async function published(
+  { apiCall, registryApiCall, catalog }: DiscoveryInput,
+  { safe }: Filters
+): Promise<StudioInventory['published']> {
   const response = await apiCall('GET', '/api/ai-gateway/v2/coding-agent-configs');
-  if (!object(response) || !Array.isArray(response.coding_agent_configs)) throw new Error();
+  if (!object(response) || 'error_code' in response || !Array.isArray(response.coding_agent_configs)) throw new Error();
   const result: StudioInventory['published'] = { state: 'checked', agents: [], skills: [], tools: [] };
   const configs: unknown[] = response.coding_agent_configs;
   if (!configs.length) return result;
@@ -418,6 +454,7 @@ async function published({ apiCall }: DiscoveryInput, { safe }: Filters): Promis
   }
   result.skills = names(cfg.skills);
   result.tools = names(cfg.mcp_servers);
+  let codexOffers: unknown;
   if (cfg.enabled_agents.length > 32) result.state = 'partial';
   for (const item of cfg.enabled_agents.slice(0, 32)) {
     if (!object(item)) continue;
@@ -429,11 +466,22 @@ async function published({ apiCall }: DiscoveryInput, { safe }: Filters): Promis
     const defaultModel = valid(model) ? model : null;
     if (!defaultModel) result.state = 'partial';
     result.agents.push({ harness, model: defaultModel });
+    if (harness === 'codex' && object(item.config) && object(item.config.models))
+      codexOffers = item.config.models.model_services;
+  }
+  // Only an unambiguous, caller-visible Codex configuration may select services for metadata reads.
+  if (
+    !response.next_page_token &&
+    cfg.enabled_agents.length <= 32 &&
+    result.agents.filter((a) => a.harness === 'codex').length === 1
+  ) {
+    const models = await discoverCodexModels(registryApiCall, catalog, codexOffers, safe);
+    if (models.length) result.models = models;
   }
   return result;
 }
 
-// Invoked after the caller's OBO approver check. Only registry metadata uses the dedicated reader.
+// Invoked after the caller's OBO approver check. Only registry and model metadata use the dedicated reader.
 export async function discoverStudioAssets(input: DiscoveryInput): Promise<StudioInventory> {
   const result: StudioInventory = {
     ...unavailableStudioInventory(),

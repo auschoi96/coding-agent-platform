@@ -1,11 +1,17 @@
 import type { TextContent } from 'pdfjs-dist/types/src/display/api';
 
-import { DOCUMENT_ACCEPT, documentNameError, documentTextError, MAX_TEXT_BYTES } from '../../../shared/study-document';
-export { DOCUMENT_ACCEPT, documentTextError };
+import {
+  DOCUMENT_ACCEPT,
+  MAX_DOCUMENT_TEXT_BYTES,
+  attachmentTextError as documentTextError,
+  documentNameError,
+  textLimitError,
+} from '../../../shared/study-document';
+export { DOCUMENT_ACCEPT, MAX_DOCUMENT_TEXT_BYTES, documentTextError };
 export const MAX_DOCUMENT_PAGES = 30;
-const MAX_FILE_BYTES = 8 * 1024 * 1024;
+export const MAX_FILE_BYTES = 8 * 1024 * 1024;
 const encoder = new TextEncoder();
-const tooLong = 'The text exceeds 48 KiB in UTF-8. Choose a shorter excerpt.';
+const tooLong = textLimitError(MAX_DOCUMENT_TEXT_BYTES);
 const encrypted = 'Encrypted PDFs are unsupported. Choose an unencrypted copy you can share.';
 
 class DocumentError extends Error {}
@@ -54,7 +60,7 @@ async function pdfText(data: Uint8Array, signal: AbortSignal): Promise<string> {
               const part = separator + (first ? `[Page ${i}]\n` : '') + item.str;
               first = false;
               bytes += encoder.encode(part).length;
-              if (bytes > MAX_TEXT_BYTES) throw new DocumentError(tooLong);
+              if (bytes > MAX_DOCUMENT_TEXT_BYTES) throw new DocumentError(tooLong);
               text += part;
               separator = '';
             }
@@ -79,19 +85,24 @@ async function pdfText(data: Uint8Array, signal: AbortSignal): Promise<string> {
 }
 
 export async function extractStudyDocument(file: File, signal = new AbortController().signal): Promise<string> {
+  signal.throwIfAborted();
   const extension = file.name.slice(file.name.lastIndexOf('.')).toLowerCase();
   if (!DOCUMENT_ACCEPT.split(',').includes(extension)) {
     throw new DocumentError('Choose Markdown, TXT, CSV, JSON or a PDF with selectable text.');
   }
   const issue = documentNameError(file.name);
   if (issue) throw new DocumentError(issue);
-  if (file.size > MAX_FILE_BYTES) throw new DocumentError('Choose a file of 8 MiB or less.');
+  if (file.size > MAX_FILE_BYTES)
+    throw new DocumentError(`Choose a file of ${MAX_FILE_BYTES / 1024 / 1024} MiB or less.`);
   const isPdf = extension === '.pdf';
+  // TextDecoder strips a leading three-byte UTF-8 BOM. Nothing else can shrink plain text.
+  if (!isPdf && file.size > MAX_DOCUMENT_TEXT_BYTES + 3) throw new DocumentError(tooLong);
   try {
     const data = new Uint8Array(await file.arrayBuffer());
     signal.throwIfAborted();
     const text = isPdf ? await pdfText(data, signal) : new TextDecoder('utf-8', { fatal: true }).decode(data);
-    const problem = documentTextError(text);
+    signal.throwIfAborted();
+    const problem = documentTextError(text, file.name);
     if (problem) throw new DocumentError(problem);
     return text;
   } catch (error) {

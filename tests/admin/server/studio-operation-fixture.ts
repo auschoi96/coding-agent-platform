@@ -89,6 +89,7 @@ export function fixture(defaultCheckpoint = false) {
     goal: 'Calculate the account total.',
     lose: 0,
     badDigest: false,
+    unresolvedRule: false,
   };
   const files = new Map<string, Buffer>();
   const directories = new Set<string>();
@@ -147,6 +148,10 @@ export function fixture(defaultCheckpoint = false) {
         },
         { example_ids: [], subject_ref: 'Summarize the synthetic transactions.' }
       );
+      if (state.unresolvedRule) {
+        delete claims_matrix.rows[0].required_metrics;
+        claims_matrix.rows[0].gating_reward_rule = 'all required checks pass';
+      }
       const row = [
         id,
         String(state.revision),

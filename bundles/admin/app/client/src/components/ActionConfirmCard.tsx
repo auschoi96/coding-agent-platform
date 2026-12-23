@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useId, useRef, useState } from 'react';
 import {
   Alert,
   AlertDescription,
@@ -73,6 +73,7 @@ export function ActionConfirmCard({
 }: ActionConfirmCardProps) {
   const { card } = prepared;
   const pending = useRef(false);
+  const ackId = 'ack-unknown-cost-' + useId();
   const [ackUnknownCost, setAckUnknownCost] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<{ message: string; nextAction: string | null } | null>(null);
@@ -304,12 +305,8 @@ export function ActionConfirmCard({
             <AlertDescription className="space-y-2">
               <p>{card.unknown_cost_warning ?? formatUnknownCostWarning(card.max_launch_usd, card.daily_cap_usd)}</p>
               <div className="flex items-center gap-2 pt-1">
-                <Checkbox
-                  id="ack-unknown-cost"
-                  checked={ackUnknownCost}
-                  onCheckedChange={(v) => setAckUnknownCost(v === true)}
-                />
-                <Label htmlFor="ack-unknown-cost" className="cursor-pointer text-xs font-medium">
+                <Checkbox id={ackId} checked={ackUnknownCost} onCheckedChange={(v) => setAckUnknownCost(v === true)} />
+                <Label htmlFor={ackId} className="cursor-pointer text-xs font-medium">
                   I acknowledge the estimated cost is unknown and unpriced models are never treated as $0
                 </Label>
               </div>

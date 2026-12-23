@@ -155,6 +155,34 @@ describe('Studio prepares isolated configurations', () => {
     intent.kind = 'sdk';
     expect(studioSetupError(study, plan)).toBeTruthy();
   });
+  it('pins only a unique offered Codex default on a new published-tool comparison', () => {
+    const { study, inventory, intent } = pilot();
+    const target = 'kit.tools.search';
+    const service = 'kit.cap_gateway.coding_astra';
+    intent.kind = 'tool';
+    intent.harness = 'codex';
+    intent.target = target;
+    const agent = { harness: 'codex' as const, model: service };
+    const model = { harness: 'codex' as const, service, destinations: [], fallbacks: [] };
+    const published = { ...inventory.published, agents: [agent], models: [model], tools: [target] };
+    const inherited = publishedToolComparison(study, [target])!;
+    expect(publishedToolComparison(study, [target], published)).toStrictEqual({
+      ...inherited,
+      current_model: 'openai/' + service,
+      reasoning_effort: 'high',
+    });
+    for (const patch of [{ models: [] }, { agents: [agent, agent] }, { models: [model, model] }]) {
+      expect(publishedToolComparison(study, [target], { ...published, ...patch })).toStrictEqual(inherited);
+    }
+    study.arms_plan = inherited;
+    expect(publishedToolComparison(study, [target], published)).toBeNull();
+    study.arms_plan = null;
+    intent.harness = 'claude-code';
+    expect(publishedToolComparison(study, [target], published)).toStrictEqual({
+      ...inherited,
+      job_key: 'cap_harbor_regression',
+    });
+  });
   it('requires an exact service and the three read tools, never the whole Genie One service', async () => {
     const { study, inventory, intent } = pilot();
     intent.kind = 'tool';

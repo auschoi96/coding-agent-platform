@@ -1464,7 +1464,12 @@ describe('Studio task builder', () => {
 });
 
 describe('Pick from workspace', () => {
-  function mountPicker(mode: 'studio' | 'single' | 'wizard' = 'studio') {
+  function mountPicker(
+    mode: 'studio' | 'single' | 'wizard' = 'studio',
+    examples: { exampleId: string; label: string; retentionExpiresAt?: string | null }[] = [
+      { exampleId: 'fix-sql', label: 'good' },
+    ]
+  ) {
     const dom = installTestDom();
     const replaceState = vi.fn();
     Object.assign(dom.windowTarget, {
@@ -1486,7 +1491,7 @@ describe('Pick from workspace', () => {
         notes: [],
       },
     });
-    jsonState.set('examples', { data: { examples: [{ exampleId: 'fix-sql', label: 'good' }], runs: [] } });
+    jsonState.set('examples', { data: { examples, runs: [] } });
     const mounted = mountReact(
       <MemoryRouter initialEntries={['/benchmarks?tab=create']}>
         <BenchmarksPage
@@ -1589,6 +1594,70 @@ describe('Pick from workspace', () => {
       result,
       intakeSummary: exampleId ? { exampleId } : null,
     });
+
+  it('omits expired active rows and drops a checked example when it expires while the picker is open', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-22T08:00:00Z'));
+    const ui = mountPicker('studio', [
+      { exampleId: 'fix-sql', label: 'good', retentionExpiresAt: '2026-12-21T23:59:59-08:00' },
+      { exampleId: 'expiring', label: 'partly', retentionExpiresAt: '2026-12-22T00:00:01-08:00' },
+      { exampleId: 'valid', label: 'bad', retentionExpiresAt: '2026-12-23T08:00:00Z' },
+      { exampleId: 'new', label: 'good', retentionExpiresAt: null },
+    ]);
+    await ui.click('existing');
+    expect(ui.container.textContent).not.toContain('fix-sql');
+    ui.change('existing-example-expiring');
+    ui.change('existing-example-valid');
+    ui.change('existing-example-new');
+    await act(async () => vi.advanceTimersByTimeAsync(1000));
+    expect(ui.container.textContent).not.toContain('expiring');
+    await ui.click('existing-add-selected');
+    expect(ui.onSelectMany).toHaveBeenCalledExactlyOnceWith(['valid', 'new']);
+    expect(ui.onSelect).not.toHaveBeenCalled();
+    await ui.click('workspace');
+    await ui.review(0);
+    expect(ui.props('intake-example-id').value).toBe('fix-sql-2');
+    expect(ui.request).not.toHaveBeenCalled();
+  });
+
+  it('checks expiry again when a background tab resumes before its timer fires', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2026-12-22T08:00:00Z'));
+    const ui = mountPicker('studio', [
+      { exampleId: 'expiring', label: 'bad', retentionExpiresAt: '2026-12-22T08:01:00Z' },
+      { exampleId: 'valid', label: 'good', retentionExpiresAt: null },
+    ]);
+    await ui.click('existing');
+    const addOne = capturedButtons.filter((button) => button.text === 'Add example expiring').at(-1);
+    ui.change('existing-example-expiring');
+    ui.change('existing-example-valid');
+    vi.setSystemTime(new Date('2026-12-22T08:01:00Z'));
+    addOne!.onClick!();
+    expect(ui.onSelect).not.toHaveBeenCalled();
+    await ui.click('existing-add-selected');
+    expect(ui.onSelectMany).toHaveBeenCalledExactlyOnceWith(['valid']);
+  });
+
+  it.each(['old', 'no-longer-listed'])('does not restore the unavailable primary %s on the generation step', (id) => {
+    jsonState.set('examples', {
+      data: {
+        examples: [
+          { exampleId: 'old', label: 'bad', retentionExpiresAt: '2000-01-01T00:00:00Z' },
+          { exampleId: 'valid', label: 'good', retentionExpiresAt: null },
+        ],
+        runs: [],
+      },
+    });
+    onTestFinished(() => jsonState.clear());
+    const html = renderToStaticMarkup(
+      <MemoryRouter>
+        <BenchmarksPage initialState={{ step: 3, primaryExampleId: id }} />
+      </MemoryRouter>
+    );
+    expect(html).toContain('A selected example is unavailable or has expired');
+    expect(html).not.toContain(`<option value="${id}"`);
+    expect(html).toContain('<option value="valid"');
+  });
 
   it('reviews selections by source and session, disambiguates IDs, and blocks invalid or duplicate edits before POST', async () => {
     const ui = mountPicker();
@@ -1780,6 +1849,52 @@ describe('Pick from workspace', () => {
     expect(ui.posts()[0].sourceSessionId).toBe(source === 'manual' ? 'My:manual' : 'Fix.SQL');
     expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith(source === 'manual' ? 'my-manual' : 'fix-sql-2');
     expect(ui.onSelectMany).not.toHaveBeenCalled();
+  });
+
+  it('recovers a lost single submission with its original ID, then retries just a failed run with a fresh ID', async () => {
+    const ui = mountPicker();
+    await ui.click('workspace-single-0');
+    ui.request
+      .mockRejectedValueOnce(new Error('Lost response'))
+      .mockResolvedValueOnce(started(31))
+      .mockResolvedValueOnce(ended(31, null, 'FAILED'))
+      .mockResolvedValueOnce(started(32))
+      .mockResolvedValueOnce(ended(32, 'corrected'));
+    await ui.click('workspace-intake');
+    expect(ui.container.textContent).toContain('Resume with the same request');
+    expect(ui.posts()[0].intakeRequestId).toEqual(expect.any(String));
+    expect(ui.onSelect).not.toHaveBeenCalled();
+    await ui.click('workspace-intake');
+    expect(ui.posts()[1]).toEqual(ui.posts()[0]);
+    expect(ui.container.textContent).toContain('Retry failed session');
+    expect(ui.onSelect).not.toHaveBeenCalled();
+    ui.change('workspace-example-0', 'corrected');
+    await ui.click('workspace-intake');
+    expect(ui.posts()).toHaveLength(3);
+    expect(ui.posts()[2].intakeRequestId).not.toBe(ui.posts()[0].intakeRequestId);
+    expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith('corrected');
+    expect(ui.replaceState).not.toHaveBeenCalled();
+  });
+
+  it('never attaches another example from a mismatched single receipt or starts a new job to check status', async () => {
+    const ui = mountPicker();
+    ui.change('workspace-manual-id', 'Private:One');
+    await ui.click('workspace-manual-review');
+    ui.request
+      .mockResolvedValueOnce(Response.json({ run: 33, exampleId: 'other' }))
+      .mockResolvedValueOnce(started(34))
+      .mockResolvedValueOnce(ended(33, 'private-one'))
+      .mockResolvedValueOnce(ended(34, 'other'))
+      .mockResolvedValueOnce(ended(34, 'private-one'));
+    await ui.click('workspace-intake');
+    expect(ui.request).toHaveBeenCalledTimes(1);
+    await ui.click('workspace-intake');
+    expect(ui.posts()[1]).toEqual(ui.posts()[0]);
+    await ui.click('benchmark-retry-status');
+    expect(ui.onSelect).not.toHaveBeenCalled();
+    await ui.click('benchmark-retry-status');
+    expect(ui.posts()).toHaveLength(2);
+    expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith('private-one');
   });
 
   it('passes only successful examples into generation even before the refreshed example list catches up', async () => {

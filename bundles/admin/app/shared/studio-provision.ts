@@ -3,6 +3,18 @@ import type { StudioExecution, StudioInventory, StudyScope } from './studio-read
 import type { StudyArmDraft, StudyArmsPlan } from './study-types';
 import { MAX_EVAL_ATTEMPTS } from './action-types';
 
+// Pin only a unique, published and offered service. Never rewrite an existing
+// plan, infer a destination from its name or change the Job for legacy studies.
+export function codexDefaults(published?: StudioInventory['published']) {
+  const codex = published?.agents.filter(({ harness }) => harness === 'codex');
+  const service = codex?.length === 1 && codex[0].model;
+  if (!service || published?.models?.filter((m) => m.service === service && m.harness === 'codex').length !== 1) return;
+  return {
+    current_model: 'openai/' + service,
+    ...(service.endsWith('.cap_gateway.coding_astra') && { reasoning_effort: 'high' as const }),
+  };
+}
+
 export function ontologyRequested(
   study: Pick<StudyScope, 'purpose_brief'> & Partial<Pick<StudyScope, 'claims_matrix'>>
 ) {
@@ -99,6 +111,7 @@ export function suggestInstalledSetup(study: StudyScope, inventory: StudioInvent
   if (!candidate) return;
   const plan: StudyArmsPlan = {
     job_key: intent.harness === 'codex' ? 'cap_harbor_codex' : 'cap_harbor_regression',
+    ...(intent.harness === 'codex' && codexDefaults(inventory.published)),
     attempts,
     n_concurrent: 2,
     shipped_components: 'none',

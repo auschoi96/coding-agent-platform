@@ -6,7 +6,7 @@ import fs, { readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Application, Request, Response } from 'express';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   buildCanonicalByoStudyArmsPlan,
   canonicalJsonStringify,
@@ -33,6 +33,9 @@ import {
   validateSubagentsDirPath,
 } from '@app/server/actions/broker';
 import type { ApiCall, AsUser, SqlRunner } from '@app/server/install-record';
+import * as installRecord from '@app/server/install-record';
+import * as volume from '@app/server/volume-stream';
+import { matchesInstalledScoring } from '@app/server/assistant/installed-metrics';
 import type { KitEnv } from '@app/server/kit';
 import {
   computeStudyLockDigest,
@@ -42,7 +45,7 @@ import {
   registerStudyRoutes,
   validateAndPrepareByoStudyConfigStage,
 } from '@app/server/studies';
-import type { MetricTemplateSpec } from '@app/server/metric-template';
+import { compileMetricTemplatesToTaskArtifacts, type MetricTemplateSpec } from '@app/server/metric-template';
 
 const STUDIES_REPO_ROOT = path.resolve(process.cwd(), '../../..');
 
@@ -195,6 +198,36 @@ function makeValidEnv(): StudyEnvironmentSpec {
   return { mode: 'default_ubuntu', base_image: 'ubuntu:24.04', allowed_cli_executables: [] };
 }
 
+// Exercise the real seal verifier against a local, manifest-bound manual task.
+afterEach(() => vi.restoreAllMocks());
+function installManualCase(metrics: unknown, suite: string, slug: string) {
+  const result = compileMetricTemplatesToTaskArtifacts(metrics);
+  if (!result.ok || !result.value.collectorsJsonText) throw new Error('Bad manual fixture.');
+  const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+  const task = 'tasks/custom/' + slug;
+  const files = new Map([
+    ['evals/harbor/' + suite, 'tasks:\n- path: ' + task + '\n'],
+    ['evals/harbor/' + task + '/task.toml', '[task]\nname = "custom/' + slug + '"\n'],
+    ['evals/harbor/' + task + '/tests/metrics.json', result.value.metricsJsonText],
+    ['evals/harbor/' + task + '/tests/collectors.json', result.value.collectorsJsonText],
+  ]);
+  const manifest = [...files.keys()]
+    .sort()
+    .map((name) => '100644 ' + hash(files.get(name)!) + ' ' + name + '\n')
+    .join('');
+  files.set('INPUTS', manifest);
+  const record = { status: 'finished', environment: 'prod', release: hash('release'), inputs_digest: hash(manifest) };
+  const root = '/Volumes/test_cat/cap_ops/inputs/prod/' + record.inputs_digest + '/';
+  vi.spyOn(installRecord, 'databricksRequest').mockImplementation((method, path) => {
+    if (method !== 'GET' || path !== '/api/2.0/workspace/export') throw new Error('Unexpected request');
+    return Promise.resolve({ content: Buffer.from(JSON.stringify(record)).toString('base64') });
+  });
+  vi.spyOn(volume, 'readVolumeStreamBounded').mockImplementation((path) => {
+    if (!path.startsWith(root)) throw new Error('Unexpected volume path');
+    return Promise.resolve(Buffer.from(files.get(path.slice(root.length))!));
+  });
+}
+
 function makeValidArms(): StudyArmsPlan {
   return {
     job_key: 'cap_harbor_regression',
@@ -305,6 +338,7 @@ describe('Isolated candidate study plans', () => {
   });
 
   it('seals only after OBO checks and a separate SP lookup of the exact accelerated image', async () => {
+    installManualCase(makeValidMetrics(), makeValidMatrix().suite_name!, makeValidMatrix().rows[0].task_slug);
     const card = makeValidCard();
     const row: Record<string, string> = {
       study_id: 'sample',
@@ -379,6 +413,62 @@ describe('Isolated candidate study plans', () => {
 });
 
 describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
+  it.each([true, false])(
+    'checks the reviewed ratio threshold against the installed gate before sealing (linked %s)',
+    async (linked) => {
+      const metrics = [{ ...makeValidMetrics()[0], gating_threshold: 0.5 }];
+      const compiled = compileMetricTemplatesToTaskArtifacts(metrics);
+      if (!compiled.ok || !compiled.value.collectorsJsonText) throw new Error('Invalid ratio fixture');
+      const { metricsJsonText, collectorsJsonText } = compiled.value;
+      const matrix = makeValidMatrix();
+      const row = matrix.rows[0];
+      if (linked) row.required_metrics = ['schema_gates'];
+      installManualCase(metrics, matrix.suite_name!, row.task_slug);
+      const card = makeValidCard();
+      const record: Record<string, string> = {
+        study_id: 'sample',
+        status: 'card_locked',
+        revision_num: '2',
+        value_card_json: JSON.stringify(card),
+        value_card_digest: computeValueCardDigest(card),
+        subject_json: JSON.stringify({ example_ids: [] }),
+      };
+      const writes: Record<string, string>[] = [];
+      const { app, dispatch } = createFakeApp();
+      registerStudyRoutes(app, (_req, fn) => fn(), BASE_ENV, {
+        readDenylistObo: () => Promise.resolve([]),
+        oboRunSql: (statement, params = {}) => {
+          if (statement.includes('current_user()')) return Promise.resolve([['tester@example.com']]);
+          if (statement.includes('is_account_group_member')) return Promise.resolve([['true']]);
+          if (statement.includes('INSERT INTO')) {
+            writes.push(params);
+            return Promise.resolve([]);
+          }
+          return Promise.resolve([STUDY_SPECS_EXPLICIT_COLUMNS.map((key) => record[key] ?? '')]);
+        },
+      });
+      const seal = () =>
+        dispatch('POST', '/api/cc/studies/sample/lock-study', {
+          headers: { 'content-type': 'application/json', 'x-cap-request': '1' },
+          body: { metrics, claims_matrix: matrix, environment: makeValidEnv(), arms_plan: makeValidArms() },
+        });
+      for (const rule of ['schema_gates >= 1', 'schema_gates <= 0.5', 'all required checks pass']) {
+        row.gating_reward_rule = rule;
+        expect(matchesInstalledScoring(row, metrics, metricsJsonText, collectorsJsonText)).toBe(false);
+        const refused = await seal();
+        expect(refused.status).toBe(409);
+        expect(refused.body).toHaveProperty('error', expect.stringMatching(/pass rule/));
+        expect(row.gating_reward_rule).toBe(rule);
+        expect(writes).toHaveLength(0);
+      }
+      row.gating_reward_rule = 'schema_gates >= 0.5';
+      expect(matchesInstalledScoring(row, metrics, metricsJsonText, collectorsJsonText)).toBe(true);
+      expect((await seal()).status).toBe(200);
+      expect(writes).toHaveLength(1);
+      expect(JSON.parse(writes[0].claims_matrix_json)).toEqual(matrix);
+    }
+  );
+
   it('round-trips explicit gates in order and preserves legacy rows without adding a field', () => {
     const matrix = makeValidMatrix();
     expect(validateClaimsMatrix(matrix)).toStrictEqual(matrix);
@@ -1053,6 +1143,65 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       expect(storedRows).toHaveLength(2);
       expect(storedRows[1].status).toBe('card_locked');
     }
+    // A manual collector-only plan can still seal below. Neither the same
+    // proof checkboxes nor omitting explicit links can exempt test-backed cases.
+    const gate: MetricTemplateSpec = {
+      schema_version: 1,
+      template_id: 'rows',
+      name: 'rows',
+      description: 'Every row appears.',
+      kind: 'gating',
+      direction: 'higher_is_better',
+      range: [0, 1],
+      source: 'tests',
+      unit: null,
+    };
+    const installed = vi.spyOn(installRecord, 'databricksRequest').mockRejectedValue(new Error('Unavailable'));
+    try {
+      for (const origin of ['from_session', 'from_pr', 'uploaded'] as const) {
+        const row = { ...matrix.rows[0], origin, required_metrics: undefined, gating_reward_rule: 'rows == 1' };
+        for (const mixed of [false, true]) {
+          const result = await dispatch('POST', '/api/cc/studies/sdk-value-study/lock-study', {
+            headers: csrfHeaders,
+            body: {
+              metrics: mixed ? [gate, ...metrics] : [gate],
+              claims_matrix: {
+                ...matrix,
+                rows: [
+                  mixed
+                    ? {
+                        ...row,
+                        required_metrics: ['rows', 'schema_gates'],
+                        gating_reward_rule: 'rows == 1 && schema_gates >= 1',
+                      }
+                    : row,
+                ],
+              },
+              environment,
+              arms_plan: armsPlan,
+            },
+          });
+          expect(result.status).toBe(409);
+          expect(result.body).toHaveProperty('error', expect.stringMatching(/reviewed scoring rules/));
+          expect(storedRows).toHaveLength(2);
+        }
+      }
+      expect(installed).toHaveBeenCalledTimes(6);
+    } finally {
+      installed.mockRestore();
+    }
+    installManualCase(metrics, matrix.suite_name!, matrix.rows[0].task_slug);
+    const changedThreshold = await dispatch('POST', '/api/cc/studies/sdk-value-study/lock-study', {
+      headers: csrfHeaders,
+      body: {
+        metrics: [{ ...metrics[0], gating_threshold: 0.5 }],
+        claims_matrix: matrix,
+        environment,
+        arms_plan: armsPlan,
+      },
+    });
+    expect(changedThreshold.status).toBe(409);
+    expect(storedRows).toHaveLength(2);
     const lockedStudyRes = await dispatch('POST', '/api/cc/studies/sdk-value-study/lock-study', {
       headers: csrfHeaders,
       body: { metrics, claims_matrix: matrix, environment, arms_plan: armsPlan },
@@ -1776,6 +1925,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       },
       arms_plan: canonicalArms,
     };
+    installManualCase(sealBody.metrics, sealBody.claims_matrix.suite_name, sealBody.claims_matrix.rows[0].task_slug);
     const seal = (arms_plan: StudyArmsPlan) =>
       app.dispatch('POST', '/api/cc/studies/byo-study-1/lock-study', {
         headers: csrfHeaders,

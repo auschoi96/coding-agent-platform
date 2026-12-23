@@ -13,6 +13,8 @@ import {
 } from '../../shared/study-types';
 import { validateMetricTemplates } from '../metric-template';
 import { lookupPlanError, lookupSpec } from './study-lookup';
+import { codexDefaults } from '../../shared/studio-provision';
+import type { StudioInventory } from '../../shared/studio-readiness';
 import {
   assertStudyAttemptText,
   validateArmsPlan,
@@ -26,11 +28,11 @@ export const STUDY_DESIGN_GUIDE =
   '{"mode":"current","harness":"claude-code","attempts":5,"execution":{"kind":"offline","verification":"offline"},"evidence":"User reported duplicate rows in weekly exports.","checks":[{"name":"unique_rows","description":"Each order appears exactly once.","required":true,"verify":"Compare exported IDs to a separate fixture of expected orders.","fail":"An order is missing or repeated."}],"tasks":[{"slug":"deduplicate-orders","work":"bug fix","goal":"Fix weekly exports when an order has two shipments.","checks":["unique_rows"]}]}\n' +
   'Use current for a first measurement or compare for a requested comparison. Choose claude-code or codex. ' +
   'Set attempts to the requested integer per task per setup (1–5, default 5). Keep plan and evidence consistent with it. ' +
-  'Optional execution describes requested capabilities only. Choose kind offline, sdk, factory, tool, skill or workspace and verification offline, clean_install or live_workspace. For an SDK or kit use sdk with the requested package name, for skills use skill and the versioned name. For Unity Ontology use tool with target "Unity Ontology". For other tools use their full published service name. Specify harness only at the top level. Never infer availability or proof from a request. ' +
+  'Optional execution describes requested capabilities only. Choose kind offline, sdk, factory, tool, skill, workspace or data and verification offline, clean_install or live_workspace. For an SDK or kit use sdk with the requested package name, for skills use skill and the versioned name. For a comparison of two data representations or restricted readers with the same tools, always use mode compare, execution kind data and verification live_workspace. Omit lookup. This is a design for review even before sources are connected. For access to Unity Ontology versus no access use tool with target "Unity Ontology". For other tools use their full published service name. Specify harness only at the top level. Never infer availability or proof from a request. ' +
   'Cite the user’s input or authorized examples in evidence. Give 1–5 binary checks with unique lower_snake_case names (letter first, max 64 characters), an observable pass condition (1–200 characters), an independent test and a concrete failure case. ' +
   'Use unique task slugs (lowercase letters, digits, underscores or hyphens, alphanumeric first, max 64 characters). List applicable check names once per task. Cover every check. Each task needs at least one required check. All required checks must pass. Others are report-only. ' +
   'Use a short work type (letters, digits, spaces, underscores or hyphens, alphanumeric first, max 64 characters). Keep the goal and generated acceptance check together within 500 characters. ' +
-  'For knowledge tool comparisons, attach lookup to each source-dependent task, with exactly metric (a required check name), source (published reference with revision or effective date), rule (the withheld business definition) and alternative (a plausible competing interpretation). Use 6–240 characters for each description. Other tasks are controls and omit lookup. Unity Ontology and Genie comparisons need at least one lookup. Use only customer-supported references, ask if missing. Keep the rule out of the goal. ' +
+  'Only when comparing tool access, attach lookup to each source-dependent task, with exactly metric (a required check name), source (published reference with revision or effective date), rule (the withheld business definition) and alternative (a plausible competing interpretation). Use 6–240 characters for each description. Other tasks are controls and omit lookup. A Unity Ontology access comparison needs at least one lookup. Use only authorized business definitions. Never request a private answer key. Keep the rule out of the goal. ' +
   'Propose a draft only. Leave suite selection, proof, candidate setup, saves, locks, launch and approvals to their separate steps.';
 
 const nonempty = z.string().trim().min(1);
@@ -68,7 +70,11 @@ const designSpec = z.strictObject({
 });
 
 /** Compile a reviewable draft only. The caller checks the full intake against G2 and G6. */
-export function compileStudyDesign(raw: unknown, subject: StudySubjectInput): StudyDesign {
+export function compileStudyDesign(
+  raw: unknown,
+  subject: StudySubjectInput,
+  context: { published?: StudioInventory['published'] } = {}
+): StudyDesign {
   const parsed = designSpec.safeParse(raw);
   if (!parsed.success) {
     const field = parsed.error.issues[0].path.join('.') || 'design';
@@ -82,6 +88,8 @@ export function compileStudyDesign(raw: unknown, subject: StudySubjectInput): St
   }
   const { mode, harness, attempts, execution, evidence, checks, tasks } = parsed.data;
   const current = mode === 'current';
+  if (execution?.kind === 'data' && (current || execution.verification !== 'live_workspace'))
+    throw new Error('For a matched data comparison use mode compare, kind data and verification live_workspace.');
   if (!subject.subject_ref?.trim()) throw new Error('A study design requires subject_ref describing the work.');
   if (current && subject.byo_runtime) throw new Error('A BYO runtime requires a comparison study.');
 
@@ -143,6 +151,7 @@ export function compileStudyDesign(raw: unknown, subject: StudySubjectInput): St
       ? validateArmsPlan({
           baseline_only: true,
           job_key: harness === 'codex' ? 'cap_harbor_codex' : 'cap_harbor_regression',
+          ...(harness === 'codex' && codexDefaults(context.published)),
           attempts,
           n_concurrent: 2,
           arms: [],
@@ -220,7 +229,9 @@ function compileMatrix(
     return {
       claim_id: task.claims?.[0] ?? claimIds[required[0].index],
       task_slug: task.slug,
-      origin: subject.example_ids.length ? 'from_session' : 'uploaded',
+      // The same source is used on a combined draft and when completing a
+      // saved card. Manual replay continues to use the session generator.
+      origin: subject.example_ids.length && subject.example_source !== 'summary' ? 'from_session' : 'uploaded',
       work_type: task.work,
       claims_covered: covered,
       prompt_goal: task.goal,

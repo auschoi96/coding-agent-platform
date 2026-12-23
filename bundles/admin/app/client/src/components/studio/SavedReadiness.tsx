@@ -19,7 +19,7 @@ export function SavedReadiness({
   study: StudySpecRevision;
   children?: (canPrepare: boolean, readiness?: StudioReadiness) => ReactNode;
 }) {
-  const { data, loading, error, reload } = useJson<Snapshot>(
+  const { data, loading, error, errorStatus, reload } = useJson<Snapshot>(
     `/api/cc/studies/${encodeURIComponent(study.study_id)}/readiness`
   );
   const current =
@@ -34,9 +34,11 @@ export function SavedReadiness({
         <p role="status">
           {loading
             ? 'Checking what can run…'
-            : data
-              ? 'This study changed. Reopen the latest revision.'
-              : 'I couldn’t check this design. Your saved work is unchanged.'}
+            : errorStatus === 403
+              ? 'Your account cannot check readiness for this study. Ask the owner to verify the setup.'
+              : data
+                ? 'This study changed. Reopen the latest revision.'
+                : 'I couldn’t check this design. Your saved work is unchanged.'}
         </p>
       )}
       {!loading &&
@@ -48,7 +50,7 @@ export function SavedReadiness({
             Recheck readiness
           </Button>
         )}
-      {children?.(current?.canPrepare === true, current ?? undefined)}
+      {errorStatus !== 403 && children?.(current?.canPrepare === true, current ?? undefined)}
     </div>
   );
 }

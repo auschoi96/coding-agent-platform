@@ -6,7 +6,8 @@
 // - get_study_state              (read-only, OBO SQL study_specs_v1 / study_specs_locked_v1 + study_calibration_v1)
 // - propose_study_step           (proposal-only JSON validated via G1/G2/G3/G6; zero DB writes; never approves/applies)
 
-import { studioSetupError } from '../../shared/studio-readiness';
+import { studioSetupError, type StudioInventory } from '../../shared/studio-readiness';
+import { codexDefaults } from '../../shared/studio-provision';
 import { createHash } from 'node:crypto';
 import { tool } from '@anthropic-ai/claude-agent-sdk';
 import { z } from 'zod';
@@ -148,6 +149,9 @@ type TextToolResult = {
 };
 
 export interface StudyToolDeps {
+  evidenceOnly?: boolean;
+  selectedExampleIds?: string[];
+  published?: StudioInventory['published'];
   catalog: string;
   target: string;
   workspaceId?: string;
@@ -799,9 +803,12 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
         const studyId = validateStudyId(args.studyId);
         if (Object.keys(args).some((key) => key !== 'studyId' && key !== 'step'))
           throw new Error('Use the saved case tool to ask about one case.');
+        if (deps.studio && (deps.studio === 'new' || deps.studio.studyId !== studyId))
+          throw new Error('Read only the open study and its current revision.');
+        if (deps.evidenceOnly && (!deps.studio || !args.step || args.step > 7))
+          throw new Error('On an attachment turn read only a design field in the open study.');
         if (args.step === 10) {
-          if (!deps.studio || deps.studio === 'new' || deps.studio.studyId !== studyId)
-            throw new Error('Open the study to discuss its results.');
+          if (!deps.studio) throw new Error('Open the study to discuss its results.');
           const { latest } = await readProposalSnapshot(deps, studyId);
           if (latest.revision_num !== deps.studio.revision)
             throw new Error('Reload this study before discussing results.');
@@ -929,6 +936,8 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           const field = INTERVIEW_FIELDS[args.step - 1];
           if (!field) throw new Error('Choose a study step from 1 to 7.');
           const { latest, row } = await readProposalSnapshot(deps, studyId);
+          if (deps.studio && latest.revision_num !== deps.studio.revision)
+            throw new Error('The open revision has changed. Reload the study before reading it.');
           const column = STUDY_SPECS_EXPLICIT_COLUMNS.indexOf(`${field}_json`);
           const raw = row[column];
           if (raw === undefined) throw new Error('The saved study step is missing from the study snapshot.');
@@ -981,6 +990,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           }
           return result;
         }
+        if (deps.studio) throw new Error('Choose a field of the open revision or request its results.');
         const cols = STUDY_SPECS_EXPLICIT_COLUMNS.join(', ');
         let rows: string[][];
         try {
@@ -1095,6 +1105,15 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             throw new Error('Invalid Step 1 subject fields.');
           }
           const subject = validateStudySubject(raw);
+          if (deps.selectedExampleIds) {
+            const selected = deps.selectedExampleIds;
+            if (subject.example_ids.some((id) => !selected.includes(id)))
+              throw new Error('Use only the attached session examples. Omit any other IDs.');
+            // A model may omit entries. Only the signed-in user's verified
+            // selection can bind a new proposal to registered examples.
+            subject.example_ids = [...selected];
+            if (selected.length) subject.example_source = 'summary';
+          }
           if (!subject.example_ids.length && !subject.subject_ref)
             throw new Error('Describe the workflow or supply an example.');
           if (subject.byo_runtime && subject.subject_kind !== 'byo_agent_runtime')
@@ -1103,7 +1122,9 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           if ('design' in raw) {
             if (subject.subject_kind !== 'workflow' || subject.byo_runtime)
               throw new Error('A combined design is only available for workflow studies.');
-            proposal.design = compileStudyDesign(deps.visibleDraft?.prepare(raw.design) ?? raw.design, subject);
+            proposal.design = compileStudyDesign(deps.visibleDraft?.prepare(raw.design) ?? raw.design, subject, {
+              published: deps.published,
+            });
           }
           const serialized = canonicalJsonStringify(proposal);
           if (
@@ -1249,12 +1270,24 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             };
           }
         } else if (args.step === 5) {
+          const matrix = validateClaimsMatrix(
+            parsed,
+            latest.value_card ? new Set(latest.value_card.claims.map((claim) => claim.claim_id)) : undefined,
+            latest.metrics ?? undefined,
+            deps.studio && !latest.claims_matrix?.rows.length ? 'new_proposal' : 'draft'
+          );
+          if (deps.studio && !matrix.suite_name)
+            matrix.suite_name = latest.claims_matrix?.suite_name ?? `envs/${deps.target}/suites/${studyId}.yaml`;
+          if (deps.studio && latest.subject.example_source === 'summary' && !latest.claims_matrix?.rows.length)
+            matrix.rows = matrix.rows.map((row) =>
+              row.origin === 'from_session' ? { ...row, origin: 'uploaded' } : row
+            );
           proposal = {
             ...base,
             step: 5,
             field: 'claims_matrix',
             before: latest.claims_matrix,
-            payload: validateClaimsMatrix(parsed),
+            payload: matrix,
           };
         } else if (args.step === 6) {
           proposal = {
@@ -1265,12 +1298,22 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             payload: validateEnvironmentSpec(parsed),
           };
         } else {
+          const plan = validateArmsPlan(parsed, deps.catalog);
+          if (
+            plan.job_key === 'cap_harbor_codex' &&
+            !latest.arms_plan &&
+            !plan.current_model &&
+            !plan.arms.some((arm) => arm.kind === 'command' || (arm.agent && arm.agent !== 'codex'))
+          ) {
+            const defaults = codexDefaults(deps.published);
+            if (defaults) Object.assign(plan, defaults);
+          }
           proposal = {
             ...base,
             step: 7,
             field: 'arms_plan',
             before: latest.arms_plan,
-            payload: validateArmsPlan(parsed, deps.catalog),
+            payload: validateArmsPlan(plan, deps.catalog),
           };
           const modeError =
             studyModeError(latest.value_card, proposal.payload) ?? studioSetupError(latest, proposal.payload);

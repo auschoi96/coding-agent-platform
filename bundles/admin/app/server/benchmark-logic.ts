@@ -2,6 +2,7 @@
 // Kept pure and separate from HTTP/SDK calls so every guard is directly unit-tested (matching M7's change-binding.ts).
 
 import { createHash } from 'node:crypto';
+import { redactChangeFileContent } from './changes';
 import { STAGING_ID_RE } from './input-edits';
 import { redactSecrets } from './redact';
 import { canonicalCostPreviewPayload, type PriceEntry } from '../shared/cost-preview';
@@ -101,6 +102,14 @@ export interface ValidatedUpload {
   body: Buffer;
 }
 
+// Intake Job parameters remain in run history even after the upload is deleted.
+export function scrubIntakeMetadata(value: unknown, limit?: number): string {
+  const raw = typeof value === 'string' ? value.trim() : '';
+  // Reuse the server's key-aware JSON scrubber for pasted metadata.
+  const text = raw.startsWith('{') || raw.startsWith('[') ? redactChangeFileContent('metadata.json', raw) : raw;
+  return redactSecrets(text).slice(0, limit);
+}
+
 export function validateUploadInput(input: {
   actionHeader: string | undefined;
   exampleId: unknown;
@@ -130,8 +139,8 @@ export function validateUploadInput(input: {
   if (workType && !WORK_TYPE_RE.test(workType)) {
     return { ok: false, status: 400, error: 'work_type contains disallowed characters' };
   }
-  const suiteGoal = typeof input.suiteGoal === 'string' ? input.suiteGoal.trim().slice(0, 500) : '';
-  const notes = typeof input.notes === 'string' ? input.notes.trim().slice(0, 2000) : '';
+  const suiteGoal = scrubIntakeMetadata(input.suiteGoal, 500);
+  const notes = scrubIntakeMetadata(input.notes, 2000);
   if (!Buffer.isBuffer(input.body) || input.body.length === 0) {
     return { ok: false, status: 400, error: 'upload body must not be empty' };
   }
@@ -202,8 +211,8 @@ export function validateIngestInput(
       sourceSessionId: body.sourceSessionId.trim(),
       label: body.label as BenchmarkLabel,
       workType,
-      suiteGoal: typeof body.suiteGoal === 'string' ? body.suiteGoal.trim().slice(0, 500) : '',
-      notes: typeof body.notes === 'string' ? body.notes.trim().slice(0, 2000) : '',
+      suiteGoal: scrubIntakeMetadata(body.suiteGoal, 500),
+      notes: scrubIntakeMetadata(body.notes, 2000),
     },
   };
 }
@@ -336,8 +345,11 @@ export function validateGenerateInput(
 export function stagingVolumePath(catalog: string, exampleId: string, sourceKind: UploadSourceKind): string {
   if (!PLAIN_CATALOG_RE.test(catalog)) throw new Error('invalid catalog');
   if (!EXAMPLE_ID_RE.test(exampleId)) throw new Error('invalid exampleId');
-  const filename = sourceKind === 'mlflow' ? 'trace.json' : 'session.jsonl';
-  return `/Volumes/${catalog}/cap_evals/upload_inbox/_staging/${exampleId}/${filename}`;
+  if (!UPLOAD_KINDS.includes(sourceKind)) throw new Error('invalid upload kind');
+  // One create-only slot per example, even when two people choose different
+  // formats. Harbor selects the decoder by source kind. JSONL agents also
+  // require this extension when converting the staged file.
+  return `/Volumes/${catalog}/cap_evals/upload_inbox/_staging/${exampleId}/session.jsonl`;
 }
 
 // Minimal fail-closed parser for plain prices.yaml mappings (top-level model key -> indented input/cache_read/output/kind/source).
@@ -690,7 +702,7 @@ export function parseIntakeLogs(logs: string): ParsedIntakeSummary | null {
         return {
           exampleId: parsed.example_id,
           sourceKind: typeof parsed.source_kind === 'string' ? parsed.source_kind : '',
-          harness: typeof parsed.harness === 'string' ? parsed.harness : null,
+          harness: typeof parsed.harness === 'string' ? scrubIntakeMetadata(parsed.harness, 160) : null,
           label: parsed.label,
           stepCount: typeof parsed.step_count === 'number' ? parsed.step_count : null,
           volumePath: typeof parsed.volume_path === 'string' ? parsed.volume_path : null,

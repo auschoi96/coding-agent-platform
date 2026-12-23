@@ -2,6 +2,7 @@ import { useContext, useState, useEffect, useRef } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { KitContext, useJson } from '@/lib/kit';
 import { validateStep7ArmsPlanClient } from '@/lib/studies';
+import { installedStudyTasks } from '@/lib/studio-operations';
 import { setupSuiteUrl } from '@/lib/studio-setup';
 import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
 import { studyTaskDraftMetrics, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
@@ -16,24 +17,7 @@ import { useTaskDraft } from './useTaskDraft';
 // Check the applied suite, not self-reported proof checkboxes. The broker
 // independently verifies the sealed design and its calibration before launch.
 export function taskReadiness(study: StudySpecRevision, data: BenchmarkSuitesResponse | null) {
-  const matrix = study.claims_matrix;
-  if (!data || data.problem || data.proofQueryError || !Array.isArray(data.suites) || !Array.isArray(data.customTasks))
-    return 'unavailable';
-  const suite = data.suites.find((s) => s.suitePath === matrix?.suite_name);
-  if (!suite) return 'missing';
-  if (!suite.isEditable || !matrix?.rows.length) return 'manual';
-  if (!Array.isArray(suite.tasks) || !Array.isArray(suite.unprovenTasks)) return 'unavailable';
-  const tasks = suite.tasks.map((path) => data.customTasks.find((task) => task.taskRelPath === path));
-  const names = new Set(tasks.map((t) => t?.taskSlug));
-  const planned = new Set(matrix.rows.map((row) => row.task_slug));
-  if (names.size !== tasks.length || tasks.some((t) => !t || !planned.has(t.taskSlug))) return 'different';
-  if (names.size < planned.size) return 'partial';
-  if (
-    suite.unprovenTasks.length ||
-    tasks.some((t) => !t?.taskChecksum || !t.oraclePassed || !t.nopFailed || t.proofStatus !== 'proven')
-  )
-    return 'unproven';
-  return 'ready';
+  return installedStudyTasks(study, data).state;
 }
 
 interface Props {
@@ -57,7 +41,8 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach, p
   const [stages, setStages] = useState<DraftStages>(new Map());
   const [batch, setBatch] = useState(false);
   const plan = setup.proposal ?? study.arms_plan;
-  const readiness = taskReadiness(study, suites.data);
+  const check = installedStudyTasks(study, suites.data);
+  const readiness = check.state;
   const checking = suites.loading;
   const valid = validateStep7ArmsPlanClient(study, plan, study.metrics, matrix, study.environment, kit?.catalog);
   const missingSetup = !study.environment || !plan || !valid.ok;
@@ -74,10 +59,7 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach, p
     study.status === 'card_locked' &&
     study.value_card_digest &&
     study.environment?.mode === 'default_ubuntu';
-  const suite = readiness === 'partial' && suites.data?.suites.find((s) => s.suitePath === matrix.suite_name);
-  const installed = new Set(
-    suite ? suites.data?.customTasks.filter((t) => suite.tasks.includes(t.taskRelPath)).map((t) => t.taskSlug) : []
-  );
+  const installed = check.state === 'partial' ? check.installed : new Set<string>();
   const remaining = canBuildFromPlan
     ? matrix.rows.flatMap((row) => {
         if (row.origin !== 'uploaded' || row.proof_status || installed.has(row.task_slug)) return [];
@@ -105,7 +87,13 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach, p
   });
   const reviewTogether = batch && proposals.length > 0 && !pending.length && !stages.size && source === 'plan';
   const showBuilder = build && !reviewTogether && (!canBuildFromExample || source === 'files' || !!draft);
-  const eligibleSetup = !!study.environment && !study.subject.byo_runtime && missingSetup && !hasEdits;
+  const eligibleSetup =
+    !suites.error &&
+    (canBuildFromPlan || readiness === 'ready') &&
+    !!study.environment &&
+    !study.subject.byo_runtime &&
+    missingSetup &&
+    !hasEdits;
   const beginPreparation = async () => {
     if (disabled || hasEdits) return;
     if (pending.length) {
@@ -123,7 +111,7 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach, p
       consumed.current = false;
       return;
     }
-    if (consumed.current || disabled || suites.error || readiness === 'unavailable' || hasEdits) return;
+    if (consumed.current || disabled || hasEdits) return;
     // Queue the continuation only for the explicit lock-and-prepare action.
     // Cancel a discarded render before the first request (including StrictMode).
     let live = true;
@@ -131,7 +119,7 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach, p
       if (!live || consumed.current) return;
       consumed.current = true;
       onPrepared?.();
-      void beginPreparation();
+      if (canBuildFromPlan || eligibleSetup) void beginPreparation();
     });
     return () => {
       live = false;
@@ -169,7 +157,11 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach, p
               : 'Only tested tasks added to this suite can be measured.'}
           </p>
         )}
-        {readiness === 'different' && <p className="text-sm">Check the suite and task names before continuing.</p>}
+        {(readiness === 'different' || readiness === 'manual') && (
+          <p className="text-sm">
+            Review the suite, required checks and report-only metrics in Manual setup before continuing.
+          </p>
+        )}
         {canSeal && plan && (
           <p className="text-sm">
             Each installed task passed the reference test and rejected the empty answer. Locking fixes the setup for

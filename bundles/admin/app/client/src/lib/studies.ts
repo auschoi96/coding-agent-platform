@@ -5,11 +5,16 @@
 // until every required guardrail passes, while server refusals (400/403/409/502) remain authoritative.
 
 import { MAX_EVAL_ATTEMPTS, MAX_SUITE_PATH_CHARS, type EvalJobKey } from '../../../shared/action-types';
-import { GATING_COLLECTOR_PROVENANCES, MAX_REQUESTED_METRICS } from '../../../shared/metric-spec-contract';
+import {
+  GATING_COLLECTOR_PROVENANCES,
+  MAX_REQUESTED_METRICS,
+  METRIC_NAME_RE,
+} from '../../../shared/metric-spec-contract';
 import { calibrationIssue, selectLatestMatchingCalibrationReceipt } from '../../../shared/study-calibration';
 import { studioArmPinError } from '../../../shared/studio-arm-pins';
 import {
   STUDY_ID_RE,
+  matchesRequiredRule,
   studyModeError,
   STUDY_TASK_SLUG_RE,
   findProductivityClaimViolations,
@@ -525,6 +530,10 @@ export function validateStep4MetricsClient(
     }
     if (!m.name.trim()) {
       errors.push(`${prefix}: metric name is required.`);
+    } else if (!METRIC_NAME_RE.test(m.name)) {
+      errors.push(
+        `${prefix}: use up to 64 lowercase letters, digits or underscores. Start the metric name with a letter or digit, for example migration_pass_rate.`
+      );
     } else if (seenNames.has(m.name)) {
       errors.push(`${prefix}: duplicate metric name '${m.name}'.`);
     } else {
@@ -662,6 +671,8 @@ export function validateStep7ArmsPlanClient(
   const matrixCheck = validateStep5ClaimsMatrixClient(matrix, study.value_card, metrics ?? []);
   if (!matrixCheck.ok) {
     errors.push(...matrixCheck.errors.map((e) => `Step 5: ${e}`));
+  } else if (matrix?.rows.some((row) => !matchesRequiredRule(row, metrics ?? []))) {
+    errors.push('Review and save the pass rules in Step 5. They must match the required checks before locking.');
   }
   const envCheck = validateStep6EnvironmentClient(effectiveEnv);
   if (!envCheck.ok) {

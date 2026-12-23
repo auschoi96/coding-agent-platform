@@ -153,9 +153,19 @@ function SetupReview({
   const choiceKey = (item: StudyArmsPlan) => JSON.stringify(item.arms[0]);
   const selected = alternatives.find((item) => choiceKey(item) === choice);
   const suggestion =
-    !workspace.loading && !workspace.error ? publishedToolComparison(study, workspace.data?.mcpServers) : null;
+    !workspace.loading && !workspace.error
+      ? publishedToolComparison(study, workspace.data?.mcpServers, inventory?.published)
+      : null;
   const sdkPlan = proposedSdkComparison(study);
   const plan = chatPlan ?? setup.proposal ?? study.arms_plan ?? suggestedPlan ?? selected ?? suggestion ?? sdkPlan;
+  // A workflow's tool list can arrive before its revision-specific model settings.
+  if (
+    plan === suggestion &&
+    suggestion?.job_key === 'cap_harbor_codex' &&
+    study.subject.subject_kind === 'workflow' &&
+    !inventory
+  )
+    return <p role="status">Check the published Codex settings before locking this comparison.</p>;
   const validate = (proposed: StudyArmsPlan | null) =>
     validateStep7ArmsPlanClient(study, proposed, study.metrics, study.claims_matrix, study.environment, catalog);
   const valid = validate(plan);
@@ -275,6 +285,12 @@ function SetupReview({
         </p>
       )}
       <h3 className="font-semibold">{configurations.join(' compared with ')}</h3>
+      {plan.current_model && (
+        <p className="break-all">
+          Current model · {plan.current_model}
+          {plan.reasoning_effort === 'high' && ' · High reasoning'}
+        </p>
+      )}
       <p>
         {tasks} verified {tasks === 1 ? 'case' : 'cases'} × {plan.attempts}{' '}
         {plan.attempts === 1 ? 'attempt' : 'attempts'} × {configurations.length}{' '}

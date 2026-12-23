@@ -54,7 +54,13 @@ export function exampleIdIssue(id: string, reserved: string[]) {
 }
 
 // A rejected request can be skipped. A lost response could still have started a job.
-export class IntakeRejected extends Error {}
+export class IntakeRejected extends Error {
+  readonly status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.status = status;
+  }
+}
 
 export async function ingestSession(
   session: WorkspaceSession,
@@ -73,10 +79,16 @@ export async function ingestSession(
     }),
     signal,
   });
-  const body = (await response.json().catch(() => null)) as { run?: number; error?: string } | null;
+  const body = (await response.json().catch(() => null)) as { run?: number; exampleId?: string; error?: string } | null;
   if (response.status >= 400 && response.status < 500 && response.status !== 408)
-    throw new IntakeRejected(body?.error ?? `HTTP ${response.status}`);
-  if (!response.ok || !body?.run || !Number.isSafeInteger(body.run) || body.run <= 0)
+    throw new IntakeRejected(body?.error ?? `HTTP ${response.status}`, response.status);
+  if (
+    !response.ok ||
+    !body?.run ||
+    !Number.isSafeInteger(body.run) ||
+    body.run <= 0 ||
+    (body.exampleId !== undefined && body.exampleId !== fields.exampleId)
+  )
     throw new Error(body?.error ?? 'Could not confirm intake. Check recent runs before retrying.');
   return body.run;
 }

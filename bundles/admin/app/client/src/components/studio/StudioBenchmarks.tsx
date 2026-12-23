@@ -15,8 +15,7 @@ interface ExampleProps {
 }
 
 export function StudioExamples({ ids, onChange, disabled, editing, required }: ExampleProps) {
-  const [picker, setPicker] = useState<'closed' | 'open' | 'hidden'>('closed');
-  const open = picker === 'open';
+  const [open, setOpen] = useState(false);
   const [text, setText] = useState(ids);
   const field = editing ? 'step1-examples' : 'new-example-ids';
   const examples = ids
@@ -27,7 +26,7 @@ export function StudioExamples({ ids, onChange, disabled, editing, required }: E
     const next = Array.from(new Set([...examples, ...selected])).join(', ');
     setText(next);
     onChange(next);
-    setPicker('closed');
+    setOpen(false);
   }
   return (
     <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-4">
@@ -45,9 +44,9 @@ export function StudioExamples({ ids, onChange, disabled, editing, required }: E
             size="sm"
             data-testid="studio-add-example"
             aria-expanded={open}
-            onClick={() => setPicker(open ? 'hidden' : 'open')}
+            onClick={() => setOpen(!open)}
           >
-            {open ? 'Hide session picker' : 'Add a session'}
+            {open ? 'Close session picker' : 'Add a session'}
           </Button>
         )}
       </div>
@@ -74,16 +73,15 @@ export function StudioExamples({ ids, onChange, disabled, editing, required }: E
           placeholder="ex-001, ex-002"
         />
       </details>
-      {picker !== 'closed' && !disabled && (
-        <div hidden={!open}>
-          <BenchmarksPage
-            studio={{
-              kind: 'example',
-              onSelect: (id) => addExamples([id]),
-              onSelectMany: addExamples,
-            }}
-          />
-        </div>
+      {open && !disabled && (
+        <BenchmarksPage
+          studio={{
+            kind: 'example',
+            onSelect: (id) => addExamples([id]),
+            onSelectMany: addExamples,
+            onClose: () => setOpen(false),
+          }}
+        />
       )}
     </div>
   );

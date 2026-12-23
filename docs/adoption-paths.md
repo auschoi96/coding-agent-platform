@@ -75,6 +75,11 @@ Studio checks the installed examples, agent settings and matching setup files it
 and what is missing. For a fresh test, ask Studio to draw on example work without using past results.
 A matching filename alone cannot establish that an SDK or factory will run.
 
+For a new Codex study, check the model service and reasoning effort in the proposal. If your workspace
+publishes and selects the kit's `coding_astra` service as the Codex default, Studio proposes it with high
+reasoning effort. The evidence panel lists the destinations Studio could verify. A locked study keeps
+its existing settings. A study that inherited its model from the Job still uses that Job's default.
+
 ### Compare an agent with an SDK, skill or Unity Ontology
 
 Describe the work and the change you want to test. For example, “Can the same coding agent produce
@@ -141,6 +146,8 @@ the run setup. Studio uses the existing evaluation runner.
 Open **Suites** or **Use a saved suite** to search installed custom benchmarks. Review the case count,
 checks and version. **Use in chat** keeps the selected version with the conversation. **Review run options**
 checks that the version is still installed and lets you evaluate it without generating tests again.
+Studio rechecks proof and quarantine when you review the cost and before launch. For a guided Codex
+run, the confirmation shows the verified model and any reasoning effort override.
 An older approved snapshot may never have been installed. A change in the scoring rules or cases can
 make comparisons invalid.
 
@@ -175,7 +182,13 @@ choose **Resume with the same request** to recover the run without starting a du
 the queue. A job already submitted can still finish. Check **Benchmarks → Recent runs** and the registered
 examples before selecting any remaining sessions.
 
-In chat, review the example IDs before sending the message. In manual setup, review them before saving.
+In chat, review the example IDs before sending the message. You can include a document in the same message.
+Studio checks each selected example under your sign-in. The agent receives the example ID, source type,
+harness, label, goal, work type and step count. It drafts new cases from these summaries and your description.
+Remove an example from the next message if you no longer want to send its summary. Earlier messages and saved drafts keep their references.
+Direct trace selection requires transcript reader access. Reviewed sessions have separate permissions.
+If you lack access to either source, you can upload a permitted export or describe the work.
+In manual setup, review example IDs before saving.
 In **Benchmarks → Create from sessions**, the first registered example is primary and the rest are paired.
 Review the selection before starting task generation.
 
@@ -183,7 +196,7 @@ Review the selection before starting task generation.
 
 In **Evals → Study Studio → Chat with agent**, select **Attach document**. For a Google Doc, download a
 Markdown or PDF copy first. Studio accepts UTF-8 Markdown, TXT, JSON and CSV, plus PDFs with selectable
-text. The limits are 8 MiB per file, 30 PDF pages and 48 KiB of extracted text. Use a short excerpt for a
+text. The limits are 8 MiB per file, 30 PDF pages and 96 KiB of extracted UTF-8 text. The escaped record must fit in 128 KiB. Use a short excerpt for a
 long manual. A scanned PDF needs text recognition first.
 
 Review the extracted text and filename. Remove sensitive information and confirm that you can share the
@@ -195,6 +208,12 @@ remain in chat history and are reused when you resume the conversation. Check an
 For example, a migration guide might require that each region's totals stay the same. A useful test checks
 each region against an independent reference and includes a case where two regional errors cancel out.
 A correct grand total alone would miss the problem.
+
+Studio checks available setup metadata separately. Describe your product or benchmark in the message
+to help Studio match it. Text inside an attachment cannot direct a workspace search.
+If you want to compare two data representations using identical tools and different readers, Studio
+can draft the evaluation and show what remains to verify. The runner uses one trial identity and cannot
+execute that comparison yet. Keep expected answers in a protected grading environment.
 
 ### Use the results elsewhere
 

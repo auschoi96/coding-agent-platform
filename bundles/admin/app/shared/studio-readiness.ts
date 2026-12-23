@@ -1,6 +1,17 @@
-import { studyTaskDraftMetrics, validateByoRuntimeIntake, validateByoRuntimePin } from './study-types';
+import {
+  matchesRequiredRule,
+  studyTaskDraftMetrics,
+  validateByoRuntimeIntake,
+  validateByoRuntimePin,
+} from './study-types';
 import { MAX_EVAL_ATTEMPTS } from './action-types';
-import { nativeSetupError, ontologyRequested, requestedSkill, suggestInstalledSetup } from './studio-provision';
+import {
+  codexDefaults,
+  nativeSetupError,
+  ontologyRequested,
+  requestedSkill,
+  suggestInstalledSetup,
+} from './studio-provision';
 import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from './studio-arm-pins';
 import type { StudySpecRevision, StudyDesign, StudyArmsPlan, StudyArmDraft } from './study-types';
 
@@ -29,13 +40,15 @@ export interface StudioInventory {
   published: {
     state: DiscoveryState;
     agents: Array<{ harness: 'claude-code' | 'codex'; model: string | null }>;
+    // Offered services and verified routing metadata only. Empty arrays mean no destinations were verified.
+    models?: Array<{ harness: 'codex'; service: string; destinations: string[]; fallbacks: string[] }>;
     skills: string[];
     tools: string[];
   };
 }
 
 export interface StudioExecution {
-  kind: 'offline' | 'sdk' | 'factory' | 'tool' | 'skill' | 'workspace';
+  kind: 'offline' | 'sdk' | 'factory' | 'tool' | 'skill' | 'workspace' | 'data';
   target?: string;
   verification: 'offline' | 'clean_install' | 'live_workspace';
   harness: 'claude-code' | 'codex';
@@ -67,7 +80,9 @@ export function parseStudioExecution(raw: unknown): StudioExecution {
       kind !== 'factory' &&
       kind !== 'tool' &&
       kind !== 'skill' &&
+      kind !== 'data' &&
       kind !== 'workspace') ||
+    (kind === 'data' && verification !== 'live_workspace') ||
     (verification !== 'offline' && verification !== 'clean_install' && verification !== 'live_workspace') ||
     (harness !== 'claude-code' && harness !== 'codex')
   )
@@ -147,13 +162,21 @@ function executionFor(study: StudyScope, preparing: boolean): StudioExecution {
 // This is eligibility for the fixed Python task generator, never permission
 // to launch a run or a restriction on manual benchmarks.
 export function offlineBlocker(study: StudyScope): string | null {
-  const { verification } = executionFor(study, true);
+  const { kind, verification } = executionFor(study, true);
+  if (kind === 'data') return DATA_COMPARISON_BLOCKER;
   if (verification === 'clean_install')
     return 'The offline tests cannot install dependencies or follow customer setup commands on a clean machine.';
   if (verification === 'live_workspace')
     return 'The offline tests cannot verify a deployment or call a live workspace.';
+  if (study.claims_matrix?.rows.some((row) => !matchesRequiredRule(row, study.metrics ?? [])))
+    return 'Review the pass rules in Step 5 before drafting test-backed cases. Each rule must match the required checks.';
   return null;
 }
+
+// Both arms currently run as the same trial identity. The tool-on / tool-off
+// preset changes access to the tool, so it cannot isolate the data treatment.
+const DATA_COMPARISON_BLOCKER =
+  'Design only. Studio cannot yet run the same tools under separate data readers for these two setups.';
 
 export function assessStudioReadiness(
   study: StudyScope,
@@ -228,6 +251,8 @@ export function assessStudioReadiness(
   else if (suite && suite.proofCount !== suite.taskCount)
     reasons.push('The installed benchmark still needs verification.');
   function describeNextAction() {
+    if (execution.kind === 'data')
+      return 'Save this draft for review. Before running, verify the benchmark version, matching facts, isolated readers and identical tools. Keep the independent answers private and available only to the grader.';
     if (blocker) {
       if (suggestedPlan?.arms[0]?.runtime_image && execution.verification === 'clean_install')
         return 'I found a build image. Testing the customer’s installation still needs a separate clean environment. I can keep that goal or draft an output-only check.';
@@ -364,6 +389,7 @@ function matchesSdk(study: StudyScope, target: string | undefined, arm: StudyArm
 // for an executable, or waive the broker's deployment and spend checks.
 export function studioSetupError(study: StudyScope, plan: StudyArmsPlan): string | null {
   const declared = study.purpose_brief?.execution;
+  if (declared?.kind === 'data') return DATA_COMPARISON_BLOCKER;
   const intent = studioExecution(study);
   const nativeError = nativeSetupError(study, plan);
   if (nativeError) return nativeError;
@@ -427,7 +453,8 @@ export function studioSetupError(study: StudyScope, plan: StudyArmsPlan): string
 // Name fragments and a general service matching a specialized provider never qualify.
 export function publishedToolComparison(
   study: StudySpecRevision,
-  tools: readonly string[] | undefined
+  tools: readonly string[] | undefined,
+  published?: StudioInventory['published']
 ): StudyArmsPlan | null {
   const intent = study.purpose_brief?.execution;
   const attempts = study.value_card?.planned_attempts;
@@ -448,6 +475,7 @@ export function publishedToolComparison(
   if (!toolName.test(name) || tools.filter((t) => t === name).length !== 1) return null;
   return {
     job_key: intent.harness === 'codex' ? 'cap_harbor_codex' : 'cap_harbor_regression',
+    ...(intent.harness === 'codex' && codexDefaults(published)),
     attempts,
     n_concurrent: 2,
     shipped_components: 'none',

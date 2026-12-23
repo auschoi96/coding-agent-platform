@@ -163,7 +163,7 @@ describe('S6b CSRF and upload validation (size cap, slugs, staging path)', () =>
     }
   });
 
-  it('maps staging filename to trace.json for mlflow and session.jsonl for claude_code/codex', () => {
+  it('uses one create-only slot per ID across all upload formats so intake cannot delete a competing upload', () => {
     expect(stagingVolumePath('example_cat', 'ex_1', 'claude_code')).toBe(
       '/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_1/session.jsonl'
     );
@@ -171,7 +171,7 @@ describe('S6b CSRF and upload validation (size cap, slugs, staging path)', () =>
       '/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_1/session.jsonl'
     );
     expect(stagingVolumePath('example_cat', 'ex_1', 'mlflow')).toBe(
-      '/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_1/trace.json'
+      '/Volumes/example_cat/cap_evals/upload_inbox/_staging/ex_1/session.jsonl'
     );
   });
 
@@ -896,9 +896,29 @@ describe('S6b OBO permission checks before starting Jobs (/ingest and /generate)
     });
     expect(res).toBeUndefined();
     expect(runSql).toHaveBeenCalledWith(
-      'SELECT example_id FROM IDENTIFIER(:tbl) WHERE active = true AND example_id IN (:id0, :id1)',
+      'SELECT example_id FROM IDENTIFIER(:tbl) WHERE active = true ' +
+        'AND (retention_expires_at IS NULL OR retention_expires_at > current_timestamp()) AND example_id IN (:id0, :id1)',
       { tbl: 'example_cat.cap_evals.benchmark_examples', id0: 'ex_1', id1: 'ex_2' }
     );
+  });
+
+  it('refuses a pair with an expired active example but still reserves its ID until retention runs', async () => {
+    const table = 'example_cat.cap_evals.benchmark_examples';
+    const runSql = vi
+      .fn()
+      .mockResolvedValueOnce([['valid']])
+      .mockResolvedValueOnce([['1']]);
+    await expect(
+      assertCanReadActiveExamples(runSql, { table, exampleIds: ['valid', 'expired'] })
+    ).rejects.toMatchObject({
+      status: 404,
+      message: `active example(s) not found in ${table}: expired`,
+    });
+    expect(runSql.mock.calls[0][0]).toContain('retention_expires_at > current_timestamp()');
+    await expect(assertExampleIdAvailable(runSql, { table, exampleId: 'expired' })).rejects.toMatchObject({
+      status: 409,
+    });
+    expect(runSql.mock.calls[1][0]).not.toContain('retention_expires_at');
   });
 
   it('shows a freshly ingested active example (NULL adopted_at/retention_expires_at, created_by set) in the examples list and admits it at /generate', async () => {
@@ -927,8 +947,9 @@ describe('S6b OBO permission checks before starting Jobs (/ingest and /generate)
     expect(listSql).toHaveBeenCalledWith(
       'SELECT example_id, source_kind, harness, label, suite_goal, work_type, notes, volume_path, ' +
         'CAST(step_count AS STRING), CAST(created_at AS STRING), created_by, ' +
-        'CAST(adopted_at AS STRING), CAST(retention_expires_at AS STRING) ' +
-        'FROM IDENTIFIER(:tbl) WHERE active = true ORDER BY created_at DESC LIMIT 200',
+        "CAST(adopted_at AS STRING), replace(date_format(retention_expires_at, 'yyyy-MM-dd HH:mm:ss.SSSXXX'), ' ', 'T') " +
+        'FROM IDENTIFIER(:tbl) WHERE active = true AND (retention_expires_at IS NULL OR retention_expires_at > current_timestamp()) ' +
+        'ORDER BY created_at DESC LIMIT 200',
       { tbl: table }
     );
     expect(examples).toEqual([
@@ -1145,10 +1166,12 @@ describe('PR-I1 P1 #1, #8, #9 unit guards', () => {
         example_id: 'ex_1',
         notes: 'sensitive prompt notes',
         source_session_id: 'sess-private-99',
+        suite_goal: 'Try password=synthetic-field',
         work_type: 'bug-fix',
       })
     ).toEqual({
       example_id: 'ex_1',
+      suite_goal: 'Try password=[REDACTED]',
       work_type: 'bug-fix',
     });
 
@@ -1367,12 +1390,15 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
   it('recovers a lost /ingest response through Jobs and rechecks OBO access on every attempt', async () => {
     let approver = true;
     let readable = true;
+    let canWatch = true;
     const starts: { job_parameters: Record<string, string>; idempotency_token?: string }[] = [];
     const request = vi.fn(({ path, payload }: MockRequestArg) => {
       if (path === '/api/2.0/sql/statements') {
         const stmt = payload?.statement;
         if (stmt === 'SELECT current_user()') return sqlSucceeded([['alice@example.invalid']]);
         if (stmt?.includes('is_account_group_member')) return sqlSucceeded([[String(approver)]]);
+        if (stmt === 'SELECT 1 FROM IDENTIFIER(:tbl) LIMIT 1')
+          return canWatch ? sqlSucceeded([]) : sqlFailed('PERMISSION_DENIED', 'denied');
         if (stmt?.includes('client_session_id = :sid')) return sqlSucceeded(readable ? [['1']] : []);
       }
       if (path === '/api/2.2/jobs/list') return { jobs: [{ job_id: 901, settings: { name: 'cap-benchmark-intake' } }] };
@@ -1417,11 +1443,163 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     approver = true;
     readable = false;
     expect((await post(attempt)).status).toBe(404);
-    expect(starts).toHaveLength(2);
     readable = true;
+    canWatch = false;
+    expect((await post(attempt)).status).toBe(403);
+    expect(starts).toHaveLength(2);
+    canWatch = true;
     expect((await post(input)).status).toBe(200);
     expect(starts[2]).not.toHaveProperty('idempotency_token');
   });
+
+  it.each([
+    [
+      'claude_code',
+      { type: 'user', sessionId: 'synthetic', message: { role: 'user', content: 'raw session content' } },
+    ],
+    [
+      'codex',
+      {
+        type: 'response_item',
+        payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'raw session content' }] },
+      },
+    ],
+    ['mlflow', { data: { spans: [{ attributes: { 'mlflow.spanInputs': JSON.stringify('raw session content') } }] } }],
+    ['agent_turns', null],
+    ['session_review', null],
+  ] as const)(
+    'starts intake for %s with verified identity and returns just the registered summary',
+    async (sourceKind, exported) => {
+      const workspace = sourceKind === 'agent_turns' || sourceKind === 'session_review';
+      const exampleId = 'example-' + sourceKind;
+      const sid = workspace ? 'synthetic:session/01' : '';
+      const body = Buffer.from(JSON.stringify(exported) + '\n');
+      const caller = 'reviewer@example.invalid';
+      const headers = { 'x-cc-action': workspace ? 'ingest' : 'upload' };
+      const notes = 'Review password=synthetic-private-field';
+      const suiteGoal = JSON.stringify({ task: 'Review', api_key: 'synthetic-private-field' });
+      const userRequest = vi.fn(({ path, payload }: MockRequestArg) => {
+        if (path !== '/api/2.0/sql/statements') throw new Error('Only SQL was expected');
+        const stmt = payload?.statement ?? '';
+        if (stmt === 'SELECT current_user()') return sqlSucceeded([[caller]]);
+        if (stmt.includes('is_account_group_member')) return sqlSucceeded([['true']]);
+        if (stmt.includes('= :sid')) return sqlSucceeded([['1']]);
+        return sqlSucceeded([]);
+      });
+      const appRequest = vi.fn(({ path, query }: MockRequestArg) => {
+        if (path === '/api/2.2/jobs/list') {
+          const name = query?.name;
+          return { jobs: [{ job_id: name === 'cap-benchmark-intake' ? 901 : 902, settings: { name } }] };
+        }
+        if (path === '/api/2.2/jobs/run-now') return { run_id: 123 };
+        if (path === '/api/2.2/jobs/runs/get')
+          return {
+            job_id: 901,
+            status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+            tasks: [{ run_id: 124 }],
+          };
+        if (path === '/api/2.2/jobs/runs/get-output')
+          return {
+            logs:
+              'private diagnostics\n' +
+              JSON.stringify({
+                example_id: exampleId,
+                source_kind: sourceKind,
+                label: 'partly',
+                step_count: 3,
+                trajectory_sha256: 'a'.repeat(64),
+                volume_path: '/Volumes/example_cat/cap_evals/benchmark_sessions/' + exampleId,
+              }),
+          };
+        throw new Error('Unexpected app request');
+      });
+      const put = vi.spyOn(globalThis, 'fetch').mockResolvedValue(new Response(null, { status: 204 }));
+      const authenticate = vi.fn();
+      getCallerContextMock.mockReturnValue({ principal: { type: 'user' }, client: { config: { authenticate } } });
+      const { app, invoke } = createTestRouter();
+      registerBenchmarks(
+        app,
+        async (_req, fn) => {
+          getExecutionContextMock.mockReturnValue({ client: { apiClient: { request: userRequest } } });
+          try {
+            return await fn();
+          } finally {
+            getExecutionContextMock.mockReturnValue({ client: { apiClient: { request: appRequest } } });
+          }
+        },
+        env
+      );
+
+      const start = workspace
+        ? await invoke('POST', '/api/cc/benchmarks/ingest', {
+            headers,
+            body: {
+              exampleId,
+              sourceKind,
+              sourceSessionId: sid,
+              label: 'partly',
+              notes,
+              suiteGoal,
+              created_by: 'spoof',
+            },
+          })
+        : await invoke('POST', '/api/cc/benchmarks/upload', {
+            headers,
+            query: {
+              example_id: exampleId,
+              source_kind: sourceKind,
+              label: 'partly',
+              notes,
+              suite_goal: suiteGoal,
+              created_by: 'spoof',
+            },
+            body,
+          });
+      expect(start).toMatchObject({ status: 200, json: { run: 123, exampleId } });
+      if (workspace) {
+        const table = sourceKind === 'agent_turns' ? 'cap_traces.agent_turns' : 'cap_evals.session_review';
+        expect(
+          userRequest.mock.calls.find(([r]) => r.payload?.statement?.includes('= :sid'))?.[0].payload
+        ).toMatchObject({
+          parameters: [
+            { name: 'tbl', value: 'example_cat.' + table },
+            { name: 'sid', value: sid },
+          ],
+        });
+        expect(put).not.toHaveBeenCalled();
+      } else {
+        const name = 'session.jsonl';
+        expect(authenticate).toHaveBeenCalledOnce();
+        expect(put).toHaveBeenCalledWith(
+          expect.stringContaining('/cap_evals/upload_inbox/_staging/' + exampleId + '/' + name + '?'),
+          expect.objectContaining({ method: 'PUT', body: new Uint8Array(body) })
+        );
+      }
+      expect(appRequest.mock.calls[1][0]).toMatchObject({
+        path: '/api/2.2/jobs/run-now',
+        payload: {
+          job_id: 901,
+          job_parameters: {
+            example_id: exampleId,
+            source_kind: sourceKind,
+            source_session_id: sid,
+            created_by: caller,
+            label: 'partly',
+            notes: 'Review password=[REDACTED]',
+            suite_goal: JSON.stringify({ task: 'Review', api_key: '<redacted>' }),
+          },
+        },
+      });
+      const watched = await invoke('GET', '/api/cc/benchmarks/runs/:run', { params: { run: '123' } });
+      expect(watched).toMatchObject({
+        status: 200,
+        json: { job: 'intake', result: 'SUCCESS', intakeSummary: { exampleId, sourceKind, stepCount: 3 } },
+      });
+      expect(JSON.stringify([start, watched, appRequest.mock.calls])).not.toMatch(
+        /private diagnostics|raw session content|synthetic-private-field/
+      );
+    }
+  );
 
   it.each(['WAITING_FOR_RETRY', 'SKIPPED', 'INTERNAL_ERROR', 'TERMINATED'])(
     'reads intake output only when available for run state %s',
@@ -1482,6 +1660,34 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(asUserCalls).toBe(1);
     expect(requestMock).toHaveBeenCalledTimes(1);
     expect(requestMock.mock.calls[0][0].path).toBe('/api/2.0/sql/statements');
+  });
+
+  it('keeps failed intake task errors and unconfirmed summaries out of the run response', async () => {
+    const request = vi.fn(({ path, query }: MockRequestArg) => {
+      if (path === '/api/2.0/sql/statements') return sqlSucceeded([]);
+      if (path === '/api/2.2/jobs/list') {
+        const name = query?.name;
+        return { jobs: [{ job_id: name === 'cap-benchmark-intake' ? 901 : 902, settings: { name } }] };
+      }
+      if (path === '/api/2.2/jobs/runs/get')
+        return {
+          job_id: 901,
+          status: { state: 'TERMINATED', termination_details: { code: 'FAILED' } },
+          tasks: [{ run_id: 99 }],
+        };
+      return { logs: '{"example_id":"ex","label":"good"}', error: 'Parsing failed for private session text' };
+    });
+    getExecutionContextMock.mockReturnValue({ client: { apiClient: { request } } });
+    const { app, invoke } = createTestRouter();
+    registerBenchmarks(app, async (_req, fn) => fn(), env);
+    const result = await invoke('GET', '/api/cc/benchmarks/runs/:run', { params: { run: '98' } });
+    expect(result.json).toMatchObject({
+      job: 'intake',
+      result: 'FAILED',
+      intakeSummary: null,
+      error: 'Session intake did not complete. Check the session source and example ID.',
+    });
+    expect(JSON.stringify(result.json)).not.toContain('private session text');
   });
 
   it('GET /api/cc/benchmarks/examples skips listJobRuns when OBO listActiveExamples fails', async () => {
@@ -1612,14 +1818,19 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('POST /api/cc/benchmarks/upload returns 409 cleanly on PUT 409 without starting intake job and sends ?overwrite=true', async () => {
+  it('refuses to replace an in-flight upload before its example has been registered', async () => {
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValue(
-      new Response(JSON.stringify({ error_code: 'RESOURCE_ALREADY_EXISTS', message: 'already staged' }), {
-        status: 409,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    );
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockImplementation((url) => {
+      const input = url instanceof Request ? url.url : url;
+      if (new URL(input).searchParams.get('overwrite') === 'true')
+        return Promise.resolve(new Response(null, { status: 204 }));
+      return Promise.resolve(
+        new Response(JSON.stringify({ error_code: 'RESOURCE_ALREADY_EXISTS', message: 'already staged' }), {
+          status: 409,
+          headers: { 'Content-Type': 'application/json' },
+        })
+      );
+    });
     const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
       if (path === '/api/2.0/sql/statements' && payload?.statement === 'SELECT current_user()') {
         return Promise.resolve(sqlSucceeded([['alice@example.invalid']]));
@@ -1655,7 +1866,7 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
       expect(res.status).toBe(409);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
       const putUrl = fetchSpy.mock.calls[0][0];
-      expect(typeof putUrl === 'string' ? putUrl : '').toContain('?overwrite=true');
+      expect(typeof putUrl === 'string' ? putUrl : '').toContain('?overwrite=false');
       expect(requestMock.mock.calls.some(([arg]) => arg.path.includes('/jobs/'))).toBe(false);
     } finally {
       errSpy.mockRestore();
@@ -1720,7 +1931,7 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
       expect(res1.status).toBe(200);
       expect(fetchSpy).toHaveBeenCalledTimes(1);
       const [url1, init1] = fetchSpy.mock.calls[0];
-      expect(typeof url1 === 'string' ? url1 : '').toContain('?overwrite=true');
+      expect(typeof url1 === 'string' ? url1 : '').toContain('?overwrite=false');
       const headers1 = init1?.headers as Headers;
       expect(headers1.get('Authorization')).toBe(`Bearer ${oboToken}`);
       expect(headers1.get('X-Databricks-Org-Id')).toBeNull();
@@ -1830,14 +2041,52 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     });
   });
 
-  it('GET /api/cc/benchmarks/sessions queries session_review with $.harness and $.signals.models[0] coalesce', async () => {
+  it.each(['agent_turns', 'session_review'])(
+    'keeps %s selectable when the other source is denied',
+    async (available) => {
+      const visible = sqlSucceeded([
+        ['same-id', 'codex', 'token=private-model', '4', null],
+        [' same-id ', 'other', 'other', '1', null],
+        ['token=private-id', 'other', 'other', '1', null],
+      ]);
+      const denied = sqlFailed('PERMISSION_DENIED', 'private diagnostics');
+      const request = vi
+        .fn()
+        .mockResolvedValueOnce(available === 'agent_turns' ? visible : denied)
+        .mockResolvedValueOnce(available === 'session_review' ? visible : denied);
+      getExecutionContextMock.mockReturnValue({ client: { apiClient: { request } } });
+      const { app, invoke } = createTestRouter();
+      registerBenchmarks(app, async (_req, fn) => fn(), env);
+      const result = await invoke('GET', '/api/cc/benchmarks/sessions');
+      expect(result.json).toEqual({
+        sessions: [
+          {
+            sourceKind: available,
+            sessionId: 'same-id',
+            codingAgent: 'codex',
+            model: 'token=[REDACTED]',
+            turns: 4,
+            lastTime: null,
+          },
+        ],
+        notes: [expect.stringMatching(/^Access denied/)],
+      });
+      expect(JSON.stringify(result.json)).not.toMatch(/private-|private diagnostics/);
+      expect(request).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it('orders both sources by last activity and counts readable turns from the latest review snapshot', async () => {
     const seenStatements: string[] = [];
     const requestMock = vi.fn<(arg: MockRequestArg) => Promise<unknown>>().mockImplementation(({ path, payload }) => {
       if (path === '/api/2.0/sql/statements' && payload?.statement) {
         seenStatements.push(payload.statement);
-        if (payload.statement.includes('client_session_id')) return Promise.resolve(sqlSucceeded([]));
+        if (payload.statement.includes('client_session_id'))
+          return Promise.resolve(sqlSucceeded([['sess-trace-1', 'codex', 'synthetic', '4', '2026-12-01T00:00:00Z']]));
         if (payload.statement.includes('$.signals.models[0]')) {
-          return Promise.resolve(sqlSucceeded([['sess-rev-1', 'claude-code', 'claude-sonnet-4-5', '6']]));
+          return Promise.resolve(
+            sqlSucceeded([['sess-rev-1', 'claude-code', 'claude-sonnet-4-5', '6', '2026-12-02T00:00:00Z']])
+          );
         }
       }
       return Promise.reject(new Error(`Unexpected SQL: ${payload?.statement}`));
@@ -1859,9 +2108,33 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
         codingAgent: 'claude-code',
         model: 'claude-sonnet-4-5',
         turns: 6,
-        lastTime: null,
+        lastTime: '2026-12-02T00:00:00Z',
+      },
+      {
+        sourceKind: 'agent_turns',
+        sessionId: 'sess-trace-1',
+        codingAgent: 'codex',
+        model: 'synthetic',
+        turns: 4,
+        lastTime: '2026-12-01T00:00:00Z',
       },
     ]);
+    expect(body.notes).toEqual([]);
+    expect(seenStatements[0]).toContain('max_by(destination_model, struct(time, request_id))');
+    expect(seenStatements[0]).toContain('ORDER BY max(time) DESC, client_session_id ASC LIMIT 40');
+    expect(seenStatements[0]).not.toMatch(/prompt|reply|tool_results|requester/i);
+    expect(seenStatements[1]).toContain(
+      "array_size(filter(from_json(get_json_object(inputs, '$.transcript'), 'ARRAY<STRUCT<skipped_turns:BIGINT>>')"
+    );
+    expect(seenStatements[1]).toContain('t.skipped_turns IS NULL');
+    expect(seenStatements[1]).not.toMatch(/count\(\*\)|prompt|reply|tool_results|requester/i);
+    expect(seenStatements[1]).toContain(
+      "ORDER BY try_cast(get_json_object(inputs, '$.last_request_at') AS TIMESTAMP) DESC NULLS LAST"
+    );
+    expect(seenStatements[1]).toContain(
+      "try_cast(get_json_object(inputs, '$.queued_at') AS TIMESTAMP) DESC NULLS LAST, sha2(inputs, 256) ASC"
+    );
+    expect(seenStatements[1]).toContain('sid ASC LIMIT 40');
     expect(seenStatements.some((s) => s.includes("coalesce(get_json_object(inputs, '$.harness')"))).toBe(true);
     expect(seenStatements.some((s) => s.includes("coalesce(get_json_object(inputs, '$.signals.models[0]')"))).toBe(
       true
@@ -2019,6 +2292,22 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(calls[0].statement).toContain('= :rule');
     expect(calls[0].statement).toContain('= lower(:harness)');
     expect(calls[0].statement).toMatch(/ORDER\s+BY\s+.+\s+LIMIT\s+40/i);
+
+    // A component match must not truncate the session statistics or search the transcript.
+    for (const part of ['skill:review', 'mcp:query_tool', 'model:cat.gateway.model']) {
+      calls.length = 0;
+      await invoke('GET', '/api/cc/benchmarks/sessions', { query: { part } });
+      expect(calls).toHaveLength(2);
+      expect(calls[0].statement).toContain('GROUP BY client_session_id HAVING bool_or(');
+      expect(calls[1].statement).toContain('QUALIFY row_number()');
+      expect(calls[1].statement).not.toContain(", inputs, ''");
+      if (part.startsWith('mcp:')) {
+        expect(calls[0].statement).toContain('startswith(c.name, :mcpPrefix)');
+        expect(calls[0].parameters).toContainEqual(
+          expect.objectContaining({ name: 'mcpPrefix', value: 'mcp__query_tool__' })
+        );
+      }
+    }
   });
 
   it('B3 approver gate: refuses non-approvers with 403 before staging or run-now on upload, ingest, and generate', async () => {

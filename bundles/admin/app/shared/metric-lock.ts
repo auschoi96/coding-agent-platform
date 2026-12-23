@@ -74,7 +74,7 @@ const SHA256_K = new Uint32Array([
   0xc67178f2,
 ]);
 
-function sha256Utf8Hex(text: string): string {
+export function sha256Utf8Hex(text: string): string {
   const bytes = new TextEncoder().encode(text);
   const bitLen = bytes.length * 8;
   const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;

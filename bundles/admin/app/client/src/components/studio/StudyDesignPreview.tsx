@@ -256,6 +256,7 @@ export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; 
   const { suites, published, runtime } = inventory;
   const plan = study.arms_plan ?? readiness.suggestedPlan;
   const description = setupDescription(plan);
+  const model = published.models?.find((m) => 'openai/' + m.service === plan?.current_model);
   const heading = canPrepare
     ? 'status' in study && study.status === 'card_locked'
       ? 'Success criteria locked'
@@ -269,6 +270,18 @@ export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; 
     >
       <p className="font-semibold">{escapeInvisibleChars(heading)}</p>
       {description && <p>{escapeInvisibleChars(description)}</p>}
+      {execution.kind === 'data' && (
+        <p>
+          Compare the same questions with the same tools on each version of the data. Enabling a tool on just one side
+          would change the comparison.
+        </p>
+      )}
+      {model && (
+        <p>
+          Codex · {escapeInvisibleChars(model.service)}
+          {plan?.reasoning_effort === 'high' && ' · High reasoning'}
+        </p>
+      )}
       <p>{escapeInvisibleChars(action)}</p>
       <details>
         <summary className="cursor-pointer text-link">Review evidence and planned work</summary>
@@ -277,6 +290,13 @@ export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; 
             <strong>Matching benchmarks · {suites.state}</strong>
             {suites.state === 'checked' && !suites.matches.length && ' · No matches found.'}
           </p>
+          {published.models?.map((m) => (
+            <p key={m.service}>
+              {escapeInvisibleChars(m.service)} ·{' '}
+              {m.destinations.map(escapeInvisibleChars).join(', ') || 'Model routing unverified'}
+              {!!m.fallbacks.length && ' · Fallbacks · ' + m.fallbacks.map(escapeInvisibleChars).join(', ')}
+            </p>
+          ))}
           {suites.matches.map((suite) => (
             <p key={suite.name}>
               {escapeInvisibleChars(suite.name)} · {count(suite.taskCount, 'task')} ·{' '}
