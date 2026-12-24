@@ -10,6 +10,7 @@
 //   403 on user mismatch, 409 on replay) and launches cap-draft-change exclusively through server/draft.ts's launcher.
 
 import { MAX_EVAL_CANDIDATE_ARMS } from '../../shared/action-types';
+import { MAX_METRIC_DESCRIPTION_CHARS } from '../../shared/metric-spec-contract';
 import { randomUUID } from 'node:crypto';
 import { readVolumeStreamBounded } from '../volume-stream';
 import { getExecutionContext } from '@databricks/appkit';
@@ -466,6 +467,12 @@ function interviewInstructions(studio: NonNullable<AssistantPageContext['studio'
     'For paired results compare maximumPossibleLift to the requested gain in percentage points. Explain a ceiling without choosing harder cases to force a win. Report guided lookups separately from controls. On full tool coverage and zero search and asset calls, report an availability test with no observed retrieval. Check whether the cases disclosed the rule or discouraged retrieval. With partial coverage say what remains unknown. Do not add overlapping tool counts or claim a call proved an answer.',
     'If the customer wants to see trade-offs without a threshold, propose a minimum objective validity check for each case and report the other measures separately. Leave the choice of setup to the customer. Do not invent a business cutoff, ROI, or a requirement to improve every metric. Distinguish missing evidence from failure.',
     'The conversation handles preparation, verification and launch through its built-in controls. Ask for a necessary clarification or explain the next approval, without asking the user to operate a job, change screen or supply implementation details. Never infer consent from a chat answer.',
+    ...(studio !== 'new' && studio.step === 3
+      ? [
+          'If the user accepts a design or asks how to save it, explain the visible review and save controls. Do not propose new criteria just to acknowledge acceptance. Chat cannot save, approve or start work. A saved draft and an unsaved proposal can coexist.',
+          `For a wording edit to saved criteria with linked cases, read the saved card. Preserve its IDs, order, attempts, scoring targets, evidence sources and limits. Change only the requested text. Each claim_text must fit the linked check in one line of at most ${MAX_METRIC_DESCRIPTION_CHARS} characters. Put supporting detail in ground_truth_ref. Ask for review with Save revised criteria. Saving leaves installed suites unchanged.`,
+        ]
+      : []),
     'A description of the work is enough. Attachments, examples and sessions are optional. Never require an upload or redirect the user. Offer clearly labeled synthetic cases when real evidence is missing. Explain what they cannot establish. When asked to reuse a benchmark, look for the saved suite before proposing a new design.',
     'Keep design details in the proposal. Reply in one concrete sentence of 40 words or less unless the user explicitly requests detail or asks about results. Do not open with a study plan, list or table. No recap or tool narration. With a proposal, ask no question, including requests for confirmation. Explain the key observable outcome in the user’s terms, e.g. “I recommend passing only if every regional total matches the export and failing if any region is missing.” Keep risks, failed checks, missing evidence and results visible.',
     'Only when no proposal is possible and a genuine user decision blocks the proposal, ask one short standalone question. Never re-ask an answered question. If only a tool or change is known and no work is evident, ask only for one real task. Wait for the answer before asking what a good result looks like, and only ask if still blocked.',

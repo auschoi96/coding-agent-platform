@@ -215,6 +215,13 @@ If you want to compare two data representations using identical tools and differ
 can draft the evaluation and show what remains to verify. The runner uses one trial identity and cannot
 execute that comparison yet. Keep expected answers in a protected grading environment.
 
+On a saved draft, choose **Review cases and requirements** to see the proposed suite and the checks
+needed for this comparison. For a draft with linked, unverified cases, use **Edit success criteria**
+to revise the wording without another model call. Keep each pass condition within 200 characters
+and put supporting detail in the independent check. Choose **Review edits**, then **Save revised
+criteria**. A chat reply alone cannot save or approve changes. Saving updates the draft and its
+linked checks together. Installing a suite or starting a run requires a separate decision.
+
 ### Use the results elsewhere
 
 In Step 10, **Download results** saves a versioned JSON summary when verified runs are available. It

@@ -1181,6 +1181,25 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
     expect(user).toContain('Draft the complete current step from the saved context and this evidence');
     expect(user).toContain('Propose the draft for review without a question');
     expect(user).toContain('Every region must appear and match the export.');
+    expect(system).not.toContain('Do not propose new criteria just to acknowledge acceptance');
+    const criteria = await app.invoke('POST', '/api/cc/assistant/chat', {
+      headers: { 'x-forwarded-email': 'reader@example.com' },
+      body: {
+        message: 'How do I save my changes?',
+        pageContext: {
+          pathname: '/evals',
+          studio: { studyId: 'reports', revision: 3, step: 3 },
+        },
+        studyDocument: {
+          name: 'reports.md',
+          text: 'All regions must be covered.',
+        },
+      },
+    });
+    expect(criteria.sseEvents.slice(-1)[0]?.type).toBe('done');
+    expect(system).toContain('Do not propose new criteria just to acknowledge acceptance');
+    expect(system).toContain('one line of at most 200 characters');
+    expect(system).toContain('Saving leaves installed suites unchanged');
   });
 
   it('includes visible project briefs only in the current unsaved design turn, outside discovery and saved history', async () => {

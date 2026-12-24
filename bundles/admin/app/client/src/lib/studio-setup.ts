@@ -24,6 +24,7 @@ export const ChatSetup = createContext<{
   working: boolean;
   otherEdit: boolean;
   dismiss: () => void;
+  editCriteria?: () => void;
 } | null>(null);
 
 // The broker checks the resolved Job arguments. Catch a plain rename or a

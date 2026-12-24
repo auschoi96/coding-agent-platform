@@ -51,7 +51,6 @@ import {
   buildCanonicalByoStudyArmsPlan,
   canonicalJsonStringify,
   isBaselineCard,
-  validateStudyCardInput,
   type StudyArmsPlan,
   type StudyByoConfigStageResult,
   type StudyByoPinStrategy,
@@ -87,10 +86,10 @@ import { StudyReadoutPanel } from './StudyReadoutPanel';
 import type { StudyReadoutLoadState } from './StudyReadoutView';
 import { useStudySubmission } from '@/lib/study-submission';
 import { GuidedSetup } from './GuidedSetup';
-import { SavedReadiness } from './SavedReadiness';
+import { SavedDraftActions, SavedReadiness } from './SavedReadiness';
 import { assessStudioReadiness, studioExecution, type StudioReadiness } from '../../../../shared/studio-readiness';
 import { codexDefaults } from '../../../../shared/studio-provision';
-import { plannedMetrics } from '../../../../shared/studio-metrics';
+import { criteriaRevision } from '@/lib/studio-criteria';
 import { AgentSetup } from './AgentSetup';
 import { SuiteLibrary, SelectedSuite } from './SuiteLibrary';
 import type { ReviewedSuite } from '../../../../shared/studio-suites';
@@ -187,77 +186,6 @@ const DEFAULT_MATRIX: StudyClaimsMatrix = {
   suite_name: '',
   rows: [],
 };
-
-// Corrections to a complete draft can change the wording of existing
-// criteria only. Keep their IDs, measurement goals, attempts and coverage.
-function criteriaStructure(card: StudyValueCard) {
-  return canonicalJsonStringify({
-    ...card,
-    claims: card.claims.map((claim) => ({ ...claim, claim_text: '', ground_truth_ref: '', falsifier_rule: '' })),
-  });
-}
-
-function criteriaRevision(study: StudySpecRevision, proposed: StudyValueCard) {
-  const { value_card: before, metrics, claims_matrix: matrix, purpose_brief: brief } = study;
-  if (!before || study.status !== 'draft' || study.value_card_digest || study.study_lock_digest) return;
-  if (!metrics?.length && !matrix?.rows.length) return { value_card: proposed };
-  const normalized = validateStudyCardInput(proposed);
-  if (!normalized.ok) return;
-  const card = normalized.value;
-  if (
-    study.subject.subject_kind !== 'workflow' ||
-    !study.subject.redaction_checked ||
-    study.subject.byo_runtime ||
-    !brief ||
-    !metrics?.length ||
-    !matrix?.rows.length ||
-    metrics.length !== before.claims.length ||
-    metrics.length !== brief.pillars.length ||
-    criteriaStructure(before) !== criteriaStructure(card)
-  )
-    return;
-  const claimsByMetric = new Map<string, string>();
-  for (const [i, metric] of metrics.entries()) {
-    const pillar = brief.pillars[i];
-    if (
-      metric.source !== 'tests' ||
-      metric.description !== before.claims[i].claim_text ||
-      metric.name !== pillar.title ||
-      metric.description !== pillar.description
-    )
-      return;
-    claimsByMetric.set(metric.name, before.claims[i].claim_id);
-  }
-  // A hand-edited matrix can cover different claims than the checks it
-  // actually scores. Leave custom, proven and lookup cases to manual review.
-  for (const row of matrix.rows) {
-    const required = row.required_metrics;
-    if (row.origin !== 'uploaded' || row.proof_status || row.lookup || !required || !plannedMetrics(row, metrics))
-      return;
-    const names = [...required, ...row.report_only_metrics];
-    if (
-      row.claims_covered.length !== names.length ||
-      row.claim_id !== claimsByMetric.get(required[0]) ||
-      names.some((name) => !row.claims_covered.includes(claimsByMetric.get(name) ?? ''))
-    )
-      return;
-  }
-  const updated = {
-    value_card: card,
-    metrics: metrics.map((metric, i) => ({ ...metric, description: card.claims[i].claim_text })),
-    purpose_brief: {
-      ...brief,
-      pillars: brief.pillars.map((pillar, i) => ({ ...pillar, description: card.claims[i].claim_text })),
-    },
-  };
-  if (
-    validateStep2Client(updated.purpose_brief).ok &&
-    validateStep4MetricsClient(updated.metrics).ok &&
-    validateStep5ClaimsMatrixClient(matrix, card, updated.metrics).ok
-  )
-    return updated;
-  return;
-}
 
 const DEFAULT_ARMS_PLAN: StudyArmsPlan = {
   job_key: 'cap_harbor_regression',
@@ -556,6 +484,17 @@ function StudioContent({
   const current = creatingNew ? null : activeStudy;
   const inChat = canEdit && (mode === 'chat' || (mode === null && (conversational || !current)));
   const visibleChat = inStudio && inChat && conversational;
+  const pendingCardEdit = chatDirty && current?.status === 'draft' && !!current.value_card;
+  // The manual cursor can point to any section. Chat still reviews the same
+  // unlocked criteria, including after a reload or a trip through Manual setup.
+  const interviewStep =
+    conversational &&
+    current?.status === 'draft' &&
+    current.value_card &&
+    current.claims_matrix?.rows.length &&
+    !current.value_card_digest
+      ? 3
+      : activeStep;
 
   // Creation and criteria lock advance the revision within one conversation.
   // Capture the visit before either write, then bind preparation to the locked revision.
@@ -963,8 +902,11 @@ function StudioContent({
     }
   }
 
-  const handleSaveStep = async (patch: Parameters<typeof saveStudyRevision>[1]) => {
-    if (!activeStudy || proposalReview.conflict) return;
+  const handleSaveStep = async (
+    patch: Parameters<typeof saveStudyRevision>[1],
+    source: 'editor' | 'proposal' = 'editor'
+  ) => {
+    if (!activeStudy || proposalReview.conflict || (pendingCardEdit && source === 'editor')) return;
     const expectedRevision = proposalReview.stagedExpectedRevision ?? activeStudy.revision_num;
     setBusy(true);
     setServerError(null);
@@ -982,6 +924,11 @@ function StudioContent({
           patch.metrics &&
           patch.purpose_brief &&
           (canonical.status !== 'draft' ||
+            canonical.value_card_digest ||
+            canonical.study_lock_digest ||
+            canonicalJsonStringify(canonical.claims_matrix) !== canonicalJsonStringify(activeStudy.claims_matrix) ||
+            canonicalJsonStringify(canonical.arms_plan) !== canonicalJsonStringify(activeStudy.arms_plan) ||
+            canonicalJsonStringify(canonical.environment) !== canonicalJsonStringify(activeStudy.environment) ||
             canonicalJsonStringify(canonical.value_card) !== canonicalJsonStringify(patch.value_card) ||
             canonicalJsonStringify(canonical.metrics) !== canonicalJsonStringify(patch.metrics) ||
             canonicalJsonStringify(canonical.purpose_brief) !== canonicalJsonStringify(patch.purpose_brief)))
@@ -1046,7 +993,7 @@ function StudioContent({
     if (
       !activeStudy ||
       busy ||
-      activeStep !== proposal.step ||
+      interviewStep !== proposal.step ||
       hasUnsavedEdits ||
       proposalReview.conflict ||
       proposalReview.reviewState.kind !== 'idle' ||
@@ -1063,16 +1010,20 @@ function StudioContent({
           !proposal.payload.byo_execution_brief &&
           validateStep2Client(proposal.payload).ok
         );
-      case 3:
+      case 3: {
+        const before = activeStudy.value_card;
+        const next = before && criteriaRevision(activeStudy, proposal.payload).patch;
         return (
           !activeStudy.value_card_digest &&
-          (!activeStudy.value_card ||
-            (canonicalJsonStringify(proposal.before) === canonicalJsonStringify(activeStudy.value_card) &&
-              !!criteriaRevision(activeStudy, proposal.payload))) &&
+          (!before ||
+            (canonicalJsonStringify(proposal.before) === canonicalJsonStringify(before) &&
+              !!next &&
+              canonicalJsonStringify(next.value_card) !== canonicalJsonStringify(before))) &&
           Boolean(activeStudy.purpose_brief) &&
           !(activeStudy.subject.byo_runtime && isBaselineCard(proposal.payload)) &&
           validateStep3ValueCardClient(proposal.payload).ok
         );
+      }
       case 4:
         return (
           activeStudy.status === 'card_locked' &&
@@ -1096,21 +1047,22 @@ function StudioContent({
 
   async function acceptProposal(proposal: StudyStepProposal) {
     if (!canAcceptProposal(proposal)) return;
+    const saveReviewed = (patch: Parameters<typeof saveStudyRevision>[1]) => handleSaveStep(patch, 'proposal');
     switch (proposal.step) {
       case 2:
-        return handleSaveStep({ current_step: 3, purpose_brief: proposal.payload });
+        return saveReviewed({ current_step: 3, purpose_brief: proposal.payload });
       case 3: {
         if (!activeStudy?.value_card) return handleLockCard(proposal.payload);
-        const revision = criteriaRevision(activeStudy, proposal.payload);
-        if (revision) return handleSaveStep({ current_step: 3, ...revision });
+        const revision = criteriaRevision(activeStudy, proposal.payload).patch;
+        if (revision) return saveReviewed({ current_step: 3, ...revision });
         return;
       }
       case 4:
       case 5: {
         const metrics = proposal.step === 4 ? proposal.payload : undefined;
         const tasks = proposal.step === 5 ? proposal.payload : proposal.proposedTasks;
-        if (!tasks) return handleSaveStep({ current_step: 5, metrics });
-        return handleSaveStep({
+        if (!tasks) return saveReviewed({ current_step: 5, metrics });
+        return saveReviewed({
           current_step: 6,
           ...(metrics ? { metrics } : {}),
           claims_matrix: tasks,
@@ -1276,7 +1228,9 @@ function StudioContent({
       ? current.status === 'completed'
         ? 10
         : 8
-      : activeStep;
+      : inChat
+        ? interviewStep
+        : activeStep;
   const guidedRun = !!current && inChat && runStep >= 8 && isStudyStatusSealed(current.status);
   const guidedSetup =
     current &&
@@ -1354,6 +1308,12 @@ function StudioContent({
     if (conversational) {
       const dirty = hasUnsavedEdits || hasNewInput || chatDirty;
       const canLeave = () => !busy && (!dirty || window.confirm('Discard unsaved edits and change studies?'));
+      const manualChanges =
+        hasUnsavedEdits &&
+        current?.status === 'draft' &&
+        current.value_card &&
+        !proposalReview.conflict &&
+        proposalReview.reviewState.kind === 'idle';
       function newChat(message = '', suite?: ReviewedSuite) {
         if (!canLeave()) return;
         if (activeStudy) syncDraftsFromStudy(activeStudy);
@@ -1375,7 +1335,8 @@ function StudioContent({
         setSidebar((s) => (s === panel ? null : panel));
       }
       const checkScope =
-        current?.subject.subject_kind === 'workflow' &&
+        current &&
+        (current.subject.subject_kind === 'workflow' || current.purpose_brief?.execution?.kind === 'data') &&
         current.value_card?.claims.length &&
         (current.status === 'draft' || current.status === 'card_locked')
           ? current
@@ -1389,7 +1350,8 @@ function StudioContent({
           ? current
           : null;
       const criteriaOnly = draft && !draft.claims_matrix?.rows.length;
-      function savedActions(canPrepare: boolean, readiness?: StudioReadiness) {
+      function savedActions(eligible: boolean, readiness?: StudioReadiness) {
+        const canPrepare = eligible && current?.purpose_brief?.execution?.kind !== 'data';
         const pending = visibleChat && preparation?.key === activeCalKey ? preparation : undefined;
         if (guidedSetup)
           return (
@@ -1443,10 +1405,14 @@ function StudioContent({
         return (
           <div className="space-y-2 text-sm">
             <h3 className="font-semibold">Review the saved design</h3>
-            <CriteriaSummary card={card} />
             <p>
               {draft.claims_matrix?.rows.length} cases · {draft.metrics?.length ?? 0} checks.
             </p>
+            <SavedDraftActions
+              study={draft}
+              disabled={!visibleChat || busy || chatDirty || hasUnsavedEdits || !!proposalReview.conflict}
+            />
+            <CriteriaSummary card={card} />
             {!canPrepare &&
               draft.purpose_brief?.execution?.kind !== 'data' &&
               assessStudioReadiness(draft).execution.verification !== 'offline' && (
@@ -1572,6 +1538,35 @@ function StudioContent({
               </Button>
             </div>
           </header>
+          {manualChanges && (
+            <div
+              role="status"
+              className="flex flex-wrap items-center gap-2 rounded-lg border border-border p-3 text-sm"
+            >
+              <p>
+                {chatDirty
+                  ? 'You have changes in both places. Undo your manual edits to keep the proposal, or dismiss the proposal in chat to keep editing manually.'
+                  : 'Save or undo your manual edits before revising the criteria in chat.'}
+              </p>
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={busy}
+                data-testid="studio-undo-manual"
+                onClick={() => {
+                  if (
+                    window.confirm(
+                      'Discard all unsaved manual changes to this revision? Your chat and saved design will stay intact.'
+                    )
+                  )
+                    syncDraftsFromStudy(current);
+                }}
+              >
+                Undo manual edits
+              </Button>
+            </div>
+          )}
           <div
             className={
               inChat && sidebar ? 'grid min-w-0 gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(20rem,34%)]' : 'min-w-0'
@@ -2087,7 +2082,6 @@ function StudioContent({
   }
 
   const isStudyLocked = isStudyStatusSealed(activeStudy.status);
-  const pendingCardEdit = chatDirty && activeStudy.status === 'draft' && !!activeStudy.value_card;
   // Step 5 records proofs manually. A missing entry can still have a passing
   // run, so let the user match the staged files before requesting any proof.
   const recoverySlugs = activeStudy.claims_matrix?.rows
@@ -2106,83 +2100,8 @@ function StudioContent({
   );
   const isByoStudy = draftSubject.subject_kind === 'byo_agent_runtime' || Boolean(draftSubject.byo_runtime);
 
-  return workspace(
-    <div className="space-y-4" data-testid="study-studio">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 ref={heading} tabIndex={-1} className="scroll-mt-20 text-xl font-semibold tracking-tight outline-none">
-            Study Studio
-          </h1>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          {!canEdit && <Badge variant="outline">Read-only (eval reader)</Badge>}
-          {canEdit && (
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="new-study-btn"
-              disabled={busy}
-              onClick={() => {
-                if (
-                  (hasUnsavedEdits || chatDirty) &&
-                  !window.confirm('Starting another study can discard unsaved changes. Continue?')
-                )
-                  return;
-                setServerError(null);
-                clearPrefill();
-                setChatDirty(false);
-                setCreatingNew(true);
-                setConversationKey((k) => k + 1);
-                setMode('chat');
-              }}
-            >
-              <Plus className="mr-1.5 size-3.5" aria-hidden="true" />
-              New Study
-            </Button>
-          )}
-        </div>
-      </div>
-
-      {serverError && (
-        <Alert variant="destructive" data-testid="study-server-error">
-          <AlertTitle>Server guardrail refusal</AlertTitle>
-          <AlertDescription className="space-y-1 text-xs">
-            <div>{serverError.error}</div>
-            {serverError.nextAction && <div className="text-muted-foreground">{serverError.nextAction}</div>}
-          </AlertDescription>
-        </Alert>
-      )}
-
-      <StudyProposalReviewBanner
-        reviewState={proposalReview.reviewState}
-        conflict={proposalReview.conflict}
-        nextQuestion={savedQuestion}
-        onDiscardStaged={proposalReview.discardStaged}
-        onDismissReview={proposalReview.dismissReview}
-        onDismissConflict={proposalReview.dismissConflict}
-        onRequestFreshDiff={proposalReview.requestFreshDiff}
-      />
-
-      <StudyGuide
-        key={activeStudy.study_id}
-        studies={studies}
-        activeStudy={activeStudy}
-        activeStep={activeStep}
-        calibrations={trustLoadState.kind === 'ready' ? trustLoadState.calibrations : null}
-        hasUnsavedEdits={hasUnsavedEdits || chatDirty}
-        canEdit={canEdit}
-        busy={busy}
-        reusedNotice={reusedNotice && reusedNotice.studyId === activeStudy.study_id ? reusedNotice : null}
-        onDismissReusedNotice={() => setReusedNotice(null)}
-        onSelectStep={setActiveStep}
-        onResumeStudy={handleResumeStudy}
-        onReuseStudy={handleReuseStudy}
-      />
-
-      <StudyStepRail busy={busy} study={activeStudy} activeStep={activeStep} onSelectStep={setActiveStep} />
-
+  const fields = (
+    <>
       {activeStep === 1 && (
         <Card data-testid="study-step-1">
           <CardHeader>
@@ -2401,7 +2320,7 @@ function StudioContent({
               type="button"
               size="sm"
               data-testid="save-step1-btn"
-              disabled={!canEdit || isStudyLocked || busy || !step1Validation.ok}
+              disabled={!canEdit || isStudyLocked || busy || pendingCardEdit || !step1Validation.ok}
               onClick={() => void handleSaveStep({ current_step: 2, subject: draftSubject })}
             >
               Save Intake &amp; Continue
@@ -2729,7 +2648,7 @@ function StudioContent({
               type="button"
               size="sm"
               data-testid="save-step2-btn"
-              disabled={!canEdit || isStudyLocked || busy || !step2Validation.ok}
+              disabled={!canEdit || isStudyLocked || busy || pendingCardEdit || !step2Validation.ok}
               onClick={() => void handleSaveStep({ current_step: 3, purpose_brief: draftBrief })}
             >
               Save Purpose Brief &amp; Continue
@@ -2738,11 +2657,6 @@ function StudioContent({
         </Card>
       )}
 
-      {activeStep === 3 && pendingCardEdit && (
-        <p role="status" className="text-sm">
-          Finish or dismiss the changes in chat before saving or locking these criteria.
-        </p>
-      )}
       {activeStep === 3 && (
         <ValueCardEditor
           valueCard={draftCard}
@@ -3096,7 +3010,7 @@ function StudioContent({
               type="button"
               size="sm"
               data-testid="save-step6-btn"
-              disabled={!canEdit || isStudyLocked || busy || !step6Validation.ok}
+              disabled={!canEdit || isStudyLocked || busy || pendingCardEdit || !step6Validation.ok}
               onClick={() => void handleSaveStep({ current_step: 7, environment: draftEnvironment })}
             >
               Save Environment &amp; Continue
@@ -3251,6 +3165,93 @@ function StudioContent({
           </CardContent>
         </Card>
       )}
+    </>
+  );
+
+  return workspace(
+    <div className="space-y-4" data-testid="study-studio">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 ref={heading} tabIndex={-1} className="scroll-mt-20 text-xl font-semibold tracking-tight outline-none">
+            Study Studio
+          </h1>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          {!canEdit && <Badge variant="outline">Read-only (eval reader)</Badge>}
+          {canEdit && (
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="new-study-btn"
+              disabled={busy}
+              onClick={() => {
+                if (
+                  (hasUnsavedEdits || chatDirty) &&
+                  !window.confirm('Starting another study can discard unsaved changes. Continue?')
+                )
+                  return;
+                setServerError(null);
+                clearPrefill();
+                setChatDirty(false);
+                setCreatingNew(true);
+                setConversationKey((k) => k + 1);
+                setMode('chat');
+              }}
+            >
+              <Plus className="mr-1.5 size-3.5" aria-hidden="true" />
+              New Study
+            </Button>
+          )}
+        </div>
+      </div>
+
+      {serverError && (
+        <Alert variant="destructive" data-testid="study-server-error">
+          <AlertTitle>Server guardrail refusal</AlertTitle>
+          <AlertDescription className="space-y-1 text-xs">
+            <div>{serverError.error}</div>
+            {serverError.nextAction && <div className="text-muted-foreground">{serverError.nextAction}</div>}
+          </AlertDescription>
+        </Alert>
+      )}
+
+      <StudyProposalReviewBanner
+        reviewState={proposalReview.reviewState}
+        conflict={proposalReview.conflict}
+        nextQuestion={savedQuestion}
+        onDiscardStaged={proposalReview.discardStaged}
+        onDismissReview={proposalReview.dismissReview}
+        onDismissConflict={proposalReview.dismissConflict}
+        onRequestFreshDiff={proposalReview.requestFreshDiff}
+      />
+
+      <StudyGuide
+        key={activeStudy.study_id}
+        studies={studies}
+        activeStudy={activeStudy}
+        activeStep={activeStep}
+        calibrations={trustLoadState.kind === 'ready' ? trustLoadState.calibrations : null}
+        hasUnsavedEdits={hasUnsavedEdits || chatDirty}
+        canEdit={canEdit}
+        busy={busy}
+        reusedNotice={reusedNotice && reusedNotice.studyId === activeStudy.study_id ? reusedNotice : null}
+        onDismissReusedNotice={() => setReusedNotice(null)}
+        onSelectStep={setActiveStep}
+        onResumeStudy={handleResumeStudy}
+        onReuseStudy={handleReuseStudy}
+      />
+
+      <StudyStepRail busy={busy} study={activeStudy} activeStep={activeStep} onSelectStep={setActiveStep} />
+      {pendingCardEdit && (
+        <p role="status" className="text-sm">
+          Finish or dismiss the changes in chat before editing another section. Your criteria are still open there.
+        </p>
+      )}
+      <fieldset className="min-w-0 space-y-4" disabled={pendingCardEdit}>
+        {fields}
+      </fieldset>
     </div>
   );
 }
