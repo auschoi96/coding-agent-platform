@@ -33,10 +33,11 @@ locals {
   kit_tf_required = ["eval_job_deployers", "obs_readers", "model_service_users", "eval_readers", "trace_table"]
   kit_tf_optional = ["extra_model_services", "developer_owned_model_services", "trace_writers", "trace_row_filter_function", "trace_readers",
     "trace_view_days", "sensitive_tool_pattern", "transcript_readers", "grant_policies", "admin_app_name", "secret_recorders",
-  "pilot_model_service_users", "beta_skill_users"]
+  "pilot_model_service_users", "beta_skill_users", "study_reader_model_services"]
   kit_tf_strings = ["trace_table", "trace_row_filter_function", "sensitive_tool_pattern", "admin_app_name"]
   kit_tf_lists = ["eval_job_deployers", "obs_readers", "model_service_users", "eval_readers", "extra_model_services",
-  "developer_owned_model_services", "trace_writers", "trace_readers", "transcript_readers", "secret_recorders", "beta_skill_users"]
+    "developer_owned_model_services", "trace_writers", "trace_readers", "transcript_readers", "secret_recorders", "beta_skill_users",
+  "study_reader_model_services"]
   kit_policy_required   = ["schema", "for_securable_type", "to_principals", "when_condition"]
   kit_policy_strings    = ["schema", "for_securable_type", "when_condition", "comment"]
   kit_policy_attributes = distinct(concat(local.kit_policy_required, local.kit_policy_strings))
@@ -67,6 +68,7 @@ locals {
   )
   kit_not_list = concat(
     [for k in local.kit_tf_lists : "terraform.${k}" if lookup(local.kit_tf, k, null) != null && !local.kit_is_list[k]],
+    lookup(local.kit_tf, "study_reader_model_services", []) == null ? ["terraform.study_reader_model_services"] : [],
     [for svc, principals in local.kit_pilot_src : "terraform.pilot_model_service_users.${svc}" if !(can([for x in principals : x]) && !can(keys(principals)))],
   )
   # Every value that must be a string, with its label: the not-string and blank checks below read this one list.

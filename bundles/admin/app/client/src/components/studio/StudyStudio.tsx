@@ -1247,8 +1247,8 @@ function StudioContent({
       : null;
   const dataStudy = current?.purpose_brief?.execution?.kind === 'data';
   const waitingForRun = measurement?.scope === measurementScope ? measurement.runId : undefined;
-  // Opening Results is independent of dispatch. Only a complete confirmation
-  // for the open lock can start the reader watch ahead of workspace history.
+  // Pass the exact confirmed run so that later cancellation can supersede
+  // its receipt even when the reader controller never starts.
   const receipt =
     measurementSubmission?.kind === 'measurement' && measurementSubmission.state === 'received'
       ? measurementSubmission.result
@@ -1263,7 +1263,7 @@ function StudioContent({
   const readerAccess = dataStudy && current && canEdit && (
     <ReaderAccess
       key={JSON.stringify([measurementScope, waitingForRun ?? submittedRun])}
-      watching={!!submittedRun && (!waitingForRun || waitingForRun === submittedRun)}
+      submittedRun={!waitingForRun || waitingForRun === submittedRun ? submittedRun : undefined}
       resume={
         current.study_lock_digest && !receipt && measurementSubmission?.state !== 'pending'
           ? { runId: waitingForRun }

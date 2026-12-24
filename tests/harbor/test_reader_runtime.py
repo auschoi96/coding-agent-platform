@@ -9,9 +9,9 @@ import time
 import tomllib
 from contextlib import contextmanager
 from pathlib import Path
-from threading import Event
+from threading import Barrier, Event
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock
+from unittest.mock import AsyncMock, MagicMock, Mock, call
 
 import pytest
 from databricks.sdk.errors import NotFound
@@ -39,6 +39,10 @@ class Identities(dict):
     def __init__(self):
         super().__init__(READERS)
         self.expires_at = int(time.time()) + 120
+        self.clients = {
+            name: SimpleNamespace(config=SimpleNamespace(host=HOST, client_id=client_id, auth_type="oauth-m2m"), sandbox=Mock())
+            for name, (client_id, _) in self.items()
+        }
 
 
 @pytest.mark.parametrize("override", [
@@ -159,12 +163,13 @@ def run(tmp_path, monkeypatch):
 
     scrub = job.scrub
 
-    def scrub_both(path, *sensitive):
+    def scrub_both(path, *sensitive, reader=False):
+        assert reader
         assert set(PRIVATE) <= set(sensitive)
         state.scrubbed.append(path)
         if state.defect == "scrub" and len(state.scrubbed) == 1:
             raise OSError("scrub failed")
-        return scrub(path, *sensitive)
+        return scrub(path, *sensitive, reader=reader)
 
     monkeypatch.setattr(job, "scrub", scrub_both)
     monkeypatch.setattr(results, "append", append)
@@ -199,6 +204,7 @@ def run(tmp_path, monkeypatch):
         assert not any(s in str(cmd) or (s != client_id and s in str(env)) for s in PRIVATE)
         state.calls.append((root.name, kw, resume))
         stdout.write(" ".join(PRIVATE) + f" {journal} untrusted transcript " + SEARCH + "\n")
+        stdout.write("sandboxes/harbor-" + "0" * 32 + " harbor-trial-" + "1" * 32 + "\n")
         _simulate_trial(state, root, kw, agent, task.name, checksum, resume)
         failure = state.defect == "nonzero" or (state.defect == "resume" and resume)
         return SimpleNamespace(returncode=int(failure and name == "modeled-data"))
@@ -312,9 +318,15 @@ def test_only_a_live_integer_expiry_can_start_a_reader(run, tmp_path, expiry):
 @pytest.fixture
 def clock(run, monkeypatch):
     timer = SimpleNamespace(now=99.75, elapsed=0.0)
-    run.readers.expires_at = 100
+    run.readers.expires_at = 100 + job.READER_CLEANUP_GRACE
     monkeypatch.setattr(job, "time", SimpleNamespace(time=lambda: timer.now, monotonic=lambda: timer.elapsed, sleep=time.sleep))
     return timer
+
+
+def test_access_inside_cleanup_reserve_never_launches_harbor(run, tmp_path, clock):
+    run.readers.expires_at = int(clock.now) + job.READER_CLEANUP_GRACE
+    _stopped(run, tmp_path, "timeout")
+    assert not run.processes
 
 
 @pytest.mark.parametrize("resume", [False, True])
@@ -391,6 +403,185 @@ def test_interrupted_parent_cancels_both_workers_before_releasing_identities(run
     assert len(waiting) == 2 and all(p.killed and p.reaped for p in waiting)
     assert run.events == ["acquire", "release"] and not list(run.volume.iterdir())
     _clean(run, tmp_path)
+
+
+@pytest.mark.parametrize("bad", ["missing", "wrong-arm", "host", "auth"])
+def test_work_requires_bound_recovery_clients(run, tmp_path, bad):
+    clients = run.readers.clients
+    if bad == "missing":
+        del run.readers.clients
+    elif bad == "wrong-arm":
+        clients["current"] = clients["modeled-data"]
+    elif bad == "host":
+        clients["current"].config.host = "https://other.invalid"
+    else:
+        clients["current"].config.auth_type = "runtime"
+    _stopped(run, tmp_path, "reader")
+    assert not run.processes and not any(c.sandbox.mock_calls for c in clients.values())
+
+
+@pytest.mark.parametrize("expiry", [True, False])
+def test_parent_reclaims_only_its_running_sandbox_after_harbor_dies_mid_command(
+    run, tmp_path, monkeypatch, clock, expiry, capsys,
+):
+    """Exercise the provider's real detached-command branch with every remote action faked."""
+    api = run.readers.clients["current"].sandbox
+    other = run.readers.clients["modeled-data"].sandbox
+    active = {"sandboxes/unrelated"}
+    captured = {}
+    wait = run.process.wait
+    monkeypatch.setattr(sandbox_lifecycle, "time", SimpleNamespace(monotonic=lambda: 0, sleep=Mock()))
+
+    async def remote_trial(env):
+        await env.start(False)
+        captured.update(name=env._lease.name, label=env._lease.label)
+        running = asyncio.Event()
+
+        async def command(script, **kw):
+            if "setsid nohup" in script:
+                active.add(env._lease.name)
+                running.set()
+            else:
+                assert ".rc" in script
+            return 0, "", ""
+
+        env._write_text = AsyncMock()
+        env._raw = command
+        pending = asyncio.create_task(dbx.DatabricksSandboxEnvironment.exec(env, "synthetic", timeout_sec=600))
+        await asyncio.wait_for(running.wait(), 2)
+        pending.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await pending
+        # No provider.stop(). The remote command is still running at process death.
+
+    def blocked(process, timeout=None):
+        if process.killed:
+            return wait(process, timeout)
+        host_env = process.kwargs["env"]
+        with monkeypatch.context() as driver:
+            for key in ("CAP_READER_LEASE_DIR", "CAP_TRIAL_CLIENT_SECRET_FILE", "DATABRICKS_HOST"):
+                driver.setenv(key, host_env[key])
+            kw = parse_kwargs([v for i, v in enumerate(process.cmd) if process.cmd[i-1] == "--ek"])
+            env, _ = fake_sandbox(driver, tmp_path / "driver", kw, reported=None)
+            driver.setenv("CAP_TRIAL_CLIENT_ID", host_env["CAP_TRIAL_CLIENT_ID"])
+            asyncio.run(remote_trial(env))
+        if expiry:
+            clock.now = 100
+            raise subprocess.TimeoutExpired(process.cmd, timeout)
+        raise KeyboardInterrupt
+
+    def get(name):
+        assert all(p.reaped for p in run.processes) and run.events == ["acquire"]
+        assert name == captured["name"]
+        if name not in active:
+            raise NotFound("gone")
+        return SimpleNamespace(name=name, display_name=captured["label"], create_time=1)
+
+    api.get_sandbox.side_effect = get
+    api.delete_sandbox.side_effect = active.remove
+    monkeypatch.setattr(run.process, "wait", blocked)
+    if expiry:
+        _stopped(run, tmp_path, "timeout")
+        assert run.readers.expires_at - clock.now == 90
+    else:
+        with pytest.raises(KeyboardInterrupt):
+            run.launch()
+        assert run.events == ["acquire", "release"] and run.issue is None
+        _clean(run, tmp_path)
+    name = captured["name"]
+    assert api.mock_calls == [call.get_sandbox(name), call.delete_sandbox(name), call.get_sandbox(name)]
+    assert not other.mock_calls and active == {"sandboxes/unrelated"}
+    assert not run.rows and not list(run.volume.iterdir())
+    output = str(capsys.readouterr())
+    assert name not in output and captured["label"] not in output
+
+
+@pytest.mark.parametrize("failure", [
+    "label", "name", "reader", "different-arm", "modified", "link", "unobserved", "expired", "still-present",
+    "expired-during-get",
+])
+def test_parent_refuses_unverified_teardown(run, tmp_path, monkeypatch, clock, failure):
+    api = run.readers.clients["current"].sandbox
+    remote_id, label = "harbor-" + "a" * 32, "harbor-trial-" + "b" * 32
+    name = "sandboxes/" + remote_id
+    wait = run.process.wait
+    monkeypatch.setattr(sandbox_lifecycle, "time", SimpleNamespace(monotonic=lambda: 0, sleep=Mock()))
+
+    def blocked(process, timeout=None):
+        if process.killed:
+            return wait(process, timeout)
+        env = process.kwargs["env"]
+        client_id = READERS["modeled-data"][0] if failure == "different-arm" else env["CAP_TRIAL_CLIENT_ID"]
+        journal = sandbox_lifecycle.ReaderJournal(Path(env["CAP_READER_LEASE_DIR"]), HOST, client_id)
+        marker = journal.record(remote_id, label)
+        if failure == "reader":
+            run.readers.clients["current"].config.client_id = READERS["modeled-data"][0]
+        if failure == "modified":
+            marker.write_text(marker.read_text().replace("a" * 32, "c" * 32))
+        if failure == "link":
+            marker.unlink()
+            marker.symlink_to("../lease-key")
+        clock.now = run.readers.expires_at if failure == "expired" else 100
+        raise subprocess.TimeoutExpired(process.cmd, timeout)
+
+    monkeypatch.setattr(run.process, "wait", blocked)
+    api.get_sandbox.return_value = SimpleNamespace(
+        name="sandboxes/other" if failure == "name" else name,
+        display_name="unrelated" if failure == "label" else label,
+    )
+    if failure == "unobserved":
+        api.get_sandbox.side_effect = NotFound("not yet visible")
+    if failure == "expired-during-get":
+        def too_late(_):
+            clock.now = run.readers.expires_at
+            return api.get_sandbox.return_value
+        api.get_sandbox.side_effect = too_late
+    _stopped(run, tmp_path, "cleanup")
+    if failure == "still-present":
+        api.delete_sandbox.assert_called_once_with(name)
+    else:
+        api.delete_sandbox.assert_not_called()
+    api.stop_sandbox.assert_not_called()
+    api.list_sandboxes.assert_not_called()
+    if failure in {"reader", "different-arm", "modified", "link", "expired"}:
+        api.get_sandbox.assert_not_called()
+    assert not run.readers.clients["modeled-data"].sandbox.mock_calls
+
+
+def test_one_unverified_marker_does_not_strand_other_reader_or_authorize_a_sweep(run, tmp_path, monkeypatch):
+    wait = run.process.wait
+    monkeypatch.setattr(sandbox_lifecycle, "time", SimpleNamespace(monotonic=lambda: 0, sleep=Mock()))
+    names = {}
+
+    def hold(process, timeout=None):
+        rc = wait(process, timeout)
+        env = process.kwargs["env"]
+        arm = "current" if env["CAP_TRIAL_CLIENT_ID"] == READERS["current"][0] else "modeled-data"
+        journal = sandbox_lifecycle.ReaderJournal(Path(env["CAP_READER_LEASE_DIR"]), HOST, env["CAP_TRIAL_CLIENT_ID"])
+        sandbox_id = "harbor-" + ("c" if arm == "current" else "d") * 32
+        label = "harbor-trial-" + "a" * 32
+        journal.record(sandbox_id, label)
+        names[arm] = "sandboxes/" + sandbox_id
+        api = run.readers.clients[arm].sandbox
+        match = SimpleNamespace(name=names[arm], display_name=label, create_time=1)
+        if arm == "current":
+            api.get_sandbox.side_effect = [match, match, match, match, NotFound("gone")]
+            api.delete_sandbox.side_effect = [TimeoutError(), TimeoutError(), None]
+        else:
+            api.get_sandbox.return_value = SimpleNamespace(name=names[arm], display_name="unrelated")
+        # Complete both simulated subprocesses before either worker can cancel its peer.
+        ready.wait(timeout=3)
+        return rc
+
+    ready = Barrier(2)
+    monkeypatch.setattr(run.process, "wait", hold)
+    _stopped(run, tmp_path, "cleanup")
+    name = names["current"]
+    assert run.readers.clients["current"].sandbox.mock_calls == [
+        call.get_sandbox(name), call.delete_sandbox(name), call.get_sandbox(name), call.delete_sandbox(name),
+        call.get_sandbox(name), call.stop_sandbox(name), call.get_sandbox(name), call.delete_sandbox(name), call.get_sandbox(name),
+    ]
+    assert run.readers.clients["modeled-data"].sandbox.mock_calls == [call.get_sandbox(names["modeled-data"])]
 
 
 @pytest.mark.parametrize("defect", ["orphan", "crash", "interrupt", "missing", "replaced"])
@@ -472,7 +663,8 @@ def test_interleaved_pair_uses_two_private_environments_and_one_append(run, harn
     output = str(capsys.readouterr())
     assert "untrusted transcript" not in output and "job-111 observed" in output
     saved = "".join(path.read_text() for path in run.volume.rglob("*") if path.is_file())
-    assert not any(s in output + saved + str(run.rows) for s in (*PRIVATE, "cap-trial-auth-"))
+    assert not any(s in output + saved + str(run.rows)
+                   for s in (*PRIVATE, "cap-trial-auth-", "harbor-" + "0" * 32, "harbor-trial-" + "1" * 32))
     # Exercise the gate's actual projection of the locked plan and all written attempts.
     a, study, pair = run.workspace.call_args.args
     assert set(study) == set(study_receipts.STUDY_LABEL_KEYS)
@@ -580,7 +772,8 @@ def journal(tmp_path, monkeypatch):
     auth = tmp_path / "auth"
     auth.mkdir(mode=0o700)
     leases = auth / "leases"
-    leases.mkdir(mode=0o700)
+    sandbox_lifecycle.ReaderJournal(leases, HOST, "synthetic-trial", create=True)
+    monkeypatch.setenv("DATABRICKS_HOST", HOST)
     monkeypatch.setenv("CAP_TRIAL_CLIENT_SECRET_FILE", str(auth / "secret"))
     monkeypatch.setenv("CAP_READER_LEASE_DIR", str(leases))
     monkeypatch.setattr(sandbox_lifecycle, "time", SimpleNamespace(monotonic=lambda: 0, sleep=Mock()))
@@ -604,8 +797,9 @@ def test_journal_precedes_agent_and_verifier_creation_until_confirmed_absence(
 
     def start(**kwargs):
         marker, = journal.iterdir()
-        assert marker.stat().st_mode & 0o777 == 0o600 and marker.read_bytes() == b""
-        assert kwargs["sandbox_id"] not in marker.name
+        assert marker.stat().st_mode & 0o777 == 0o600
+        assert marker.read_text().splitlines() == [kwargs["sandbox_id"], kwargs["sandbox"].display_name]
+        assert kwargs["sandbox_id"] not in marker.name and kwargs["sandbox"].display_name not in marker.name
         markers.append(marker)
         if stage == "lost-create":
             raise TimeoutError("lost create")

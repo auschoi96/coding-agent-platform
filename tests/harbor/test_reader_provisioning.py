@@ -188,14 +188,14 @@ def w(monkeypatch, capsys, caplog):
 
 def test_existing_and_incremental_access_survive_restart_and_replay(w):
     w.levels[LEFT] = "CAN_USE"
-    w.direct.update((LEFT, target, p) for target, p in SCOPE.items())
+    w.direct.update((LEFT, target, p) for target, p in SCOPE.items() if target != MODEL)
     w.direct.add((RIGHT, CAT, "USE_CATALOG"))
     w.effective.add((RIGHT, SCHEMA, "USE_SCHEMA"))
     before = w.direct.copy()
     w.access().provision(w.profile)
-    assert [i["added"] for i in w.lease["items"]] == [[], ["warehouse", "model"]]
+    assert [i["added"] for i in w.lease["items"]] == [["model"], ["warehouse", "model"]]
     assert w.levels == {LEFT: "CAN_USE", RIGHT: "CAN_USE"}
-    assert w.model_members == {"102"}
+    assert w.model_members == {"101","102"}
     assert w.direct == before | {
         (EVAL, "secret/" + REQ.secret(i), "READ_SECRET") for i in (0, 1)}
     writes = w.events.copy()
@@ -355,12 +355,25 @@ def test_model_access_cannot_restore_a_killed_service(w):
     assert not w.direct and not w.model_members and not w.secrets and not w.levels
 
 
-def test_only_a_published_single_service_pilot_group_is_eligible(w):
+@pytest.mark.parametrize("inherited", [False, True])
+def test_rejects_independent_execution_access_and_leaves_it_alone(w, inherited):
+    grants = w.effective if inherited else w.direct
+    grants.add((LEFT, MODEL, "EXECUTE"))
+    with pytest.raises(ReaderError, match="model"):
+        w.access().provision(w.profile)
+    w.access().release()
+    assert not w.events and grants == {(LEFT, MODEL, "EXECUTE")}
+
+
+def test_only_a_published_single_service_reader_group_is_eligible(w):
     import hashlib
     def plan(killed, selected):
         files = {
-            "config/prod/kit.yaml": f'catalog: "kit"\nworkspace_id: "42"\nterraform:\n  model_service_users: []\n  pilot_model_service_users:\n    coding_astra: ["{selected}"]\n'.encode(),
+            "config/prod/kit.yaml": f'catalog: "kit"\nworkspace_id: "42"\nterraform:\n  model_service_users: []\n  study_reader_model_services: ["{selected}"]\n'.encode(),
             "config/prod/kill-switch.json": json.dumps({"killed_model_services":killed}).encode(),
+            "config/prod/coding-agent-config.json": json.dumps({"enabled_agents":[
+                {"agent":"CODING_AGENT_CODEX","config":{"models":{"model_services":["kit.cap_gateway.coding_astra"]}}}
+            ]}).encode(),
         }
         files["INPUTS"] = "".join(f"100644 {hashlib.sha256(v).hexdigest()} {k}\n" for k,v in files.items()).encode()
         digest = hashlib.sha256(files["INPUTS"]).hexdigest()
@@ -371,11 +384,11 @@ def test_only_a_published_single_service_pilot_group_is_eligible(w):
             contents=io.BytesIO(files[path.split(digest+"/")[1]])))
         return grants.model_group(w, REQ, w.profile["model"], "/Workspace/Users/operator/kit", EVAL)
 
-    assert plan([],MODEL_ROLE["name"]) == MODEL_ROLE
-    for disabled, role in ((["coding_astra"], MODEL_ROLE["name"]), ([], "different")):
+    assert plan([], "coding_astra") == MODEL_ROLE
+    for disabled, role in ((["coding_astra"], "coding_astra"), ([], "coding_default")):
         with pytest.raises(ReaderError, match="model"):
             plan(disabled, role)
     w.killed = True
     with pytest.raises(ReaderError,match="model"):
-        plan([],MODEL_ROLE["name"])
+        plan([], "coding_astra")
     assert not w.events

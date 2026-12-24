@@ -1,4 +1,4 @@
-import { useContext, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
+import { useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { escapeInvisibleChars } from '@/lib/assistant';
 import { AUTH_FAILURE_EVENT, KitContext } from '@/lib/kit';
@@ -16,7 +16,7 @@ import { canonicalJsonStringify, type StudyArmsPlan, type StudySpecRevision } fr
 interface Props {
   study: StudySpecRevision;
   disabled: boolean;
-  watching?: boolean;
+  submittedRun?: string;
   resume?: { runId?: string };
   onLock?: () => void;
   onReviewCases?: () => void;
@@ -254,16 +254,17 @@ function LockButton({
 
 // A scoped 403 on reader or benchmark review must leave the Studio editor
 // intact. Only a sign-in failure should reset the surrounding conversation.
-function useReviewRead<T>(url: string | null, timeoutMs: number) {
-  const [request, reload] = useReducer((n: number) => n + 1, 0);
-  const [result, setResult] = useState<{ url: string; request: number; data: T | null; status: number }>();
+function useReviewRead<T>(url: string | null, timeoutMs: number, after?: ReaderReview | null) {
+  const [revision, reload] = useReducer((n: number) => n + 1, 0);
+  const request = useMemo(() => ({ url, revision, after }), [url, revision, after]);
+  const [result, setResult] = useState<{ request: typeof request; data: T | null; status: number }>();
   useEffect(() => {
     if (!url) return;
     const controller = new AbortController();
     const receive = (status: number, data: T | null) => {
       if (controller.signal.aborted) return;
       if (status === 401) window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
-      setResult({ url, request, data, status });
+      setResult({ request, data, status });
     };
     const timer = setTimeout(() => {
       receive(408, null);
@@ -278,7 +279,7 @@ function useReviewRead<T>(url: string | null, timeoutMs: number) {
       controller.abort();
     };
   }, [url, request, timeoutMs]);
-  const current = result?.url === url ? result : undefined;
+  const current = result?.request.url === url ? result : undefined;
   const loading = !!url && current?.request !== request;
   return { data: current?.data ?? null, loading, denied: !loading && current?.status === 403, reload };
 }
@@ -333,24 +334,36 @@ const POLL_LIMIT = 60;
 const STALE = 'This study or reader profile changed. Reopen the latest revision and review access again.';
 const UNCERTAIN = 'Studio couldn’t confirm the approval. Refresh access before trying again.';
 
-function liveMeasurement(study: StudySpecRevision, history: unknown, expectedRun?: string) {
+type Measurement = { runId: string; status: 'running' | 'cancelled' | 'failed' | 'finished' };
+
+function matchingMeasurement(
+  study: StudySpecRevision,
+  history: unknown,
+  expectedRun?: string
+): Measurement | undefined {
   const parsed = studioLaunchHistory.safeParse(history);
-  if (!parsed.success) return false;
+  if (!parsed.success) return;
   const { studyId, revision, studyLockDigest, valueCardDigest, launches } = parsed.data;
   const run = launches.find((record) => record.kind === 'measurement');
-  return (
-    studyId === study.study_id &&
-    revision === study.revision_num &&
-    studyLockDigest === study.study_lock_digest &&
-    valueCardDigest === study.value_card_digest &&
-    run?.status === 'running' &&
-    (!expectedRun || run.runId === expectedRun) &&
-    launches.every((record) => record === run || record.status === 'succeeded')
-  );
+  if (
+    studyId !== study.study_id ||
+    revision !== study.revision_num ||
+    studyLockDigest !== study.study_lock_digest ||
+    valueCardDigest !== study.value_card_digest ||
+    !run?.runId ||
+    (expectedRun && run.runId !== expectedRun)
+  )
+    return;
+  const runId = run.runId;
+  if (run.status === 'succeeded') return { runId, status: 'finished' };
+  if (run.status === 'failed') return { runId, status: run.stopped?.reason === 'cancelled' ? 'cancelled' : 'failed' };
+  if (run.status === 'running' && launches.every((record) => record === run || record.status === 'succeeded'))
+    return { runId, status: 'running' };
+  return undefined;
 }
 
 function ReaderPanel(props: Props) {
-  const { study, disabled, watching, resume, onLock, onReviewCases, onSeal, onApproved } = props;
+  const { study, disabled, submittedRun, resume, onLock, onReviewCases, onSeal, onApproved } = props;
   const { opened, visible } = useStudioVisibility();
   const url = `/api/cc/studies/${encodeURIComponent(study.study_id)}/reader-access`;
   const { data, loading, denied, reload } = useReviewRead<ReaderReview>(opened ? url : null, 30_000);
@@ -375,16 +388,26 @@ function ReaderPanel(props: Props) {
     else if ((sealed || state === 'approved') && !matchesSeal(profile, study)) state = 'changed';
     else if (deadline !== null && now >= deadline) state = 'expired';
   }
-  // On resume check dispatch once. Results owns the ongoing run history
-  // watch. Only access updates use the bounded timer below.
+  // A queued run can end before the controller writes anything. Check the
+  // same run after each approved snapshot, using one bounded timer for both.
   const approved = state === 'approved' && !review?.issue;
-  const recovering = visible && approved && resume && !watching && !posted && study.status !== 'archived';
+  const [observed, setObserved] = useState<Measurement>();
+  const ended = approved && observed && observed.status !== 'running' ? observed.status : undefined;
+  const checkHistory =
+    visible && approved && !ended && (submittedRun || resume) && !posted && study.status !== 'archived';
   const history = useReviewRead<unknown>(
-    recovering ? `/api/cc/studies/${encodeURIComponent(study.study_id)}/launch-history` : null,
-    30_000
+    checkHistory ? `/api/cc/studies/${encodeURIComponent(study.study_id)}/launch-history` : null,
+    30_000,
+    review
   );
-  const waiting =
-    approved && (watching || (recovering && !history.loading && liveMeasurement(study, history.data, resume?.runId)));
+  const run =
+    checkHistory && !history.loading
+      ? matchingMeasurement(study, history.data, submittedRun ?? resume?.runId ?? observed?.runId)
+      : undefined;
+  // Pin the first verified run on resume. A refresh can discover cleanup
+  // after it ends, but cannot revive the old submission.
+  if (run && run.status !== observed?.status) setObserved(run);
+  const waiting = checkHistory && !history.loading && (!!submittedRun || run?.status === 'running');
   const active =
     waiting || state === 'preparing' || state === 'checking' || state === 'running' || state === 'cleaning';
   // The driver records setup time immediately after both live probes pass.
@@ -421,7 +444,6 @@ function ReaderPanel(props: Props) {
     setChecked(false);
     setNow(Date.now());
     setPolls(0);
-    if (recovering) history.reload();
     reload();
   }
 
@@ -517,7 +539,13 @@ function ReaderPanel(props: Props) {
           <>
             <div role={state === 'attention' || state === 'blocked' ? 'alert' : 'status'} className="space-y-1">
               <p className="font-medium">
-                {waiting ? 'Access approved for one measurement. Waiting for reader setup.' : status[state]}
+                {ended
+                  ? `Measurement ${ended}. No reader setup status was reported.`
+                  : history.loading
+                    ? 'Checking measurement status…'
+                    : waiting
+                      ? 'Access approved for one measurement. Waiting for reader setup.'
+                      : status[state]}
               </p>
               {review?.issue && <p>{diagnosis[review.issue]}</p>}
               {review?.needed?.map((keys, index) => (
@@ -546,8 +574,9 @@ function ReaderPanel(props: Props) {
             </div>
             {needsAdmin && (
               <p>
-                Ask an admin to register two distinct readers, their data scopes, the benchmark, the dedicated model
-                group and the warehouse for this study. Your saved cases are unchanged.
+                Ask an admin to register two distinct readers, their data scopes, the benchmark and the warehouse.
+                Enrollment may also require configuring a dedicated single-model reader group. This keeps the existing
+                model audience unchanged. Your saved cases are unchanged.
               </p>
             )}
             {review && <RegistrationRequest review={review} />}
@@ -609,7 +638,9 @@ export function ReaderAccess(props: Props) {
         study.revision_num,
         study.status,
         study.study_lock_digest,
-        !!props.watching,
+        study.value_card_digest,
+        props.submittedRun,
+        props.resume?.runId,
       ])}
       {...props}
     />

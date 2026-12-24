@@ -98,10 +98,15 @@ def _reader(index):
                              client_id=f"aaaaaaaa-0000-0000-0000-00000000000{index}")
     api = Mock()
     api.create_sandbox.side_effect = lambda sandbox, sandbox_id: sb.Sandbox(name="sandboxes/" + sandbox_id)
-    api.get_sandbox.side_effect = lambda name: sb.Sandbox(
-        name=name, display_name=api.create_sandbox.call_args.kwargs["sandbox"].display_name,
-        status=sb.SandboxStatus(state=sb.SandboxState.SANDBOX_STATE_RUNNING),
-    )
+    removed = set()
+    def observe(name):
+        if name in removed:
+            raise NotFound(PRIVATE)
+        return sb.Sandbox(name=name, display_name=api.create_sandbox.call_args.kwargs["sandbox"].display_name,
+                          status=sb.SandboxStatus(state=sb.SandboxState.SANDBOX_STATE_RUNNING))
+
+    api.get_sandbox.side_effect = observe
+    api.delete_sandbox.side_effect = removed.add
     api.execute_command_sync.return_value = sb.ExecuteCommandSyncResponse(
         exit_code=0, stdout="verified\n", status=sb.ExecuteCommandStatus.EXECUTE_COMMAND_STATUS_COMPLETED,
     )
@@ -400,7 +405,8 @@ def test_each_distinct_domain_is_visible_only_on_its_own_side(pair, monkeypatch,
     domains = ("a" * 64, "b" * 64)
     calls = [[], []]
 
-    def probe(client, scope):
+    def probe(client, scope, *, confirm_removed):
+        assert callable(confirm_removed)
         side = 0 if client is pair[0] else 1
         calls[side].append(scope)
         return "verified" if scope == domains[side] else outcome
@@ -418,7 +424,8 @@ def test_single_named_scope_checks_the_peer_without_requiring_a_second_domain(pa
     digest = "a" * 64
     calls = [[], []]
 
-    def probe(client, scope):
+    def probe(client, scope, *, confirm_removed):
+        assert callable(confirm_removed)
         side = 0 if client is pair[0] else 1
         calls[side].append(scope)
         return "domain_not_visible" if side == 0 and scope == digest else "verified"
@@ -426,6 +433,15 @@ def test_single_named_scope_checks_the_peer_without_requiring_a_second_domain(pa
     monkeypatch.setattr(ontology_access, "_probe", probe)
     assert _check(pair, domains=("tools", digest)) is None
     assert calls == [["tools", digest], [digest]]
+
+
+def test_delete_accepted_but_still_visible_is_not_cleanup(pair,monkeypatch):
+    from cap_harbor import sandbox_check
+
+    monkeypatch.setattr(sandbox_check, "time", SimpleNamespace(time=lambda:100, monotonic=lambda:0, sleep=Mock()))
+    pair[0].sandbox.delete_sandbox.side_effect = None
+    _fails(pair, "cleanup", probed=True)
+    pair[0].sandbox.delete_sandbox.assert_called_once()
 
 
 @pytest.mark.parametrize("case", ["command", "unexpected_marker", "truncated", "cleanup"])

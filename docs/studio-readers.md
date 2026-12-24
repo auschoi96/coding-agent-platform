@@ -45,12 +45,16 @@ unrelated privileges. The controller never changes grants on customer catalogs.
 
 Use a dedicated account group named
 `cap-study-model-<workspace_id>-<environment>-<service>` for the selected service, such as
-`coding_astra`. The controller needs permission to manage this group's membership. The group must
-appear only under that service in the applied `terraform.pilot_model_service_users` mapping in
-`kit.yaml`. Arrange this once through the normal reviewed access process. When converting a service
-to a pilot, preserve every previously authorized principal who should retain access. The pilot list
-replaces the ordinary service audience. Check the complete preview before approval. Keep the
-dedicated group out of other roles. Studio checks this binding during review and again at runtime.
+`coding_astra`. The controller needs permission to manage this group's membership. Keep this
+group and the readers out of broad workspace roles. Readers must have no existing direct or
+inherited execution right on the selected model. Studio preserves existing grants and refuses
+incompatible readers.
+
+Through the normal reviewed access process, opt in once by listing the published model service under
+`terraform.study_reader_model_services` in `kit.yaml`. For example, the field under `terraform`
+can be `study_reader_model_services: ["coding_astra"]`. The field defaults to an empty list.
+The service must remain published. The ordinary model audience is unchanged. Studio checks this
+binding during review and again at runtime.
 The controller may temporarily add a reader to this group. It cannot create a direct grant to a
 model service. Disabling the service through the normal kill switch also removes the group's access.
 
@@ -89,7 +93,7 @@ fresh deadline. The template starts with an invalid deadline to prevent accident
 - Use the existing `cap-evals` warehouse ID. Supported model services are
   `openai/<kit_catalog>.cap_gateway.coding_astra` at high reasoning for Codex and
   `anthropic/<kit_catalog>.cap_gateway.coding_default` for Claude Code.
-- Set `minutes` to 15–240. Include preflight and measurement time. The whole window must fit
+- Set `minutes` to 15–240. Include preflight, measurement and cleanup time. The whole window must fit
   before `expires_at`. The Harbor task's own timeout still applies.
 - List each required three-part table or view name. Each reader has one catalog. The two catalogs
   and the protected catalogs must be distinct. Use lowercase identifiers. There are at most 64

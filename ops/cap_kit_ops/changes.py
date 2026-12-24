@@ -68,7 +68,7 @@ KIT_TOP_KEYS = frozenset({
 })
 KIT_TF_KEYS = frozenset({
     "eval_job_deployers", "obs_readers", "model_service_users", "pilot_model_service_users", "beta_skill_users",
-    "eval_readers", "trace_table",
+    "eval_readers", "trace_table", "study_reader_model_services",
     "extra_model_services", "developer_owned_model_services", "trace_writers", "trace_row_filter_function",
     "trace_readers", "trace_view_days", "sensitive_tool_pattern", "transcript_readers", "grant_policies",
     "admin_app_name", "secret_recorders",
@@ -80,7 +80,7 @@ KIT_BUNDLE_NAMES = frozenset({"core", "admin", "telemetry", "evals"})
 # command center (bundles/admin).
 ACCESS_KEYS = ("terraform.eval_job_deployers", "terraform.obs_readers", "terraform.eval_readers", "terraform.transcript_readers",
                "terraform.trace_readers", "terraform.trace_writers", "terraform.model_service_users", "terraform.pilot_model_service_users",
-               "terraform.beta_skill_users", "terraform.secret_recorders",
+               "terraform.study_reader_model_services", "terraform.beta_skill_users", "terraform.secret_recorders",
                "terraform.grant_policies", "terraform.trace_table", "terraform.trace_row_filter_function", "terraform.admin_app_name",
                "terraform.extra_model_services", "terraform.developer_owned_model_services", "bundles.admin.admin_user",
                "bundles.admin.allow_eval_launch", "bundles.admin.eval_daily_usd_cap", "bundles.admin.max_launch_usd",
@@ -90,6 +90,7 @@ SPEND_KEYS = ("bundles.admin.allow_eval_launch", "bundles.admin.eval_daily_usd_c
 # What the review queues' reviewers see, said in the flag so an approver knows what they grant (the owner's ask; session_review.py and
 # review.py).
 ACCESS_SEES = {
+    "terraform.study_reader_model_services": "each live service grants its dedicated cap-study-model group EXECUTE on that service only",
     "bundles.evals.session_reviewers": "sees the transcripts (developers' prompts, tool calls and the agents' replies, redacted and cut) "
                                        "of the sessions the online review flags or samples",
     "bundles.evals.integrity_reviewers": "sees the passed eval trials with a suspicious integrity finding other than network, and the "
@@ -820,12 +821,54 @@ def overlay_clashes(paths: set[str], release_paths: set[str], env: str) -> list[
     return sorted(p for p in paths if p in release_paths or any(p.startswith(f) for f in folders))
 
 
+_STUDY_MODEL_GROUP = re.compile(r"(?:groups/)?cap-study-model-[0-9]+-[a-z][a-z0-9-]*-coding_(?:astra|default)", re.I)
+
+
+def _study_reader_access_problems(doc: dict) -> list[str]:
+    """Mirror the workspace grant filters. A killed service may stay configured so the kill itself is never blocked."""
+    tf = doc.get("terraform") if isinstance(doc.get("terraform"), dict) else {}
+    services = tf.get("study_reader_model_services", [])
+    pilots = tf.get("pilot_model_service_users", {})
+    extra = tf.get("extra_model_services", [])
+    developer = tf.get("developer_owned_model_services", [])
+    key = "kit.yaml terraform.study_reader_model_services"
+    problems = []
+    if not isinstance(services, list) or any(s not in ("coding_astra", "coding_default") for s in services):
+        problems.append(f"{key} must be a list containing only coding_astra or coding_default")
+    elif len(set(services)) != len(services):
+        problems.append(f"{key} cannot contain duplicate services")
+    else:
+        for svc in services:
+            if svc == "coding_astra" and (not isinstance(extra, list) or svc not in extra):
+                problems.append(f"{key} requires coding_astra in terraform.extra_model_services")
+            if not isinstance(developer, list) or svc in developer or not isinstance(pilots, dict) or svc in pilots:
+                problems.append(f"{key} cannot include a developer-owned or piloted service ({svc})")
+
+    # Reserve the groups even when disabled. An eval Job deployer uses the groups/<name> form.
+    roles = {f"terraform.{k}": tf.get(k) for k in _EXTERNAL_PRINCIPAL_KEYS}
+    if isinstance(pilots, dict):
+        roles.update({f"terraform.pilot_model_service_users.{k}": v for k, v in pilots.items()})
+    policies = tf.get("grant_policies")
+    if isinstance(policies, dict):
+        roles.update({f"terraform.grant_policies.{k}.to_principals": v.get("to_principals")
+                      for k, v in policies.items() if isinstance(v, dict)})
+    for path, value in _flat(doc).items():
+        if path in ("command_center_group", "bundles.admin.admin_user", "bundles.evals.session_reviewers",
+                    "bundles.evals.integrity_reviewers") and isinstance(value, str):
+            roles[path] = value.split(",") if path.endswith("_reviewers") else [value]
+    for path, principals in roles.items():
+        if isinstance(principals, list) and any(isinstance(p, str) and _STUDY_MODEL_GROUP.fullmatch(p.strip()) for p in principals):
+            problems.append(f"kit.yaml {path} cannot include a dedicated cap-study-model group")
+    return problems
+
+
 def check_kit_yaml(old: dict, new: dict) -> list[str]:
     """kit.yaml keys a change can't move or invent (parsed, as Terraform's yamldecode gives them), at the top level, under terraform:,
     and as a bundle's override: each a refusal naming the key before report() runs."""
     problems = [f"kit.yaml {key} can't change after install ({old.get(key)!r} to {new.get(key)!r}): remove the install and reinstall"
                 for key in IMMUTABLE if old.get(key) != new.get(key)]
     if isinstance(new, dict):
+        problems += _study_reader_access_problems(new)
         for key in sorted(set(new) - KIT_TOP_KEYS, key=repr):
             problems.append(f"kit.yaml key {key!r} isn't a kit.yaml key")
         tf = new.get("terraform")

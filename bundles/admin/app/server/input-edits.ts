@@ -137,6 +137,7 @@ export const ACCESS_KEYS: ReadonlySet<string> = new Set([
   'terraform.trace_writers',
   'terraform.model_service_users',
   'terraform.pilot_model_service_users',
+  'terraform.study_reader_model_services',
   'terraform.beta_skill_users',
   'terraform.secret_recorders',
   'terraform.grant_policies',
@@ -276,6 +277,7 @@ const KIT_TF_REQUIRED: ReadonlySet<string> = new Set([
 const KIT_TF_OPTIONAL: ReadonlySet<string> = new Set([
   'extra_model_services',
   'developer_owned_model_services',
+  'study_reader_model_services',
   'trace_writers',
   'trace_row_filter_function',
   'trace_readers',
@@ -301,6 +303,7 @@ const KIT_TF_LISTS: ReadonlySet<string> = new Set([
   'eval_readers',
   'extra_model_services',
   'developer_owned_model_services',
+  'study_reader_model_services',
   'trace_writers',
   'trace_readers',
   'transcript_readers',
@@ -2190,6 +2193,64 @@ function applyDocumentOp(
   return { changed: true, oldValue: before, newValue: deepCloneJson(kept) };
 }
 
+function rejectStudyModelGroup(role: string, principals: unknown): void {
+  const dedicated = /^(?:groups\/)?cap-study-model-[0-9]+-[a-z][a-z0-9-]*-coding_(?:astra|default)$/i;
+  if (Array.isArray(principals) && principals.some((p) => typeof p === 'string' && dedicated.test(p.trim()))) {
+    throw new InputEditError(`${role} cannot include a dedicated cap-study-model group`);
+  }
+}
+
+// Check the final document so a later edit cannot pilot a selected service or remove its kit grant.
+function checkStudyReaderAccess(
+  kit: Record<string, unknown>,
+  tf: Record<string, unknown>,
+  bundles: Record<string, unknown>
+): void {
+  const key = 'terraform.study_reader_model_services';
+  const services =
+    tf.study_reader_model_services === undefined ? [] : checkStrList(tf.study_reader_model_services, key);
+  const { pilot_model_service_users: pilots = {}, developer_owned_model_services: developerOwned = [] } = tf;
+  if (new Set(services).size !== services.length) {
+    throw new InputEditError(`${key} cannot contain duplicate services`);
+  }
+  for (const svc of services) {
+    if (svc !== 'coding_astra' && svc !== 'coding_default') {
+      throw new InputEditError(`${key} accepts only coding_astra or coding_default`);
+    }
+    if (svc === 'coding_astra' && !(Array.isArray(tf.extra_model_services) && tf.extra_model_services.includes(svc))) {
+      throw new InputEditError(`${key} requires coding_astra in terraform.extra_model_services`);
+    }
+    if (
+      !isPlainObject(pilots) ||
+      Object.prototype.hasOwnProperty.call(pilots, svc) ||
+      !Array.isArray(developerOwned) ||
+      developerOwned.includes(svc)
+    ) {
+      throw new InputEditError(`${key} cannot include a developer-owned or piloted service (${svc})`);
+    }
+  }
+
+  for (const role of KIT_TF_LISTS) {
+    if (!role.endsWith('_model_services')) rejectStudyModelGroup(`terraform.${role}`, tf[role]);
+  }
+  if (isPlainObject(pilots)) {
+    for (const list of Object.values(pilots)) rejectStudyModelGroup('terraform.pilot_model_service_users', list);
+  }
+  if (isPlainObject(tf.grant_policies)) {
+    for (const policy of Object.values(tf.grant_policies)) {
+      if (isPlainObject(policy)) rejectStudyModelGroup('terraform.grant_policies', policy.to_principals);
+    }
+  }
+  rejectStudyModelGroup('command_center_group', [kit.command_center_group]);
+  if (isPlainObject(bundles.admin)) rejectStudyModelGroup('bundles.admin.admin_user', [bundles.admin.admin_user]);
+  if (isPlainObject(bundles.evals)) {
+    for (const role of ['session_reviewers', 'integrity_reviewers']) {
+      const reviewers = bundles.evals[role];
+      if (typeof reviewers === 'string') rejectStudyModelGroup(`bundles.evals.${role}`, reviewers.split(','));
+    }
+  }
+}
+
 function checkKillSwitchDoc(ksDoc: Record<string, unknown>, kitDoc: Record<string, unknown>): void {
   const keys = Object.keys(ksDoc);
   if (keys.length !== 1 || keys[0] !== 'killed_model_services') {
@@ -2389,6 +2450,7 @@ export function applyEditInputsAndDiff(
     }
   }
 
+  if (kitTouched) checkStudyReaderAccess(newKit, newTf, newBundles);
   if (ksTouched && newKs !== null) {
     checkKillSwitchDoc(newKs, newKit);
   }
@@ -5867,6 +5929,7 @@ export function validateAddModelServicePayload(
   }
 
   if (pilotPrincipals.length > 0) {
+    rejectStudyModelGroup('pilot_principals', pilotPrincipals);
     if (addToClaude || addToCodex) {
       throw new InputEditError(
         'pilot_principals cannot be combined with add_to_claude_models or add_to_codex_models ' +

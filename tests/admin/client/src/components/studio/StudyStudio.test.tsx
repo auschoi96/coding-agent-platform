@@ -1403,7 +1403,7 @@ describe('StudyStudio interactive editing and navigation', () => {
     return study;
   }
 
-  it('starts reader monitoring after confirmed manual dispatch, never on Results navigation or prepare', async () => {
+  it.each(['checking', 'cancelled'])('monitors a paired manual dispatch through %s', async (outcome) => {
     const study = savedDataComparison();
     const pair = 'd'.repeat(64);
     const plan = readerPlan(study, pair, 'openai/demo_kit.cap_gateway.coding_astra');
@@ -1449,6 +1449,8 @@ describe('StudyStudio interactive editing and navigation', () => {
       confirm = resolve;
     });
     let reads = 0;
+    let historyReads = 0;
+    let cancelled = false;
     const writes: string[] = [];
     vi.useFakeTimers();
     vi.stubGlobal('fetch', (path: string, init?: RequestInit) => {
@@ -1457,16 +1459,27 @@ describe('StudyStudio interactive editing and navigation', () => {
         reads++;
         return Promise.resolve(Response.json(review));
       }
-      if (path.endsWith('/launch-history'))
+      if (path.endsWith('/launch-history')) {
+        historyReads++;
         return Promise.resolve(
           Response.json({
             studyId: study.study_id,
             revision: study.revision_num,
             valueCardDigest: study.value_card_digest,
             studyLockDigest: study.study_lock_digest,
-            launches: [],
+            launches: cancelled
+              ? [
+                  {
+                    kind: 'measurement',
+                    runId: '103',
+                    status: 'failed',
+                    stopped: { jobId: '1', reason: 'cancelled' },
+                  },
+                ]
+              : [],
           })
         );
+      }
       if (path.endsWith('/actions/prepare'))
         return Promise.resolve(
           Response.json({
@@ -1524,10 +1537,12 @@ describe('StudyStudio interactive editing and navigation', () => {
       await clickBtn(node('studio-step-btn-10'));
       expect(status()).toContain('Launch requires separate confirmation');
       const before = reads;
+      const priorHistory = historyReads;
       await act(async () => {
         await vi.advanceTimersByTimeAsync(30_000);
       });
       expect(reads).toBe(before);
+      expect(historyReads).toBe(priorHistory);
       expect(writes).toEqual([]);
       await clickBtn(node('studio-step-btn-9'));
       await clickBtn(node('prepare-step9-launch-btn'));
@@ -1539,12 +1554,22 @@ describe('StudyStudio interactive editing and navigation', () => {
       expect(node('step9-launch-panel')).toBeUndefined();
       expect(status()).toContain('Waiting for reader setup');
       const dispatched = reads;
-      review.state = 'checking';
+      if (outcome === 'checking') review.state = 'checking';
+      else cancelled = true;
       await act(async () => {
         await vi.advanceTimersByTimeAsync(15_000);
       });
       expect(reads).toBe(dispatched + 1);
-      expect(status()).toContain('Checking each reader');
+      expect(status()).toContain(cancelled ? 'Measurement cancelled' : 'Checking each reader');
+      expect(status()).not.toContain('Waiting for reader setup');
+      if (cancelled) {
+        const terminalHistory = historyReads;
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(60_000);
+        });
+        expect(reads).toBe(dispatched + 1);
+        expect(historyReads).toBe(terminalHistory);
+      }
       expect(writes).toEqual(['/api/cc/actions/prepare', '/api/cc/actions/confirm']);
     } finally {
       mounted.unmount();

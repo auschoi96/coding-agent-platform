@@ -16,9 +16,10 @@ from cap_harbor.sandbox_lifecycle import SandboxTransport
 class ReaderIdentities(dict):
     """The dispatcher must apply this wall-clock deadline to every child."""
 
-    def __init__(self, identities, expires_at):
+    def __init__(self, identities, expires_at, clients):
         super().__init__(identities)
         self.expires_at = expires_at
+        self.clients = dict(zip(policy.SIDES, clients, strict=True))
 
 
 def _binding(w, a, labels, arms):
@@ -163,7 +164,7 @@ def acquire(w, a, study_labels, arms):
         print(f"CAP_READER_ACCESS_V1 verified seconds={int(time.monotonic() - started)}", flush=True)
         event = "close"
         try:
-            yield ReaderIdentities(creds, ticket["expires"])
+            yield ReaderIdentities(creds, ticket["expires"], clients)
         except ReaderError as exc:
             event = exc.issue
             raise

@@ -99,7 +99,7 @@ def _scope(req, model):
 
 
 def model_group(w, req, model, kit_folder, runner):
-    """Use only the published single-service pilot group. Read no arbitrary paths."""
+    """Use only a registered, kill-controlled reader group for a published service."""
     import yaml
     from databricks.sdk.service.workspace import ExportFormat
 
@@ -125,12 +125,21 @@ def model_group(w, req, model, kit_folder, runner):
     kit = yaml.safe_load(kit_text)
     leaf = model.split(".")[-1]
     name = f"cap-study-model-{w.get_workspace_id()}-{req.env}-{leaf}"
-    pilots = kit["terraform"].get("pilot_model_service_users", {})
+    tf = kit["terraform"]
+    pilots = tf.get("pilot_model_service_users", {})
+    enabled = tf.get("study_reader_model_services", [])
     require(kit["catalog"] == req.catalog and str(kit["workspace_id"]) == str(w.get_workspace_id())
-            and name in pilots.get(leaf, []) and name not in kit["terraform"]["model_service_users"]
-            and all(name not in principals for svc, principals in pilots.items() if svc != leaf), "model")
+            and isinstance(enabled, list) and leaf in enabled and set(enabled) <= {"coding_astra", "coding_default"}
+            and leaf not in pilots and leaf not in tf.get("developer_owned_model_services", [])
+            and name not in tf["model_service_users"] and all(name not in principals for principals in pilots.values()), "model")
     disabled = policy.decode(installed("kill-switch.json"))["killed_model_services"]
-    require(isinstance(disabled, list) and leaf not in disabled, "model")
+    config = policy.decode(installed("coding-agent-config.json"))
+    harness = "CODING_AGENT_CODEX" if leaf == "coding_astra" else "CODING_AGENT_CLAUDE_CODE"
+    agent, = (a for a in config["enabled_agents"] if a.get("agent") == harness)
+    names = {model, model.split("/")[1], leaf}
+    offered = agent["config"]["models"]["model_services"]
+    require(isinstance(disabled, list) and names.isdisjoint(disabled) and isinstance(offered, list)
+            and not names.isdisjoint(offered), "model")
     group, = w.api_client.do("GET", _GROUPS.rstrip("/"),
                              query={"filter": f'displayName eq "{name}"', "attributes": "id,displayName"})["Resources"]
     require(group["displayName"] == name and policy.ID.fullmatch(group["id"]), "model")
@@ -247,6 +256,9 @@ class WorkspaceAccess:
             for key, (kind, resource, privilege) in scope.items():
                 have = _uc(w, kind, resource, app_id, effective=True)
                 require(not (have & {"MANAGE", "ALL_PRIVILEGES"}), "isolation")
+                # A pre-existing independent permission could outlive a
+                # service kill. Preserve it and decline this reader.
+                require(key != "model" or "EXECUTE" not in have, "model")
                 if privilege not in have:
                     require(privilege not in _uc(w, kind, resource, app_id), "access")
                     missing.append(key)
@@ -272,6 +284,7 @@ class WorkspaceAccess:
                     # The group loses EXECUTE automatically when the model
                     # is killed, including while this lease is active.
                     require(not _in_group(w, role["id"], role["name"], item["id"]), "model")
+                    require("EXECUTE" not in _uc(w, "model_service", scope["model"][1], app_id, effective=True), "model")
                     require(_uc(w, "model_service", scope["model"][1], role["name"]) == {"EXECUTE"}, "model")
                     item["model_group"] = role
                     with self._mutation(item, key):

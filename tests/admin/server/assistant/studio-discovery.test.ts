@@ -104,7 +104,12 @@ function fixture(extra: Record<string, string> = {}) {
 describe('current Studio inventory', () => {
   it('admits only an installed, live, single-service reader group', async () => {
     const group = 'cap-study-model-123-prod-coding_astra';
-    const run = (roles: Record<string, string[]>, killed: string[] = []) => {
+    const run = (
+      services: string[],
+      killed: string[] = [],
+      roles: Record<string, string[]> = {},
+      offered = ['kit.cap_gateway.coding_astra']
+    ) => {
       const { deps } = fixture({
         'config/prod/kit.yaml':
           [
@@ -112,17 +117,23 @@ describe('current Studio inventory', () => {
             'workspace_id: "123"',
             'terraform:',
             '  model_service_users: []',
-            '  pilot_model_service_users:',
+            '  study_reader_model_services: ' + JSON.stringify(services),
+            ...(Object.keys(roles).length ? ['  pilot_model_service_users:'] : []),
             ...Object.entries(roles).map(([key, members]) => '    ' + key + ': ' + JSON.stringify(members)),
           ].join('\n') + '\n',
         'config/prod/kill-switch.json': JSON.stringify({ killed_model_services: killed }),
+        'config/prod/coding-agent-config.json': JSON.stringify({
+          enabled_agents: [{ agent: 'CODING_AGENT_CODEX', config: { models: { model_services: offered } } }],
+        }),
       });
       return readerModelEnabled(deps, '123', 'openai/kit.cap_gateway.coding_astra');
     };
-    expect(await run({ coding_astra: [group] })).toBe(true);
-    expect(await run({ coding_astra: [group] }, ['coding_astra'])).toBe(false);
-    expect(await run({ coding_default: [group], coding_astra: [group] })).toBe(false);
-    expect(await run({ coding_astra: ['other'] })).toBe(false);
+    expect(await run(['coding_astra'])).toBe(true);
+    expect(await run(['coding_astra'], ['coding_astra'])).toBe(false);
+    expect(await run(['coding_astra'], [], { coding_default: [group] })).toBe(false);
+    expect(await run(['coding_astra'], [], { coding_astra: ['other'] })).toBe(false);
+    expect(await run([])).toBe(false);
+    expect(await run(['coding_astra'], [], {}, ['other.cap_gateway.coding_astra'])).toBe(false);
   });
   it('does not match unrelated studies just because of a shared setup, tool, or benchmark category', async () => {
     const { deps } = fixture({

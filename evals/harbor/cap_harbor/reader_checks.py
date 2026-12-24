@@ -29,7 +29,7 @@ _MAX_TABLES = 64
 _SQL_SECONDS = 120
 _SELECT = "SELECT 1 FROM IDENTIFIER(:target) WHERE FALSE LIMIT 0"
 _TIMEOUTS = (TimeoutError, DeadlineExceeded, RequestTimeout)
-_ISSUES = frozenset({"warehouse", "reader", "isolation", "access", "tools", "timeout"})
+_ISSUES = frozenset({"warehouse", "reader", "isolation", "access", "tools", "timeout", "cleanup"})
 
 
 class ReaderCheckError(RuntimeError):
@@ -201,12 +201,20 @@ def _permissions(client, own, other, *, protected, warehouse_id, deadline, witne
 
 
 def _ontology(client, scope: str, other: str) -> None:
+    from cap_harbor.sandbox_check import _confirm_removed
+
+    def confirm(lease):
+        try:
+            _confirm_removed(lease)
+        except Exception:
+            raise ReaderCheckError("cleanup") from None
+
     # _probe owns and releases each Sandbox, even on a lost response. A
     # negative scope needs a complete, unambiguous domain listing.
-    if ontology_access._probe(client, scope) != "verified":
+    if ontology_access._probe(client, scope, confirm_removed=confirm) != "verified":
         raise ReaderCheckError("tools")
     if other != "tools" and other != scope:
-        status = ontology_access._probe(client, other)
+        status = ontology_access._probe(client, other, confirm_removed=confirm)
         if status != "domain_not_visible":
             raise ReaderCheckError("isolation" if status == "verified" else "tools")
 
@@ -228,7 +236,8 @@ def _both(pool: ThreadPoolExecutor, check, clients, scopes, fallback: str) -> No
     left, right = pool.map(worker, (0, 1))
     if left or right:
         # Never hide a confirmed exposure behind the peer's timeout.
-        raise ReaderCheckError("isolation" if "isolation" in (left, right) else left or right)
+        issue = next((category for category in ("cleanup", "isolation") if category in (left, right)), left or right)
+        raise ReaderCheckError(issue)
 
 
 def check_pair(

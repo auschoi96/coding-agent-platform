@@ -1058,6 +1058,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 raise SandboxBuildFailedError("Could not verify the running trial Sandbox")
             state = str(s.status.state if s.status else "")
             if "FAIL" in state or "ERROR" in state or "STOP" in state or time.monotonic() > deadline:
+                if self._reader_dir is not None:
+                    raise SandboxBuildFailedError("Reader Sandbox did not start")
                 raise SandboxBuildFailedError(f"Sandbox {lease.name} did not start: {state}")
             if state.endswith("RUNNING"):
                 return s
@@ -1076,8 +1078,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             if lease is not None and (self._reader_dir is not None or (delete and not self._keep_sandbox)):
                 status = await asyncio.shield(asyncio.to_thread(lease.release))
                 if status != "released":
-                    # Keep the handle so a later stop can try again. The
-                    # platform idle timeout remains in force if the Job exits.
+                    # Keep the handle for a later stop and the paired reader
+                    # marker for the parent Job if Harbor exits first.
                     self.logger.error("Trial Sandbox deletion not confirmed: %s", status)
                 elif self._lease is lease:
                     self._lease = None
@@ -1182,6 +1184,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             )
         except (DatabricksError, OSError) as exc:
             # A failed Sandbox API call is the sandbox's failure, not the agent's: HealthcheckError is in Harbor's sandbox group (re-run, not graded).
+            if self._reader_dir is not None:
+                raise HealthcheckError("Reader Sandbox request failed") from None
             raise HealthcheckError(f"Databricks Sandbox request failed: {type(exc).__name__}: {exc}") from exc
         code = r.exit_code if r.exit_code is not None else -1
         return code, r.stdout or "", r.stderr or ""

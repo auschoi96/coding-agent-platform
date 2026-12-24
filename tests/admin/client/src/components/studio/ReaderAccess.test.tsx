@@ -123,6 +123,23 @@ const installed = {
   customTasks: [task],
 };
 const url = '/api/cc/studies/delivery-study/reader-access';
+const historyUrl = '/api/cc/studies/delivery-study/launch-history';
+function launchHistory(status: 'running' | 'cancelled' | 'failed' | 'succeeded', runId = '811') {
+  return {
+    studyId: sealed.study_id,
+    revision: sealed.revision_num,
+    valueCardDigest: sealed.value_card_digest,
+    studyLockDigest: sealed.study_lock_digest,
+    launches: [
+      {
+        kind: 'measurement',
+        runId,
+        status: status === 'cancelled' ? 'failed' : status,
+        ...(status === 'cancelled' && { stopped: { jobId: '123', reason: 'cancelled' } }),
+      },
+    ],
+  };
+}
 const listing = '/api/cc/benchmarks/suites?studySuite=delivery';
 const onLock = vi.fn();
 const onSeal = vi.fn();
@@ -281,6 +298,10 @@ it.each(['missing', 'unavailable', 'expired', 'changed'] as const)(
     await mount(draft);
     expect(control(lock)).toBeUndefined();
     expect(content()).toContain('Ask an admin to register');
+    if (state === 'missing') {
+      expect(content()).toContain('dedicated single-model reader group');
+      expect(content()).toContain('existing model audience unchanged');
+    }
     app.rerender(view(locked));
     await act(async () => {});
     await click(cases);
@@ -562,6 +583,69 @@ it.each(['running', 'wrong run', 'stale lock', 'pending', 'failed', 'succeeded',
   }
 );
 
+it.each(['cancelled', 'failed', 'succeeded'] as const)(
+  'stops waiting for a locally confirmed run when its history becomes %s without a reader status',
+  async (outcome) => {
+    let history = launchHistory('running');
+    fetchMock.mockImplementation((path) =>
+      Promise.resolve(Response.json(path === historyUrl ? history : { ...profile, state: 'approved' }))
+    );
+    await mount(sealed, { submittedRun: '811' });
+    expect(content()).toContain('Waiting for reader setup');
+    history = launchHistory(outcome);
+    await advance(15_000);
+    expect(content()).toContain(outcome === 'succeeded' ? 'Measurement finished' : 'Measurement ' + outcome);
+    expect(content()).not.toMatch(/Waiting for reader setup|Launch requires|access released/);
+    await advance(90_000);
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([url, historyUrl, url, historyUrl]);
+    history = launchHistory('running');
+    await click(refresh);
+    await advance(45_000);
+    expect(content()).not.toContain('Waiting for reader setup');
+    expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([url, historyUrl, url, historyUrl, url]);
+    expect(posts()).toEqual([]);
+  }
+);
+
+it.each(['run', 'study', 'revision', 'lock', 'criteria'])(
+  'does not let a different %s end monitoring of a confirmed dispatch',
+  async (mismatch) => {
+    const history = launchHistory('cancelled', mismatch === 'run' ? '812' : '811');
+    if (mismatch === 'study') history.studyId = 'other';
+    if (mismatch === 'revision') history.revision++;
+    if (mismatch === 'lock') history.studyLockDigest = '0'.repeat(64);
+    if (mismatch === 'criteria') history.valueCardDigest = '0'.repeat(64);
+    fetchMock
+      .mockResolvedValueOnce(Response.json({ ...profile, state: 'approved' }))
+      .mockResolvedValueOnce(Response.json(history))
+      .mockResolvedValueOnce(Response.json({ ...profile, state: 'checking' }));
+    await mount(sealed, { submittedRun: '811' });
+    expect(content()).not.toContain('Measurement cancelled');
+    await advance(15_000);
+    expect(content()).toContain('Checking each reader');
+    expect(posts()).toEqual([]);
+  }
+);
+
+it('recovers real cleanup on refresh after cancellation, then stops at release', async () => {
+  let state: ReaderReview['state'] = 'approved';
+  fetchMock.mockImplementation((path) =>
+    Promise.resolve(Response.json(path === historyUrl ? launchHistory('cancelled') : { ...profile, state }))
+  );
+  await mount(sealed, { submittedRun: '811' });
+  expect(content()).toContain('Measurement cancelled');
+  expect(content()).not.toContain('Waiting for reader setup');
+  state = 'cleaning';
+  await click(refresh);
+  expect(content()).toContain('Cleanup is still in progress');
+  state = 'released';
+  await advance(15_000);
+  expect(content()).toContain('Temporary access released');
+  await advance(60_000);
+  expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([url, historyUrl, url, url]);
+  expect(posts()).toEqual([]);
+});
+
 it('re-reads a saved approval after confirmed dispatch and watches for setup without another write', async () => {
   await mount();
   check();
@@ -570,11 +654,12 @@ it('re-reads a saved approval after confirmed dispatch and watches for setup wit
   expect(fetchMock).toHaveBeenCalledTimes(2);
   fetchMock
     .mockResolvedValueOnce(Response.json({ ...profile, state: 'approved' }))
+    .mockResolvedValueOnce(Response.json(launchHistory('running')))
     .mockResolvedValueOnce(Response.json({ ...profile, state: 'running', seconds: 14 }))
     .mockResolvedValueOnce(Response.json({ ...profile, state: 'released', seconds: 14 }));
-  app.rerender(view(sealed, { watching: true }));
+  app.rerender(view(sealed, { submittedRun: '811' }));
   await act(async () => {});
-  expect(fetchMock).toHaveBeenCalledTimes(3);
+  expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([url, url, url, historyUrl]);
   expect(content()).toContain('Waiting for reader setup');
   expect(content()).not.toContain('Launch requires separate confirmation');
   expect(control(approve)).toBeUndefined();
@@ -583,14 +668,22 @@ it('re-reads a saved approval after confirmed dispatch and watches for setup wit
   await advance(15_000);
   expect(content()).toContain('Temporary access released');
   await advance(120_000);
-  expect(fetchMock.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(['GET', 'POST', 'GET', 'GET', 'GET']);
+  expect(fetchMock.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual([
+    'GET',
+    'POST',
+    'GET',
+    'GET',
+    'GET',
+    'GET',
+  ]);
   expect(onApproved).toHaveBeenCalledOnce();
 });
 
 it('stops watching a persisted approval on exit and discards a late read from the old view', async () => {
   const approved = { ...profile, state: 'approved' };
   fetchMock.mockResolvedValueOnce(Response.json(approved));
-  await mount(sealed, { watching: true });
+  fetchMock.mockResolvedValueOnce(Response.json(launchHistory('running')));
+  await mount(sealed, { submittedRun: '811' });
   let finish!: (value: Response) => void;
   fetchMock.mockReturnValueOnce(
     new Promise((resolve) => {
@@ -598,15 +691,15 @@ it('stops watching a persisted approval on exit and discards a late read from th
     })
   );
   await advance(15_000);
-  expect(fetchMock).toHaveBeenCalledTimes(2);
+  expect(fetchMock).toHaveBeenCalledTimes(3);
   fetchMock.mockResolvedValueOnce(Response.json(approved));
-  app.rerender(view(sealed, { watching: false }));
+  app.rerender(view(sealed));
   finish(Response.json({ ...profile, state: 'running', seconds: 22 }));
   await act(async () => {});
   expect(content()).toContain('Launch requires separate confirmation');
   expect(content()).not.toContain('Access preparation took');
   await advance(120_000);
-  expect(fetchMock).toHaveBeenCalledTimes(3);
+  expect(fetchMock).toHaveBeenCalledTimes(4);
   expect(posts()).toEqual([]);
   expect(onApproved).not.toHaveBeenCalled();
 });
@@ -632,7 +725,7 @@ it('reports the preserved preparation duration and the deletion handoff after re
       handoff: '811',
     })
   );
-  await mount(sealed, { watching: true });
+  await mount(sealed, { submittedRun: '811' });
   expect(content()).toContain('Temporary access released');
   expect(content()).toContain('Access preparation took 48 seconds.');
   expect(content()).toContain('Needed warehouse use, model execution');
@@ -647,7 +740,7 @@ it('discards a timed-out status even if the late response says access was ready'
       finish = resolve;
     })
   );
-  await mount(sealed, { watching: true });
+  await mount(sealed, { submittedRun: '811' });
   await advance(30_000);
   expect(content()).toContain('couldn’t check reader access');
   finish(Response.json({ ...profile, state: 'running', seconds: 12 }));
@@ -692,13 +785,16 @@ it('polls through active states, stops at incomplete cleanup and only rechecks o
 it.each(['running', 'approved'])(
   'limits automatic refreshes while watching a measurement in state %s',
   async (state) => {
-    fetchMock.mockImplementation(() => Promise.resolve(Response.json({ ...profile, state })));
-    await mount(sealed, { watching: true });
+    fetchMock.mockImplementation((path) =>
+      Promise.resolve(Response.json(path === historyUrl ? launchHistory('running') : { ...profile, state }))
+    );
+    await mount(sealed, { submittedRun: '811' });
     for (let i = 0; i < 65; i++) await advance(15_000);
     expect(content()).toContain('Automatic updates paused');
-    expect(fetchMock).toHaveBeenCalledTimes(61);
+    expect(fetchMock.mock.calls.filter(([path]) => path === url)).toHaveLength(61);
+    expect(fetchMock.mock.calls.filter(([path]) => path === historyUrl)).toHaveLength(state === 'approved' ? 61 : 0);
     await click(refresh);
-    expect(fetchMock).toHaveBeenCalledTimes(62);
+    expect(fetchMock.mock.calls.filter(([path]) => path === url)).toHaveLength(62);
     expect(posts()).toEqual([]);
   }
 );

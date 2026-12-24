@@ -779,17 +779,26 @@ def copy_out(src: Path, dest: Path, workers: int = 32, *, rollback: ExitStack | 
     return len(file_copies)
 
 
-def scrub(root: Path, *secrets: str) -> int:
+_READER_SANDBOX_NAME = re.compile(rb"harbor-(?:trial-)?[0-9a-f]{32}(?![0-9a-f])")
+
+
+def scrub(root: Path, *secrets: str, reader: bool = False) -> int:
     # Read each artifact once even with two readers and multiple canary values.
     needles = sorted({s.encode() for s in secrets if s}, key=len, reverse=True)
-    if not needles:
+    if not needles and not reader:
         return 0
     changed = 0
     for path in root.rglob("*"):
+        if reader and _READER_SANDBOX_NAME.search(os.fsencode(path.name)):
+            raise ValueError("Private Sandbox identifier in output path")
         if path.is_symlink() or not path.is_file():
             continue
         data = path.read_bytes()
-        if any(n in data for n in needles):
+        if reader and b"harbor-" in data:
+            data, redactions = _READER_SANDBOX_NAME.subn(b"<redacted>", data)
+        else:
+            redactions = 0
+        if redactions or any(n in data for n in needles):
             for n in needles:
                 data = data.replace(n, b"<redacted>")
             path.write_bytes(data)
@@ -1559,6 +1568,10 @@ def round_arm_order(plans: list[ArmPlan], round_id: int) -> list[ArmPlan]:
     return plans[offset:] + plans[:offset]
 
 
+# Reserve time for reaping Harbor, stopping remote work and handing back access.
+READER_CLEANUP_GRACE = 90
+
+
 class _ReaderExecution:
     """The two Harbor workers share one access deadline, each with its own private Sandbox journal."""
 
@@ -1571,33 +1584,77 @@ class _ReaderExecution:
         # A backwards wall-clock adjustment must never extend the original budget.
         self.deadline = time.monotonic() + (expires_at - time.time())
         self.cancelled = Event()
-        self.journals: dict[str, tuple[Path, int]] = {}
+        self.journals: dict[str, tuple[Any, int]] = {}
         self.remaining()
+
+    def _access_remaining(self) -> float:
+        return min(self.expires_at - time.time(), self.deadline - time.monotonic())
 
     def remaining(self) -> float:
         from cap_harbor.reader_policy import ReaderError
 
-        seconds = min(self.expires_at - time.time(), self.deadline - time.monotonic())
+        seconds = self._access_remaining() - READER_CLEANUP_GRACE
         if seconds <= 0:
             raise ReaderError("timeout")
         if self.cancelled.is_set():
             raise ReaderError("access")
         return seconds
 
+    def _entries(self, name: str) -> list[str]:
+        journal, fd = self.journals[name]
+        current = journal.path.lstat()
+        if (not os.path.samestat(os.fstat(fd), current) or stat.S_IMODE(current.st_mode) != 0o700
+                or current.st_uid != os.geteuid()):
+            raise OSError("Changed private Sandbox journal")
+        return os.listdir(fd)
+
     def journal_clear(self, name: str) -> bool:
-        path, fd = self.journals[name]
         try:
-            current = path.lstat()
-            return (os.path.samestat(os.fstat(fd), current) and stat.S_IMODE(current.st_mode) == 0o700
-                    and current.st_uid == os.geteuid() and not os.listdir(fd))
+            return not self._entries(name)
         except OSError:
             return False
+
+    def reconcile(self, clients: dict[str, WorkspaceClient]) -> bool:
+        """After workers join, reclaim every witnessed Sandbox through its own verified reader."""
+        from cap_harbor.sandbox_lifecycle import TrialSandbox
+
+        pending = []
+        confirmed = True
+        for name, (journal, fd) in self.journals.items():
+            try:
+                entries = self._entries(name)
+            except OSError:
+                confirmed = False
+                continue
+            for leaf in entries:
+                try:
+                    pending.append(TrialSandbox.from_marker(clients[name], journal, fd, leaf))
+                except Exception:
+                    # One unknown record must not block teardown of other verified leases.
+                    confirmed = False
+        if pending:
+            # Share one budget across arms. Leave room for the final bounded
+            # SandboxTransport request and the controller notification.
+            cutoff = time.monotonic() + 60
+
+            def budget() -> float:
+                return min(cutoff - time.monotonic(), self._access_remaining() - 20)
+
+            with ThreadPoolExecutor(max_workers=min(16, len(pending))) as pool:
+                releases = [pool.submit(lease.release, remaining=budget) for lease in pending]
+                for future in releases:
+                    try:
+                        if future.result() != "released":
+                            confirmed = False
+                    except Exception:
+                        confirmed = False
+        return confirmed and all(self.journal_clear(name) for name in self.journals)
 
     def run(self, name: str, cmd: list[str], **kwargs) -> int:
         from cap_harbor.reader_policy import ReaderError
 
         if not self.journal_clear(name):
-            raise ReaderError("cleanup")
+            raise ReaderError("handoff")
         self.remaining()
         process = subprocess.Popen(cmd, **kwargs)
         try:
@@ -1616,7 +1673,9 @@ class _ReaderExecution:
                 except Exception:
                     raise ReaderError("cleanup") from None
         if not self.journal_clear(name):
-            raise ReaderError("cleanup")
+            # No scores on a failed provider handoff, even if the parent can
+            # remove the resource. Reconciliation has the final cleanup verdict.
+            raise ReaderError("handoff")
         self.remaining()
         return code
 
@@ -2232,7 +2291,7 @@ def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
     """Keep both readers out of argv and each reader out of the other subprocess."""
     from cap_harbor import reader_runtime
     from cap_harbor.reader_policy import ReaderError
-    from cap_harbor.sandbox_lifecycle import READER_LEASE_DIR
+    from cap_harbor.sandbox_lifecycle import READER_LEASE_DIR, ReaderJournal
 
     with reader_runtime.acquire(w, a, study_labels, arms) as identities:
         reader = _ReaderExecution(getattr(identities, "expires_at", None))
@@ -2244,6 +2303,10 @@ def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
         client_ids = {client_id.casefold() for client_id, _ in identities.values()}
         if len(client_ids) != 2 or a.trial_client_id.strip().casefold() in client_ids:
             raise RuntimeError("Paired readers must be distinct and separate from cap-trial")
+        clients = getattr(identities, "clients", None)
+        if not isinstance(clients, dict) or clients.keys() != identities.keys():
+            raise ReaderError("reader")
+        clients = clients.copy()
         envs, reader_ids = {}, {}
         cleanup = ExitStack()
         try:
@@ -2251,20 +2314,21 @@ def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
             # Delete the secret files before scrubbing and attempt every cleanup.
             sensitive = [token, *canary_secrets.values(), *(v for entry in identities.values() for v in entry)]
             for plan in plans:
-                cleanup.callback(lambda path: scrub(path, *sensitive), plan.local_out)
+                cleanup.callback(lambda path: scrub(path, *sensitive, reader=True), plan.local_out)
             for name, (client_id, secret) in identities.items():
                 secret_dir, secret_file = write_secret_file(secret)
                 cleanup.callback(shutil.rmtree, secret_dir)
                 sensitive.append(str(secret_dir))
-                journal = secret_dir / "leases"
-                journal.mkdir(mode=0o700)
+                journal = ReaderJournal(secret_dir / "leases", w.config.host, client_id, create=True)
+                if not journal.bound_to(clients[name]):
+                    raise ReaderError("reader")
                 # Keep the original directory open so a replacement at the same
                 # path cannot stand in for an empty journal, even with inode reuse.
-                fd = os.open(journal, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                fd = os.open(journal.path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
                 cleanup.callback(os.close, fd)
                 reader.journals[name] = (journal, fd)
                 envs[name] = build_harbor_env(w.config.host.rstrip("/"), client_id, secret_file, a.code_dir)
-                envs[name][READER_LEASE_DIR] = str(journal)
+                envs[name][READER_LEASE_DIR] = str(journal.path)
                 reader_ids[name] = hashlib.sha256(client_id.encode()).hexdigest()
             yield envs, reader_ids, reader
             reader.remaining()
@@ -2273,7 +2337,7 @@ def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
             # directories, even on timeout, cancellation or an unrelated trial error.
             try:
                 try:
-                    cleared = all(reader.journal_clear(name) for name in reader.journals)
+                    cleared = reader.reconcile(clients)
                 finally:
                     cleanup.close()
             except Exception:
