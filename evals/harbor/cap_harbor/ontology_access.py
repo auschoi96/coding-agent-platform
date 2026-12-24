@@ -18,6 +18,8 @@ from cap_harbor.databricks_sandbox import SANDBOX_TOKEN_COMMAND
 from cap_harbor.sandbox_lifecycle import TrialSandbox
 
 ACCESS_ERROR = "Could not verify Ontology access as the trial identity"
+CATALOG_CHECK = "reader-catalogs-v1"
+MAINTENANCE_CHECKS = ("cleanup-v1", "readers-v1", CATALOG_CHECK)
 _FAILURES = {
     "tools_unavailable\n": "tools_unavailable",
     "domain_not_visible\n": "domain_not_visible",
@@ -59,7 +61,7 @@ def job_workspace(run_id: str, job_name: str, *, parameters: dict[str, str],
     """
     scope = parameters["ontology_access"]
     mode = parameters.get("sandbox_check")
-    maintenance = mode in ("cleanup-v1", "readers-v1") and not scope and job_name == "cap-known-answer"
+    maintenance = mode in MAINTENANCE_CHECKS and not scope and job_name == "cap-known-answer"
     if not maintenance:
         validate_scope(scope)
     try:
@@ -67,7 +69,7 @@ def job_workspace(run_id: str, job_name: str, *, parameters: dict[str, str],
             raise ValueError
         # No laptop profile, token or auth fallback.
         if maintenance:
-            w = WorkspaceClient(config=Config(auth_type="runtime", http_timeout_seconds=55 if mode == "readers-v1" else 10,
+            w = WorkspaceClient(config=Config(auth_type="runtime", http_timeout_seconds=10 if mode == "cleanup-v1" else 55,
                                               retry_timeout_seconds=1))
         else:
             w = WorkspaceClient(auth_type="runtime")

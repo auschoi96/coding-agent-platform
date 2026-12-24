@@ -37,10 +37,14 @@ class _Report:
         self.summary = {"steps": self.steps, "table_absent": None, "sandbox_absent": None}
 
     @contextlib.contextmanager
-    def step(self, name, success="ok", *, independent=False):
+    def step(self, name, success="ok", *, independent=False, before=None):
         started = time.monotonic()
         result = {"code": success}
+        authorized = False
         try:
+            if before is not None:
+                before()
+            authorized = True
             yield result
         except Exception as exc:
             code = "unavailable"
@@ -56,7 +60,8 @@ class _Report:
                 code = "unauthenticated"
             result["code"] = code
             self.failed = self.failed or name
-            if not independent:
+            # A probe can fail independently. A lost permit stops the entire check.
+            if not independent or not authorized:
                 raise
         finally:
             self.steps[name] = {**result, "elapsed_ms": int((time.monotonic() - started) * 1000)}
@@ -75,7 +80,7 @@ def _terminal(client, response):
     return reader_checks._readable(response)
 
 
-def _trial(w, a):
+def _trial(w, a, active):
     # The cleanup-v1 client has a fixed 10s timeout. Use the same bound
     # cap-trial credential once, with 55s for identity, SQL and exec-sync.
     if not os.environ.get("DATABRICKS_RUNTIME_VERSION") or w.config.auth_type != "runtime":
@@ -84,9 +89,11 @@ def _trial(w, a):
     value = w.secrets_uc.get_secret(a.trial_secret, include_value=True).effective_value
     if not isinstance(value, str) or not value.strip():
         raise _Issue("unavailable")
+    active()
     trial = WorkspaceClient(config=Config(host=host, client_id=a.trial_client_id, client_secret=value,
                                           auth_type="oauth-m2m", http_timeout_seconds=55,
                                           retry_timeout_seconds=1, http_adapter=SandboxTransport()))
+    active()
     if (trial.config.host.rstrip("/") != host or trial.config.auth_type != "oauth-m2m"
             or trial.config.client_id != a.trial_client_id or trial.current_user.me().user_name != a.trial_client_id):
         raise _Issue("identity_unverified")
@@ -245,27 +252,37 @@ def _tools(trial, active, report):
                 raise _Issue("inventory_changed")
 
 
-def _run(a, report):
+def _workspace(a, report, mode):
     with report.step("job_binding"):
         w = sandbox_check._workspace(a)
         kit = a.volume.split("/")[2]
         owner = w.current_user.me().user_name
-        if (a.sandbox_check != "readers-v1" or not re.fullmatch(r"[a-z0-9_]{1,255}", kit)
+        if (a.sandbox_check != mode or not re.fullmatch(r"[a-z0-9_]{1,255}", kit)
                 or kit in ("system", "hive_metastore", "samples") or a.model != "anthropic/unused"
                 or a.image_schema != f"{kit}.cap_images" or a.trial_secret != f"{kit}.cap_secrets.cap_trial_oauth"
                 or not is_uuid(owner) or not is_uuid(a.trial_client_id) or owner == a.trial_client_id):
             raise _Issue("invalid_binding")
+    return w, kit, owner
+
+
+def _warehouse(w, report):
+    with report.step("warehouse"):
+        matches = [item.id for item in w.warehouses.list() if item.name == "cap-evals"]
+        if len(matches) != 1 or not re.fullmatch(r"[0-9a-f]{16}", matches[0] or ""):
+            raise _Issue("warehouse_unverified")
+        return matches[0]
+
+
+def _run(a, report):
+    w, kit, owner = _workspace(a, report, "readers-v1")
     with report.step("permit"):
         end, attempt = sandbox_check._permit(w, a)
         active = partial(sandbox_check._recheck, w, a, end, attempt)
         active()
     with report.step("trial_identity"):
-        trial = _trial(w, a)
-    with report.step("warehouse"):
-        matches = [item.id for item in w.warehouses.list() if item.name == "cap-evals"]
-        if len(matches) != 1 or not re.fullmatch(r"[0-9a-f]{16}", matches[0] or ""):
-            raise _Issue("warehouse_unverified")
-    _table(w, trial, kit, owner, matches[0], active, report)
+        trial = _trial(w, a, active)
+        active()
+    _table(w, trial, kit, owner, _warehouse(w, report), active, report)
     _tools(trial, active, report)
 
 
