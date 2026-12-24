@@ -55,7 +55,7 @@ from harbor.environments.tar_transfer import (
 from harbor.models.environment_type import EnvironmentType
 
 from cap_harbor import arms
-from cap_harbor.sandbox_lifecycle import IDLE_MINUTES, SandboxTransport, TrialSandbox
+from cap_harbor.sandbox_lifecycle import IDLE_MINUTES, READER_LEASE_DIR, SandboxTransport, TrialSandbox
 
 # Linux caps one argv string at 128 KiB; exec-sync returns at most 512 KiB of stdout.
 _ARG_CHUNK = 96 * 1024
@@ -155,6 +155,31 @@ def trial_client(profile: str | None = None, *, reader=False) -> WorkspaceClient
                                              **({"scopes": ["sandbox"]} if reader else {}),
                                              client_secret=secret, auth_type="oauth-m2m", http_adapter=SandboxTransport()))
     return WorkspaceClient(profile=profile, http_adapter=SandboxTransport())
+
+
+def _reader_lease_dir() -> Path:
+    """Only the Job's private sibling of the credential file may hold reader markers."""
+    directory = Path(os.environ.get(READER_LEASE_DIR, ""))
+    secret = Path(os.environ.get("CAP_TRIAL_CLIENT_SECRET_FILE", ""))
+    if not directory.is_absolute() or directory != secret.parent / "leases":
+        raise ValueError("Missing private reader lease directory")
+    for path in (directory.parent, directory):
+        try:
+            info = path.lstat()
+        except OSError:
+            raise ValueError("Invalid private reader lease directory") from None
+        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
+            raise ValueError("Invalid private reader lease directory")
+    return directory
+
+
+def pinned_reader_service(servers) -> bool:
+    server = arms.ONTOLOGY_SERVER
+    return (isinstance(servers, list) and len(servers) == 1 and isinstance(servers[0], dict)
+            and servers[0].keys() == {"name", "url"} and servers[0]["name"] == server.replace(".", "-")
+            and isinstance(servers[0]["url"], str)
+            and re.fullmatch(r"https://[A-Za-z0-9.-]+/ai-gateway/mcp-services/" + re.escape(server),
+                             servers[0]["url"]) is not None)
 
 
 def managed_mcp(servers: list[dict[str, Any]]) -> dict:
@@ -496,12 +521,7 @@ class DatabricksSandboxOptions(EnvironmentOptions):
                     or self.trial_arm not in (arms.CURRENT, arms.MODELED_DATA) or not self.trial_run_id):
                 raise ValueError("invalid paired reader Sandbox")
             # The control gets the same live service and discovery probe as modeled-data.
-            server = arms.ONTOLOGY_SERVER
-            if (len(self.mcp_servers) != 1 or self.mcp_servers[0].keys() != {"name", "url"}
-                    or self.mcp_servers[0]["name"] != server.replace(".", "-")
-                    or not isinstance(self.mcp_servers[0]["url"], str)
-                    or not re.fullmatch(r"https://[A-Za-z0-9.-]+/ai-gateway/mcp-services/" + re.escape(server),
-                                        self.mcp_servers[0]["url"])):
+            if not pinned_reader_service(self.mcp_servers):
                 raise ValueError("invalid paired reader service")
         if not any(choices):
             return self
@@ -538,6 +558,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
     _trial_run_id: str | None = None
     _trial_arm: str | None = None
     _native: DatabricksSandboxOptions | None = None
+    _reader_dir: Path | None = None
 
     def __init__(
         self,
@@ -590,6 +611,10 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             if not os.environ.get("CAP_TRIAL_CLIENT_ID"):
                 raise ValueError("native trials require the Job's trial identity")
             self._native = o
+        if o.reader_pair:
+            self._reader_dir = _reader_lease_dir()
+        elif READER_LEASE_DIR in os.environ:
+            raise ValueError("Missing paired reader settings")
         self._client = trial_client(o.profile, reader=True) if o.reader_pair else trial_client(o.profile)
         self._mcp_servers = list(o.mcp_servers)
         self._mcp_cassettes_dir = Path(o.mcp_cassettes_dir) if o.mcp_cassettes_dir else None
@@ -696,7 +721,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=self._inactivity_timeout_min * 60)),
                 environment=sb.EnvironmentSpec(image_uri=boot_uri) if boot_uri else None,
             )
-            self._lease = TrialSandbox(self._client.sandbox)
+            # Both the verifier and agent create fresh Sandboxes here.
+            self._lease = TrialSandbox(self._client.sandbox, reader_dir=self._reader_dir)
             lease = self._lease
             await asyncio.to_thread(lease.create, spec)
             running = await self._wait_running(lease)
@@ -741,9 +767,12 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             await self._install_codex_settings()
             if native:
                 await self._verify_native(native)
-        # Harbor shields stop(delete=config.environment.delete) in both the agent
-        # and verifier finalizers, even when start is cancelled. Leave the lease
-        # available for that call so cancellation also honors --no-delete.
+        except asyncio.CancelledError:
+            # Paired access is temporary even if startup was interrupted. Other
+            # runs retain Harbor's normal finalizer and --no-delete behavior.
+            if self._reader_dir is not None:
+                await asyncio.shield(self.stop(delete=True))
+            raise
         except Exception as exc:
             await asyncio.shield(self.stop(delete=True))
             if isinstance(exc, SandboxBuildFailedError):
@@ -1044,7 +1073,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             self.logger.warning("Could not collect MCP replay evidence before Sandbox cleanup")
         finally:
             self._sandbox_name = None
-            if lease is not None and delete and not self._keep_sandbox:
+            if lease is not None and (self._reader_dir is not None or (delete and not self._keep_sandbox)):
                 status = await asyncio.shield(asyncio.to_thread(lease.release))
                 if status != "released":
                     # Keep the handle so a later stop can try again. The

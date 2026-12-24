@@ -83,7 +83,12 @@ export function StudyReadoutPanel({
       return (
         <div className="space-y-2">
           {check}
-          <MeasurementStopped runId={tracking.runId} stopped={tracking.stopped} refresh={activity.refresh} />
+          <MeasurementStopped
+            runId={tracking.runId}
+            stopped={tracking.stopped}
+            refresh={activity.refresh}
+            paired={hasReaderPlan(study.arms_plan)}
+          />
         </div>
       );
     return <ActivityNotice message={blocked} refresh={activity.refresh} />;

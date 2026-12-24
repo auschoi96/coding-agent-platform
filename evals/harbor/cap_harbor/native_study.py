@@ -118,8 +118,23 @@ def check_evidence(root: Path, arm: arms.Arm) -> None:
     """A missing setup receipt must never reach the results table as a valid reward."""
     from harbor.models.trial.result import TrialResult
 
+    settings = arm.native_settings()
     for path in root.glob("*/*/result.json"):
         result = TrialResult.model_validate_json(path.read_text())
+        if not arm.reader_pair and not result.reward_valid:
+            continue
+        kwargs = result.config.environment.kwargs
+        if any(kwargs.get(k) != v for k, v in settings.items()):
+            raise ValueError("missing or mismatched native study setup evidence")
+        if arm.reader_pair:
+            from cap_harbor.databricks_sandbox import pinned_reader_service
+
+            # Even failed setup attempts carry the requested configuration.
+            # They can lack a receipt, but cannot be attributed to another arm.
+            if (kwargs.get("trial_run_id") != arm.run_id or kwargs.get("trial_arm") != arm.name
+                    or not pinned_reader_service(kwargs.get("mcp_servers"))
+                    or any(kwargs.get(k) for k in ("runtime_image", "sdk_package", "absent_sdk_package", "ontology_control"))):
+                raise ValueError("mismatched paired reader trial")
         if not result.reward_valid:
             continue
         expected = {"arm": arm.name, "trial": result.trial_name}
@@ -131,11 +146,7 @@ def check_evidence(root: Path, arm: arms.Arm) -> None:
         else:
             expected.update(mcp_servers=[])
         receipt = path.with_name("runtime-evidence.json")
-        kwargs = result.config.environment.kwargs
-        if arm.reader_pair and (kwargs.get("trial_run_id") != arm.run_id or kwargs.get("trial_arm") != arm.name):
-            raise ValueError("mismatched paired reader trial")
-        if (not receipt.is_file() or receipt.is_symlink() or json.loads(receipt.read_text()) != expected
-                or any(kwargs.get(k) != v for k, v in arm.native_settings().items())):
+        if not receipt.is_file() or receipt.is_symlink() or json.loads(receipt.read_text()) != expected:
             raise ValueError("missing or mismatched native study setup evidence")
 
 

@@ -566,6 +566,16 @@ export function StudioInterview({
   const showInterview =
     (!activity || correctingCriteria || (!study && savedSuite)) && !signedOut && !choosingAttachment;
   const reviewing = showInterview && Boolean(newProposal || edit);
+  // Reader review replaces the proposal editor. Keep the decision local to
+  // the current revision, independent of unsent text and manual edits.
+  const hiddenDataEdit = Boolean(
+    edit &&
+      activity &&
+      !showInterview &&
+      !signedOut &&
+      !choosingAttachment &&
+      study?.purpose_brief?.execution?.kind === 'data'
+  );
   const showDraftChoices = newProposal?.design && clarification?.choices?.length && !edit;
   const deferQuestion = !showInterview || (reviewing && !showDraftChoices) || last?.proposed;
   const question = deferQuestion || step >= 8 ? null : clarification;
@@ -882,6 +892,25 @@ export function StudioInterview({
             <AssistantMarkdown text={question.details} />
           ))}
       </div>
+      {hiddenDataEdit && (
+        <div className="space-y-2 px-4 py-3 text-sm sm:px-6">
+          <p role="status">
+            This proposal is unsaved. Dismiss it to continue reviewing reader access with the saved study.
+          </p>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid="studio-dismiss-data-proposal"
+            disabled={working || busy}
+            onClick={() => {
+              if (!working && !busy && !request.current && !saving.current) discardProposal();
+            }}
+          >
+            Dismiss proposal
+          </Button>
+        </div>
+      )}
       {!signedOut && activity && !discussing && !correctingCriteria && (
         <div data-testid="studio-activity" hidden={choosingAttachment} className="min-w-0 p-4 sm:px-6 text-sm">
           <ChatSetup.Provider

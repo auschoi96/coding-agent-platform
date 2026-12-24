@@ -1,6 +1,9 @@
 """Advisory regression gate (the eval Jobs' last task): compare a Harbor run with its baseline, task by task, log the verdict to the run's MLflow run
 and append it to cap_evals.harbor_gate_results, which the eval dashboard and drift alerts read.
 
+Dedicated reader measurements are isolated from history. Only the verified modeled-data arm uses its own comparison's current
+as a baseline. Neither arm is eligible for another run's rolling, accepted or named baseline.
+
 The baseline (docs/plan.md M16 §3.4-3.5), by the first rule that applies:
 - named: --baseline-run-ids. A named run must share the run's suite digest, harness, reasoning effort and Harbor version (MUST_MATCH), or the
   verdict is incomplete; its model, variant and components may differ, which is what naming one compares, and the token checks are skipped
@@ -1939,6 +1942,23 @@ MUST_MATCH = ("suite_digest", "harness", "reasoning_effort", "harbor_version")
 UNDER_TEST = ("model", "variant", "policy_digest", "harness_version", "skills", "mcp_servers")
 
 
+def _reader_marked(F):
+    """Select presence only. Historical identities and profile digests stay in Spark."""
+    from cap_harbor.study_receipts import READER_LABELS
+
+    pair, identity = (F.col("labels").getItem(key) for key in READER_LABELS)
+    return pair.isNotNull() | identity.isNotNull()
+
+
+def _reader_runs(rows) -> set[str]:
+    """Even one partial, blank or invalid reader assignment disqualifies the entire run from history."""
+    from cap_harbor.study_receipts import READER_LABELS
+
+    return {r["run_id"] for r in rows if r.get("reader_marked") or any(
+        (r.get("labels") or r).get(k) is not None for k in READER_LABELS
+    )}
+
+
 def _values(rows: list[dict], field: str) -> frozenset[str]:
     # As JSON, so lists compare and None equals None.
     return frozenset(json.dumps(r.get(field), sort_keys=True, default=str) for r in rows)
@@ -2814,6 +2834,9 @@ def validate_accepted_runs(
         raise ValueError(
             f"accepted.yaml names {', '.join(shakedown)}, which ran under a test/shakedown variant: never a baseline"
         )
+    if readers := accepted & _reader_runs(entry_rows):
+        raise ValueError(f"accepted.yaml names {', '.join(sorted(readers))} with study reader labels. "
+                         "A reader comparison cannot supply a historical baseline.")
 
 
 def check_accepted_runs_spark(
@@ -2854,6 +2877,7 @@ def check_accepted_runs_spark(
             "run_id", "trial_id", "task_name", "task_checksum", "suite", "harness", "reward", "reward_valid", "variant", "exception_type",
             F.col("rewards").getItem("integrity").alias("integrity"),
             F.col("labels").getItem("comparison").alias("comparison"),
+            _reader_marked(F).alias("reader_marked"),
         ).collect()
     ]
     canaries_all: set[str] = set()
@@ -3354,19 +3378,26 @@ def arm_tested_signature(row: Mapping[str, Any]) -> str:
     return json.dumps(vals, sort_keys=True, default=str)
 
 
+def _reader_plan(spec: dict | None) -> bool:
+    plan = (spec or {}).get("arms_plan") or {}
+    return bool(plan.get("invalid_reader_plan") or any("reader_pair" in arm for arm in plan.get("native_arms", ())))
+
+
+def _verified_reader_measurement(spec: dict | None, check: dict | None) -> bool:
+    native = ((spec or {}).get("arms_plan") or {}).get("native_arms") or []
+    return bool(check and check.get("observed_run_kind") == "measurement" and check.get("study_evidence_status") == "eligible"
+                and len(native) == 1 and native[0].get("reader_pair"))
+
+
 def _verified_reader_pair(current: dict, candidate: dict) -> bool:
     """Both judgments must verify the same sealed measurement before readers distinguish identical setups.
 
     For a sealed reader plan, measurement_runner_diffs checks every attempt for stable, distinct
     reader identities. Calibration uses the same sealed plan but does not run that check.
     """
-    check = current.get("study_digest_check") or {}
-    if (check.get("observed_run_kind") != "measurement" or check.get("study_evidence_status") != "eligible"
-            or candidate.get("study_digest_check") != check):
-        return False
-    spec = current.get("study_latest_spec") or {}
-    native = (spec.get("arms_plan") or {}).get("native_arms") or []
-    return len(native) == 1 and bool(native[0].get("reader_pair")) and candidate.get("study_latest_spec") == spec
+    check, spec = current.get("study_digest_check"), current.get("study_latest_spec")
+    return (_verified_reader_measurement(spec, check) and candidate.get("study_digest_check") == check
+            and candidate.get("study_latest_spec") == spec)
 
 
 def provenance_known_notes(harness: str | None, extra_rows: Sequence[Any]) -> list[str]:
@@ -4326,6 +4357,38 @@ def _maybe_record_study_calibration(a, spark, F, current: dict, arms: list[dict]
     return receipt
 
 
+def _study_binding(a, spark, F, rows, run_extra, comparison_scope_runs, suite_digest):
+    """Verify the sealed comparison before selecting any baseline. Reuse the check in both result tables."""
+    from cap_harbor.study_receipts import STUDY_LABEL_KEYS, load_latest_study_spec, measurement_runner_diffs, verify_study_digests
+
+    trial_signals = list(run_extra.values()) or rows
+    labels = {}
+    for key in STUDY_LABEL_KEYS:
+        value = str(getattr(a, key, "") or "").strip() or _first_label(trial_signals, key) or _first_label(rows, key)
+        if value is not None and str(value).strip():
+            labels[key] = str(value).strip()
+    if not labels.get("study_id"):
+        return labels, None, None
+
+    spec = load_latest_study_spec(spark, F, str(getattr(a, "study_specs_table", "") or ""), labels["study_id"])
+    runner_diffs = None
+    if labels.get("study_run_kind", "").lower() == "measurement":
+        runner_diffs = measurement_runner_diffs(spark, F, a.trials_table, comparison_scope_runs, spec, labels)
+    check = verify_study_digests(
+        study_id=labels["study_id"],
+        observed_value_card_digest=labels.get("value_card_digest"),
+        observed_study_lock_digest=labels.get("study_lock_digest"),
+        latest_spec=spec,
+        observed_revision=labels.get("study_revision"),
+        observed_suite_digest=labels.get("study_suite_digest"),
+        actual_suite_digest=str(suite_digest or "") or None,
+        observed_run_kind=labels.get("study_run_kind"),
+        observed_attempts=getattr(a, "attempts", ""),
+        cross_arm_disagreements=runner_diffs,
+    )
+    return labels, spec, check
+
+
 def judge(a, spark, mlflow, F) -> dict:
     """Gate one run (a.run_id) against its baseline (a.baseline_run_ids, or the slot's history) and return its report; unless
     a.print_only, also tag its MLflow run and append its harbor_gate_results row."""
@@ -4402,7 +4465,8 @@ def judge(a, spark, mlflow, F) -> dict:
     def fields(run_ids):
         cols = ["run_id", "task_name", "suite", "started_at", "reward", *[c for c in (*MUST_MATCH, *UNDER_TEST) if c != "harbor_version"]]
         return [r.asDict() for r in spark.table(a.trials_table).where(F.col("run_id").isin(list(run_ids)))
-                .select(*cols, F.col("labels").getItem("harbor_version").alias("harbor_version")).collect()]
+                .select(*cols, F.col("labels").getItem("harbor_version").alias("harbor_version"),
+                        _reader_marked(F).alias("reader_marked")).collect()]
 
     # Discover comparison siblings for standalone single-child-arm re-gating when main() didn't pre-populate comparison_run_ids.
     comparison_scope_runs = list(dict.fromkeys(getattr(a, "comparison_run_ids", None) or [a.run_id]))
@@ -4420,23 +4484,41 @@ def judge(a, spark, mlflow, F) -> dict:
             ]
             comparison_scope_runs = list(dict.fromkeys([comp_id, *candidate_runs(sib_labelled, comp_id), a.run_id]))
 
+    resolved_study_labels, study_latest_spec, study_digest_check = _study_binding(
+        a, spark, F, rows, run_extra, comparison_scope_runs, suite_digest,
+    )
     named_gaps, named_notes, rolling_notes, skip_tokens, segment, release, basis = [], [], [], None, None, [], "named"
     this_run = fields([a.run_id])
+    # Real calibration controls can share a study plan but do not use its measurement readers.
+    reader_scope = bool(_reader_runs(this_run)) or (
+        _reader_plan(study_latest_spec) and (study_digest_check or {}).get("observed_run_kind") != "calibration"
+    )
     slot_rows = []
     if getattr(a, "pair_probe", False) and not a.baseline_run_ids:
         baseline_ids = []
     elif a.baseline_run_ids.split():
         baseline_ids = list(dict.fromkeys(a.baseline_run_ids.split()))
         named_runs = fields(baseline_ids)
-        # Runs judged earlier in this task (current, for its candidates) count by the verdict just computed, so a print-only run judges
-        # its candidates exactly as the real run would.
-        known = getattr(a, "known_verdicts", {}) or {}
-        named_gaps, named_notes = named_baseline_notes(
-            this_run, named_runs, baseline_ids,
-            ({r.data.tags["harbor.run"] for r in unjudged} - set(known)) | {r for r, v in known.items() if v == "incomplete"},
-            (({r.data.tags["harbor.run"] for r in regressions} - accepted) - set(known)) | {r for r, v in known.items() if v == "regression"},
-            canary_passes(named_runs, a.code_dir))
-        skip_tokens = models_differ(this_run, named_runs)
+        # measurement_runner_diffs already proved the exact ordered run IDs, roles,
+        # reader pins and distinct stable identities on every attempt in this comparison.
+        same_window = (_verified_reader_measurement(study_latest_spec, study_digest_check)
+                       and len(baseline_ids) == 1 and comparison_scope_runs == [baseline_ids[0], a.run_id])
+        if (reader_scope or _reader_runs(named_runs)) and not same_window:
+            # Refuse the entire request before pooling scores, costs or metric observations.
+            baseline_ids, basis = [], "reader_refused"
+            named_gaps.append("incomplete: study readers can compare only modeled-data with current in the same verified run")
+        else:
+            # Runs judged earlier in this task (current, for its candidates) count by the verdict just computed, so a print-only run judges
+            # its candidates exactly as the real run would.
+            known = getattr(a, "known_verdicts", {}) or {}
+            named_gaps, named_notes = named_baseline_notes(
+                this_run, named_runs, baseline_ids,
+                ({r.data.tags["harbor.run"] for r in unjudged} - set(known)) | {r for r, v in known.items() if v == "incomplete"},
+                (({r.data.tags["harbor.run"] for r in regressions} - accepted) - set(known)) | {r for r, v in known.items() if v == "regression"},
+                canary_passes(named_runs, a.code_dir))
+            skip_tokens = models_differ(this_run, named_runs)
+    elif reader_scope:
+        baseline_ids, basis = [], "reader"
     else:
         found = fields([e["run_id"] for e in entries]) if entries else []
         release, segment = release_runs([e["run_id"] for e in entries], found, this_run, min(r.started_at for r in rows if r.started_at))
@@ -4459,6 +4541,13 @@ def judge(a, spark, mlflow, F) -> dict:
                 F.col("labels").getItem("study_run_kind").alias("study_run_kind"),
             ).collect()
             earlier = earlier_runs(slot_rows, a.run_id, min(r.started_at for r in rows if r.started_at))
+            if earlier:
+                # Eligibility is per run. A marker on an excluded trial or one outside
+                # the slot must also exclude the rows that matched the slot filter.
+                marked_runs = (spark.table(a.trials_table).where(F.col("run_id").isin(earlier) & _reader_marked(F))
+                               .select("run_id").distinct().collect())
+                readers = {r.run_id for r in marked_runs}
+                earlier = [rid for rid in earlier if rid not in readers]
             # v2 + v3 rolling eligibility: canary passes, sandbox_void, unreviewed scanner hacks, systematic (>5%) behavior hacks,
             # and shakedown variants are never baselines; quarantined hack_task and isolated <=5% hack_behavior remain eligible.
             before = set(earlier)
@@ -5195,6 +5284,8 @@ def judge(a, spark, mlflow, F) -> dict:
            if informativeness and informativeness["total"] > 0 else {}),
         "card.baseline": {"release": "release: " + ", ".join(f"{r} (accepted {on[r]})" for r in release),
                           "named": "named: " + " ".join(baseline_ids),
+                          "reader": "No historical baseline for study readers",
+                          "reader_refused": "Named baseline refused outside the verified reader comparison",
                           "rolling": ("rolling: the last 3 earlier runs in the slot, which can't show a slow decline: each run is compared "
                                       "only with the runs just before it") if baseline_ids else "rolling: no earlier run in the slot"}[basis],
         "card.new_tasks": "; ".join(f"{t} ({why})" for t, why in new_tasks.items()) or "none",
@@ -5208,82 +5299,9 @@ def judge(a, spark, mlflow, F) -> dict:
         **plan_check_labels(profile, claim=_first_label(rows, "pre_registered_claim"), attempts=a.attempts,
                             achieved_tasks=len(judged)),
     }
-    study_digest_check: dict[str, Any] | None = None
-    study_latest_spec: dict[str, Any] | None = None
-    study_label_rows = list(run_extra.values()) or rows
-    resolved_study_id = (
-        str(getattr(a, "study_id", "") or "").strip()
-        or _first_label(study_label_rows, "study_id")
-        or _first_label(rows, "study_id")
-        or ""
-    ).strip()
-    obs_study_revision = (
-        str(getattr(a, "study_revision", "") or "").strip()
-        or _first_label(study_label_rows, "study_revision")
-        or _first_label(rows, "study_revision")
-        or None
-    )
-    obs_card_digest = (
-        str(getattr(a, "value_card_digest", "") or "").strip()
-        or _first_label(study_label_rows, "value_card_digest")
-        or _first_label(rows, "value_card_digest")
-        or None
-    )
-    obs_lock_digest = (
-        str(getattr(a, "study_lock_digest", "") or "").strip()
-        or _first_label(study_label_rows, "study_lock_digest")
-        or _first_label(rows, "study_lock_digest")
-        or None
-    )
-    obs_suite_digest = (
-        str(getattr(a, "study_suite_digest", "") or "").strip()
-        or _first_label(study_label_rows, "study_suite_digest")
-        or _first_label(rows, "study_suite_digest")
-        or None
-    )
-    obs_run_kind = (
-        str(getattr(a, "study_run_kind", "") or "").strip()
-        or _first_label(study_label_rows, "study_run_kind")
-        or _first_label(rows, "study_run_kind")
-        or None
-    )
-    resolved_study_labels: dict[str, str] = {
-        k: str(v).strip()
-        for k, v in (
-            ("study_id", resolved_study_id),
-            ("study_revision", obs_study_revision),
-            ("value_card_digest", obs_card_digest),
-            ("study_lock_digest", obs_lock_digest),
-            ("study_suite_digest", obs_suite_digest),
-            ("study_run_kind", obs_run_kind),
-        )
-        if v is not None and str(v).strip()
-    }
-    if resolved_study_id:
-        from cap_harbor.study_receipts import annotate_plan_check, load_latest_study_spec, measurement_runner_diffs, verify_study_digests
+    if study_digest_check is not None:
+        from cap_harbor.study_receipts import annotate_plan_check
 
-        study_latest_spec = load_latest_study_spec(
-            spark,
-            F,
-            str(getattr(a, "study_specs_table", "") or ""),
-            resolved_study_id,
-        )
-        # Both tables are append-only. Check every arm before writing even the first control row.
-        runner_diffs = measurement_runner_diffs(
-            spark, F, a.trials_table, comparison_scope_runs, study_latest_spec, resolved_study_labels,
-        ) if (obs_run_kind or "").lower() == "measurement" else None
-        study_digest_check = verify_study_digests(
-            study_id=resolved_study_id,
-            observed_value_card_digest=obs_card_digest,
-            observed_study_lock_digest=obs_lock_digest,
-            latest_spec=study_latest_spec,
-            observed_revision=obs_study_revision,
-            observed_suite_digest=obs_suite_digest,
-            actual_suite_digest=str(suite_digest or "") or None,
-            observed_run_kind=obs_run_kind,
-            observed_attempts=getattr(a, "attempts", ""),
-            cross_arm_disagreements=runner_diffs,
-        )
         card_labels["card.plan_check"] = annotate_plan_check(card_labels.get("card.plan_check"), study_digest_check)
         # Fail closed for study evidence on any digest/plan mismatch (binary reward + safety gates remain verdict authority).
         card_labels["card.study_evidence_status"] = str(study_digest_check.get("study_evidence_status") or "ineligible")

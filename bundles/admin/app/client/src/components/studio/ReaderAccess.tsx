@@ -8,6 +8,7 @@ import { useStudioVisibility } from '@/lib/studio-visibility';
 import { validateStep7ArmsPlanClient } from '@/lib/studies';
 import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
 import { studioArmPinError } from '../../../../shared/studio-arm-pins';
+import { studioLaunchHistory } from '../../../../shared/studio-launch-history';
 import { READER_PERMISSIONS, type ReaderReview } from '../../../../shared/studio-readers';
 import { studioSetupError } from '../../../../shared/studio-readiness';
 import { canonicalJsonStringify, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
@@ -16,6 +17,7 @@ interface Props {
   study: StudySpecRevision;
   disabled: boolean;
   watching?: boolean;
+  resume?: { runId?: string };
   onLock?: () => void;
   onReviewCases?: () => void;
   onSeal?: (plan: StudyArmsPlan) => void;
@@ -41,7 +43,8 @@ const status = {
 const diagnosis = {
   reader: 'A reader identity could not be verified.',
   warehouse: 'Check access to the SQL warehouse.',
-  model: 'Check access to the selected model service.',
+  model:
+    'Check access to the selected model service. Ask an admin to verify its dedicated reader group and kill switch.',
   tools: 'The required read-only Ontology tools could not be verified.',
   isolation: 'Studio could not verify that each reader sees only its assigned data.',
   access: 'The required data access could not be verified.',
@@ -330,8 +333,24 @@ const POLL_LIMIT = 60;
 const STALE = 'This study or reader profile changed. Reopen the latest revision and review access again.';
 const UNCERTAIN = 'Studio couldn’t confirm the approval. Refresh access before trying again.';
 
+function liveMeasurement(study: StudySpecRevision, history: unknown, expectedRun?: string) {
+  const parsed = studioLaunchHistory.safeParse(history);
+  if (!parsed.success) return false;
+  const { studyId, revision, studyLockDigest, valueCardDigest, launches } = parsed.data;
+  const run = launches.find((record) => record.kind === 'measurement');
+  return (
+    studyId === study.study_id &&
+    revision === study.revision_num &&
+    studyLockDigest === study.study_lock_digest &&
+    valueCardDigest === study.value_card_digest &&
+    run?.status === 'running' &&
+    (!expectedRun || run.runId === expectedRun) &&
+    launches.every((record) => record === run || record.status === 'succeeded')
+  );
+}
+
 function ReaderPanel(props: Props) {
-  const { study, disabled, watching, onLock, onReviewCases, onSeal, onApproved } = props;
+  const { study, disabled, watching, resume, onLock, onReviewCases, onSeal, onApproved } = props;
   const { opened, visible } = useStudioVisibility();
   const url = `/api/cc/studies/${encodeURIComponent(study.study_id)}/reader-access`;
   const { data, loading, denied, reload } = useReviewRead<ReaderReview>(opened ? url : null, 30_000);
@@ -353,10 +372,19 @@ function ReaderPanel(props: Props) {
   let state = review?.state;
   if (state === 'available' || state === 'approved') {
     if (!profile) state = 'unavailable';
-    else if (sealed && !matchesSeal(profile, study)) state = 'changed';
+    else if ((sealed || state === 'approved') && !matchesSeal(profile, study)) state = 'changed';
     else if (deadline !== null && now >= deadline) state = 'expired';
   }
-  const waiting = watching && state === 'approved' && !review?.issue;
+  // On resume check dispatch once. Results owns the ongoing run history
+  // watch. Only access updates use the bounded timer below.
+  const approved = state === 'approved' && !review?.issue;
+  const recovering = visible && approved && resume && !watching && !posted && study.status !== 'archived';
+  const history = useReviewRead<unknown>(
+    recovering ? `/api/cc/studies/${encodeURIComponent(study.study_id)}/launch-history` : null,
+    30_000
+  );
+  const waiting =
+    approved && (watching || (recovering && !history.loading && liveMeasurement(study, history.data, resume?.runId)));
   const active =
     waiting || state === 'preparing' || state === 'checking' || state === 'running' || state === 'cleaning';
   // The driver records setup time immediately after both live probes pass.
@@ -393,6 +421,7 @@ function ReaderPanel(props: Props) {
     setChecked(false);
     setNow(Date.now());
     setPolls(0);
+    if (recovering) history.reload();
     reload();
   }
 
@@ -517,8 +546,8 @@ function ReaderPanel(props: Props) {
             </div>
             {needsAdmin && (
               <p>
-                Ask an admin to register two distinct readers, their data scopes, the benchmark, model and warehouse for
-                this study. Your saved cases are unchanged.
+                Ask an admin to register two distinct readers, their data scopes, the benchmark, the dedicated model
+                group and the warehouse for this study. Your saved cases are unchanged.
               </p>
             )}
             {review && <RegistrationRequest review={review} />}
@@ -568,8 +597,8 @@ function ReaderPanel(props: Props) {
   );
 }
 
-// Entering measurement re-reads persisted approval even when the sealed
-// revision and URL stay the same. An earlier POST cannot override that GET.
+// A new dispatch re-reads persisted approval even when the sealed revision
+// and URL stay the same. An earlier POST cannot override that GET.
 export function ReaderAccess(props: Props) {
   const { study } = props;
   if (study.purpose_brief?.execution?.kind !== 'data') return null;

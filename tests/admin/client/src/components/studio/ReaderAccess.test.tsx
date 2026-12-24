@@ -519,7 +519,50 @@ it('keeps longer registrations available until the entire access window no longe
   expect(fetchMock).toHaveBeenCalledTimes(1);
 });
 
-it('re-reads a saved approval on entering measurement and watches for setup without another write', async () => {
+it.each(['running', 'wrong run', 'stale lock', 'pending', 'failed', 'succeeded', 'calibration'] as const)(
+  'resumes reader monitoring only for a verified live measurement (%s)',
+  async (scenario) => {
+    const history = {
+      studyId: sealed.study_id,
+      revision: sealed.revision_num,
+      valueCardDigest: sealed.value_card_digest,
+      studyLockDigest: scenario === 'stale lock' ? 'd'.repeat(64) : sealed.study_lock_digest,
+      launches: [
+        {
+          kind: scenario === 'calibration' ? 'calibration' : 'measurement',
+          runId: scenario === 'pending' ? null : '811',
+          status: scenario === 'pending' || scenario === 'failed' || scenario === 'succeeded' ? scenario : 'running',
+          ...(scenario === 'failed' && { stopped: { jobId: '123', reason: 'failed' } }),
+        },
+      ],
+    };
+    let reads = 0;
+    fetchMock.mockImplementation((path) => {
+      if (path.endsWith('/launch-history')) return Promise.resolve(Response.json(history));
+      if (path !== url) throw new Error('Unexpected request');
+      reads++;
+      return Promise.resolve(
+        Response.json(
+          reads === 1 ? { ...profile, state: 'approved' } : { ...profile, state: 'blocked', issue: 'isolation' }
+        )
+      );
+    });
+    await mount(sealed, { resume: { runId: scenario === 'wrong run' ? '812' : '811' } });
+    expect(content().includes('Waiting for reader setup')).toBe(scenario === 'running');
+    await advance(15_000);
+    if (scenario === 'running') {
+      expect(content()).toContain('Reader access is blocked');
+      expect(content()).not.toContain('Waiting for reader setup');
+    }
+    await advance(60_000);
+    expect(reads).toBe(scenario === 'running' ? 2 : 1);
+    expect(fetchMock.mock.calls.filter(([path]) => path.endsWith('/launch-history'))).toHaveLength(1);
+    expect(posts()).toEqual([]);
+    expect(onApproved).not.toHaveBeenCalled();
+  }
+);
+
+it('re-reads a saved approval after confirmed dispatch and watches for setup without another write', async () => {
   await mount();
   check();
   await click(approve, true);

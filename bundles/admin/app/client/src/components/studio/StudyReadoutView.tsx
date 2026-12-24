@@ -335,6 +335,13 @@ function textReport(
         )?.tieNote;
         if (tieNote) lines.push(tieNote);
       }
+    } else if (
+      setup?.noPriorBaseline &&
+      comparisons.some((c) => c.readers === 'paired' && c.current?.runId === run.runId && c.paired)
+    ) {
+      lines.push(
+        'The rates come from the matched comparison. The current run has an incomplete standalone verdict because it has no prior baseline.'
+      );
     } else lines.push('No verified score available.');
     if (run.pair)
       lines.push(

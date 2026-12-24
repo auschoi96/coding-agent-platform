@@ -5,10 +5,15 @@ has no administrative rights, cannot open a lease and doesn't poll idle
 workspaces. The daily retention sweep separately covers a stopped watch.
 """
 import argparse
+import sys
 import time
+from pathlib import Path
 
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service import jobs
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from cap_harbor import reader_policy as policy
 
@@ -55,11 +60,15 @@ def check(w, catalog, env):
     policy.require(not outstanding or min(outstanding) + 900 > time.time(), "cleanup")
 
 
-def main():
+def build_parser():
     p = argparse.ArgumentParser()
     for flag in ("run", "catalog", "env", "eval-id"):
         p.add_argument("--" + flag, required=True)
-    args = p.parse_args()
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
     w = WorkspaceClient(auth_type="runtime")
     run = policy.live_run(w, args.run)
     job = w.jobs.get(job_id=run.job_id)

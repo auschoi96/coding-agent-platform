@@ -170,6 +170,43 @@ async function snapshot({ catalog, target, readVolumeFileBytesObo }: InstallRead
 }
 type Snapshot = Awaited<ReturnType<typeof snapshot>>;
 
+/** Only a dedicated, single-service group governed by the installed kill switch may be used. */
+export async function readerModelEnabled(input: InstallReader, workspace: string, model: string) {
+  const { inputs, release } = await installed(input);
+  const files = await snapshot(input, inputs);
+  const leaf = model.split('.').pop();
+  if (leaf !== 'coding_astra' && leaf !== 'coding_default') return false;
+  const name = 'cap-study-model-' + workspace + '-' + input.target + '-' + leaf;
+  const [config, disabled] = await Promise.all(
+    ['kit.yaml', 'kill-switch.json'].map((file) => files.read('config/' + input.target + '/' + file, 1024 * 1024))
+  );
+  const kit = z
+    .object({
+      catalog: z.string(),
+      workspace_id: z.string(),
+      terraform: z.object({
+        model_service_users: z.array(z.string()),
+        pilot_model_service_users: z.record(z.string(), z.array(z.string())),
+      }),
+    })
+    .parse(parsePlainKitYaml(config));
+  const killed = z
+    .object({ killed_model_services: z.array(z.string()) })
+    .parse(parseJsonStrict(disabled, 'Model availability'));
+  const group = kit.terraform.pilot_model_service_users;
+  const after = await installed(input);
+  return (
+    inputs === after.inputs &&
+    release === after.release &&
+    kit.catalog === input.catalog &&
+    kit.workspace_id === workspace &&
+    group[leaf]?.includes(name) === true &&
+    !kit.terraform.model_service_users.includes(name) &&
+    !Object.entries(group).some(([key, list]) => key !== leaf && list.includes(name)) &&
+    !killed.killed_model_services.includes(leaf)
+  );
+}
+
 const suiteSchema = z.strictObject({
   environment: z.strictObject({ force_build: z.boolean() }).optional(),
   tasks: z

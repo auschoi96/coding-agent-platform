@@ -89,24 +89,24 @@ def _ok(meta: dict) -> bool:
     )
 
 
-def _payload(value, depth=0):
+def _payload(value, depth=0, *, completion_only=False):
     """Unwrap only JSON MCP replies. Diagnostics and metadata never supply the data."""
     if depth > 8 or not value:
         return None
     if isinstance(value, str):
         text = value.strip()
-        return _payload(_parse(text), depth + 1) if text.startswith(("{", "[")) else None
+        return _payload(_parse(text), depth + 1, completion_only=completion_only) if text.startswith(("{", "[")) else None
     if isinstance(value, list):
-        return _payload(value[0], depth + 1) if len(value) == 1 else None
+        return _payload(value[0], depth + 1, completion_only=completion_only) if len(value) == 1 else None
     if not isinstance(value, dict) or not _ok(value) or not _ok(value.get("metadata", {})) or "message" in value:
         return None
     fields = [key for key in _WRAPPERS if key in value]
     if "type" in value:
         if fields or value["type"] not in ("text", "output_text", "input_text") or not isinstance(value.get("text"), str):
             return None
-        return _payload(value["text"], depth + 1)
+        return _payload(value["text"], depth + 1, completion_only=completion_only)
     if fields:
-        parts = [_payload(value[key], depth + 1) for key in fields]
+        parts = [_payload(value[key], depth + 1, completion_only=completion_only) for key in fields]
         return parts[0] if all(part == parts[0] for part in parts) else None
     # Managed structuredContent may retain null optional fields that its text
     # copy omits. Validate both, then compare the fields identifying the reply.
@@ -115,7 +115,7 @@ def _payload(value, depth=0):
         # A controlled comparison may deliberately have no modeled page on
         # one side. Carry an exact, completed no-match through all native
         # consistency checks. It can never stand for a successful retrieval.
-        if value == {"pages": [], "errors": [], "snippets": []}:
+        if completion_only and value == {"pages": [], "errors": [], "snippets": []}:
             return {"pages": []}
         if (value.get("errors") != [] or not isinstance(value.get("snippets"), list)
                 or not all(isinstance(s, dict) and _ok(s) for s in value["snippets"])
@@ -139,7 +139,7 @@ def _consistent(meta, data):
     """An optional native copy of the reply must agree. Metadata alone is never evidence."""
     if isinstance(meta, dict) and not any(key in meta for key in _WRAPPERS):
         return _ok(meta) and meta.get("type") != "error" and "message" not in meta
-    return _payload(meta) == data
+    return _payload(meta, completion_only=data == {"pages": []}) == data
 
 
 def _text(value):
@@ -208,7 +208,8 @@ def _claude_names(agent: Path, session: str, calls: dict) -> set[str]:
                 seen.add(cid)
             else:
                 if (cid not in seen or cid in answered or block.get("name", name) != name
-                        or _payload(block["content"]) != data or not _consistent(event.get("toolUseResult", {}), data)):
+                        or _payload(block["content"], completion_only=data == {"pages": []}) != data
+                        or not _consistent(event.get("toolUseResult", {}), data)):
                     raise ValueError
                 answered.add(cid)
     return {name for name, _, _ in calls.values()} if answered == calls.keys() else set()
@@ -344,7 +345,7 @@ def _codex_names(agent: Path, doc, calls: dict, *, requests_only: bool = False,
             if frames and cid in frames:
                 if payload["output"] != frames[cid]:
                     raise ValueError
-            elif _payload(payload["output"]) != data:
+            elif _payload(payload["output"], completion_only=data == {"pages": []}) != data:
                 raise ValueError
             answered.add(cid)
         else:
@@ -422,9 +423,9 @@ def _matched(harness, extra, call, result, frames, *, completion_only=False):
         frame, content = content, content[header.end():]
     elif raw:
         content = content.partition("\n\n[metadata] ")[0]
-    data = _payload(content)
+    data = _payload(content, completion_only=completion_only)
     if raw and (raw.get("tool_use_id") != call.tool_call_id or raw.get("name", call.function_name) != call.function_name
-                or _payload(raw.get("content")) != data):
+                or _payload(raw.get("content"), completion_only=completion_only) != data):
         return None
     if not data or not _consistent(meta.get("tool_use_result", {}), data):
         return None
@@ -528,7 +529,7 @@ def _nested_reply(item, *, completion_only=False):
         if not bodies or any(not isinstance(b, dict) or "type" in b or not _mcp_metadata(b)
                              or any(key in b for key in _WRAPPERS) for b in bodies):
             return False
-        data = [_payload(b) for b in bodies]
+        data = [_payload(b, completion_only=completion_only) for b in bodies]
         return all(d == data[0] for d in data) and _valid_reply(
             item["tool"], item.get("arguments"), data[0], completion_only=completion_only)
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):

@@ -27,6 +27,7 @@ resources:
             environment_version: "4"
             dependencies:
               - databricks-sdk==0.168.0
+              - PyYAML==6.0.3
               - ../dist/cap_kit_evals-*.whl
       tasks:
         - task_key: manage
@@ -42,6 +43,8 @@ resources:
               - evals/harbor/cap_harbor/reader_controller.py
               - --run
               - "{{job.run_id}}"
+              - --kit-folder
+              - ${var.kit_folder}
               - --catalog
               - ${var.catalog}
               - --env

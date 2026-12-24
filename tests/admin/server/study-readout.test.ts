@@ -657,6 +657,7 @@ describe('Step 10 evidence selection', () => {
     });
     describe('current and modeled data with separate readers', () => {
       const pair = 'e'.repeat(64);
+      const runtime = '1'.repeat(64);
       const currentId = '6'.repeat(64);
       const modeledId = '7'.repeat(64);
       const arm = {
@@ -678,11 +679,13 @@ describe('Step 10 evidence selection', () => {
       const readPair = (reader = sql) => readStudyEvidence(reader, 'test_cat', { ...plan, armsPlan });
       beforeEach(() => {
         db.exec(`
-          UPDATE harbor_gate_results SET run_id='run-modeled-data', labels=json_set(labels,'$."card.arm"','modeled-data')
+          UPDATE harbor_gate_results SET run_id='run-modeled-data',
+            labels=json_set(labels,'$."card.arm"','modeled-data','$."card.arm_config_digest"','${runtime}')
             WHERE run_id='run-candidate';
           UPDATE harbor_gate_metric_results SET run_id='run-modeled-data',labels=json_set(labels,'$.arm','modeled-data')
             WHERE run_id='run-candidate';
-          UPDATE harbor_trial_usage SET run_id='run-modeled-data',labels=json_set(labels,'$.arm','modeled-data')
+          UPDATE harbor_trial_usage SET run_id='run-modeled-data',
+            labels=json_set(labels,'$.arm','modeled-data','$.arm_config_digest','${runtime}')
             WHERE run_id='run-candidate';
           UPDATE harbor_trial_usage SET harness='codex', harness_version='1.2.3',
             model='test_cat.cap_gateway.coding_astra', reasoning_effort='high', policy_digest='${'f'.repeat(64)}',
@@ -718,7 +721,14 @@ describe('Step 10 evidence selection', () => {
         });
         expect(result.runs.find((r) => r.runId === 'run-modeled-data')).toMatchObject({
           verdict: 'better',
-          evidence: { arm: 'modeled-data', revision: 7, baselineRate: 0.5, passRate: 0.75, delta: 0.25 },
+          evidence: {
+            arm: 'modeled-data',
+            revision: 7,
+            runtimeDigest: runtime,
+            baselineRate: 0.5,
+            passRate: 0.75,
+            delta: 0.25,
+          },
           comparisonMetrics: [expected],
           observedSetup: { mcpUsage: { knownTrials: 1, usedTrials: 1 } },
         });
@@ -726,6 +736,28 @@ describe('Step 10 evidence selection', () => {
           expect(JSON.stringify({ projected, result })).not.toContain(value);
         }
       });
+
+      it.each(['scores', 'setups'])(
+        'rejects a different runtime on the unscored current side during the %s read',
+        async (phase) => {
+          const changeRuntime = () =>
+            db
+              .prepare(
+                "UPDATE harbor_trial_usage SET labels=json_set(labels,'$.arm_config_digest',?) WHERE run_id='run'"
+              )
+              .run(runtime.slice(0, -1) + '2');
+          if (phase === 'scores') changeRuntime();
+          let queriedMetrics = false;
+          const result = await readPair((statement, params) => {
+            if (params?.metrics) queriedMetrics = true;
+            if (phase === 'setups' && statement.includes('observations AS (')) changeRuntime();
+            return sql(statement, params);
+          });
+          expect(result.state).toBe('unavailable');
+          expect(result).not.toHaveProperty('runs');
+          expect(queriedMetrics).toBe(phase === 'setups');
+        }
+      );
 
       it('accepts the native Claude service without a Codex effort and requires no tool calls for eligibility', async () => {
         const claude: StudyArmsPlan = {

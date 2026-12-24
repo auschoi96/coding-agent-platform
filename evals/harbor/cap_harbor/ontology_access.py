@@ -120,7 +120,8 @@ def job_workspace(run_id: str, job_name: str, *, parameters: dict[str, str],
         failed_setup(scope)
 
 
-def _probe(trial: WorkspaceClient, scope: str, *, confirm_removed: Callable[[TrialSandbox], None] | None = None) -> str:
+def _probe(trial: WorkspaceClient, scope: str, *, confirm_removed: Callable[[TrialSandbox], None] | None = None,
+           before_exec: Callable[[], None] | None = None) -> str:
     if not os.environ.get("DATABRICKS_RUNTIME_VERSION") or trial.config.auth_type != "oauth-m2m":
         return "unavailable"
     command = shlex.join([
@@ -149,6 +150,8 @@ def _probe(trial: WorkspaceClient, scope: str, *, confirm_removed: Callable[[Tri
             time.sleep(3)
         if current.spec and current.spec.environment and current.spec.environment.image_uri:
             return "unavailable"
+        if before_exec is not None:
+            before_exec()
         result = api.execute_command_sync(name, "/bin/bash", args=["-c", script], execution_timeout=Duration(seconds=40))
         if (result.status != sb.ExecuteCommandStatus.EXECUTE_COMMAND_STATUS_COMPLETED
                 or result.truncated or result.stderr not in (None, "") or type(result.exit_code) is not int):

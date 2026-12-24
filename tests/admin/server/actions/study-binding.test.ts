@@ -348,6 +348,7 @@ function createStudyHarness(
   registerActionRoutes(app, asUser, TEST_ENV, {
     putStudioClaim: opts.putStudioClaim,
     readReaderFile: opts.readReaderFile,
+    readerModelEnabled: () => Promise.resolve(true),
     readSuiteBytes: opts.readSuiteBytes,
     spApiCall,
     oboApiCall: (method, path, query, body) => {

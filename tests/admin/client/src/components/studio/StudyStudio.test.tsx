@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { KitContext } from '@/lib/kit';
 import { AssistantAvailabilityProvider } from '@/lib/assistant-availability';
 import { assessStudioReadiness } from '@app/shared/studio-readiness';
+import { readerPlan, type ReaderReview } from '@app/shared/studio-readers';
+import { clearStudySubmissions } from '@/lib/study-submission';
 import * as studies from '@/lib/studies';
 import { installTestDom, mountReact } from '../../lib/test-dom';
 import type {
@@ -1400,6 +1402,235 @@ describe('StudyStudio interactive editing and navigation', () => {
     };
     return study;
   }
+
+  it('starts reader monitoring after confirmed manual dispatch, never on Results navigation or prepare', async () => {
+    const study = savedDataComparison();
+    const pair = 'd'.repeat(64);
+    const plan = readerPlan(study, pair, 'openai/demo_kit.cap_gateway.coding_astra');
+    study.status = 'study_locked';
+    study.value_card_digest = 'a'.repeat(64);
+    study.study_lock_digest = 'b'.repeat(64);
+    study.arms_plan = plan;
+    const receipt = {
+      study_id: study.study_id,
+      calibration_id: 'cal-100',
+      value_card_digest: study.value_card_digest,
+      study_lock_digest: study.study_lock_digest,
+      suite_digest: 'c'.repeat(64),
+      known_answer_job_run_id: 101,
+      known_answer_reference_pass: 1,
+      known_answer_nop_pass: 0,
+      known_answer_fp_upper_bound: 0.05,
+      gate_cal_run_id: 'job-102',
+      aa_verdict: 'no_detectable_change',
+      known_bad_verdict: 'worse',
+      known_good_verdict: null,
+      overall_trust_status: 'pass' as const,
+      recorded_by: kit.user,
+      recorded_at: '2026-12-12T01:00:00Z',
+    };
+    const review: ReaderReview = {
+      studyId: study.study_id,
+      revision: study.revision_num,
+      state: 'approved',
+      pair,
+      plan,
+      suite: study.claims_matrix!.suite_name!,
+      warehouse: 'cap-evals',
+      minutes: 30,
+      expiresAt: Math.floor(Date.now() / 1000) + 7200,
+      readers: [
+        { label: 'Source', catalog: 'source', mode: 'existing', objects: 2 },
+        { label: 'Model', catalog: 'model', mode: 'temporary', objects: 2 },
+      ],
+    };
+    let confirm!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      confirm = resolve;
+    });
+    let reads = 0;
+    const writes: string[] = [];
+    vi.useFakeTimers();
+    vi.stubGlobal('fetch', (path: string, init?: RequestInit) => {
+      if (init?.method === 'POST') writes.push(path);
+      if (path.endsWith('/reader-access')) {
+        reads++;
+        return Promise.resolve(Response.json(review));
+      }
+      if (path.endsWith('/launch-history'))
+        return Promise.resolve(
+          Response.json({
+            studyId: study.study_id,
+            revision: study.revision_num,
+            valueCardDigest: study.value_card_digest,
+            studyLockDigest: study.study_lock_digest,
+            launches: [],
+          })
+        );
+      if (path.endsWith('/actions/prepare'))
+        return Promise.resolve(
+          Response.json({
+            confirm_token: 'fixture',
+            card: {
+              action_name: 'launch_eval_run',
+              job_key: plan.job_key,
+              suite: review.suite,
+              attempts: plan.attempts,
+              n_concurrent: 2,
+              arms: plan.arms,
+              params_summary: 'effort=high isolated_readers=' + pair,
+              estimated_cost_usd: 2,
+              daily_spent_usd: 1,
+              daily_cap_usd: 10,
+              max_launch_usd: 5,
+              cost_basis_note: '7 tasks × 3 attempts × 2 arms',
+              study_binding: {
+                study_id: study.study_id,
+                study_revision: study.revision_num,
+                study_run_kind: 'measurement',
+                value_card_digest: study.value_card_digest,
+                study_lock_digest: study.study_lock_digest,
+                study_suite_digest: receipt.suite_digest,
+              },
+            },
+          })
+        );
+      if (path.endsWith('/actions/confirm')) return pending;
+      return Promise.resolve(Response.json({ study, calibrations: [receipt] }));
+    });
+    const dom = installTestDom();
+    const mounted = mountReact(
+      <KitContext.Provider value={kit}>
+        <AssistantAvailabilityProvider initialStatus="available">
+          <StudyStudio
+            initialState={{
+              kind: 'ready',
+              studies: [study],
+              canEdit: true,
+              activeStudyId: study.study_id,
+              activeStep: 9,
+              calibrations: [receipt],
+            }}
+            readoutLoadState={{ kind: 'confirmed_empty' }}
+          />
+        </AssistantAvailabilityProvider>
+      </KitContext.Provider>,
+      dom.container
+    );
+    const node = (id: string) => byTestId(dom.container, id);
+    const status = () => node('reader-access')?.textContent;
+    try {
+      await act(async () => {});
+      await clickBtn(node('studio-step-btn-10'));
+      expect(status()).toContain('Launch requires separate confirmation');
+      const before = reads;
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(30_000);
+      });
+      expect(reads).toBe(before);
+      expect(writes).toEqual([]);
+      await clickBtn(node('studio-step-btn-9'));
+      await clickBtn(node('prepare-step9-launch-btn'));
+      expect(status()).not.toContain('Waiting for reader setup');
+      await clickBtn(node('step9-confirm-btn'));
+      expect(status()).not.toContain('Waiting for reader setup');
+      confirm(Response.json({ action_name: 'launch_eval_run', job_key: plan.job_key, run_id: '103' }));
+      await act(async () => {});
+      expect(node('step9-launch-panel')).toBeUndefined();
+      expect(status()).toContain('Waiting for reader setup');
+      const dispatched = reads;
+      review.state = 'checking';
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000);
+      });
+      expect(reads).toBe(dispatched + 1);
+      expect(status()).toContain('Checking each reader');
+      expect(writes).toEqual(['/api/cc/actions/prepare', '/api/cc/actions/confirm']);
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+      vi.useRealTimers();
+      clearStudySubmissions();
+    }
+  });
+
+  it('allows dismissal of a case proposal after returning to reader review, without saving or clearing other edits', async () => {
+    const study = savedDataComparison();
+    study.status = 'card_locked';
+    study.value_card_digest = 'a'.repeat(64);
+    study.current_step = 7;
+    const proposal = {
+      proposalKind: 'study_step_proposal',
+      studyId: study.study_id,
+      expectedRevision: study.revision_num,
+      persisted: false,
+      step: 5,
+      field: 'claims_matrix',
+      guardrailsChecked: [],
+      before: study.claims_matrix,
+      payload: {
+        ...study.claims_matrix,
+        rows: study.claims_matrix!.rows.map((row) => ({
+          ...row,
+          prompt_goal: row.prompt_goal + ' Use month-end data.',
+        })),
+      },
+    };
+    const writes: string[] = [];
+    vi.stubGlobal('fetch', (path: string, init?: RequestInit) => {
+      if (init?.method === 'POST') writes.push(path);
+      if (path.endsWith('/readiness'))
+        return Promise.resolve(
+          Response.json({ studyId: study.study_id, revision: 1, readiness: assessStudioReadiness(study) })
+        );
+      if (path.endsWith('/reader-access'))
+        return Promise.resolve(Response.json({ studyId: study.study_id, revision: 1, state: 'missing' }));
+      if (path.endsWith('/chat')) {
+        const events = [
+          { type: 'study_step_proposal', proposal },
+          {
+            type: 'done',
+            sessionId: 'sess-cases',
+            message: { role: 'assistant', text: 'Review the updated cases.' },
+            usage: { priceStatus: 'unknown', inputTokens: 1, outputTokens: 1 },
+          },
+        ];
+        return Promise.resolve(new Response(events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('')));
+      }
+      return Promise.resolve(Response.json({}, { status: 503 }));
+    });
+    const dom = installTestDom();
+    const mounted = mountConversation(dom, study);
+    const node = (id: string) => byTestId(dom.container, id);
+    const cases = () =>
+      findAll(
+        node('studio-activity')!,
+        (n) => n.tagName === 'BUTTON' && n.textContent === 'Review cases and benchmark'
+      )[0];
+    try {
+      await act(async () => {});
+      expect(propsOf(cases())?.disabled).toBe(false);
+      await clickBtn(cases());
+      expect(node('claims-matrix-view')).toBeDefined();
+      await clickBtn(node('studio-chat-mode'));
+      await changeVal(node('studio-message'), 'Update the cases to use month-end data.');
+      act(() => propsOf(node('studio-composer')!)!.onSubmit!({ preventDefault: vi.fn() }));
+      await act(async () => {});
+      expect(propsOf(cases())?.disabled).toBe(true);
+      expect(node('studio-accept-proposal')).toBeUndefined();
+      await changeVal(node('studio-message'), 'Keep this unsent question.');
+      await clickBtn(node('studio-dismiss-data-proposal'));
+      expect(node('studio-dismiss-data-proposal')).toBeUndefined();
+      expect(propsOf(node('studio-message')!)?.value).toBe('Keep this unsent question.');
+      expect(propsOf(cases())?.disabled).toBe(true);
+      await changeVal(node('studio-message'), '');
+      expect(propsOf(cases())?.disabled).toBe(false);
+      expect(writes).toEqual(['/api/cc/assistant/chat']);
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
 
   it.each(['saved editor', 'proposal', 'overlong proposal'])(
     'reviews and saves linked criteria once while data comparison cannot prepare (%s)',

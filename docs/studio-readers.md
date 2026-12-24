@@ -43,6 +43,17 @@ existing dedicated account group named `cap-study-data-<workspace_id>-<study_id>
 authorizes the controller to manage membership. Keep these groups free of administrative roles and
 unrelated privileges. The controller never changes grants on customer catalogs.
 
+Use a dedicated account group named
+`cap-study-model-<workspace_id>-<environment>-<service>` for the selected service, such as
+`coding_astra`. The controller needs permission to manage this group's membership. The group must
+appear only under that service in the applied `terraform.pilot_model_service_users` mapping in
+`kit.yaml`. Arrange this once through the normal reviewed access process. When converting a service
+to a pilot, preserve every previously authorized principal who should retain access. The pilot list
+replaces the ordinary service audience. Check the complete preview before approval. Keep the
+dedicated group out of other roles. Studio checks this binding during review and again at runtime.
+The controller may temporarily add a reader to this group. It cannot create a direct grant to a
+model service. Disabling the service through the normal kill switch also removes the group's access.
+
 Start with the downloaded JSON. Replace the empty fields and set the deadline in UTC Unix seconds.
 This example shows one existing and one temporary reader. Replace every example ID and choose a
 fresh deadline. The template starts with an invalid deadline to prevent accidental use.
@@ -101,7 +112,7 @@ direct approver membership, the live parent task, the latest seal and the matchi
 The assistant cannot submit an identity, a secret reference or a grant through chat.
 
 The controller adds only missing `CAN_USE` on the warehouse, `USE CATALOG` on the kit catalog,
-`USE SCHEMA` on `cap_gateway` and `EXECUTE` on the selected model service. Driver credentials
+`USE SCHEMA` on `cap_gateway` and membership for `EXECUTE` on the selected model service. Driver credentials
 are short-lived and scoped to Sandbox operations, restricted SQL and read-only catalog access.
 Only the runner receives temporary secret access. Reader setup checks run in parallel once for
 the comparison. Zero-row SQL checks require a positive read on the assigned side and permission

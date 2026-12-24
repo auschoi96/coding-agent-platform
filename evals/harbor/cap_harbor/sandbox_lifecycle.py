@@ -6,6 +6,7 @@ import threading
 import time
 import uuid
 from contextvars import ContextVar
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from databricks.sdk.errors import NotFound
@@ -13,6 +14,7 @@ from databricks.sdk.service import sandbox as sb
 from requests.adapters import HTTPAdapter
 
 IDLE_MINUTES = 15
+READER_LEASE_DIR = "CAP_READER_LEASE_DIR"
 _sent = ContextVar[bool | None]("sandbox_request_sent", default=None)
 
 
@@ -51,7 +53,7 @@ def _once(call, *args, **kwargs):
 class TrialSandbox:
     """Serialize create and teardown in SDK worker threads, including after caller cancellation."""
 
-    def __init__(self, api: sb.SandboxAPI, *, ontology: bool = False):
+    def __init__(self, api: sb.SandboxAPI, *, ontology: bool = False, reader_dir: Path | None = None):
         self._api = api
         prefix, label = ("harbor-ontology", "ontology-access") if ontology else ("harbor", "harbor-trial")
         self._id = f"{prefix}-{uuid.uuid4().hex}"
@@ -64,13 +66,19 @@ class TrialSandbox:
         self._created_at = None
         self._closed = False
         self._released = False
+        self._delete_attempted = False
         self.delete_accepted = False
+        # An opaque, empty driver-side marker survives a lost reply or a killed
+        # Harbor process. It never supplies a Sandbox name for a later mutation.
+        self._marker = reader_dir / uuid.uuid4().hex if reader_dir is not None else None
 
     def create(self, spec: sb.SandboxSpec) -> str:
         with self._lock:
             # A cancelled worker can run after its caller has already asked for teardown.
             if self._closed or self._attempted:
                 raise RuntimeError("Trial Sandbox creation already closed or started")
+            if self._marker is not None:
+                self._marker.touch(mode=0o600, exist_ok=False)
             self._attempted = True
             created = _once(
                 self._api.create_sandbox, sandbox=sb.Sandbox(display_name=self.label, spec=spec), sandbox_id=self._id,
@@ -97,7 +105,7 @@ class TrialSandbox:
         """Retry only after a fresh identity check. Never infer ownership from a name.
 
         A 404 before the first observation can be an eventually visible create.
-        Keep that lease for another stop if the bounded reconciliation fails.
+        A reader marker also requires a direct 404 after a verified delete attempt.
         """
         with self._lock:
             self._closed = True
@@ -115,11 +123,20 @@ class TrialSandbox:
                     if not self.matches(observed):
                         return "identity_unverified"
                 except NotFound:
-                    if self._observed:
-                        self._released = True
-                        return "released"
-                    continue
+                    if not self._observed or (self._marker is not None and not self._delete_attempted):
+                        continue
+                    if self._marker is not None:
+                        try:
+                            self._marker.unlink()
+                        except OSError:
+                            return "cleanup_unconfirmed"
+                    self._released = True
+                    return "released"
                 except Exception:
+                    continue
+                if self._marker is not None and self.delete_accepted:
+                    # A successful DELETE can precede actual removal. Poll the
+                    # exact resource without repeating an accepted mutation.
                     continue
                 stopping = deletes == 2
                 try:
@@ -127,6 +144,7 @@ class TrialSandbox:
                         _once(self._api.stop_sandbox, self.name)
                         return "stop_requested"
                     deletes += 1
+                    self._delete_attempted = True
                     _once(self._api.delete_sandbox, self.name)
                     self.delete_accepted = True
                 except NotFound:
@@ -134,6 +152,10 @@ class TrialSandbox:
                 except Exception:  # Never mask the trial result or log raw SDK errors.
                     if stopping:
                         return "cleanup_unconfirmed"
+                    continue
+                if self._marker is not None:
+                    # Only a direct GET returning NotFound after observation
+                    # can retire a paired reader's marker.
                     continue
                 self._released = True
                 return "released"

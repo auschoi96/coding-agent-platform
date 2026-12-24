@@ -38,10 +38,12 @@ export function MeasurementSubmitted({ refresh }: { refresh?: () => void }) {
 export function MeasurementStopped({
   runId,
   stopped,
+  paired,
   refresh,
 }: {
   runId: string;
   stopped: NonNullable<StudioLaunchRecord['stopped']>;
+  paired?: boolean;
   refresh: () => void;
 }) {
   const workspaceUrl = useContext(KitContext)?.workspaceUrl;
@@ -60,13 +62,25 @@ export function MeasurementStopped({
       <p role="status" className="font-semibold">
         Measurement {message[stopped.reason]}
       </p>
-      {stopped.reason === 'lookup_unverified' && (
-        <p>
-          Harbor couldn’t confirm an Ontology search or asset response on a lookup case. No comparison was published.
-          Check tool access, the task instructions and any rule supplied in the starter files. First-round charges may
-          apply.
-        </p>
-      )}
+      {stopped.reason === 'lookup_unverified' &&
+        (paired ? (
+          <p>
+            Studio couldn’t verify that each setup completed a fresh Ontology search or page lookup on at least one
+            scored task in the first round. Scoring stopped and no comparison was published. Check both readers’ access
+            and the task instructions. First-round charges may apply.
+          </p>
+        ) : paired === false ? (
+          <p>
+            Harbor couldn’t confirm an Ontology search or asset response on a lookup case. No comparison was published.
+            Check tool access, the task instructions and any rule supplied in the starter files. First-round charges may
+            apply.
+          </p>
+        ) : (
+          <p>
+            Studio couldn’t verify the required Ontology search or page lookup in the first round. Scoring stopped and
+            no comparison was published. First-round charges may apply.
+          </p>
+        ))}
       <p>
         Your study is saved. Check run {runId} before approving another measurement. Refreshing only checks the status.
       </p>
@@ -170,7 +184,10 @@ function SetupRow({
           <span className="text-muted-foreground">
             {' · '}
             {label}
-            {name === 'current' && plan?.shipped_components === 'none' && !plan.arms[0]?.reader_pair && ' without published skills or MCP servers'}
+            {name === 'current' &&
+              plan?.shipped_components === 'none' &&
+              !plan.arms[0]?.reader_pair &&
+              ' without published skills or MCP servers'}
             {(plan?.arms[0]?.reader_pair || arm?.mcp_tools === STUDIO_MCP_TOOLS) && ' configured for Unity Ontology'}
           </span>
         </div>

@@ -101,6 +101,7 @@ def test_approved_profile_is_closed_and_bound_to_study_workspace_and_scope():
         {"protected": []}, {"protected": ["left.sales.private"]}, {"protected": ["kit.cap_evals.private"]},
         {"readers": [left, left]}, {"readers": [left, right | {"application_id": LEFT}]},
         {"readers": [left, right | {"tables": ["left.sales.another"]}]},
+        {"readers": [left | {"label": "cap-orders-current"}, right]},
         {"readers": [temporary | {"application_id": LEFT}, right]}, {"readers": [left | {"token": "fake"}, right]},
         {"readers": [left | {"tables": ["left.sales.x"] * 65}, right]}, {"admin": True},
     ]:
@@ -138,6 +139,7 @@ def pair(monkeypatch):
         p.require(not s.undo_blocked, "cleanup")
 
     monkeypatch.setattr(controller, "_authorize", authorize)
+    monkeypatch.setattr(controller.Controller, "_prepare", lambda *_: None)
     monkeypatch.setattr(controller, "_terminal", lambda *_: s.terminal)
     monkeypatch.setattr(controller.WorkspaceAccess, "provision", grant)
     monkeypatch.setattr(controller.WorkspaceAccess, "release", cleanup)
@@ -161,6 +163,7 @@ def test_end_to_end_approval_once_and_replay_refusal(pair, monkeypatch):
     monkeypatch.setattr(reader_checks, "check_pair", check)
     with runtime.acquire(s.w, NS(trial_client_id=TRIAL), {}, ()) as creds:
         assert s.audit == ["open", "checked"]
+        assert creds.expires_at == p.decode(s.w.files[s.req.activation])["expires"]
         assert creds["current"][0] == LEFT and creds["modeled-data"][0] == RIGHT
         s.controller.process()
         assert s.state() == "running"
@@ -208,7 +211,7 @@ def test_interrupted_job_is_swept_without_approval_or_user_session(pair):
     p.request_recovery(s.w, "kit.cap_evals.benchmark_examples", "prod")
     s.controller.process()
     assert s.audit == ["open", "release"]
-    assert s.state() == "released"
+    assert s.state() == "attention" and p.decode(s.w.files[s.req.status])["issue"] == "cleanup"
     assert s.req.activation not in s.w.files
 
 
@@ -244,7 +247,7 @@ def test_controller_refuses_manual_run_or_untrusted_task(pair):
         params.extend(["--" + k.replace("_", "-"), "{{job.run_id}}" if k == "run" else v])
     task = NS(task_key="manage", python_wheel_task=NS(parameters=params, package_name="cap_kit_evals", entry_point="run"))
     managed = NS(job_id=55, run_as_user_name=CI, settings=NS(name="cap-studio-reader-access", max_concurrent_runs=1, tasks=[task]))
-    pair.w.jobs = NS(get_run=lambda run_id: run, get=lambda job_id: managed)
+    pair.w.jobs = NS(get_run=lambda run_id, include_history: run if include_history else None, get=lambda job_id: managed)
     pair.w.current_user = NS(me=lambda: NS(user_name=CI))
     controller._verify_controller(pair.w, args)
     run.trigger = jobs.TriggerType.ONE_TIME
@@ -330,5 +333,12 @@ def test_malformed_wakeup_does_not_starve_a_valid_request(pair,monkeypatch):
 
 def test_retention_remains_valid_for_unchanged_nonreader_kit_catalog_names(pair):
     for catalog in ("_kit", "123_kit", "MY_KIT"):
-        p.request_recovery(pair.w, catalog + ".cap_evals.benchmark_examples", "prod")
+        p.request_recovery(pair.w, catalog + ".cap_evals.benchmark_examples", "a"*40)
         assert not any(p.inbox(catalog) in f for f in pair.w.files)
+
+
+def test_busy_reader_gets_an_immediate_durable_refusal(pair):
+    pair.controller.start(pair.req.run, {LEFT})
+    assert not pair.audit and pair.state() == "blocked"
+    assert p.decode(pair.w.files[pair.req.status])["issue"] == "reader"
+    assert pair.req.activation not in pair.w.files

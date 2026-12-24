@@ -325,6 +325,7 @@ describe('Isolated candidate study plans', () => {
     const consentPath = '/Volumes/test_cat/cap_evals/study_config/reader-approval-' + lock + '-' + pair + '.json';
     const files = new Map<string, Uint8Array>();
     let actor = owner;
+    let enabled = true;
     let audited = false;
     const sql: SqlRunner = (st, params) => {
       if (st.includes('INSERT INTO')) {
@@ -356,6 +357,7 @@ describe('Isolated candidate study plans', () => {
       oboRunSql: sql,
       getAuthenticate: () => () => {},
       putVolumeFile: put,
+      readerModelEnabled: () => Promise.resolve(enabled),
       readReaderFile: (path) => {
         const bytes = files.get(path);
         if (!bytes) return Promise.reject(new volume.VolumeReadError('missing_file', 404, '', ''));
@@ -372,6 +374,10 @@ describe('Isolated candidate study plans', () => {
     expect((await approve()).status).toBe(403);
     actor = owner;
     const review = (await get()).body;
+    enabled = false;
+    expect((await get()).body).toMatchObject({ state: 'unavailable', issue: 'model' });
+    expect((await approve()).status).toBe(409);
+    enabled = true;
     expect(review).toMatchObject({
       state: 'available',
       pair,

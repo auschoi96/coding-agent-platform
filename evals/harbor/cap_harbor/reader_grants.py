@@ -37,10 +37,10 @@ def _uc(w, kind, name, app_id, *, effective=False):
 
 
 def _change(w, kind, name, app_id, privilege, *, add, acknowledged=None):
-    # Only the four hard-coded classes of kit resource below. No dynamic
-    # securables, ALL_PRIVILEGES, role management, or data catalog grants.
+    # Never issue direct model grants. Only the normal model deployment
+    # may give the dedicated group EXECUTE or take it away on a kill.
     require((kind, privilege) in {("catalog", "USE_CATALOG"), ("schema", "USE_SCHEMA"),
-                                  ("model_service", "EXECUTE"), ("secret", "READ_SECRET")})
+                                  ("secret", "READ_SECRET")})
     w.api_client.do("PATCH", f"{_UC}permissions/{kind}/{name}",
                     body={"changes": [{"principal": app_id, "add" if add else "remove": [privilege]}]})
     if acknowledged:
@@ -96,6 +96,48 @@ def _scope(req, model):
         "schema": ("schema", f"{req.catalog}.cap_gateway", "USE_SCHEMA"),
         "model": ("model_service", model.split("/")[1], "EXECUTE"),
     }
+
+
+def model_group(w, req, model, kit_folder, runner):
+    """Use only the published single-service pilot group. Read no arbitrary paths."""
+    import yaml
+    from databricks.sdk.service.workspace import ExportFormat
+
+    from cap_harbor import plain_yaml
+
+    require(kit_folder.startswith("/Workspace/") and not {"..", "Shared"} & set(kit_folder.split("/")), "model")
+    with w.workspace.download(kit_folder + "/.cap-deploy/install.json", format=ExportFormat.SOURCE) as f:
+        record = policy.decode(f.read(65537))
+    digest = record["inputs_digest"]
+    require(record["status"] == "finished" and record["environment"] == req.env and policy.PIN.fullmatch(digest), "model")
+    base = f"/Volumes/{req.catalog}/cap_ops/inputs/{req.env}/{digest}/"
+    manifest = policy.read(w, base + "INPUTS", limit=8 << 20)
+    require(policy.sha(manifest) == digest, "model")
+
+    def installed(name):
+        path = f"config/{req.env}/{name}"
+        content = policy.read(w, base + path, limit=1 << 20)
+        require(manifest.splitlines().count(f"100644 {policy.sha(content)} {path}".encode()) == 1, "model")
+        return content.decode("utf-8")
+
+    kit_text = installed("kit.yaml")
+    require(not plain_yaml.problems(kit_text), "model")
+    kit = yaml.safe_load(kit_text)
+    leaf = model.split(".")[-1]
+    name = f"cap-study-model-{w.get_workspace_id()}-{req.env}-{leaf}"
+    pilots = kit["terraform"].get("pilot_model_service_users", {})
+    require(kit["catalog"] == req.catalog and str(kit["workspace_id"]) == str(w.get_workspace_id())
+            and name in pilots.get(leaf, []) and name not in kit["terraform"]["model_service_users"]
+            and all(name not in principals for svc, principals in pilots.items() if svc != leaf), "model")
+    disabled = policy.decode(installed("kill-switch.json"))["killed_model_services"]
+    require(isinstance(disabled, list) and leaf not in disabled, "model")
+    group, = w.api_client.do("GET", _GROUPS.rstrip("/"),
+                             query={"filter": f'displayName eq "{name}"', "attributes": "id,displayName"})["Resources"]
+    require(group["displayName"] == name and policy.ID.fullmatch(group["id"]), "model")
+    _, resource, _ = _scope(req, model)["model"]
+    require(_uc(w, "model_service", resource, name) == {"EXECUTE"} and
+            "EXECUTE" in _uc(w, "model_service", resource, runner), "model")
+    return {"id": group["id"], "name": name}
 
 
 class WorkspaceAccess:
@@ -190,6 +232,9 @@ class WorkspaceAccess:
                 w.warehouses.get(id=self.warehouse_id).name == "cap-evals", "warehouse")
         require(not self.lease["items"] and self.lease["expires"] <= profile["expires_at"])
         scope = _scope(self.req, profile["model"])
+        role = profile["model_group"]
+        require(role["name"] == f"cap-study-model-{self.lease['workspace']}-{self.req.env}-{profile['model'].split('.')[-1]}"
+                and policy.ID.fullmatch(role["id"]), "model")
         memberships = {}
         for index, spec in enumerate(profile["readers"]):
             item = {"added": [], "pending": None}
@@ -223,11 +268,29 @@ class WorkspaceAccess:
                     require(not _warehouse(w, self.warehouse_id, app_id, effective=True, groups=memberships[index]), "warehouse")
                     with self._mutation(item, key):
                         _set_warehouse(w, self.warehouse_id, app_id, add=True, acknowledged=acknowledged)
+                elif key == "model":
+                    # The group loses EXECUTE automatically when the model
+                    # is killed, including while this lease is active.
+                    require(not _in_group(w, role["id"], role["name"], item["id"]), "model")
+                    require(_uc(w, "model_service", scope["model"][1], role["name"]) == {"EXECUTE"}, "model")
+                    item["model_group"] = role
+                    with self._mutation(item, key):
+                        _membership(w, role["id"], item["id"], add=True)
+                        acknowledged()
+                    require(_in_group(w, role["id"], role["name"], item["id"]), "model")
                 else:
                     kind, name, privilege = scope[key]
                     require(privilege not in _uc(w, kind, name, app_id), "access")
                     with self._mutation(item, key):
                         _change(w, kind, name, app_id, privilege, add=True, acknowledged=acknowledged)
+            # Wait briefly for group propagation. A disabled or unresolved
+            # service is never repaired with a direct grant.
+            for attempt in range(8):
+                if "EXECUTE" in _uc(w, "model_service", scope["model"][1], app_id, effective=True):
+                    break
+                if attempt == 7:
+                    raise ReaderError("model")
+                time.sleep(2)
             self._credential(index, item)
 
     def _remove_secret(self, index, item):
@@ -268,16 +331,40 @@ class WorkspaceAccess:
                                  body={"schemas": [_PATCH], "Operations": [{"op": "replace", "path": "active", "value": False}]})
         require(self.w.service_principals.get(id=sp.id).active is False, "cleanup")
 
-    def _remove_grant(self, key, app):
+    def _remove_grant(self, key, item):
+        app = item["app"]
+        removals = item.setdefault("removals", {})
+
+        def issued():
+            # Persist BEFORE sending. A crash, lost response or failed
+            # readback cannot authorize revocation of a later admin grant.
+            require(key not in removals, "cleanup")
+            removals[key] = "sent"
+            self.persist()
+
+        def acknowledged():
+            removals[key] = "acknowledged"
+            self.persist()
+
         if key == "warehouse":
             levels = _warehouse(self.w, self.warehouse_id, app)
             if levels:
                 require(levels == {"CAN_USE"}, "cleanup")
-                _set_warehouse(self.w, self.warehouse_id, app, add=False)
+                issued()
+                _set_warehouse(self.w, self.warehouse_id, app, add=False, acknowledged=acknowledged)
+        elif key == "model":
+            role = item["model_group"]
+            args = (role["id"], role["name"], item["id"])
+            if _in_group(self.w, *args):
+                issued()
+                _membership(self.w, role["id"], item["id"], add=False)
+                acknowledged()
+                require(not _in_group(self.w, *args), "cleanup")
         else:
             kind, name, privilege = _scope(self.req, self.lease["model"])[key]
             if privilege in _uc(self.w, kind, name, app):
-                _change(self.w, kind, name, app, privilege, add=False)
+                issued()
+                _change(self.w, kind, name, app, privilege, add=False, acknowledged=acknowledged)
 
     def release(self):
         """Try every independent removal. A retry never replays a completed removal."""
@@ -308,7 +395,7 @@ class WorkspaceAccess:
                         incomplete = True
             for key in list(reversed(item["added"])):
                 try:
-                    self._remove_grant(key, app)
+                    self._remove_grant(key, item)
                     item["added"].remove(key)
                     self.persist()
                 except Exception:

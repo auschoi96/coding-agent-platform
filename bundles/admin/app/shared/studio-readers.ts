@@ -57,7 +57,7 @@ export const READER_PERMISSIONS = [
   'CAN_USE on the SQL warehouse',
   'USE CATALOG on the kit catalog',
   'USE SCHEMA on cap_gateway',
-  'EXECUTE on the selected model service',
+  'EXECUTE on the selected model service through the approved model group',
 ] as const;
 
 export type ReaderStudy = Pick<
@@ -78,7 +78,9 @@ export function readerPlan(study: ReaderStudy, pair: string, model: string): Stu
     job_key: codex ? 'cap_harbor_codex' : 'cap_harbor_regression',
     current_model: model,
     ...(codex && { reasoning_effort: 'high' as const }),
-    attempts: study.value_card?.planned_attempts ?? 0,
+    // Earlier manual cards could omit attempts. Show the standard count in
+    // the review and require the same explicit seal and cost confirmation.
+    attempts: study.value_card?.planned_attempts ?? 5,
     n_concurrent: 2,
     shipped_components: 'none',
     arms: [{ name: READER_ARM, mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS, reader_pair: pair }],

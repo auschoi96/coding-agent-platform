@@ -17,10 +17,11 @@ import time
 import tomllib
 import traceback
 from collections.abc import Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 from typing import Any
 
 from databricks.sdk import WorkspaceClient
@@ -1558,6 +1559,68 @@ def round_arm_order(plans: list[ArmPlan], round_id: int) -> list[ArmPlan]:
     return plans[offset:] + plans[:offset]
 
 
+class _ReaderExecution:
+    """The two Harbor workers share one access deadline, each with its own private Sandbox journal."""
+
+    def __init__(self, expires_at: int):
+        from cap_harbor.reader_policy import ReaderError
+
+        if type(expires_at) is not int or not 0 < expires_at <= 2**53 - 1:
+            raise ReaderError("timeout")
+        self.expires_at = expires_at
+        # A backwards wall-clock adjustment must never extend the original budget.
+        self.deadline = time.monotonic() + (expires_at - time.time())
+        self.cancelled = Event()
+        self.journals: dict[str, tuple[Path, int]] = {}
+        self.remaining()
+
+    def remaining(self) -> float:
+        from cap_harbor.reader_policy import ReaderError
+
+        seconds = min(self.expires_at - time.time(), self.deadline - time.monotonic())
+        if seconds <= 0:
+            raise ReaderError("timeout")
+        if self.cancelled.is_set():
+            raise ReaderError("access")
+        return seconds
+
+    def journal_clear(self, name: str) -> bool:
+        path, fd = self.journals[name]
+        try:
+            current = path.lstat()
+            return (os.path.samestat(os.fstat(fd), current) and stat.S_IMODE(current.st_mode) == 0o700
+                    and current.st_uid == os.geteuid() and not os.listdir(fd))
+        except OSError:
+            return False
+
+    def run(self, name: str, cmd: list[str], **kwargs) -> int:
+        from cap_harbor.reader_policy import ReaderError
+
+        if not self.journal_clear(name):
+            raise ReaderError("cleanup")
+        self.remaining()
+        process = subprocess.Popen(cmd, **kwargs)
+        try:
+            while True:
+                # Recheck cancellation and the absolute deadline during long trials.
+                try:
+                    code = process.wait(timeout=min(0.5, self.remaining()))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if process.returncode is None:
+                try:
+                    process.kill()
+                    process.wait(timeout=5)
+                except Exception:
+                    raise ReaderError("cleanup") from None
+        if not self.journal_clear(name):
+            raise ReaderError("cleanup")
+        self.remaining()
+        return code
+
+
 def run_interleaved_arms(
     plans: list[ArmPlan],
     attempts: int,
@@ -1567,6 +1630,7 @@ def run_interleaved_arms(
     poll: float | None = None,
     on_round_complete=None,
     first_round_check=None,
+    reader: _ReaderExecution | None = None,
 ) -> dict[str, ArmOutcome]:
     """H4 (E1.3a): execute multi-arm runs attempt-by-attempt in interleaved rounds (`round_id = 1..attempts`).
 
@@ -1577,6 +1641,8 @@ def run_interleaved_arms(
     """
     n_rounds = max(1, int(attempts))
     paired = bool(plans and getattr(plans[0].arm, "reader_pair", ""))
+    if paired != (reader is not None):
+        raise ValueError("Paired reader execution requires its access deadline")
     cap = STAGGER_CAP_SEC if cap is None else cap
     poll = STAGGER_POLL_SEC if poll is None else poll
 
@@ -1591,18 +1657,27 @@ def run_interleaved_arms(
         try:
             rc, res = run_round(plan, round_id, log_mode)
             return rc, res, ""
-        except Exception:
+        except Exception as exc:
             if paired:
+                from cap_harbor.reader_policy import ReaderError
+
+                if isinstance(exc, ReaderError):
+                    raise
                 raise RuntimeError("Paired reader round failed") from None
             traceback.print_exc()
             return 1, 0, "raised (traceback above)"
 
     for round_id in range(1, n_rounds + 1):
+        if reader is not None:
+            reader.remaining()
         ordered = round_arm_order([p for p in active if p.arm.name not in errors and p.arm.name not in stopped_early], round_id)
         if not ordered:
             break
         log_mode = "w" if round_id == 1 else "a"
-        with ThreadPoolExecutor(max_workers=len(ordered)) as pool:
+        with ThreadPoolExecutor(max_workers=len(ordered)) as pool, ExitStack() as cancellation:
+            if reader is not None:
+                # Signal both subprocess owners before waiting for the worker threads on interruption.
+                cancellation.callback(reader.cancelled.set)
             running = {}
             for i, plan in enumerate(ordered):
                 if round_id == 1 and i:
@@ -1614,16 +1689,20 @@ def run_interleaved_arms(
                             reason = f"{before.arm.name} had no lock.json after {cap:.0f} s"
                         if reason:
                             break
-                        time.sleep(poll)
+                        time.sleep(min(poll, reader.remaining()) if reader is not None else poll)
                         waited += poll
                     if reason:
                         for rest in ordered[i:]:
                             errors[rest.arm.name] = f"not started: {reason}"
                         print(f"arms {', '.join(r.arm.name for r in ordered[i:])} not started: {reason}")
                         break
+                if reader is not None:
+                    reader.remaining()
                 started_arms.add(plan.arm.name)
                 running[plan.arm.name] = pool.submit(_guarded_round, plan, round_id, log_mode)
-            for name, future in running.items():
+            names = {future: name for name, future in running.items()}
+            for future in (as_completed(names) if paired else names):
+                name = names[future]
                 rc, res, err = future.result()
                 if err:
                     errors[name] = err
@@ -1632,6 +1711,7 @@ def run_interleaved_arms(
                         returncodes[name] = rc
                     if res and not resumed_codes[name]:
                         resumed_codes[name] = res
+            cancellation.pop_all()
         # Never spend more on one side of a failed data comparison.
         if paired and (errors or any(returncodes.values()) or any(resumed_codes.values())):
             raise RuntimeError("Paired reader round did not complete")
@@ -1774,16 +1854,22 @@ def _report_retry(job_dir: Path, excluded: int, resumed: int, say) -> None:
         say(f"retry left {remaining} excluded trials")
 
 
-def run_arm_round(plan: ArmPlan, round_id: int, a, env: dict, *, log_mode: str = "a") -> tuple[int, int]:
+def run_arm_round(plan: ArmPlan, round_id: int, a, env: dict, *, log_mode: str = "a",
+                  reader: _ReaderExecution | None = None) -> tuple[int, int]:
     """Run one interleaved round (`round-NN`, `-k 1`) of an arm, plus its per-round excluded-trial resume."""
     def say(*parts) -> None:
         print(plan.prefix + f"[round {round_id}] " + " ".join(str(p) for p in parts))
 
     def harbor(cmd: list[str], mode: str) -> int:
+        if getattr(plan.arm, "reader_pair", "") and (reader is None or plan.log is None):
+            raise ValueError("Paired Harbor processes require a private log and an access deadline")
         if plan.log is None:
             return subprocess.run(cmd, env=env, cwd=a.code_dir).returncode
         plan.log.parent.mkdir(parents=True, exist_ok=True)
         with plan.log.open(mode) as out:
+            if reader is not None:
+                return reader.run(plan.arm.name, cmd, env={**env, "NO_COLOR": "1"}, cwd=a.code_dir,
+                                  stdout=out, stderr=subprocess.STDOUT)
             return subprocess.run(cmd, env={**env, "NO_COLOR": "1"}, cwd=a.code_dir, stdout=out, stderr=subprocess.STDOUT).returncode
 
     jname = round_job_name(round_id)
@@ -2145,8 +2231,11 @@ def verified_trial_client(w: WorkspaceClient, a) -> tuple[WorkspaceClient, str]:
 def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets):
     """Keep both readers out of argv and each reader out of the other subprocess."""
     from cap_harbor import reader_runtime
+    from cap_harbor.reader_policy import ReaderError
+    from cap_harbor.sandbox_lifecycle import READER_LEASE_DIR
 
     with reader_runtime.acquire(w, a, study_labels, arms) as identities:
+        reader = _ReaderExecution(getattr(identities, "expires_at", None))
         if (not isinstance(identities, dict) or len(identities) != 2 or identities.keys() != {arm.name for arm in arms}
                 or any(not isinstance(entry, tuple) or len(entry) != 2
                        or any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in entry)
@@ -2156,18 +2245,41 @@ def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
         if len(client_ids) != 2 or a.trial_client_id.strip().casefold() in client_ids:
             raise RuntimeError("Paired readers must be distinct and separate from cap-trial")
         envs, reader_ids = {}, {}
-        with ExitStack() as cleanup:
+        cleanup = ExitStack()
+        try:
             # Even a failed round can leave output, including an excluded attempt.
             # Delete the secret files before scrubbing and attempt every cleanup.
-            sensitive = (token, *canary_secrets.values(), *(v for entry in identities.values() for v in entry))
+            sensitive = [token, *canary_secrets.values(), *(v for entry in identities.values() for v in entry)]
             for plan in plans:
-                cleanup.callback(scrub, plan.local_out, *sensitive)
+                cleanup.callback(lambda path: scrub(path, *sensitive), plan.local_out)
             for name, (client_id, secret) in identities.items():
                 secret_dir, secret_file = write_secret_file(secret)
                 cleanup.callback(shutil.rmtree, secret_dir)
+                sensitive.append(str(secret_dir))
+                journal = secret_dir / "leases"
+                journal.mkdir(mode=0o700)
+                # Keep the original directory open so a replacement at the same
+                # path cannot stand in for an empty journal, even with inode reuse.
+                fd = os.open(journal, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                cleanup.callback(os.close, fd)
+                reader.journals[name] = (journal, fd)
                 envs[name] = build_harbor_env(w.config.host.rstrip("/"), client_id, secret_file, a.code_dir)
+                envs[name][READER_LEASE_DIR] = str(journal)
                 reader_ids[name] = hashlib.sha256(client_id.encode()).hexdigest()
-            yield envs, reader_ids
+            yield envs, reader_ids, reader
+            reader.remaining()
+        finally:
+            # Workers have joined. Check both private journals before removing their
+            # directories, even on timeout, cancellation or an unrelated trial error.
+            try:
+                try:
+                    cleared = all(reader.journal_clear(name) for name in reader.journals)
+                finally:
+                    cleanup.close()
+            except Exception:
+                cleared = False
+            if not cleared:
+                raise ReaderError("cleanup") from None
 
 
 def _publish_reader_pair(a, plans, rows, local, spark):
@@ -2435,6 +2547,13 @@ def main(argv: list[str] | None = None) -> int:
         m: resolve_configured_routing(w, m)
         for m in sorted({arm.model for arm in arms if arm.model})
     }
+    if paired:
+        from cap_harbor.reader_policy import ReaderError
+
+        route = configured_routing.get(a.model) or {}
+        primary = route.get("primary")
+        if route.get("lookup_ok") is not True or not isinstance(primary, str) or not primary.strip():
+            raise ReaderError("model")
     if fallback_route_errors := check_candidate_fallback_routes(
         arms,
         configured_routing,
@@ -2525,9 +2644,10 @@ def main(argv: list[str] | None = None) -> int:
 
             check_matching_settings(*plans)
         reader_ids = {}
+        reader = None
         with ExitStack() as auth:
             if paired:
-                envs, reader_ids = auth.enter_context(
+                envs, reader_ids, reader = auth.enter_context(
                     _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
                 )
                 scrub_values = ()
@@ -2593,9 +2713,11 @@ def main(argv: list[str] | None = None) -> int:
                 outcomes = run_interleaved_arms(
                     plans,
                     a.attempts,
-                    lambda plan, round_id, mode: run_arm_round(plan, round_id, a, envs[plan.arm.name], log_mode=mode),
+                    lambda plan, round_id, mode: run_arm_round(plan, round_id, a, envs[plan.arm.name],
+                                                               log_mode=mode, reader=reader),
                     lambda plan, rc, res: finalize_arm(plan, a, scrub_values, model_mismatches, returncode=rc, resumed=res),
                     on_round_complete=on_round_complete,
+                    reader=reader,
                     **({"first_round_check": _first_round_check} if paired or lookup_targets else {}),
                 )
                 if lookup_targets and not lookup_verified:

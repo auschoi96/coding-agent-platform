@@ -93,6 +93,7 @@ function setupSummary(setup: StudyObservedSetup | undefined) {
     configuredSdk: setup.sdkPackage,
     configuredSdkExclusion: setup.absentSdkPackage,
     ontologyReadOnly: setup.ontologyReadOnly,
+    readerPairRevision: setup.readerPairRevision,
     startupFailure: setup.startupFailure,
     configuredSkills: names(setup.skills),
     configuredMcpServers: names(setup.mcpServers),
@@ -889,6 +890,9 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
               'When noPriorBaseline is true, incomplete means only that current lacks a historical comparison. ' +
               'A startupFailure means all recorded attempts including retries stopped before agent execution. No score exists for that setup. ontology_discovery means the runner could not verify the required tools. Check discovery as the trial identity before retesting. ' +
               'In pairedComparison, delta measures candidate minus current in the same launch. Bounds are null when an interval cannot be estimated. ' +
+              (recent.some((r) => r.observedSetup?.readerPairRevision === latest.revision_num)
+                ? 'A matching readerPairRevision verifies distinct readers with the same runtime and read-only Ontology tools configured. It does not establish which data the agent retrieved. '
+                : '') +
               'Setup names over four entries are withheld. Configuration does not prove use. MCP calls do not identify a completed answer. Search and asset counts can overlap. Maximum possible lift is 1 minus the paired baseline rate.',
             guidedLookups: latest.claims_matrix?.rows.filter((row) => row.lookup).length,
             runs: recent.map((r) => ({

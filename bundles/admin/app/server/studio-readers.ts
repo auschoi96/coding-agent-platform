@@ -4,13 +4,28 @@ import { readerPlan, type ReaderReview, type ReaderSide, type ReaderStudy } from
 import { READER_PIN, studioArmPinError } from '../shared/studio-arm-pins';
 import { canonicalJsonStringify, STUDY_ID_RE, type StudyArmsPlan, type StudySpecRevision } from '../shared/study-types';
 import { ENV_NAME_RE, parseJsonStrict } from './input-edits';
-import { PLAIN_CATALOG_RE } from './install-record';
+import { PLAIN_CATALOG_RE, type ApiCall } from './install-record';
+import { readerModelEnabled } from './assistant/studio-discovery';
 import { VolumeReadError } from './volume-stream';
 
 // Approvers and cap-eval can READ the policy and lease journal. Neither can
 // change them. A separate create-only OBO file records the human decision.
 // There is no customer-supplied path, secret, endpoint, grant, or Job ID.
 export type ReadReaderFile = (path: string, limit: number) => Promise<Uint8Array>;
+export type ReaderSource = { read: ReadReaderFile; enabled: (model: string) => Promise<boolean> };
+export function readerSource(
+  env: ReaderEnv & { kitFolder: string },
+  apiCall: ApiCall,
+  read: ReadReaderFile,
+  check?: ReaderSource['enabled']
+): ReaderSource {
+  return {
+    read,
+    enabled:
+      check ??
+      ((model) => readerModelEnabled({ ...env, apiCall, readVolumeFileBytesObo: read }, env.workspaceId ?? '', model)),
+  };
+}
 export type ReaderEnv = { workspaceId?: string; catalog: string; target: string; warehouse: string };
 const id = z.string().regex(/^[1-9][0-9]{0,18}$/);
 const tables = z
@@ -70,6 +85,8 @@ export async function readerProfile(env: ReaderEnv, studyId: string, read: ReadR
     parseJsonStrict(new TextDecoder('utf-8', { fatal: true }).decode(bytes), 'reader profile')
   );
   const [left, right] = profile.readers;
+  if (profile.readers.some((s) => 'application_id' in s && /^(cap-|databricks|app-)/i.test(s.label)))
+    throw new Error('Use dedicated data readers.');
   const key = (s: z.infer<typeof side>) => ('application_id' in s ? s.application_id : s.temporary_group_id);
   const catalogs = new Set(profile.readers.map((s) => dataCatalog(s.tables[0])));
   const protectedCatalogs = new Set(profile.protected.map(dataCatalog));
@@ -131,7 +148,7 @@ async function optional(read: ReadReaderFile, path: string) {
 export async function reviewReaders(
   env: ReaderEnv,
   study: ReaderStudy,
-  read: ReadReaderFile,
+  { read, enabled }: ReaderSource,
   now = Date.now()
 ): Promise<ReaderReview> {
   const ref = { studyId: study.study_id, revision: study.revision_num };
@@ -183,6 +200,7 @@ export async function reviewReaders(
     const plan = readerPlan(study, pair, profile.model);
     if (studioArmPinError(plan, env.catalog) || !plan.attempts || plan.attempts > 5)
       return { ...ref, state: 'changed' };
+    if (!(await enabled(profile.model).catch(() => false))) return { ...ref, state: 'unavailable', issue: 'model' };
     const describe = (s: z.infer<typeof side>): ReaderSide => ({
       label: s.label,
       catalog: dataCatalog(s.tables[0]),

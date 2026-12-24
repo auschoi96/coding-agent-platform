@@ -245,6 +245,21 @@ export function StudyLaunchPlan({
   );
   const dataPlan = study?.arms_plan?.arms[0]?.reader_pair ? study.arms_plan : null;
   const dataMeasurement = measurement && dataPlan;
+  const configurations = card.arms.length + 1;
+  const tasks =
+    (guided || dataMeasurement) && card.cost_basis_note.match(/(\d+) (?:own-work )?tasks × (\d+) attempts × (\d+) arm/);
+  const exact =
+    tasks && Number(tasks[2]) === card.attempts && Number(tasks[3]) === configurations ? Number(tasks[1]) : 0;
+  const cases = exact || new Set(study?.claims_matrix?.rows.map((row) => row.task_slug)).size;
+  const scope = (
+    <p>
+      {exact ? '' : 'Planned scope · '}
+      {cases ? cases + (dataMeasurement && cases === 1 ? ' case' : ' cases') : 'Case count unknown'} × {card.attempts}{' '}
+      {dataMeasurement && card.attempts === 1 ? 'attempt' : 'attempts'} × {configurations} setups
+      {cases ? ' = ' + cases * card.attempts * configurations + ' trials' : ''}
+      {dataMeasurement && ` · ${card.n_concurrent} ${card.n_concurrent === 1 ? 'worker' : 'workers'} per setup`}
+    </p>
+  );
   const access = card.study_binding?.ontology_access;
   const guidedLookup = measurement && access && study?.claims_matrix?.rows.some((r) => r.lookup);
   const ontologyCheck = access && (
@@ -273,7 +288,16 @@ export function StudyLaunchPlan({
   );
   // Calibration uses the study's profile but its signed card contains only controls.
   const check = dataMeasurement ? (
-    <DataComparisonReview plan={dataMeasurement} />
+    <div className="space-y-2 text-sm">
+      {!guided && scope}
+      <DataComparisonReview plan={dataMeasurement} />
+      <p>
+        In the first round, Studio must verify that each setup completed a fresh Ontology search or page lookup on at
+        least one scored task. Tool or domain discovery alone is insufficient. A search with no hits counts only as
+        evidence that the search completed.
+      </p>
+      <p>If either setup lacks this evidence, scoring stops. First-round charges may apply.</p>
+    </div>
   ) : dataPlan && card.action_name === 'launch_eval_run' ? (
     <p className="text-sm">{READER_CALIBRATION_NOTICE}</p>
   ) : (
@@ -281,12 +305,6 @@ export function StudyLaunchPlan({
   );
   if (guided) {
     const checking = card.action_name === 'launch_known_answer';
-    const count = new Set(study?.claims_matrix?.rows.map((row) => row.task_slug)).size;
-    const configurations = card.arms.length + 1;
-    const tasks = card.cost_basis_note.match(/(\d+) (?:own-work )?tasks × (\d+) attempts × (\d+) arm/);
-    const exact =
-      tasks && Number(tasks[2]) === card.attempts && Number(tasks[3]) === configurations ? Number(tasks[1]) : 0;
-    const cases = exact || count;
     const current = study?.arms_plan?.current_model?.split('.').at(-1);
     const agent = card.job_key === 'cap_harbor_codex' ? 'Codex' : 'Claude Code';
     const control = card.arms.some((a) => a.name === 'known-bad' && a.instructions_file);
@@ -305,11 +323,7 @@ export function StudyLaunchPlan({
             <p>{cases ? cases + ' planned cases' : 'Case count unavailable'} · no model calls</p>
           ) : (
             <>
-              <p>
-                {exact ? '' : 'Planned scope · '}
-                {cases ? cases + ' cases' : 'Case count unknown'} × {card.attempts} attempts × {configurations} setups
-                {cases ? ' = ' + cases * card.attempts * configurations + ' trials' : ''}
-              </p>
+              {scope}
               {!dataMeasurement && (
                 <p>
                   Current · {agent}

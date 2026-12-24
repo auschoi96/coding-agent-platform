@@ -1,5 +1,6 @@
 import { clearStudySubmissions, syncStudySubmissions } from '@/lib/study-submission';
 import { KitContext } from '@/lib/kit';
+import { MeasurementStopped } from '@/components/studio/MeasurementProgress';
 import { StudyLaunchPlan } from '@/components/studio/TrustCheckLaunchCard';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { ActionConfirmCardData, PrepareActionResponse } from '@app/shared/action-types';
@@ -266,6 +267,7 @@ describe('Step9LaunchPanel', () => {
       const html = (measurement: boolean) =>
         renderToStaticMarkup(<StudyLaunchPlan guided={guided} card={card} study={study} measurement={measurement} />);
       expect(html(true)).toContain('Guided Ontology comparison');
+      expect(html(true)).toContain('on a lookup case');
       expect(html(true)).toContain('Calls earn no points');
       expect(html(true)).not.toContain('live data reader');
       expect(html(false)).not.toContain('Guided Ontology comparison');
@@ -326,8 +328,17 @@ describe('Step9LaunchPanel', () => {
       const review = get('step9-confirm-card')?.textContent;
       expect(review).toContain(disclosure);
       expect(review).toContain('no access to either live data reader');
-      if (guided) expect(review).toContain('3 cases × 4 attempts × 2 setups = 24 trials');
-      expect(review).not.toMatch(/Genie One|trial identity|Guided Ontology comparison|test_cat|reader_pair/);
+      expect(review).toContain('3 cases × 4 attempts × 2 setups = 24 trials · 2 workers per setup');
+      expect(review).toContain('Codex · Astra · High reasoning');
+      expect(review).toContain(
+        'In the first round, Studio must verify that each setup completed a fresh Ontology search or page lookup on at least one scored task'
+      );
+      expect(review).toContain('discovery alone is insufficient');
+      expect(review).toContain('A search with no hits counts only as evidence that the search completed');
+      expect(review).toContain('If either setup lacks this evidence, scoring stops. First-round charges may apply.');
+      expect(review).not.toMatch(
+        /Genie One|trial identity|Guided Ontology comparison|lookup case|test_cat|reader_pair/
+      );
       expect(review).not.toContain(DATA_PLAN.arms[0].reader_pair);
       expect(get('step9-estimated-cost')?.textContent).toBe('unknown');
       expect(reactPropsOf(get('step9-confirm-btn')!)?.disabled).toBe(true);
@@ -339,6 +350,163 @@ describe('Step9LaunchPanel', () => {
       mounted.unmount();
     }
   );
+
+  it.each([true, false])(
+    'uses the sealed Claude scope when pricing gives no task count (guided=%s)',
+    async (guided) => {
+      const plan: StudyArmsPlan = {
+        job_key: 'cap_harbor_regression',
+        current_model: 'anthropic/test_cat.cap_gateway.coding_default',
+        attempts: 1,
+        n_concurrent: 1,
+        shipped_components: 'none',
+        arms: DATA_PLAN.arms,
+      };
+      const study = makeStudy({ arms_plan: plan });
+      study.claims_matrix!.rows.push({
+        task_slug: 'orders',
+        origin: 'uploaded',
+        claim_id: 'C1',
+        claims_covered: ['C1'],
+        prompt_goal: 'Count open orders.',
+        work_type: 'report',
+        gating_reward_rule: 'correct == 1',
+        required_metrics: ['correct'],
+        report_only_metrics: [],
+      });
+      const { card } = (await prepareResponse({
+        attempts: 1,
+        n_concurrent: 1,
+        arms: plan.arms,
+      }).json()) as PrepareActionResponse;
+      const html = renderToStaticMarkup(<StudyLaunchPlan guided={guided} card={card} study={study} measurement />);
+      expect(html).toContain('Planned scope · 1 case × 1 attempt × 2 setups = 2 trials · 1 worker per setup');
+      expect(html).toContain('Claude Code · Native model');
+      expect(html).not.toMatch(/Codex|High reasoning|Genie One|lookup case/);
+    }
+  );
+
+  it.each([
+    { guided: false, outcome: 'confirmed' },
+    { guided: true, outcome: 'confirmed' },
+    { guided: false, outcome: 'refused' },
+    { guided: false, outcome: 'partial' },
+  ])('hands off the paired run only after confirmation ($outcome, guided=$guided)', async ({ guided, outcome }) => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    const broker = vi.fn().mockResolvedValueOnce(dataReview()).mockReturnValueOnce(pending);
+    vi.stubGlobal('fetch', withHistory(broker));
+    const started = vi.fn();
+    const refresh = vi.fn();
+    const view = () => (
+      <React.StrictMode>
+        <Step9LaunchPanel
+          guided={guided}
+          canEdit
+          study={makeStudy({ arms_plan: DATA_PLAN })}
+          trustLoadState={{ kind: 'ready', calibrations: [makeReceipt()] }}
+          onMeasurementStarted={started}
+          onRefreshCalibrations={refresh}
+        />
+      </React.StrictMode>
+    );
+    const mounted = mountReact(view(), dom.container);
+    const get = (id: string) => findByTestId(dom.container, id);
+    await settled();
+    act(() => reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({}));
+    await settled();
+    act(() => reactPropsOf(get('step9-ack-unknown-cost')!)?.onChange?.({ target: { checked: true } }));
+    const confirm = reactPropsOf(get('step9-confirm-btn')!)!.onClick!;
+    act(() => {
+      confirm({});
+      confirm({});
+    });
+    await settled();
+    expect(started).not.toHaveBeenCalled();
+    expect(refresh).not.toHaveBeenCalled();
+    await act(async () => {
+      finish(
+        outcome === 'refused'
+          ? Response.json({ error: 'Refused' }, { status: 409 })
+          : Response.json({
+              run_id: '77701',
+              job_key: DATA_PLAN.job_key,
+              action_name: 'launch_eval_run',
+              partial_launch: outcome === 'partial',
+            })
+      );
+      await Promise.resolve();
+    });
+    mounted.rerender(view());
+    if (outcome === 'confirmed') expect(started).toHaveBeenCalledExactlyOnceWith('77701');
+    else expect(started).not.toHaveBeenCalled();
+    expect(refresh).toHaveBeenCalledTimes(!guided && outcome === 'confirmed' ? 1 : 0);
+    expect(broker).toHaveBeenCalledTimes(2);
+    mounted.unmount();
+  });
+
+  it.each([true, false])(
+    'explains unverified first-round evidence for the matching setup (paired=%s)',
+    async (paired) => {
+      const broker = vi.fn();
+      vi.stubGlobal(
+        'fetch',
+        withHistory(broker, () =>
+          activity([
+            {
+              kind: 'measurement',
+              status: 'failed',
+              runId: '789',
+              stopped: { jobId: '77', reason: 'lookup_unverified' },
+            },
+          ])
+        )
+      );
+      const study = makeStudy({
+        arms_plan: paired
+          ? DATA_PLAN
+          : {
+              ...DATA_PLAN,
+              arms: [{ name: 'with-ontology', mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS }],
+            },
+      });
+      const started = vi.fn();
+      const mounted = mountReact(
+        <Step9LaunchPanel
+          guided
+          canEdit
+          study={study}
+          trustLoadState={{ kind: 'ready', calibrations: [makeReceipt()] }}
+          onMeasurementStarted={started}
+        />,
+        dom.container
+      );
+      await settled();
+      const message = findByTestId(dom.container, 'measurement-stopped')?.textContent;
+      expect(message).toContain('First-round charges may apply.');
+      if (paired) {
+        expect(message).toContain('each setup completed a fresh Ontology search or page lookup');
+        expect(message).toContain('at least one scored task in the first round');
+        expect(message).toContain('Scoring stopped and no comparison was published');
+        expect(message).not.toMatch(/lookup case|tagged case|starter files/i);
+      } else {
+        expect(message).toContain('an Ontology search or asset response on a lookup case');
+      }
+      expect(broker).not.toHaveBeenCalled();
+      expect(started).not.toHaveBeenCalled();
+      mounted.unmount();
+    }
+  );
+
+  it('does not assume a lookup case when a stopped run has no setup context', () => {
+    const html = renderToStaticMarkup(
+      <MeasurementStopped runId="789" stopped={{ jobId: '77', reason: 'lookup_unverified' }} refresh={vi.fn()} />
+    );
+    expect(html).toContain('Scoring stopped');
+    expect(html).not.toMatch(/lookup case|tagged case|each setup/);
+  });
 
   it.each([true, false])('withholds confirmation if the prepared reader pair changed (guided=%s)', async (guided) => {
     const other = { ...DATA_PLAN.arms[0], reader_pair: 'f'.repeat(64) };
@@ -379,7 +547,9 @@ describe('Step9LaunchPanel', () => {
       );
       expect(html).toContain('isolated consistency controls');
       expect(html).toContain('no access to either live data reader');
-      expect(html).not.toMatch(/modeled-data|data-comparison-review|trial-access-review/);
+      expect(html).not.toMatch(
+        /modeled-data|data-comparison-review|trial-access-review|first round|First-round charges/
+      );
     }
   );
 

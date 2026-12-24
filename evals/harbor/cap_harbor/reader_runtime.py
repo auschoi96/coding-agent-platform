@@ -13,6 +13,14 @@ from cap_harbor.reader_policy import ReaderError, require
 from cap_harbor.sandbox_lifecycle import SandboxTransport
 
 
+class ReaderIdentities(dict):
+    """The dispatcher must apply this wall-clock deadline to every child."""
+
+    def __init__(self, identities, expires_at):
+        super().__init__(identities)
+        self.expires_at = expires_at
+
+
 def _binding(w, a, labels, arms):
     require(re.fullmatch(r"job-[1-9][0-9]{0,18}", a.run_id))
     run = policy.live_run(w, a.run_id[4:])
@@ -154,7 +162,16 @@ def acquire(w, a, study_labels, arms):
             raise ReaderError(event) from None
         print(f"CAP_READER_ACCESS_V1 verified seconds={int(time.monotonic() - started)}", flush=True)
         event = "close"
-        yield creds
+        try:
+            yield ReaderIdentities(creds, ticket["expires"])
+        except ReaderError as exc:
+            event = exc.issue
+            raise
+        except BaseException:
+            # A cancelled trial can lose its provider-side cleanup callbacks.
+            # Never convert an interrupted handoff into verified teardown.
+            event = "cleanup" if time.time() >= ticket["expires"] else "handoff"
+            raise
         if time.time() >= ticket["expires"]:
             event = "timeout"
             raise ReaderError(event)

@@ -11,16 +11,21 @@ import contextlib
 import logging
 import os
 import re
+import sys
 import time
 from dataclasses import asdict
+from pathlib import Path
 
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
 from databricks.sdk.errors import NotFound
 from databricks.sdk.service import jobs
 
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from cap_harbor import reader_policy as policy
-from cap_harbor.reader_grants import WorkspaceAccess
+from cap_harbor.reader_grants import WorkspaceAccess, model_group
 from cap_harbor.reader_policy import ReaderError, Request, require
 
 _EVENTS = re.compile(r"(open|running|close|sweep|" + "|".join(policy.ISSUES) + r")-([1-9][0-9]{0,18})\.json")
@@ -128,7 +133,6 @@ def _authorize(w, args, run_id):
     require(profile["warehouse_id"] == args.warehouse, "warehouse")
     # Only existence, never a table definition, a reference value or a row.
     # The two readers independently witness one another's positive tables.
-    require(all(w.tables.exists(full_name=name).table_exists is True for name in profile["protected"]), "access")
     return req, profile
 
 
@@ -198,7 +202,8 @@ class Controller:
             policy.write(self.w, f"{self.root}/handoffs/{req.run}.json",
                          {"workspace": lease["workspace"], "run": req.run, "deactivated": retired}, replace=True)
         policy.write(self.w, f"{self.root}/history/{req.run}.json", lease, replace=True)
-        self._status(req, lease, "blocked" if lease.get("issue") else "released", lease.get("issue"))
+        state = "attention" if lease.get("issue") == "cleanup" else "blocked" if lease.get("issue") else "released"
+        self._status(req, lease, state, lease.get("issue"))
         self.w.files.delete(f"{self.root}/pending/{req.run}.json")
 
     def start(self, run_id, active):
@@ -206,17 +211,21 @@ class Controller:
         if policy.read(self.w, req.status, optional=True, limit=2048):
             return  # Already spent or in recovery. Replays cannot acquire again.
         if any(spec.get("application_id") in active for spec in profile["readers"]):
-            raise ReaderError("reader")
+            policy.write(self.w, req.status, req.status_record("blocked", issue="reader"))
+            return
         now = int(time.time())
         lease = {"request": asdict(req), "started": now, "expires": now + profile["minutes"] * 60, "warehouse": self.args.warehouse,
                  "workspace": profile["workspace_id"], "model": profile["model"], "items": []}
         policy.write(self.w, f"{self.root}/pending/{req.run}.json", lease)
         try:
             policy.write(self.w, req.status, req.status_record("preparing"))
+            self._prepare(req, profile)
             policy.arm_watch(self.w, req.catalog)
             self._access(req, lease).provision(profile)
             # A cancelled or changed study cannot receive a late activation.
-            require(_authorize(self.w, self.args, run_id) == (req, profile) and time.time() < lease["expires"])
+            same, checked = _authorize(self.w, self.args, run_id)
+            self._prepare(same, checked)
+            require(same == req and checked == profile and time.time() < lease["expires"])
             require(not _terminal(self.w, req.run))
             ids = [item["app"] for item in lease["items"]]
             require(len(set(ids)) == len(ids) == 2)
@@ -228,6 +237,16 @@ class Controller:
             issue = exc.issue if isinstance(exc, ReaderError) else "access"
             self.finish(req, lease, issue)
             raise ReaderError(issue) from None
+
+    def _prepare(self, req, profile):
+        try:
+            require(all(self.w.tables.exists(full_name=name).table_exists is True for name in profile["protected"]), "access")
+        except Exception:
+            raise ReaderError("access") from None
+        try:
+            profile["model_group"] = model_group(self.w, req, profile["model"], self.args.kit_folder, self.args.eval_id)
+        except Exception:
+            raise ReaderError("model") from None
 
     def process(self):
         for folder in ("pending", "leases", "status", "history", "handoffs"):
@@ -256,7 +275,9 @@ class Controller:
                 issue = next((i for i in policy.ISSUES if i in signals), None)
                 if lease["expires"] <= time.time():
                     issue = issue or "timeout"
-                if issue or "close" in signals or lease.get("closing") or _terminal(self.w, run):
+                if not issue and "close" not in signals and not lease.get("closing") and _terminal(self.w, run):
+                    issue = "cleanup"
+                if issue or "close" in signals or lease.get("closing"):
                     self.finish(req, lease, issue)
                 elif policy.read(self.w, req.activation, optional=True) is None:
                     self.finish(req, lease, "handoff")
@@ -296,11 +317,15 @@ class Controller:
         require(not failures, "cleanup")
 
 
-def main():
+def build_parser():
     parser = argparse.ArgumentParser()
-    for flag in ("run", "catalog", "env", "ci-id", "eval-id", "trial-id", "warehouse", "codex", "claude"):
+    for flag in ("run", "catalog", "env", "ci-id", "eval-id", "trial-id", "warehouse", "codex", "claude", "kit-folder"):
         parser.add_argument("--" + flag, required=True)
-    args = parser.parse_args()
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
     # Never surface a permissions reply, secret response, SDK error or data
     # identifier through a Job's log/error handler.
     failed = False

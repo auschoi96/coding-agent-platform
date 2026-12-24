@@ -58,6 +58,7 @@ export function Step9LaunchPanel({
 }: Step9LaunchPanelProps) {
   const kit = useContext(KitContext);
   const catalog = kit?.catalog?.trim() || undefined;
+  const dataPlan = study.arms_plan?.arms[0]?.reader_pair !== undefined ? study.arms_plan : null;
   const studioOnce = useStudioOnce(guided);
   const activity = useStudyActivity(
     study,
@@ -82,8 +83,8 @@ export function Step9LaunchPanel({
     catalog,
     beforeConfirm: visible ? activity.verify : () => Promise.resolve(false),
     onLaunchSucceeded: (runId) => {
-      if (guided) onMeasurementStarted?.(runId);
-      else onRefreshCalibrations?.();
+      if (guided || dataPlan) onMeasurementStarted?.(runId);
+      if (!guided) onRefreshCalibrations?.();
     },
   });
 
@@ -97,7 +98,12 @@ export function Step9LaunchPanel({
       return (
         <div className="space-y-2">
           <TrialAccess check={measured.access} domain={study.arms_plan?.ontology_domain} />
-          <MeasurementStopped runId={measured.runId} stopped={measured.stopped} refresh={activity.refresh} />
+          <MeasurementStopped
+            runId={measured.runId}
+            stopped={measured.stopped}
+            paired={!!dataPlan}
+            refresh={activity.refresh}
+          />
         </div>
       );
     if (measured?.runId && (measured.status === 'succeeded' || measured.status === 'running')) {
@@ -189,7 +195,6 @@ export function Step9LaunchPanel({
   }
 
   if (state.kind === 'submitted') return <MeasurementSubmitted />;
-  const dataPlan = study.arms_plan?.arms[0]?.reader_pair !== undefined ? study.arms_plan : null;
   // Manual launches can use the broker without Studio's single-submission checks.
   // Never describe the sealed readers in place of a different prepared setup.
   const review = state.kind === 'confirming_card' ? state.prepared.card : null;
@@ -312,7 +317,8 @@ export function Step9LaunchPanel({
             : contextResult.context.candidateArms.length
               ? `Current setup vs. ${contextResult.context.candidateArms.map((arm) => arm.name).join(', ')}`
               : 'Current setup only'}{' '}
-          · {contextResult.context.attempts} attempts per task
+          · {contextResult.context.attempts} {dataPlan && contextResult.context.attempts === 1 ? 'attempt' : 'attempts'}{' '}
+          per task
         </p>
       )}
       {dataPlan && !isConfirmStep && <DataComparisonReview plan={dataPlan} />}

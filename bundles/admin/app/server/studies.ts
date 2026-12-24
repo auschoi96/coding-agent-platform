@@ -92,7 +92,14 @@ import {
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
 import { readStudyEvidence } from './study-readout';
-import { matchingReaderPlan, readerApproval, reviewReaders, type ReadReaderFile } from './studio-readers';
+import {
+  matchingReaderPlan,
+  readerApproval,
+  reviewReaders,
+  readerSource,
+  type ReaderSource,
+  type ReadReaderFile,
+} from './studio-readers';
 import { validateMetricTemplates, type MetricTemplateSpec } from './metric-template';
 import {
   VolumeReadError,
@@ -121,6 +128,7 @@ export interface StudyRoutesDeps {
   oboRunSql?: SqlRunner;
   readDenylistObo?: ReadDenylistObo;
   readReaderFile?: ReadReaderFile;
+  readerModelEnabled?: ReaderSource['enabled'];
   putVolumeFile?: typeof putVolumeFileAsUser;
   getAuthenticate?: () => (headers: Headers) => Promise<void> | void;
   nowIso?: () => string;
@@ -1444,10 +1452,13 @@ export function registerStudyRoutes(
     }
   };
 
-  const readerFiles =
-    (req: Request): ReadReaderFile =>
-    (path, limit) =>
-      asUser(req, () => (deps.readReaderFile ?? readVolumeStreamBounded)(path, limit));
+  const readerFiles = (req: Request) =>
+    readerSource(
+      env,
+      (method, path, query, body) => asUser(req, () => databricksRequest(method, path, query, body)),
+      (path, limit) => asUser(req, () => (deps.readReaderFile ?? readVolumeStreamBounded)(path, limit)),
+      deps.readerModelEnabled
+    );
 
   // The only write is the human's decision in study_config. Admin enrollment,
   // trial credentials and actual grants are never writable by this surface.

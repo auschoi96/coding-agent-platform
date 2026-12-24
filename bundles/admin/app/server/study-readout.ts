@@ -165,7 +165,8 @@ const SETUPS_SQL = `${MATCHED_SQL}, observations AS (
   SELECT g.run_id, g.comparison_id, g.arm, CAST(g.gated_at AS STRING) AS gate_time,
          t.trial_id, t.harness, t.harness_version, t.model, t.policy_digest,
          sha2(to_json(array(t.harness,t.harness_version,t.model,t.policy_digest,
-              t.kit_commit,CASE WHEN :reader_pair = '' THEN t.variant END,t.reasoning_effort,t.labels['configured_primary_model'],
+              t.kit_commit,CASE WHEN :reader_pair = '' THEN t.variant ELSE t.labels['arm_config_digest'] END,
+              t.reasoning_effort,t.labels['configured_primary_model'],
               CASE WHEN :reader_pair <> '' THEN t.labels['configured_fallback_models'] END,
               CASE WHEN :reader_pair <> '' THEN t.labels['configured_routing'] END,
               CASE WHEN :reader_pair <> '' THEN t.labels['configured_aux_services'] END,
@@ -374,7 +375,6 @@ function observedSetup(gate: string[], rows: string[][], readerPlan?: StudyArmsP
   if (
     readerPlan &&
     (scope !== 'ontology' ||
-      !gate[15] ||
       !setup.policyDigestPrefix ||
       !setup.harnessVersion ||
       setup.harness !== (readerPlan.job_key === 'cap_harbor_codex' ? 'codex' : 'claude-code') ||
@@ -468,8 +468,8 @@ function addObservedSetups(
       // Malformed optional telemetry cannot suppress another run or its gate evidence.
     }
   }
-  // For paired readers the variant was checked separately in SQL. Compare
-  // the full settings hash, including the endpoint and full policy digest.
+  // Paired variants are checked separately in SQL. Recheck the runtime
+  // digest along with the endpoint and full policy digest on this read.
   return (
     !readerPlan ||
     runs.every(
@@ -1036,6 +1036,19 @@ export async function readStudyEvidence(
     )
   )
     return unverifiedReaders;
+  if (readerPlan) {
+    // A first current run can lack standalone score evidence. Its runtime
+    // still has to match every trial on both sides of this measurement.
+    const runtimeByRun = new Map(rows.map((row) => [row[0], row[15]]));
+    if (
+      rows.some(
+        (row) =>
+          row[34] === 'paired' &&
+          (!READER_PIN.test(row[15]) || row[15] !== row[16] || row[15] !== runtimeByRun.get(row[1]))
+      )
+    )
+      return unverifiedReaders;
+  }
   // A gate verdict alone cannot resolve the study's individual claims.
   // Preserve arrival for the launch watcher without publishing a score until both readers are present.
   const runs: StudyReadoutRun[] = rows.map((row) =>

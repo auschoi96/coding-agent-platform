@@ -34,6 +34,8 @@ def smoke(env, readers, monkeypatch):
     def get(*, full_name):
         assert full_name == state.name
         state.gets += 1
+        if state.defect == "delayed-create" and state.gets < 5:
+            raise NotFound(PRIVATE)
         if state.deleted and state.defect != "leftover":
             raise NotFound(PRIVATE)
         return catalog.TableInfo(
@@ -66,7 +68,7 @@ def smoke(env, readers, monkeypatch):
                 assert role == "eval" and state.name is None
                 match = re.fullmatch(r"CREATE TABLE IDENTIFIER\(:target\) \(probe INT\) USING DELTA COMMENT '(cap-reader-smoke-[0-9a-f]{32})'", statement)
                 state.name, state.marker = name, match[1]
-                if state.defect == "create-reply":
+                if state.defect in ("create-reply", "delayed-create"):
                     raise TimeoutError(PRIVATE)
             elif name == state.name and statement == "SELECT 1 FROM IDENTIFIER(:target) LIMIT 1":
                 assert role == "eval"
@@ -171,7 +173,7 @@ def test_wrong_trial_cannot_touch_warehouse_or_sandbox(env, smoke, capsys):
     ("eval-denied", "eval_sql", "unexpected_denial"), ("readable", "trial_sql", "unexpected_read"),
     ("api-denied", "trial_sql", "api_denied"), ("missing-state", "trial_sql", "unavailable"),
     ("unknown-403", "trial_metadata", "api_inconclusive"), ("visible", "trial_metadata", "visible"),
-    ("create-reply", "create", "timeout"), ("delete-reply", "table_cleanup", "timeout"),
+    ("create-reply", "create", "timeout"), ("delayed-create", "create", "timeout"), ("delete-reply", "table_cleanup", "timeout"),
     ("nonempty", "empty", "unavailable"), ("grants", "grants", "unexpected_grants"),
 ])
 def test_failures_still_confirm_table_cleanup(env, smoke, capsys, defect, step, code):
@@ -185,6 +187,24 @@ def test_failures_still_confirm_table_cleanup(env, smoke, capsys, defect, step, 
         assert report["sandbox_absent"] is True
     if step == "trial_sql":
         assert report["steps"]["trial_metadata"]["code"] == "false_inconclusive"
+
+
+@pytest.mark.parametrize("stage", ["empty", "tools"])
+def test_permit_expiry_after_start_prevents_the_next_operation_and_preserves_cleanup(env, smoke, capsys, monkeypatch, stage):
+    def clock():
+        expired = env.api.create_sandbox.called if stage == "tools" else env.w.grants.get.called
+        return 201 if expired else 125
+
+    monkeypatch.setattr(access.sandbox_check.time, "time", clock)
+    report = _run(smoke, capsys, failed=True)
+    assert report["table_absent"] is True and report["steps"][stage]["code"] == "unavailable"
+    env.api.execute_command_sync.assert_not_called()
+    if stage == "tools":
+        env.api.delete_sandbox.assert_called_once()
+        assert report["sandbox_absent"] is True
+    else:
+        assert not smoke.calls
+        env.api.create_sandbox.assert_not_called()
 
 
 @pytest.mark.parametrize("defect", ["existing", "owner", "creator", "marker", "replacement", "warehouse-missing", "warehouse-duplicate"])

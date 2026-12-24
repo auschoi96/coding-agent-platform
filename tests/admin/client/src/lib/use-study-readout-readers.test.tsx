@@ -114,6 +114,15 @@ const state = (runs: StudyReadoutRun[]) => ({ kind: 'partial' as const, runs });
 const display = (runs: StudyReadoutRun[], spec = study, guided = true) =>
   renderToStaticMarkup(<StudyReadoutView study={spec} guided={guided} loadState={state(runs)} />);
 
+function downloadReport() {
+  const createObjectURL = vi.fn<(blob: Blob) => string>().mockReturnValue('blob:report');
+  vi.stubGlobal('document', { createElement: () => ({ click: vi.fn() }) });
+  vi.stubGlobal('window', { setTimeout: (fn: () => void) => fn() });
+  vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
+  report.mock.calls[0][0]();
+  return createObjectURL.mock.calls[0][0].text();
+}
+
 afterEach(() => {
   report.mockClear();
   vi.unstubAllGlobals();
@@ -146,12 +155,10 @@ describe('verified data comparison readout', () => {
     expect(setupComparisons(study, parsed.runs)[0].mcp).toBeUndefined();
     const html = display(runs);
     const detail = display(runs, study, false);
-    const createObjectURL = vi.fn<(blob: Blob) => string>().mockReturnValue('blob:report');
-    vi.stubGlobal('document', { createElement: () => ({ click: vi.fn() }) });
-    vi.stubGlobal('window', { setTimeout: (fn: () => void) => fn() });
-    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL: vi.fn() });
-    report.mock.calls[0][0]();
-    const text = await createObjectURL.mock.calls[0][0].text();
+    const text = await downloadReport();
+    expect(text).toContain('The rates come from the matched comparison.');
+    expect(text).toContain('The current run has an incomplete standalone verdict because it has no prior baseline.');
+    expect(text).not.toContain('No verified score available.');
     for (const value of [html, detail, text]) {
       expect(value).toContain('Current data');
       expect(value).toContain('Modeled data');
@@ -173,6 +180,13 @@ describe('verified data comparison readout', () => {
       expect(value).not.toContain(pair);
       expect(value).not.toContain('8'.repeat(64));
     }
+  });
+
+  it('keeps a missing score explicit when the first current run has no verified comparison', async () => {
+    display([current, { ...candidate, verdict: 'incomplete', evidence: undefined, comparisonMetrics: undefined }]);
+    const text = await downloadReport();
+    expect(text).toContain('No verified score available.');
+    expect(text).not.toContain('The rates come from the matched comparison.');
   });
 
   it('distinguishes domain discovery, partial and absent telemetry on either side', () => {

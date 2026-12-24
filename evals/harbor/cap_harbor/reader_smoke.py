@@ -165,6 +165,7 @@ def _table(w, trial, kit, owner, warehouse, active, report):
                 raise _Issue("unexpected_grants")
         with report.step("empty"):
             # Only a constant could be returned. _readable rejects even one row.
+            active()
             reply = execute("SELECT 1 FROM IDENTIFIER(:target) LIMIT 1")
             if not reply.manifest or reply.manifest.total_row_count != 0:
                 raise _Issue("empty_unverified")
@@ -188,7 +189,17 @@ def _table(w, trial, kit, owner, warehouse, active, report):
         # Expiry or cancellation must never skip teardown.
         with report.step("table_cleanup", "absent"):
             if table_id is None:
-                table_id = identity()
+                # A lost CREATE reply may precede UC visibility. Look for
+                # our exact marker for longer than the SQL wait budget.
+                # Do not reissue CREATE or treat early absence as success.
+                for attempt in range(31):
+                    try:
+                        table_id = identity()
+                        break
+                    except NotFound:
+                        if attempt == 30:
+                            raise _Issue("create_unconfirmed") from None
+                        time.sleep(3)
             if identity() != table_id:
                 raise _Issue("identity_changed")
             try:
@@ -222,7 +233,7 @@ def _tools(trial, active, report):
         with report.step("tools", "discovered"):
             active()
             report.summary["sandbox_absent"] = False
-            if ontology_access._probe(trial, "tools", confirm_removed=removed) != "verified":
+            if ontology_access._probe(trial, "tools", confirm_removed=removed, before_exec=active) != "verified":
                 raise _Issue("discovery_unverified")
             if report.summary["sandbox_absent"] is not True:
                 raise _Issue("cleanup_unverified")

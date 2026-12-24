@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import { describe, expect, it, vi } from 'vitest';
-import { discoverStudioAssets, verifyInstalledLookups } from '@app/server/assistant/studio-discovery';
+import {
+  discoverStudioAssets,
+  verifyInstalledLookups,
+  readerModelEnabled,
+} from '@app/server/assistant/studio-discovery';
 import { lookupMetadata, lookupNotice } from '@app/server/assistant/study-lookup';
 import { compileStudyDesign } from '@app/server/assistant/study-design';
 import { getStudyTemplateAsset } from '@app/server/assistant/study-templates';
@@ -98,6 +102,28 @@ function fixture(extra: Record<string, string> = {}) {
 }
 
 describe('current Studio inventory', () => {
+  it('admits only an installed, live, single-service reader group', async () => {
+    const group = 'cap-study-model-123-prod-coding_astra';
+    const run = (roles: Record<string, string[]>, killed: string[] = []) => {
+      const { deps } = fixture({
+        'config/prod/kit.yaml':
+          [
+            'catalog: "kit"',
+            'workspace_id: "123"',
+            'terraform:',
+            '  model_service_users: []',
+            '  pilot_model_service_users:',
+            ...Object.entries(roles).map(([key, members]) => '    ' + key + ': ' + JSON.stringify(members)),
+          ].join('\n') + '\n',
+        'config/prod/kill-switch.json': JSON.stringify({ killed_model_services: killed }),
+      });
+      return readerModelEnabled(deps, '123', 'openai/kit.cap_gateway.coding_astra');
+    };
+    expect(await run({ coding_astra: [group] })).toBe(true);
+    expect(await run({ coding_astra: [group] }, ['coding_astra'])).toBe(false);
+    expect(await run({ coding_default: [group], coding_astra: [group] })).toBe(false);
+    expect(await run({ coding_astra: ['other'] })).toBe(false);
+  });
   it('does not match unrelated studies just because of a shared setup, tool, or benchmark category', async () => {
     const { deps } = fixture({
       [suiteRoot + 'telecom-ontology.yaml']: yaml('telecom-accuracy-control'),

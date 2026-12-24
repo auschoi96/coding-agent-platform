@@ -27,8 +27,8 @@ PIN = re.compile(r"[a-f0-9]{64}")
 STUDY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
 IDENT = re.compile(r"[a-z][a-z0-9_]{0,127}")
 KIT_CATALOG = re.compile(r"[A-Za-z0-9_]{1,255}")
-ENV = re.compile(r"[a-z][a-z0-9-]{0,31}")
-SUITE = re.compile(r"envs/([a-z][a-z0-9-]{0,31})/suites/[a-z0-9][a-z0-9_-]{0,63}\.yaml")
+ENV = re.compile(r"[a-z][a-z0-9-]{0,39}")
+SUITE = re.compile(rf"envs/({ENV.pattern})/suites/[a-z0-9][a-z0-9_-]{{0,63}}\.yaml")
 SIDES = ("current", "modeled-data")
 FIELDS = ("study_id", "study_revision", "value_card_digest", "study_lock_digest", "study_run_kind", "study_suite_digest")
 # Driver-side control plane only. Trials receive the Sandbox's own managed
@@ -100,7 +100,7 @@ def live(w):
 def live_run(w, run_id):
     live(w)
     require(ID.fullmatch(run_id))
-    run = w.jobs.get_run(run_id=int(run_id))
+    run = w.jobs.get_run(run_id=int(run_id), include_history=True)
     state = run.status.state if run.status else None
     legacy = run.state.life_cycle_state if run.state else None
     require(run.run_id == int(run_id) and run.job_run_id in (None, run.run_id)
@@ -152,7 +152,7 @@ def validate_profile(raw, workspace, catalog, env, study_id, *, now=None):
         require(re.fullmatch(r"[A-Za-z][A-Za-z0-9 _-]{0,47}", spec["label"]) and
                 (spec["domain"] == "tools" or PIN.fullmatch(spec["domain"])))
         if "application_id" in spec:
-            require(is_uuid(spec["application_id"]))
+            require(is_uuid(spec["application_id"]) and not spec["label"].lower().startswith(("cap-", "databricks", "app-")))
             ids.add(spec["application_id"])
         else:
             require(ID.fullmatch(spec["temporary_group_id"]))

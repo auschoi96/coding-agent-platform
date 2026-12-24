@@ -1,5 +1,6 @@
 """Exercise WorkspaceAccess through the pinned SDK serializers and a closed in-memory transport."""
 
+import io
 import json
 import logging
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ UC = "/api/2.1/unity-catalog/"
 CAT, SCHEMA, MODEL = "catalog/kit", "schema/kit.cap_gateway", "model_service/kit.cap_gateway.coding_astra"
 SCOPE = {CAT: "USE_CATALOG", SCHEMA: "USE_SCHEMA", MODEL: "EXECUTE"}
 PRIVATE = "synthetic-never-persist"
+MODEL_ROLE = {"id": "600", "name":"cap-study-model-42-prod-coding_astra"}
 
 
 class Workspace:
@@ -35,13 +37,15 @@ class Workspace:
         self.sp = {str(i): dict(id=str(i), applicationId=r["application_id"], displayName=r["label"], active=True)
                    for i, r in enumerate(self.readers, 101)}
         self.members = {"900"}
+        self.model_members = set()
+        self.killed = False
         self.levels, self.inherited = {}, {}
         self.direct, self.effective = set(), set()
         self.credentials, self.secrets = {("101", "preexisting")}, {}
         self.events, self.journal = [], []
         self.lose_reply = None
         model = "openai/kit.cap_gateway.coding_astra"
-        self.profile = dict(warehouse_id=WAREHOUSE, model=model, expires_at=1200, readers=self.readers)
+        self.profile = dict(warehouse_id=WAREHOUSE, model=model, expires_at=1200, readers=self.readers, model_group=MODEL_ROLE)
         self.lease = dict(workspace="42", model=model, expires=1000, items=[])
 
     def access(self):
@@ -70,6 +74,17 @@ class Workspace:
             if op.get("value") is not False or op["op"] != "replace" or op["path"] != "active":
                 pytest.fail("The serialized workspace SCIM patch must explicitly replace active with false")
             self.sp["103"]["active"] = False
+            return {}
+        if path == "/api/2.0/account/scim/v2/Groups" and method=="GET":
+            return {"Resources":[{"displayName":MODEL_ROLE["name"],"id":MODEL_ROLE["id"]}]}
+        if path == "/api/2.0/account/scim/v2/Groups/600":
+            if method == "GET":
+                return dict(id="600", displayName=MODEL_ROLE["name"], members=[{"value":m} for m in self.model_members])
+            op, = body["Operations"]
+            if op["op"] == "add":
+                self.model_members.add(op["value"][0]["value"])
+            else:
+                self.model_members.remove(op["path"].split('"')[1])
             return {}
         if path == "/api/2.0/account/scim/v2/Groups/500":
             if method == "GET":
@@ -135,6 +150,11 @@ class Workspace:
                 effective = endpoint == "effective-permissions"
                 rows = self.direct | self.effective if effective else self.direct
                 values = [{"privilege": p} if effective else p for who, key, p in rows if (who, key) == (app, target)]
+                if not self.killed and target == MODEL:
+                    if app in (MODEL_ROLE["name"], EVAL):
+                        values.append("EXECUTE")
+                    if effective and any(self.sp[n]["applicationId"] == app for n in self.model_members):
+                        values.append({"privilege":"EXECUTE"})
                 return {"privilege_assignments": [{"principal": app, "privileges": values}]}
             assert method == "PATCH" and endpoint == "permissions"
             change, = body["changes"]
@@ -144,7 +164,7 @@ class Workspace:
             if target.startswith("secret/"):
                 assert app == EVAL and privilege == "READ_SECRET" and target[7:] in self.secrets
             else:
-                assert SCOPE[target] == privilege and app in {LEFT, RIGHT, TEMP}
+                assert target != MODEL and SCOPE[target] == privilege and app in {LEFT, RIGHT, TEMP}
             grant = (app, target, privilege)
             {"add": self.direct.add, "remove": self.direct.remove}[op](grant)
             if self.lose_reply == grant:
@@ -175,7 +195,8 @@ def test_existing_and_incremental_access_survive_restart_and_replay(w):
     w.access().provision(w.profile)
     assert [i["added"] for i in w.lease["items"]] == [[], ["warehouse", "model"]]
     assert w.levels == {LEFT: "CAN_USE", RIGHT: "CAN_USE"}
-    assert w.direct == before | {(RIGHT, MODEL, "EXECUTE")} | {
+    assert w.model_members == {"102"}
+    assert w.direct == before | {
         (EVAL, "secret/" + REQ.secret(i), "READ_SECRET") for i in (0, 1)}
     writes = w.events.copy()
     with pytest.raises(ReaderError):
@@ -183,6 +204,7 @@ def test_existing_and_incremental_access_survive_restart_and_replay(w):
     assert w.events == writes
     w.access().release()
     assert w.levels == {LEFT: "CAN_USE"} and w.direct == before
+    assert not w.model_members
     assert not w.secrets and w.credentials == {("101", "preexisting")}
     writes = w.events.copy()
     w.access().release()
@@ -300,3 +322,60 @@ def test_successful_grant_with_lost_readback_is_recovered_from_journal(w,monkeyp
     assert w.levels == {LEFT:"CAN_USE"}
     w.access().release()
     assert not w.levels
+
+
+def test_admin_restoration_after_revoke_is_not_a_second_cleanup_target(w, monkeypatch):
+    w.access().provision(w.profile)
+    original = w.warehouses.get_permissions
+    fail = True
+
+    def lost(**kwargs):
+        nonlocal fail
+        if fail and LEFT not in w.levels:
+            fail = False
+            raise TimeoutError
+        return original(**kwargs)
+
+    monkeypatch.setattr(w.warehouses, "get_permissions", lost)
+    with pytest.raises(ReaderError, match="cleanup"):
+        w.access().release()
+    assert not w.levels
+    w.levels[LEFT] = "CAN_USE"
+    writes = w.events.copy()
+    with pytest.raises(ReaderError, match="cleanup"):
+        w.access().release()
+    assert w.events == writes and w.levels == {LEFT:"CAN_USE"}
+
+
+def test_model_access_cannot_restore_a_killed_service(w):
+    w.killed = True
+    with pytest.raises(ReaderError,match="model"):
+        w.access().provision(w.profile)
+    w.access().release()
+    assert not w.direct and not w.model_members and not w.secrets and not w.levels
+
+
+def test_only_a_published_single_service_pilot_group_is_eligible(w):
+    import hashlib
+    def plan(killed, selected):
+        files = {
+            "config/prod/kit.yaml": f'catalog: "kit"\nworkspace_id: "42"\nterraform:\n  model_service_users: []\n  pilot_model_service_users:\n    coding_astra: ["{selected}"]\n'.encode(),
+            "config/prod/kill-switch.json": json.dumps({"killed_model_services":killed}).encode(),
+        }
+        files["INPUTS"] = "".join(f"100644 {hashlib.sha256(v).hexdigest()} {k}\n" for k,v in files.items()).encode()
+        digest = hashlib.sha256(files["INPUTS"]).hexdigest()
+        w.get_workspace_id = lambda:42
+        w.workspace = SimpleNamespace(download=lambda *a, **kw: io.BytesIO(json.dumps({
+            "status":"finished","environment":"prod","inputs_digest":digest}).encode()))
+        w.files = SimpleNamespace(download=lambda path:SimpleNamespace(
+            contents=io.BytesIO(files[path.split(digest+"/")[1]])))
+        return grants.model_group(w, REQ, w.profile["model"], "/Workspace/Users/operator/kit", EVAL)
+
+    assert plan([],MODEL_ROLE["name"]) == MODEL_ROLE
+    for disabled, role in ((["coding_astra"], MODEL_ROLE["name"]), ([], "different")):
+        with pytest.raises(ReaderError, match="model"):
+            plan(disabled, role)
+    w.killed = True
+    with pytest.raises(ReaderError,match="model"):
+        plan([],MODEL_ROLE["name"])
+    assert not w.events

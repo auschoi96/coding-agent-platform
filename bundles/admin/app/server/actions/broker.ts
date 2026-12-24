@@ -78,7 +78,7 @@ import type { BenchmarkSuiteProfileSummary } from '../../shared/benchmark-types'
 import { getClaimRefusalReason, hasValidSuiteMargin } from '../../shared/claim-eligibility';
 import { calibrationIssue, selectLatestCalibrationReceipt } from '../../shared/study-calibration';
 import { ontologyAccessScope } from '../studio-access';
-import { reviewReaders, type ReadReaderFile, type ReaderEnv } from '../studio-readers';
+import { reviewReaders, type ReaderSource, type ReaderEnv } from '../studio-readers';
 import {
   STUDY_CALIBRATION_TABLE,
   STUDY_ID_RE,
@@ -1924,7 +1924,7 @@ function recomputeStudyDigestsFromRow(row: {
 }
 
 export async function resolveAndVerifyStudyBindingObo(opts: {
-  readers?: { env: ReaderEnv; read?: ReadReaderFile; user: string };
+  readers?: { env: ReaderEnv; read?: ReaderSource; user: string };
   oboRunSql: SqlRunner;
   catalog: string;
   mode: 'eval' | 'known_answer';
@@ -4621,7 +4621,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     oboRunSql: SqlRunner,
     body: unknown,
     studioOnce: boolean,
-    readReaders?: ReadReaderFile
+    readReaders?: ReaderSource
   ): Promise<PrepareActionResponse> {
     const { action_name, params: rawParams } = validateKnownAnswerPrepareRequest(body);
     const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
@@ -4723,7 +4723,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     body: unknown,
     oboApiCall?: ApiCall,
     checkSuite: CheckCurrentSuite = uncheckedSuite,
-    readReaders?: ReadReaderFile
+    readReaders?: ReaderSource
   ): Promise<PrepareActionResponse> {
     const studioSuite = isObj(body) && body.studio_suite !== undefined;
     if (studioSuite && isObj(body)) {
@@ -5021,7 +5021,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     oboApiCall?: ApiCall,
     createStudioClaim?: (path: string, bytes: Buffer) => Promise<void>,
     checkSuite: CheckCurrentSuite = uncheckedSuite,
-    readReaders?: ReadReaderFile
+    readReaders?: ReaderSource
   ): Promise<ConfirmActionResponse> {
     if (!isObj(body)) {
       throw new ActionRefused('Request body must be a JSON object', 400, 'Submit a valid confirmation payload.');

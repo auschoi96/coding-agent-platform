@@ -22,6 +22,7 @@ import { appActionsEnv, errorMessage, type AppActionsEnv, type KitEnv } from '..
 import { WatchTokenStore } from '../watch-token';
 import { makeDefaultTaskVolumePutter } from '../tasks-staging';
 import { readVolumeStreamBounded } from '../volume-stream';
+import { readerSource } from '../studio-readers';
 import { assertStudioSuiteReady } from '../studio-suites';
 import { ActionRefused, createActionBroker, type SubagentsDirEntry } from './broker';
 import { ActionConfirmStore } from './confirm';
@@ -32,6 +33,7 @@ export const ACTIONS_CSRF_HEADER = 'x-cap-request';
 
 export interface ActionRoutesDeps {
   readReaderFile?: import('../studio-readers').ReadReaderFile;
+  readerModelEnabled?: import('../studio-readers').ReaderSource['enabled'];
   assertSuiteReady?: typeof assertStudioSuiteReady;
   putStudioClaim?: ReturnType<typeof makeDefaultTaskVolumePutter>;
   confirmStore?: ActionConfirmStore;
@@ -123,8 +125,13 @@ export function registerActionRoutes(
     (method, path, query, payload) =>
       asUser(req, () => rawOboApiCall(method, path, query, payload));
 
-  const readersFor = (req: Request) => (path: string, limit: number) =>
-    asUser(req, () => (deps.readReaderFile ?? readVolumeStreamBounded)(path, limit));
+  const readersFor = (req: Request) =>
+    readerSource(
+      env,
+      oboApiFor(req),
+      (path, limit) => asUser(req, () => (deps.readReaderFile ?? readVolumeStreamBounded)(path, limit)),
+      deps.readerModelEnabled
+    );
   const checkSuiteFor = (req: Request) => (checks: Parameters<typeof assertStudioSuiteReady>[0], digest: string) =>
     (deps.assertSuiteReady ?? assertStudioSuiteReady)(checks, digest, (path, limit) =>
       asUser(req, () => readVolumeStreamBounded(path, limit))

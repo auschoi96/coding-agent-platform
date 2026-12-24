@@ -3,20 +3,25 @@
 import asyncio
 import hashlib
 import json
+import subprocess
 import sys
+import time
 import tomllib
 from contextlib import contextmanager
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
+from databricks.sdk.errors import NotFound
 from harbor.cli.utils import parse_kwargs
+from harbor.environments.base import SandboxBuildFailedError
 from harbor.models.task.task import Task
 
 import cap_harbor
 import harbor_job as job
-from cap_harbor import arms, databricks_sandbox as dbx, native_study, reader_policy, results, study_receipts
+from cap_harbor import arms, databricks_sandbox as dbx, native_study, reader_policy, results, sandbox_lifecycle, study_receipts
 from test_gate import Col, Frame
 from test_native_study import HOST, TASK, fake_sandbox, launch_args, optional_parser as optional_parser, parse
 from test_ontology_lookup import CODEX_HEADER, HITS, SEARCH, _claude, _codex
@@ -28,6 +33,12 @@ MODELS = {"codex": "openai/cat.cap_gateway.coding_astra", "claude-code": "anthro
 # Reverse the order to catch accidental positional assignment.
 READERS = {"modeled-data": ("synthetic-reader-b", "private-example-b"), "current": ("synthetic-reader-a", "private-example-a")}
 PRIVATE = ("synthetic-parent", "synthetic-canary", *(s for pair in READERS.values() for s in pair))
+
+
+class Identities(dict):
+    def __init__(self):
+        super().__init__(READERS)
+        self.expires_at = int(time.time()) + 120
 
 
 @pytest.mark.parametrize("override", [
@@ -92,8 +103,8 @@ def test_refuse_unsealed_or_modified_launch_before_access(tmp_path, monkeypatch,
 def run(tmp_path, monkeypatch):
     volume, scratch = tmp_path / "volume", tmp_path / "scratch"
     volume.mkdir()
-    state = SimpleNamespace(volume=volume, scratch=scratch, readers=READERS.copy(), events=[], paths={}, calls=[],
-                            harness="codex", defect="", retry=False, rows=[], scrubbed=[])
+    state = SimpleNamespace(volume=volume, scratch=scratch, readers=Identities(), events=[], paths={}, calls=[],
+                            harness="codex", defect="", retry=False, rows=[], scrubbed=[], processes=[], issue=None, bad_pin={})
     client = SimpleNamespace(config=SimpleNamespace(host=HOST, authenticate=lambda: {"Authorization": "Bearer " + PRIVATE[0]}))
 
     @contextmanager
@@ -108,6 +119,9 @@ def run(tmp_path, monkeypatch):
         state.events.append("acquire")
         try:
             yield state.readers
+        except reader_policy.ReaderError as exc:
+            state.issue = exc.issue
+            raise
         finally:
             assert all(not path.parent.exists() for path in state.paths.values())
             state.events.append("release")
@@ -129,7 +143,7 @@ def run(tmp_path, monkeypatch):
     for module, name in ((job, "WorkspaceClient"), (job, "verified_trial_client"), (job, "run_arms"),
                          (native_study, "sealed_lookups")):
         monkeypatch.setattr(module, name, lambda *a, **k: pytest.fail("unexpected legacy path"))
-    routing = Mock(return_value={})
+    routing = Mock(return_value={"lookup_ok": True, "primary": "synthetic-primary", "fallbacks": []})
     state.routing = routing
     monkeypatch.setattr(job, "resolve_configured_routing", routing)
     monkeypatch.setitem(sys.modules, "pyspark.sql", SimpleNamespace(SparkSession=MagicMock(), functions=MagicMock()))
@@ -179,14 +193,38 @@ def run(tmp_path, monkeypatch):
         assert env["CAP_TRIAL_CLIENT_ID"] == client_id and dbx._read_secret_file(str(path)) == secret
         assert path.parent.stat().st_mode & 0o777 == 0o700 and path.stat().st_mode & 0o777 == 0o600
         assert state.paths.setdefault(name, path) == path
+        journal = Path(env["CAP_READER_LEASE_DIR"])
+        assert journal == path.parent / "leases" and journal.stat().st_mode & 0o777 == 0o700
+        assert not list(journal.iterdir()) and str(journal) not in str(cmd)
         assert not any(s in str(cmd) or (s != client_id and s in str(env)) for s in PRIVATE)
         state.calls.append((root.name, kw, resume))
-        stdout.write(" ".join(PRIVATE) + " untrusted transcript " + SEARCH + "\n")
+        stdout.write(" ".join(PRIVATE) + f" {journal} untrusted transcript " + SEARCH + "\n")
         _simulate_trial(state, root, kw, agent, task.name, checksum, resume)
         failure = state.defect == "nonzero" or (state.defect == "resume" and resume)
         return SimpleNamespace(returncode=int(failure and name == "modeled-data"))
 
-    monkeypatch.setattr(job.subprocess, "run", harbor)
+    class Process:
+        def __init__(self, cmd, **kwargs):
+            self.cmd, self.kwargs = cmd, kwargs
+            self.returncode = None
+            self.killed = self.reaped = False
+            state.processes.append(self)
+
+        def wait(self, timeout=None):
+            if self.killed:
+                self.reaped = True
+                self.returncode = -9
+            else:
+                assert 0 < timeout <= 0.5
+                self.returncode = harbor(self.cmd, **self.kwargs).returncode
+            return self.returncode
+
+        def kill(self):
+            self.killed = True
+
+    state.process = Process
+    monkeypatch.setattr(job.subprocess, "Popen", Process)
+    monkeypatch.setattr(job.subprocess, "run", lambda *a, **k: pytest.fail("unexpected unbounded subprocess"))
     state.launch = lambda: job.main(_args(tmp_path, state.harness))
     return state
 
@@ -209,6 +247,8 @@ def _simulate_trial(state, root, kw, agent, task, checksum, resume):
                exc="SandboxBuildFailedError" if invalid else None, message=" ".join(PRIVATE))
     r.config.agent.kwargs = agent
     r.config.environment.kwargs = kw
+    if invalid and name == "modeled-data":
+        r.config.environment.kwargs.update(state.bad_pin)
     r.agent_info.model_info.name = MODELS[state.harness].split("/")[1]
     if defect == "wrong-model":
         r.agent_info.model_info.name = "unexpected"
@@ -237,6 +277,159 @@ def _clean(run, tmp_path):
     assert not list(tmp_path.glob("cap-trial-auth-*"))
     assert not (tmp_path / "staged-canary").exists()
     assert not list(run.scratch.glob("*"))
+
+
+def _stopped(run, tmp_path, issue):
+    with pytest.raises(reader_policy.ReaderError) as exc:
+        run.launch()
+    assert exc.value.issue == run.issue == issue
+    assert run.events == ["acquire", "release"] and not run.rows and not list(run.volume.iterdir())
+    _clean(run, tmp_path)
+
+
+@pytest.mark.parametrize("route", [
+    {}, {"lookup_ok": False, "primary": "model"}, {"lookup_ok": True}, {"lookup_ok": True, "primary": " "},
+    {"lookup_ok": True, "primary": None}, {"lookup_ok": 1, "primary": "model"},
+])
+def test_unknown_route_prevents_identity_request(run, tmp_path, route):
+    run.routing.return_value = route
+    with pytest.raises(reader_policy.ReaderError) as exc:
+        run.launch()
+    assert exc.value.issue == "model" and not run.events and not run.processes
+    _clean(run, tmp_path)
+
+
+@pytest.mark.parametrize("expiry", ["missing", None, True, "12345", 1.1, 0, 1])
+def test_only_a_live_integer_expiry_can_start_a_reader(run, tmp_path, expiry):
+    if expiry == "missing":
+        run.readers = READERS.copy()
+    else:
+        run.readers.expires_at = expiry
+    _stopped(run, tmp_path, "timeout")
+    assert not run.processes
+
+
+@pytest.fixture
+def clock(run, monkeypatch):
+    timer = SimpleNamespace(now=99.75, elapsed=0.0)
+    run.readers.expires_at = 100
+    monkeypatch.setattr(job, "time", SimpleNamespace(time=lambda: timer.now, monotonic=lambda: timer.elapsed, sleep=time.sleep))
+    return timer
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("outstanding", [False, True])
+def test_deadline_kills_and_reaps_active_process_and_prioritizes_cleanup(
+    run, tmp_path, monkeypatch, clock, resume, outstanding,
+):
+    run.retry = resume
+    wait = run.process.wait
+
+    def blocked(process, timeout=None):
+        if process.killed or ("resume" in process.cmd) != resume:
+            return wait(process, timeout)
+        assert timeout == .25
+        if outstanding:
+            (Path(process.kwargs["env"]["CAP_READER_LEASE_DIR"]) / "unconfirmed").touch()
+        clock.now = 100
+        raise subprocess.TimeoutExpired(process.cmd, timeout)
+
+    monkeypatch.setattr(run.process, "wait", blocked)
+    _stopped(run, tmp_path, "cleanup" if outstanding else "timeout")
+    assert any(p.killed for p in run.processes)
+    assert all(p.reaped for p in run.processes if p.killed)
+    assert all("round-02" not in p.cmd for p in run.processes)
+
+
+@pytest.mark.parametrize("phase", ["resume", "next-round", "clock-reset"])
+def test_expired_budget_never_launches_another_process(run, tmp_path, monkeypatch, clock, phase):
+    from cap_harbor import resume_guard
+
+    def expire(*args, **kwargs):
+        if phase == "clock-reset":
+            clock.now, clock.elapsed = 80, .25
+        else:
+            clock.now = 100
+        return set()
+
+    run.retry = phase == "resume"
+    if run.retry:
+        monkeypatch.setattr(resume_guard, "verify_resume_fingerprint", expire)
+    else:
+        monkeypatch.setattr(job, "evaluate_round_fallback_stop", expire)
+    _stopped(run, tmp_path, "timeout")
+    assert run.calls and all(rnd == "round-01" and not resume for rnd, _, resume in run.calls)
+    assert all("resume" not in p.cmd and "round-02" not in p.cmd for p in run.processes)
+
+
+def test_interrupted_parent_cancels_both_workers_before_releasing_identities(run, tmp_path, monkeypatch):
+    waiting = set()
+    ready = Event()
+    wait = run.process.wait
+
+    def blocked(process, timeout=None):
+        if process.killed:
+            return wait(process, timeout)
+        if process not in waiting:
+            root = Path(process.cmd[process.cmd.index("-o") + 1]) / "round-01"
+            root.mkdir()
+            (root / "lock.json").touch()
+            waiting.add(process)
+            if len(waiting) == 2:
+                ready.set()
+        time.sleep(.001)
+        raise subprocess.TimeoutExpired(process.cmd, timeout)
+
+    def interrupt(_):
+        assert ready.wait(5)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(run.process, "wait", blocked)
+    monkeypatch.setattr(job, "as_completed", interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        run.launch()
+    assert len(waiting) == 2 and all(p.killed and p.reaped for p in waiting)
+    assert run.events == ["acquire", "release"] and not list(run.volume.iterdir())
+    _clean(run, tmp_path)
+
+
+@pytest.mark.parametrize("defect", ["orphan", "crash", "interrupt", "missing", "replaced"])
+def test_private_journal_checked_on_every_exit(run, tmp_path, monkeypatch, defect):
+    wait = run.process.wait
+
+    def leave_marker(process, timeout=None):
+        rc = wait(process, timeout)
+        if process.kwargs["env"]["CAP_TRIAL_CLIENT_ID"] == READERS["modeled-data"][0]:
+            journal = Path(process.kwargs["env"]["CAP_READER_LEASE_DIR"])
+            if defect == "missing":
+                journal.rmdir()
+            elif defect == "replaced":
+                journal.rmdir()
+                journal.mkdir(mode=0o700)
+            else:
+                (journal / "unconfirmed").touch()
+                if defect == "crash":
+                    raise RuntimeError(PRIVATE[-1])
+                if defect == "interrupt":
+                    raise KeyboardInterrupt
+        return rc
+
+    monkeypatch.setattr(run.process, "wait", leave_marker)
+    _stopped(run, tmp_path, "cleanup")
+    assert all(rnd == "round-01" for rnd, _, _ in run.calls)
+
+
+@pytest.mark.parametrize("bad_pin", [
+    {"trial_arm": "current"}, {"trial_run_id": "job-111"}, {"reader_pair": "b" * 64}, {"reader_pair": None},
+    {"mcp_tools": "ontology_search"}, {"mcp_servers": []}, {"ontology_control": True},
+])
+def test_successful_retry_does_not_mask_an_excluded_trial_with_wrong_settings(run, tmp_path, bad_pin):
+    run.retry, run.bad_pin = True, bad_pin
+    with pytest.raises(RuntimeError, match="STUDIO_ONTOLOGY_LOOKUP_UNVERIFIED"):
+        run.launch()
+    assert len(run.calls) == 4 and sum(resume for _, _, resume in run.calls) == 2
+    assert not run.rows and not list(run.volume.iterdir())
+    _clean(run, tmp_path)
 
 
 @pytest.mark.parametrize("harness", list(MODELS))
@@ -279,7 +472,7 @@ def test_interleaved_pair_uses_two_private_environments_and_one_append(run, harn
     output = str(capsys.readouterr())
     assert "untrusted transcript" not in output and "job-111 observed" in output
     saved = "".join(path.read_text() for path in run.volume.rglob("*") if path.is_file())
-    assert not any(s in output + saved + str(run.rows) for s in PRIVATE)
+    assert not any(s in output + saved + str(run.rows) for s in (*PRIVATE, "cap-trial-auth-"))
     # Exercise the gate's actual projection of the locked plan and all written attempts.
     a, study, pair = run.workspace.call_args.args
     assert set(study) == set(study_receipts.STUDY_LABEL_KEYS)
@@ -382,14 +575,119 @@ def test_bad_lease_or_second_file_failure_cleans_first_before_release(run, monke
     _clean(run, tmp_path)
 
 
-def test_both_provider_roles_require_live_discovery_and_exact_service(tmp_path, monkeypatch):
+@pytest.fixture
+def journal(tmp_path, monkeypatch):
+    auth = tmp_path / "auth"
+    auth.mkdir(mode=0o700)
+    leases = auth / "leases"
+    leases.mkdir(mode=0o700)
+    monkeypatch.setenv("CAP_TRIAL_CLIENT_SECRET_FILE", str(auth / "secret"))
+    monkeypatch.setenv("CAP_READER_LEASE_DIR", str(leases))
+    monkeypatch.setattr(sandbox_lifecycle, "time", SimpleNamespace(monotonic=lambda: 0, sleep=Mock()))
+    return leases
+
+
+def _options(arm):
+    return dict(arm.native_settings(), trial_arm=arm.name, trial_run_id=arm.run_id, claude_settings_dirs="policy",
+                mcp_servers=job.trial_mcp(HOST, list(arm.mcp_servers)))
+
+
+@pytest.mark.parametrize("verifier", [False, True])
+@pytest.mark.parametrize("stage", ["normal", "lost-create", "startup", "cancelled"])
+def test_journal_precedes_agent_and_verifier_creation_until_confirmed_absence(
+    monkeypatch, tmp_path, journal, verifier, stage,
+):
+    env, api = fake_sandbox(monkeypatch, tmp_path, _options(parse(SPEC)[0]), verifier=verifier,
+                            reported="wrong" if stage == "startup" else None)
+    create, get = api.create_sandbox.side_effect, api.get_sandbox.side_effect
+    markers, reads_after_delete = [], []
+
+    def start(**kwargs):
+        marker, = journal.iterdir()
+        assert marker.stat().st_mode & 0o777 == 0o600 and marker.read_bytes() == b""
+        assert kwargs["sandbox_id"] not in marker.name
+        markers.append(marker)
+        if stage == "lost-create":
+            raise TimeoutError("lost create")
+        return create(**kwargs)
+
+    def inspect(name):
+        assert markers[0].exists()
+        if api.delete_sandbox.called:
+            reads_after_delete.append(name)
+            if len(reads_after_delete) == 2:
+                raise NotFound("gone")
+        return get(name)
+
+    api.create_sandbox.side_effect = start
+    api.get_sandbox.side_effect = inspect
+    if stage == "normal":
+        asyncio.run(env.start(False))
+        assert markers[0].exists()
+        asyncio.run(env.stop(True))
+    else:
+        if stage == "cancelled":
+            env._raw.side_effect = asyncio.CancelledError()
+        with pytest.raises(asyncio.CancelledError if stage == "cancelled" else SandboxBuildFailedError):
+            asyncio.run(env.start(False))
+    assert len(markers) == 1 and not list(journal.iterdir()) and env._lease is None
+    name = "sandboxes/" + api.create_sandbox.call_args.kwargs["sandbox_id"]
+    api.delete_sandbox.assert_called_once_with(name)
+    assert reads_after_delete == [name, name]
+
+
+@pytest.mark.parametrize("failure", [
+    "still-visible", "not-yet-visible", "gone-before-delete", "replacement", "stop-only", "read-error",
+])
+def test_unconfirmed_removal_keeps_its_marker_and_never_targets_a_replacement(monkeypatch, tmp_path, journal, failure):
+    env, api = fake_sandbox(monkeypatch, tmp_path, _options(parse(SPEC)[1]), reported=None)
+    if failure == "not-yet-visible":
+        api.create_sandbox.side_effect = TimeoutError("lost")
+        api.get_sandbox.side_effect = NotFound("not observed")
+        with pytest.raises(SandboxBuildFailedError):
+            asyncio.run(env.start(False))
+        api.delete_sandbox.assert_not_called()
+    else:
+        asyncio.run(env.start(False))
+        if failure == "replacement":
+            api.get_sandbox.side_effect = lambda name: SimpleNamespace(name=name, display_name="unrelated")
+        elif failure == "gone-before-delete":
+            api.get_sandbox.side_effect = NotFound("not verified after deletion")
+        elif failure == "stop-only":
+            api.delete_sandbox.side_effect = TimeoutError("no confirmation")
+        elif failure == "read-error":
+            api.delete_sandbox.side_effect = lambda name: setattr(api.get_sandbox, "side_effect", TimeoutError("unknown"))
+        asyncio.run(env.stop(True))
+        assert api.delete_sandbox.call_count == {"replacement": 0, "gone-before-delete": 0, "stop-only": 2}.get(failure, 1)
+    assert env._lease is not None and len(list(journal.iterdir())) == 1
+    assert api.stop_sandbox.call_count == int(failure == "stop-only")
+
+
+@pytest.mark.parametrize("change", ["missing", "public", "linked", "outside"])
+def test_paired_provider_requires_private_journal_next_to_credentials(monkeypatch, tmp_path, journal, change):
+    if change == "missing":
+        monkeypatch.delenv("CAP_READER_LEASE_DIR")
+    elif change == "public":
+        journal.chmod(0o755)
+    elif change == "linked":
+        moved = journal.rename(journal.with_name("other"))
+        journal.symlink_to(moved, target_is_directory=True)
+    else:
+        monkeypatch.setenv("CAP_READER_LEASE_DIR", str(tmp_path))
+    with pytest.raises(ValueError, match="lease directory"):
+        fake_sandbox(monkeypatch, tmp_path, _options(parse(SPEC)[0]), reported=None)
+
+
+def test_both_provider_roles_require_live_discovery_and_exact_service(tmp_path, monkeypatch, journal):
     for arm in parse(SPEC, model=MODELS["codex"]):
-        kw = dict(arm.native_settings(), trial_arm=arm.name, trial_run_id=arm.run_id, claude_settings_dirs="policy",
-                  mcp_servers=job.trial_mcp(HOST, list(arm.mcp_servers)))
-        env, _ = fake_sandbox(monkeypatch, tmp_path, kw, reported=None)
+        kw = _options(arm)
+        env, api = fake_sandbox(monkeypatch, tmp_path, kw, reported=None)
         asyncio.run(env.start(force_build=False))
         receipt = json.loads((env.trial_paths.trial_dir / "runtime-evidence.json").read_text())
         assert receipt["tools_list_verified"] and receipt["mcp_tools"] == arms.ONTOLOGY_TOOLS
+        api.delete_sandbox.side_effect = lambda name: setattr(api.get_sandbox, "side_effect", NotFound("absent"))
+        asyncio.run(env.stop(True))
+        assert not list(journal.iterdir())
         for change in ({"reader_pair": PAIR.upper()}, {"trial_arm": "other"}, {"ontology_control": True},
                        {"mcp_servers": job.trial_mcp(HOST, ["other"])}, {"mcp_tools": ""}, {"keep_sandbox": True}):
             with pytest.raises(ValueError):
