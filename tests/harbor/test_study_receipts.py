@@ -17,7 +17,7 @@ import yaml
 
 import gate
 from cap_harbor import arms, study_receipts as sr
-from test_gate import fake_gate_env, usage_row
+from test_gate import Col, Frame, fake_gate_env, usage_row
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 JOBS_YML = REPO_ROOT / "bundles" / "evals" / "resources" / "jobs.yml"
@@ -29,6 +29,12 @@ _SDK = {"runtime_image": "kit.cap_images.sdk@sha256:" + "a" * 64, "sdk_package":
 _SKILL = {"skills": "skills/release-notes/v2"}
 _TOOLS = {"mcp_servers": arms.ONTOLOGY_SERVER, "mcp_tools": arms.ONTOLOGY_TOOLS}
 _SERVER = f"{arms.ONTOLOGY_SERVER.replace('.', '-')}=https://ws.example/ai-gateway/mcp-services/{arms.ONTOLOGY_SERVER}"
+_PAIR = "a" * 64
+_READER_ARM = {"name": "modeled-data", **_TOOLS, "reader_pair": _PAIR}
+_READER_PLAN = {
+    "job_key": "cap_harbor_codex", "current_model": "openai/kit.cap_gateway.coding_astra", "reasoning_effort": "high",
+    "attempts": 1, "n_concurrent": 2, "shipped_components": "none", "arms": [_READER_ARM],
+}
 
 
 def test_study_calibration_schema_16_columns_and_zero_update_delete():
@@ -1106,6 +1112,8 @@ def test_g7_metric_results_receive_bare_study_labels_and_mismatch_marks_ineligib
     (_SDK, _SDK, {"configured_primary_model": "other"}, "configured_primary_model"),
     (_SDK, _SDK, {"policy_digest": "changed"}, "policy_digest"),
     (_TOOLS, _TOOLS, {"policy_digest": "changed"}, None),
+    (_TOOLS, _TOOLS, {"study_reader_id": "b" * 64}, "candidate.study_reader_id"),
+    (_SDK, _SDK, {"study_reader_pair": _PAIR}, "candidate.study_reader_pair"),
     (_TOOLS, _TOOLS, {"sealed_effort": "high"}, "reasoning_effort"),
     (_TOOLS, _TOOLS, {"sealed_effort": "high", "actual_effort": "high"}, None),
     (_SDK, _SDK, {"current_model": "anthropic/model"}, None),
@@ -1113,6 +1121,8 @@ def test_g7_metric_results_receive_bare_study_labels_and_mismatch_marks_ineligib
     (_SDK, _SDK, {"skills": ["extra"]}, "skills"),
     (None, None, {}, None),
     (None, None, {"mcp_tools": arms.ONTOLOGY_TOOLS}, "unexpected mcp_tools"),
+    (None, None, {"study_reader_pair": ""}, "unexpected study_reader_pair"),
+    (None, None, {"study_reader_id": "b" * 64}, "unexpected study_reader_id"),
     (_SDK, None, {}, "missing runner arm"),
 ])
 def test_measurement_runner_binding(monkeypatch, tmp_path, sealed, launched, change, reason):
@@ -1168,9 +1178,13 @@ def test_measurement_runner_binding(monkeypatch, tmp_path, sealed, launched, cha
             usage.append(row)
             trials.append({**row, "labels": labels})
 
+    _check_measurement(monkeypatch, tmp_path, spec, study, usage, trials, [arm.run_id for arm in parsed], reason)
+
+
+def _check_measurement(monkeypatch, tmp_path, spec, study, usage, trials, run_ids, reason):
     gates, metrics = [], []
     fake_gate_env(monkeypatch, {"v": usage, "t": trials, "i": [], "q": [], "r": [], "specs": [spec]},
-                  logged_runs=[arm.run_id for arm in parsed], captured_rows=gates)
+                  logged_runs=run_ids, captured_rows=gates)
     monkeypatch.setattr(gate, "write_metric_ci_rows", lambda spark, table, rows: (metrics.extend(rows), len(rows))[1])
     monkeypatch.setattr(sys, "argv", [
         "gate.py", "--run-id", "job-1", "--trials-table", "t", "--usage-view", "v", "--results-table", "r",
@@ -1180,10 +1194,148 @@ def test_measurement_runner_binding(monkeypatch, tmp_path, sealed, launched, cha
     ])
     gate.main()
     for rows, prefix in ((gates, "card."), (metrics, "")):
-        assert {row["run_id"] for row in rows} == {arm.run_id for arm in parsed}
+        assert {row["run_id"] for row in rows} == set(run_ids)
         for row in rows:
             labels = row["labels"]
             assert labels[prefix + "study_evidence_status"] == ("ineligible" if reason else "eligible")
             if reason:
                 assert reason in labels[prefix + "study_evidence_reason"]
+
+
+def _reader_spec(plan):
+    return {"study_id": "demo", "revision_num": 1, "status": "study_locked", "value_card_digest": CARD_DIGEST,
+            "study_lock_digest": LOCK_DIGEST, "arms_plan_json": json.dumps(plan)}
+
+
+def _load_reader_spec(spec):
+    spark = SimpleNamespace(table=lambda _: Frame([spec]))
+    return sr.load_latest_study_spec(spark, SimpleNamespace(col=Col), "kit.cap_evals.study_specs_v1", "demo")
+
+
+@pytest.mark.parametrize("override", [
+    {"job_key": "cap_harbor_regression"},
+    {"current_model": "openai/kit.cap_gateway.coding_codex"},
+    {"current_model": "openai/other.cap_gateway.coding_astra"},
+    {"current_model": "openai/kit.cap_gateway.coding_astra "},
+    {"reasoning_effort": "medium"},
+    {"job_key": "cap_harbor_regression", "current_model": "anthropic/kit.cap_gateway.coding_default"},
+    {"attempts": True}, {"n_concurrent": 0}, {"shipped_components": "config"},
+    {"ontology_domain": "other"}, {"variant": None}, {"report_pair": {}},
+    {"arms": [_READER_ARM, {"name": "current"}]},
+    {"arms": [{**_READER_ARM, "name": "other"}]},
+    {"arms": [{**_READER_ARM, "reader_pair": _PAIR.upper()}]},
+    {"arms": [{**_READER_ARM, "reader_pair": None}]},
+    {"arms": [{**_READER_ARM, "mcp_tools": arms.ONTOLOGY_TOOLS + ",other"}]},
+    {"arms": [{**_READER_ARM, "mcp_servers": "other"}]},
+    {"arms": [{**_READER_ARM, "kind": "harness"}]},
+    {"arms": [{**_READER_ARM, "model": _READER_PLAN["current_model"]}]},
+    {"arms": [{**_READER_ARM, "instructions_file": "discarded-by-projection"}]},
+    {"arms": [{"name": "modeled-data", "reader_pair": _PAIR}]},
+    {"reader_pair": _PAIR, "arms": [{"name": "modeled-data", **_TOOLS}]},
+    "current_model", "reasoning_effort", "n_concurrent", "attempts", "duplicate",
+])
+def test_reject_reader_overrides_before_summarizing_the_seal(override):
+    plan = dict(_READER_PLAN)
+    if isinstance(override, dict):
+        plan.update(override)
+    elif override != "duplicate":
+        plan.pop(override)
+    spec = _reader_spec(plan)
+    if override == "duplicate":
+        spec["arms_plan_json"] = '{"arms": [], ' + spec["arms_plan_json"][1:]
+    loaded = _load_reader_spec(spec)
+    assert sr.measurement_runner_diffs(None, None, "t", ["job-1"], loaded, {}) == ["invalid sealed reader_pair"]
+    assert "discarded-by-projection" not in json.dumps(loaded)
+
+
+def test_reader_measurement_cannot_fall_back_to_legacy_digest_check():
+    sealed = _load_reader_spec(_reader_spec(_READER_PLAN))
+    assert sealed["arms_plan"]["n_concurrent"] == 2
+    observed = {"study_id": "demo", "observed_value_card_digest": CARD_DIGEST, "observed_study_lock_digest": LOCK_DIGEST,
+                "observed_suite_digest": "d" * 64, "actual_suite_digest": "d" * 64, "observed_revision": 1,
+                "observed_run_kind": "measurement", "observed_attempts": 1, "latest_spec": sealed}
+    for missing in ("observed_run_kind", "observed_attempts", "observed_revision"):
+        assert sr.verify_study_digests(**{**observed, missing: None})["study_evidence_status"] == "ineligible"
+    calibration = {**observed, "observed_run_kind": "calibration", "observed_candidate_arms": ["aa-null", "known-bad"]}
+    assert sr.verify_study_digests(**calibration)["study_evidence_status"] == "eligible"
+
+
+@pytest.mark.parametrize("arm, change, reason", [
+    ("current", {}, None),
+    ("modeled-data", {"study_reader_pair": WRONG_DIGEST}, "modeled-data.study_reader_pair"),
+    ("both", {"study_reader_pair": WRONG_DIGEST}, "study_reader_pair"),
+    ("current", {"study_reader_pair": None}, "current.study_reader_pair"),
+    ("current", {"study_reader_id": None}, "current.study_reader_id"),
+    ("modeled-data", {"study_reader_id": "B" * 64}, "modeled-data.study_reader_id"),
+    ("current", {"study_reader_id": "unhashed-identity"}, "current.study_reader_id"),
+    ("modeled-data", {"study_reader_id": "b" * 64}, "distinct"),
+    ("current", {"mcp_tools": None}, "current.mcp_tools"),
+    ("modeled-data", {"mcp_tools": arms.ONTOLOGY_TOOLS + ",other"}, "modeled-data.mcp_tools"),
+    ("current", {"mcp_servers": []}, "current.mcp_servers"),
+    ("modeled-data", {"mcp_servers": [_SERVER.replace("ws.example", "other.example")]}, "mcp_servers"),
+    ("current", {"policy_digest": None}, "policy_digest"),
+    ("modeled-data", {"policy_digest": WRONG_DIGEST}, "policy_digest"),
+    ("current", {"arm_config_digest": None}, "arm_config_digest"),
+    ("modeled-data", {"arm_config_digest": WRONG_DIGEST}, "arm_config_digest"),
+    ("modeled-data", {"harness_version": None}, "harness_version"),
+    ("current", {"study_skill_path": ""}, "study_skill_path"),
+    ("current", {"ontology_control": "true"}, "ontology_control"),
+    ("modeled-data", {"byo_artifact_pinning": "requirements_hashes"}, "byo_artifact_pinning"),
+    ("modeled-data", {"configured_aux_services": "other"}, "configured_aux_services"),
+    ("modeled-data", {"suite_digest": WRONG_DIGEST}, "suite_digest"),
+    ("current", {"variant": "arm:current"}, "current.variant"),
+    ("modeled-data", {"variant": "study:explicit-components"}, "modeled-data.variant"),
+    ("modeled-data", {"reasoning_effort": "medium"}, "reasoning_effort"),
+    ("current", {"model": "kit.cap_gateway.coding_codex"}, "model"),
+    ("modeled-data", {"harness": "claude-code"}, "harness"),
+    ("current", {"study_revision": None}, "current.study_revision"),
+    ("modeled-data", {"sdk_package": "extra==1.2"}, "modeled-data.sdk_package"),
+    ("modeled-data", {"arm": "current"}, "modeled-data.arm"),
+    ("current", {"comparison": "job-2"}, "current.comparison"),
+    ("current", {"study_reader_id": "f" * 64, "invalid_only": True}, "inconsistent"),
+    ("modeled-data", {"study_reader_pair": None, "invalid_only": True}, "modeled-data.study_reader_pair"),
+    ("modeled-data", {"study_reader_id": None, "invalid_only": True}, "modeled-data.study_reader_id"),
+    ("both", {"study_reader_id": None}, "study_reader_id"),
+    ("both", {"policy_digest": None}, "policy_digest"),
+    ("both", {"reasoning_effort": "high"}, "reasoning_effort"),
+    ("both", {}, None),
+])
+def test_reader_evidence_on_both_gate_and_metric_rows(monkeypatch, tmp_path, arm, change, reason, capsys):
+    """Every attempt has setup evidence. No tool call is required or inferred from the setup."""
+    plan = dict(_READER_PLAN)
+    # Cover the Claude model and absence of an effort override in the symmetric cases.
+    agent = "claude-code" if arm == "both" else "codex"
+    if agent == "claude-code":
+        plan.update(job_key="cap_harbor_regression", current_model="anthropic/kit.cap_gateway.coding_default")
+        del plan["reasoning_effort"]
+    study = {"study_id": "demo", "study_revision": "1", "study_run_kind": "measurement",
+             "study_suite_digest": "d" * 64, "value_card_digest": CARD_DIGEST, "study_lock_digest": LOCK_DIGEST}
+    usage, trials = [], []
+    parsed = arms.parse(json.dumps(plan["arms"]), run_id="job-1", model=plan["current_model"], agent=agent,
+                        skills=[], mcp_servers=[], n_concurrent=plan["n_concurrent"], variant="study:explicit-components",
+                        variant_pattern=re.compile(".+"))
+    for side, identity in zip(parsed, ("b" * 64, "c" * 64), strict=True):
+        for i in range(4):
+            valid = i != 3
+            row = usage_row(side.run_id, f"t{i}__0", f"t{i}", 1.0)
+            row.update(suite_digest=study["study_suite_digest"], harness=side.agent,
+                       harness_version="1.0", model=side.model.split("/")[1], policy_digest="e" * 64,
+                       reward_valid=valid, rewards={"metric.score": 1.0}, reasoning_effort=plan.get("reasoning_effort"),
+                       variant=side.variant, mcp_servers=[_SERVER] if side.mcp_servers else [], skills=list(side.skills))
+            labels = {**study, "arm": side.name, "comparison": "job-1", "arm_config_digest": arms.digest(side.native_settings()),
+                      "mcp_tools": side.mcp_tools, "study_reader_pair": side.reader_pair, "study_reader_id": identity}
+            if arm in (side.name, "both") and (not valid or not change.get("invalid_only")):
+                for key, value in change.items():
+                    if key in row:
+                        row[key] = value
+                    elif value is None:
+                        labels.pop(key)
+                    elif key != "invalid_only":
+                        labels[key] = value
+            usage.append(row)
+            trials.append({**row, "labels": labels})
+    _check_measurement(monkeypatch, tmp_path, _reader_spec(plan), study, usage, trials,
+                       ["job-1", "job-1-modeled-data"], reason)
+    output = capsys.readouterr()
+    assert "unhashed-identity" not in output.out + output.err
 

@@ -5,6 +5,7 @@ import { useRef, useState } from 'react';
 import { Badge, Button, Label } from '@databricks/appkit-ui/react';
 import { Plus, Trash2 } from 'lucide-react';
 import type { StudyArmDraft, StudyArmsPlan } from '../../../../shared/study-types';
+import { Step7ComponentsReview } from './Step7ComponentsReview';
 
 export interface Step7ArmsEditorProps {
   armsPlan: StudyArmsPlan;
@@ -129,6 +130,20 @@ export function Step7ArmsEditor({
   const nextRowKeyRef = useRef(armsPlan.arms.length);
   const [rowKeys, setRowKeys] = useState<string[]>(() => armsPlan.arms.map((_, i) => `arm-item-${i + 1}`));
   const [expandedEnvRows, setExpandedEnvRows] = useState<Record<string, boolean>>({});
+
+  // A reader assignment fixes both setups, including the current one, even before the study is locked.
+  if (armsPlan.arms.some((arm) => arm.reader_pair !== undefined)) {
+    return (
+      <div className="space-y-2 text-sm" data-testid="step7-arms-editor">
+        <p className="font-medium">
+          Read-only setup · {armsPlan.attempts} {armsPlan.attempts === 1 ? 'attempt' : 'attempts'} per task
+          {armsPlan.n_concurrent !== undefined &&
+            ` · ${armsPlan.n_concurrent} ${armsPlan.n_concurrent === 1 ? 'worker' : 'workers'} per setup`}
+        </p>
+        <Step7ComponentsReview plan={armsPlan} />
+      </div>
+    );
+  }
 
   const candidateCount = armsPlan.arms.filter((a) => a.name.trim() !== '' && a.name.trim() !== 'current').length;
 

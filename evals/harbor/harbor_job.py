@@ -1,6 +1,7 @@
 """Run a Harbor job from a Databricks Job: the orchestrator runs here, each trial in its own Databricks Sandbox."""
 
 import argparse
+import hashlib
 import json
 import os
 import posixpath
@@ -17,6 +18,7 @@ import tomllib
 import traceback
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -42,7 +44,7 @@ HARBOR_ENV_ALLOWLIST = (
 
 
 def write_secret_file(secret: str) -> tuple[Path, Path]:
-    """Write cap-trial's OAuth secret to a 0600 file in a private 0700 temp folder outside /tmp/harbor-jobs/<run>, so Harbor's
+    """Write the trial identity's OAuth secret to a 0600 file in a private 0700 temp folder outside /tmp/harbor-jobs/<run>, so Harbor's
     os.environ holds no secret and copy_out never uploads the file to the volume."""
     if not secret:
         raise ValueError("trial secret is empty")
@@ -60,7 +62,7 @@ def write_secret_file(secret: str) -> tuple[Path, Path]:
         with fh:
             fh.write(secret)
         return secret_dir, secret_file
-    except Exception:
+    except BaseException:
         shutil.rmtree(secret_dir, ignore_errors=True)
         raise
 
@@ -77,7 +79,7 @@ def build_harbor_env(
     env = {k: src[k] for k in HARBOR_ENV_ALLOWLIST if k in src}
     py_path = os.pathsep.join(p for p in (code_dir, src.get("PYTHONPATH", "")) if p)
     env.update({
-        # The provider creates the Sandboxes as cap-trial (cap_harbor/databricks_sandbox.py, trial_client) using the 0600 file.
+        # The provider creates Sandboxes as the selected trial identity (databricks_sandbox.trial_client) using the 0600 file.
         # Not --ek (Harbor saves environment kwargs in its run files) and never the secret value in os.environ (Harbor
         # resolves ${VAR} in task env from os.environ).
         "DATABRICKS_HOST": host,
@@ -709,7 +711,7 @@ def _pack_artifacts_dir(artifacts_dir: Path, archive_path: Path) -> None:
                 tar.add(full, arcname=(rel_dir / fname).as_posix(), recursive=False)
 
 
-def copy_out(src: Path, dest: Path, workers: int = 32) -> int:
+def copy_out(src: Path, dest: Path, workers: int = 32, *, rollback: ExitStack | None = None) -> int:
     """Copy a run directory to the volume in parallel, packing each trial's artifacts/ into one artifacts.tar.gz first; dest must not exist yet.
 
     Must run after scrub() so every file inside artifacts/ is credential-scrubbed before packing.
@@ -752,6 +754,9 @@ def copy_out(src: Path, dest: Path, workers: int = 32) -> int:
                 files.append(full)
 
     dest.mkdir(parents=True)
+    if rollback is not None:
+        # Only claim paths this invocation created, including a partial copy.
+        rollback.callback(shutil.rmtree, dest)
     with tempfile.TemporaryDirectory(prefix="cap-pack-artifacts-") as tmp:
         tmp_dir = Path(tmp)
         tar_copies: list[tuple[Path, Path]] = []
@@ -774,10 +779,16 @@ def copy_out(src: Path, dest: Path, workers: int = 32) -> int:
 
 
 def scrub(root: Path, *secrets: str) -> int:
-    needles = [s.encode() for s in secrets if s]
+    # Read each artifact once even with two readers and multiple canary values.
+    needles = sorted({s.encode() for s in secrets if s}, key=len, reverse=True)
+    if not needles:
+        return 0
     changed = 0
     for path in root.rglob("*"):
-        if path.is_file() and not path.is_symlink() and any(n in (data := path.read_bytes()) for n in needles):
+        if path.is_symlink() or not path.is_file():
+            continue
+        data = path.read_bytes()
+        if any(n in data for n in needles):
             for n in needles:
                 data = data.replace(n, b"<redacted>")
             path.write_bytes(data)
@@ -1084,7 +1095,7 @@ def stage_canaries(
         staged_suite = stage_dir / "suite.yaml"
         staged_suite.write_text(yaml.safe_dump(staged_doc, sort_keys=False), encoding="utf-8")
         return stage_dir, str(staged_suite), task_path, secrets_by_task
-    except Exception:
+    except BaseException:
         shutil.rmtree(stage_dir, ignore_errors=True)
         raise
 
@@ -1439,6 +1450,8 @@ def build_arm_provenance_labels(a, plan: ArmPlan, digest) -> dict[str, str]:
     for key in ("runtime_image", "sdk_package", "absent_sdk_package", "mcp_tools"):
         if key in cfg:
             out[key] = cfg[key]
+    if "reader_pair" in cfg:
+        out["study_reader_pair"] = cfg["reader_pair"]
     if (getattr(a, "study_run_kind", "") == "measurement" and a.shipped_components == "none"
             and len(plan.skill_dirs) == 1 and len(plan.arm.skills) == 1):
         from cap_harbor.study_receipts import VERSIONED_SKILL
@@ -1563,6 +1576,7 @@ def run_interleaved_arms(
     after all its rounds finish.
     """
     n_rounds = max(1, int(attempts))
+    paired = bool(plans and getattr(plans[0].arm, "reader_pair", ""))
     cap = STAGGER_CAP_SEC if cap is None else cap
     poll = STAGGER_POLL_SEC if poll is None else poll
 
@@ -1578,6 +1592,8 @@ def run_interleaved_arms(
             rc, res = run_round(plan, round_id, log_mode)
             return rc, res, ""
         except Exception:
+            if paired:
+                raise RuntimeError("Paired reader round failed") from None
             traceback.print_exc()
             return 1, 0, "raised (traceback above)"
 
@@ -1616,8 +1632,9 @@ def run_interleaved_arms(
                         returncodes[name] = rc
                     if res and not resumed_codes[name]:
                         resumed_codes[name] = res
-        # Only a newly designed guided lookup comparison opts in. Keep both
-        # sides together, including when one was never able to start.
+        # Never spend more on one side of a failed data comparison.
+        if paired and (errors or any(returncodes.values()) or any(resumed_codes.values())):
+            raise RuntimeError("Paired reader round did not complete")
         if round_id == 1 and first_round_check is not None and not first_round_check():
             break
         if on_round_complete is not None and round_id < n_rounds:
@@ -1625,6 +1642,8 @@ def run_interleaved_arms(
             if round_survivors:
                 newly_stopped = set(on_round_complete(round_id, round_survivors) or ())
                 if newly_stopped:
+                    if paired:
+                        raise RuntimeError("Paired reader comparison stopped for model fallbacks")
                     if "current" in newly_stopped:
                         stopped_early |= {p.arm.name for p in round_survivors}
                     else:
@@ -1637,6 +1656,8 @@ def run_interleaved_arms(
         try:
             return finalize_one(plan, returncodes[plan.arm.name], resumed_codes[plan.arm.name])
         except Exception:
+            if paired:
+                raise RuntimeError("Paired reader evidence could not be verified") from None
             traceback.print_exc()
             return ArmOutcome(returncode=1, error="raised (traceback above)")
 
@@ -1803,22 +1824,33 @@ def run_arm_round(plan: ArmPlan, round_id: int, a, env: dict, *, log_mode: str =
         for trial_dir, _ in rerun:
             shutil.copytree(trial_dir, excl_root / trial_dir.name)
         types = sorted({t for _, t in rerun})
-        say(f"re-running {len(rerun)} excluded trials ({', '.join(types)})")
+        if getattr(plan.arm, "reader_pair", ""):
+            say(f"re-running {len(rerun)} excluded trials")
+        else:
+            say(f"re-running {len(rerun)} excluded trials ({', '.join(types)})")
         resumed = harbor([*HARBOR, "job", "resume", "-p", str(job_dir), *[arg for t in types for arg in ("-f", t)]], "a")
         _report_retry(job_dir, len(rerun), resumed, say)
     return returncode, resumed
 
 
 def finalize_arm(plan: ArmPlan, a, secrets: tuple[str, ...], model_mismatches, *, returncode: int, resumed: int) -> ArmOutcome:
-    """Scrub secrets, copy all interleaved round outputs to the volume once, and check model mismatches for an arm."""
+    """Validate an arm. Only independent arms are scrubbed and copied here."""
     def say(*parts) -> None:
         print(plan.prefix + " ".join(str(p) for p in parts))
 
-    say(f"removed the run's credentials from {scrub(plan.local_out, *secrets)} output files")
+    paired = bool(getattr(plan.arm, "reader_pair", ""))
+    if not paired:
+        say(f"removed the run's credentials from {scrub(plan.local_out, *secrets)} output files")
     if hasattr(plan.arm, "native_settings") and plan.arm.native_settings():
         from cap_harbor.native_study import check_evidence
 
         check_evidence(plan.local_out, plan.arm)
+    if paired:
+        # The pair owns scrubbing even on interruption. Keep all files local
+        # until both arms pass and the access context exits successfully.
+        if model_mismatches(plan.local_out):
+            raise ValueError("Paired reader model mismatch")
+        return ArmOutcome(returncode, resumed)
     if plan.log is not None and plan.log.is_file():
         for line in plan.log.read_text(errors="replace").splitlines()[-40:]:
             say("|", line)
@@ -2109,6 +2141,57 @@ def verified_trial_client(w: WorkspaceClient, a) -> tuple[WorkspaceClient, str]:
         failed_setup(a.ontology_access)
 
 
+@contextmanager
+def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets):
+    """Keep both readers out of argv and each reader out of the other subprocess."""
+    from cap_harbor import reader_runtime
+
+    with reader_runtime.acquire(w, a, study_labels, arms) as identities:
+        if (not isinstance(identities, dict) or len(identities) != 2 or identities.keys() != {arm.name for arm in arms}
+                or any(not isinstance(entry, tuple) or len(entry) != 2
+                       or any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in entry)
+                       for entry in identities.values())):
+            raise RuntimeError("Invalid paired reader credentials")
+        client_ids = {client_id.casefold() for client_id, _ in identities.values()}
+        if len(client_ids) != 2 or a.trial_client_id.strip().casefold() in client_ids:
+            raise RuntimeError("Paired readers must be distinct and separate from cap-trial")
+        envs, reader_ids = {}, {}
+        with ExitStack() as cleanup:
+            # Even a failed round can leave output, including an excluded attempt.
+            # Delete the secret files before scrubbing and attempt every cleanup.
+            sensitive = (token, *canary_secrets.values(), *(v for entry in identities.values() for v in entry))
+            for plan in plans:
+                cleanup.callback(scrub, plan.local_out, *sensitive)
+            for name, (client_id, secret) in identities.items():
+                secret_dir, secret_file = write_secret_file(secret)
+                cleanup.callback(shutil.rmtree, secret_dir)
+                envs[name] = build_harbor_env(w.config.host.rstrip("/"), client_id, secret_file, a.code_dir)
+                reader_ids[name] = hashlib.sha256(client_id.encode()).hexdigest()
+            yield envs, reader_ids
+
+
+def _publish_reader_pair(a, plans, rows, local, spark):
+    """One fresh Delta append after both copies succeed and all temporary paths are gone."""
+    from cap_harbor import arms
+    from cap_harbor.results import append, digest
+
+    if ({row["run_id"] for row in rows} != {plan.arm.run_id for plan in plans}
+            or len({(row["labels"]["arm_config_digest"], row["policy_digest"], row["model"], row["harness_version"])
+                    for row in rows}) != 1):
+        raise RuntimeError("Missing or inconsistent reader comparison")
+    volume = Path(a.volume)
+    digests = {plan.arm.name: arms.digest(arm_config(a, plan, digest)) for plan in plans}
+    with ExitStack() as rollback:
+        for plan in plans:
+            copy_out(plan.local_out, volume / plan.arm.run_id, workers=plan.copy_workers, rollback=rollback)
+        local.close()
+        arms.write_manifest(volume, a.run_id, [p.arm for p in plans], digests, rollback=rollback)
+        # results.append checks every run ID for pre-existing rows before one write.
+        recorded = append(spark, a.results_table, rows, fresh=True)
+        rollback.pop_all()
+    print(f"recorded {recorded} paired reader trials in {a.results_table}")
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser()
     p.add_argument("--suite", help="Harbor job config with datasets and tasks, relative to --code-dir (evals/harbor/suites)")
@@ -2297,6 +2380,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     except ValueError as e:
         p.error(f"--arms: {e}")
+    paired = bool(arms[0].reader_pair)
     lookup_targets = {}
     try:
         study_labels = validate_study_args(a, arms)
@@ -2304,8 +2388,10 @@ def main(argv: list[str] | None = None) -> int:
             from cap_harbor.native_study import validate_suite
             from gate import canaries_of
 
-            tagged = validate_suite(Path(a.code_dir), a.suite, study_labels["study_suite_digest"],
-                                    lambda path: _is_canary_task(path, loaded_profile, canaries_of)[0])
+            tasks = validate_suite(Path(a.code_dir), a.suite, study_labels["study_suite_digest"],
+                                   lambda path: _is_canary_task(path, loaded_profile, canaries_of)[0], paired=paired)
+            if paired:
+                lookup_targets = tasks
     except ValueError as e:
         p.error(str(e))
     multi = len(arms) > 1
@@ -2321,7 +2407,11 @@ def main(argv: list[str] | None = None) -> int:
                     f"(current plus {MAX_DATASET_ARMS - 1} candidate) to guard the 7200s timeout; got {len(arms)}. "
                     "Compare one candidate at a time, or use a local-task suite")
 
-    if a.ontology_access:
+    if paired:
+        from cap_harbor import reader_runtime
+
+        w = reader_runtime.job_workspace(a, study_labels, arms)
+    elif a.ontology_access:
         from cap_harbor import ontology_access
 
         if not a.run_id.startswith("job-"):
@@ -2339,7 +2429,7 @@ def main(argv: list[str] | None = None) -> int:
     if arms[0].ontology_control:
         from cap_harbor.native_study import sealed_lookups
 
-        lookup_targets = sealed_lookups(a.results_table, study_labels, a.suite, tagged)
+        lookup_targets = sealed_lookups(a.results_table, study_labels, a.suite, tasks)
     # G1 + H2 Choice A: snapshot each arm's configured priority-1 destination and active fallback routes before spend.
     configured_routing = {
         m: resolve_configured_routing(w, m)
@@ -2386,7 +2476,7 @@ def main(argv: list[str] | None = None) -> int:
     host = w.config.host.rstrip("/")
     token = w.config.authenticate()["Authorization"].split(" ", 1)[1]
     # Scoped runs already verified cap-trial before even looking up model routes.
-    if not a.ontology_access:
+    if not paired and not a.ontology_access:
         trial, trial_secret = verified_trial_client(w, a)
         print(f"trials' Sandboxes are created as {a.trial_client_id}")
     if multi:
@@ -2413,8 +2503,17 @@ def main(argv: list[str] | None = None) -> int:
     )
     plans: list[ArmPlan] = []
     in_flight_exc = False
+    local = ExitStack()
     try:
+        if paired and canary_stage_dir is not None:
+            local.callback(shutil.rmtree, canary_stage_dir)
+            canary_stage_dir = None
         for arm in arms:
+            if paired:
+                # Own the directory before the first settings file is written.
+                root = Path("/tmp/harbor-jobs") / arm.run_id
+                root.mkdir(mode=0o700, parents=True)
+                local.callback(shutil.rmtree, root)
             plans.append(
                 plan_arm(
                     a, arm, *components[arm.name], with_tier, host, SANDBOX_TOKEN_COMMAND, len(arms),
@@ -2425,11 +2524,20 @@ def main(argv: list[str] | None = None) -> int:
             from cap_harbor.native_study import check_matching_settings
 
             check_matching_settings(*plans)
-        secret_dir, secret_file = write_secret_file(trial_secret)
-        scrub_values = (token, trial_secret, *canary_secrets.values())
-        try:
-            env = build_harbor_env(host, a.trial_client_id, secret_file, a.code_dir)
-            if multi:
+        reader_ids = {}
+        with ExitStack() as auth:
+            if paired:
+                envs, reader_ids = auth.enter_context(
+                    _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
+                )
+                scrub_values = ()
+            else:
+                secret_dir, secret_file = write_secret_file(trial_secret)
+                auth.callback(shutil.rmtree, secret_dir, ignore_errors=True)
+                scrub_values = (token, trial_secret, *canary_secrets.values())
+                env = build_harbor_env(host, a.trial_client_id, secret_file, a.code_dir)
+                envs = {arm.name: env for arm in arms}
+            if multi and not paired:
                 manifest = arms_.write_manifest(Path(a.volume), a.run_id, arms,
                                                 {plan.arm.name: arms_.digest(arm_config(a, plan, digest)) for plan in plans})
                 print(f"arms: {', '.join(f'{plan.arm.name} as {plan.arm.run_id} (variant {plan.arm.variant or 'as shipped'})' for plan in plans)}; "
@@ -2469,34 +2577,36 @@ def main(argv: list[str] | None = None) -> int:
                     nonlocal lookup_verified
                     from cap_harbor.native_study import observed_lookup
 
-                    candidate = plans[1]
                     try:
-                        lookup_verified = observed_lookup(candidate.local_out, candidate.arm, a.agent, lookup_targets)
+                        required = plans if paired else [plans[1]]
+                        verified = [observed_lookup(p.local_out, p.arm, a.agent, lookup_targets) for p in required]
+                        lookup_verified = all(verified)
                     except Exception:
-                        # Do not expose logs, model text or customer records. Both
-                        # finalizers still scrub the first round before exit.
+                        # Do not expose logs, model text or customer records.
                         lookup_verified = False
                     print(f"CAP_ONTOLOGY_LOOKUP_V1 {a.run_id} {'observed' if lookup_verified else 'unverified'}", flush=True)
+                    if paired and not lookup_verified:
+                        # No per-arm finalization on failure. The pair still scrubs both outputs.
+                        raise RuntimeError("STUDIO_ONTOLOGY_LOOKUP_UNVERIFIED")
                     return lookup_verified
 
                 outcomes = run_interleaved_arms(
                     plans,
                     a.attempts,
-                    lambda plan, round_id, mode: run_arm_round(plan, round_id, a, env, log_mode=mode),
+                    lambda plan, round_id, mode: run_arm_round(plan, round_id, a, envs[plan.arm.name], log_mode=mode),
                     lambda plan, rc, res: finalize_arm(plan, a, scrub_values, model_mismatches, returncode=rc, resumed=res),
                     on_round_complete=on_round_complete,
-                    **({"first_round_check": _first_round_check} if lookup_targets else {}),
+                    **({"first_round_check": _first_round_check} if paired or lookup_targets else {}),
                 )
                 if lookup_targets and not lookup_verified:
-                    # Leave the scrubbed first-round artifacts available for
-                    # diagnosis. No partial arm may reach the score tables.
+                    # Guided tool studies retain scrubbed diagnostics.
                     raise RuntimeError("STUDIO_ONTOLOGY_LOOKUP_UNVERIFIED")
             else:
                 outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, scrub_values, model_mismatches))
-        finally:
-            shutil.rmtree(secret_dir, ignore_errors=True)
-            if canary_stage_dir is not None:
-                shutil.rmtree(canary_stage_dir, ignore_errors=True)
+        if canary_stage_dir is not None:
+            shutil.rmtree(canary_stage_dir, ignore_errors=True)
+        if paired and any(o.error or o.mismatches or o.returncode or o.resumed for o in outcomes.values()):
+            raise RuntimeError("Incomplete paired reader comparison")
         failed = []
         for plan in plans:
             if (o := outcomes[plan.arm.name]).error:
@@ -2512,6 +2622,7 @@ def main(argv: list[str] | None = None) -> int:
             canary_names = set(canary_secrets)
             spark = SparkSession.builder.getOrCreate()
             group_labels = build_group_labels(a)
+            paired_rows = []
             for plan in recordable:
                 cfg_info = configured_routing.get(plan.arm.model) or {}
                 cfg_primary = cfg_info.get("primary")
@@ -2520,6 +2631,8 @@ def main(argv: list[str] | None = None) -> int:
                 arm_agent = (getattr(plan.arm, "agent", "") or a.agent).strip()
                 aux_services = resolve_configured_aux_services(arm_agent, plan.settings_dirs, own_model=plan.arm.model)
                 provenance_labels = build_arm_provenance_labels(a, plan, digest)
+                if paired:
+                    provenance_labels["study_reader_id"] = reader_ids[plan.arm.name]
                 if provenance_labels.get("byo_artifact_pinning") == "unpinned":
                     print(
                         f"{plan.prefix}WARNING: BYO arm has no command_setup_requirements (--require-hashes) lockfile; "
@@ -2540,13 +2653,26 @@ def main(argv: list[str] | None = None) -> int:
                     **group_labels,
                     **study_labels,
                 } or None
-                rows = trial_rows(Path(a.volume) / plan.arm.run_id, plan.arm.run_id, a.suite or a.dataset or a.task_path or a.task, a.kit_commit,
-                                  digest([Path(d) for d in plan.settings_dirs]), variant=plan.arm.variant or None,
-                                  labels=run_labels,
-                                  canaries=canary_names or None, code_dir=a.code_dir)
+                root = plan.local_out if paired else Path(a.volume) / plan.arm.run_id
+                try:
+                    rows = trial_rows(root, plan.arm.run_id, a.suite or a.dataset or a.task_path or a.task, a.kit_commit,
+                                      digest([Path(d) for d in plan.settings_dirs]), variant=plan.arm.variant or None,
+                                      labels=run_labels, canaries=canary_names or None, code_dir=a.code_dir)
+                except Exception:
+                    if paired:
+                        raise RuntimeError("Could not read paired reader results") from None
+                    raise
+                if paired:
+                    from cap_harbor.native_study import check_reader_rows
+
+                    check_reader_rows(rows, a, host, lookup_targets, canary_names)
+                    paired_rows.extend(rows)
+                    continue
                 # fresh: this run's first write, so any row already there for it came from somewhere else (a trial with table access).
                 recorded = append(spark, a.results_table, rows, fresh=True)
                 print(f"{plan.prefix}recorded {recorded} of {len(rows)} trials in {a.results_table}")
+            if paired:
+                _publish_reader_pair(a, plans, paired_rows, local, spark)
         if failed:
             raise RuntimeError("; ".join(failed))
         return next((o.returncode or o.resumed for o in outcomes.values() if o.returncode or o.resumed), 0)
@@ -2556,6 +2682,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         if canary_stage_dir is not None and canary_stage_dir.exists():
             shutil.rmtree(canary_stage_dir, ignore_errors=True)
+        local.close()
         try:
             cleaned = cleanup_wheelhouse_snapshots(plans)
         except RuntimeError as cleanup_exc:

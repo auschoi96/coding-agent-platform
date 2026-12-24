@@ -1,16 +1,21 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { EXPLICIT_COMPONENTS, MAX_EVAL_ATTEMPTS, MAX_EVAL_CONCURRENT } from '../shared/action-types';
 import { canonicalMetricSpecSha256 } from '../shared/metric-lock';
 import {
+  READER_ARM,
+  READER_PIN,
   STUDIO_MCP_SERVER,
   STUDIO_MCP_TOOLS,
   STUDIO_RUNTIME_IMAGE_RE,
   STUDIO_SDK_PACKAGE_RE,
+  studioArmPinError,
 } from '../shared/studio-arm-pins';
 import {
   STUDY_CALIBRATION_TABLE,
   isSafeObservedName,
   type StudyObservedSetup,
+  type StudyArmsPlan,
   type StudyMetricTemplateSpec,
   type StudyReadoutResponse,
   type StudyReadoutRun,
@@ -19,13 +24,13 @@ import {
 import type { SqlRunner } from './install-record';
 import { redactSecrets } from './redact';
 import { studyPairSchema, type StudyPairResult } from '../shared/study-pair';
-import type { StudyArmsPlan } from '../shared/study-types';
 
 interface LockedIdentity {
   studyId: string;
   revision: number;
   lockDigest: string;
   cardDigest: string;
+  armsPlan?: StudyArmsPlan;
   reportPair?: StudyArmsPlan['report_pair'];
   baselineOnly?: boolean;
   metrics?: StudyMetricTemplateSpec[];
@@ -63,7 +68,7 @@ WITH ranked AS (
     AND labels['card.value_card_digest'] = :card_digest
     AND labels['card.study_suite_digest'] = :suite_digest
     AND suite_digest = :suite_digest
-), matched AS (
+), bound AS (
 SELECT g.gated_at, MIN(COALESCE(t.started_at, t.recorded_at)) AS started, g.run_id, g.comparison_id, g.verdict, g.rung, g.better, g.broken_kinds,
        CASE WHEN COUNT(t.est_list_cost) = COUNT(*) AND MIN(t.est_list_cost) >= 0
             THEN SUM(t.est_list_cost) END AS estimated_usd,
@@ -78,7 +83,15 @@ SELECT g.gated_at, MIN(COALESCE(t.started_at, t.recorded_at)) AS started, g.run_
        CASE WHEN MAX(i.last_hack) > g.gated_at THEN NULL ELSE MAX(g.pair_result) END AS pair_result,
        MAX(g.incomplete_kinds) AS incomplete_kinds,
        CASE WHEN MAX(i.last_hack) > g.gated_at THEN 1 ELSE 0 END AS needs_review,
-       COUNT(*) AS trial_count
+       COUNT(*) AS trial_count,
+       MIN(CASE WHEN :reader_pair = '' AND t.labels['study_reader_pair'] IS NULL AND t.labels['study_reader_id'] IS NULL
+                 AND (g.arm <> 'current' OR t.labels['mcp_tools'] IS NULL) THEN 1
+                WHEN :reader_pair <> '' AND g.arm IN ('current','${READER_ARM}')
+                 AND t.labels['study_reader_pair'] = :reader_pair
+                 AND length(t.labels['study_reader_id']) = 64
+                 AND regexp_like(t.labels['study_reader_id'], '${READER_PIN.source}')
+                THEN 1 ELSE 0 END) AS reader_labels_ok,
+       MIN(t.labels['study_reader_id']) AS reader_min, MAX(t.labels['study_reader_id']) AS reader_max
 FROM eligible g JOIN IDENTIFIER(:usage) t ON g.run_id = t.run_id
 LEFT JOIN (
   SELECT trial_id, MAX(scanned_at) AS last_hack FROM IDENTIFIER(:integrity)
@@ -97,6 +110,17 @@ HAVING COUNT(DISTINCT t.trial_id) = COUNT(*)
                  AND t.labels['study_suite_digest'] = :suite_digest
                  AND t.suite_digest = :suite_digest
                 THEN 1 ELSE 0 END) = 1
+), matched AS (
+  -- One stable identity per side across the sealed revision, including failed
+  -- attempts and repeats. Only the verification result leaves the warehouse.
+  SELECT bound.*,
+         CASE WHEN reader_labels_ok = 0 THEN 'invalid'
+              WHEN :reader_pair = '' THEN 'legacy'
+              WHEN MIN(reader_min) OVER (PARTITION BY arm) <> MAX(reader_max) OVER (PARTITION BY arm) THEN 'invalid'
+              WHEN COUNT(*) OVER (PARTITION BY comparison_id) = 1 THEN 'pending'
+              WHEN MIN(reader_min) OVER () = MAX(reader_max) OVER () THEN 'invalid'
+              ELSE 'paired' END AS reader_status
+  FROM bound
 )`;
 
 // Reconstruct counts only when every trial was graded and counted. The gate can
@@ -127,12 +151,12 @@ SELECT run_id, comparison_id, verdict, rung, better, broken_kinds, estimated_usd
        arm, pass_at_1, baseline_pass_at_1, delta, ci_low, ci_high, observed,
        COUNT(*) OVER () AS result_count, runtime_min, runtime_max, requirements_min, requirements_max,
        pinning_min, pinning_max, config_min, config_max, wheelhouse_min, wheelhouse_max, pair_result, incomplete_kinds, started, needs_review, CAST(gated_at AS STRING) AS gate_time,
-       trial_count, counts, movement, current_id
+       trial_count, counts, movement, current_id, reader_status
 FROM matched LEFT JOIN outcomes USING (run_id) LEFT JOIN linked USING (run_id)
 ORDER BY started DESC, run_id
 LIMIT 201`;
 
-// One optional OBO read for the entire report. Reuse the all-trials binding and latest
+// One OBO read for the entire report, required for reader comparisons. Reuse the all-trials binding and latest
 // gate checks. Group identical observations instead of collecting trajectories or
 // returning trial IDs. Compare the full installed entries (including skill versions
 // and server endpoints) and raw pins by hash. Never project a runtime image name.
@@ -141,7 +165,10 @@ const SETUPS_SQL = `${MATCHED_SQL}, observations AS (
   SELECT g.run_id, g.comparison_id, g.arm, CAST(g.gated_at AS STRING) AS gate_time,
          t.trial_id, t.harness, t.harness_version, t.model, t.policy_digest,
          sha2(to_json(array(t.harness,t.harness_version,t.model,t.policy_digest,
-              t.kit_commit,t.variant,t.reasoning_effort,t.labels['configured_primary_model'],
+              t.kit_commit,CASE WHEN :reader_pair = '' THEN t.variant END,t.reasoning_effort,t.labels['configured_primary_model'],
+              CASE WHEN :reader_pair <> '' THEN t.labels['configured_fallback_models'] END,
+              CASE WHEN :reader_pair <> '' THEN t.labels['configured_routing'] END,
+              CASE WHEN :reader_pair <> '' THEN t.labels['configured_aux_services'] END,
               t.labels['runtime_image'],t.labels['sdk_package'],t.labels['absent_sdk_package'],t.labels['mcp_tools'],
               to_json(array_sort(t.skills)),to_json(array_sort(t.mcp_servers)))),256) AS settings_hash,
          to_json(transform(array_sort(t.skills), x -> CASE WHEN instr(x,'@')>1 THEN split_part(x,'@',1) END)) AS skill_names,
@@ -159,7 +186,17 @@ const SETUPS_SQL = `${MATCHED_SQL}, observations AS (
          CASE WHEN regexp_like(t.labels['runtime_image'], :image_pattern)
                    AND split_part(t.labels['runtime_image'],'.',1) = :image_catalog
               THEN substr(t.labels['runtime_image'],-71) WHEN t.labels['runtime_image'] IS NOT NULL THEN 'invalid' END AS image_digest,
-         CASE WHEN t.labels['mcp_tools'] = :ontology_tools THEN 'ontology'
+         -- Mark an invalid trial instead of filtering it out. A late attempt
+         -- must still count when reconciling this read with the gate summary.
+         CASE WHEN t.labels['mcp_tools'] = :ontology_tools AND (g.reader_status='legacy' OR (
+                   t.variant=CASE WHEN g.arm='current' THEN :current_variant ELSE :modeled_variant END
+                   AND ((t.harness='codex' AND t.reasoning_effort='high') OR (t.harness='claude-code' AND t.reasoning_effort IS NULL))
+                   AND regexp_like(try_element_at(t.mcp_servers,1), :ontology_server_pattern)
+                   AND t.labels['study_skill_path'] IS NULL AND t.labels['study_skill_digest'] IS NULL
+                   AND t.labels['ontology_control'] IS NULL AND t.labels['ontology_domain'] IS NULL AND t.labels['ontology_access'] IS NULL
+                   AND t.labels['byo_requirements_digest'] IS NULL AND t.labels['byo_artifact_pinning'] IS NULL
+                   AND t.labels['byo_config_digest'] IS NULL AND t.labels['byo_wheelhouse_digest'] IS NULL))
+              THEN 'ontology'
               WHEN t.labels['mcp_tools'] IS NOT NULL THEN 'invalid' END AS tool_scope,
          -- No exception text leaves the warehouse. Zero in any group suppresses
          -- the all-attempts diagnosis. Only the exact provider marker identifies discovery.
@@ -171,6 +208,7 @@ const SETUPS_SQL = `${MATCHED_SQL}, observations AS (
   FROM matched g JOIN IDENTIFIER(:usage) t ON g.run_id=t.run_id
   WHERE g.needs_review=0 AND g.runtime_min=g.runtime_max AND g.requirements_min=g.requirements_max
     AND g.pinning_min=g.pinning_max AND g.config_min=g.config_max AND g.wheelhouse_min=g.wheelhouse_max
+    AND g.reader_status IN ('legacy','paired')
 ), grouped AS (
   SELECT run_id, comparison_id, arm, gate_time, harness, harness_version, model, policy_digest,
          settings_hash, skill_names, server_names, destinations, mcp_tools, COUNT(DISTINCT trial_id) AS trials,
@@ -188,7 +226,7 @@ const COMPARISONS_SQL = `${MATCHED_SQL}, counted AS (
   SELECT m.*, g.arm, g.comparison_id, g.baseline_run_ids AS gate_baselines,
          COUNT(*) OVER (PARTITION BY m.run_id, m.metric_name) AS copies
   FROM matched g JOIN IDENTIFIER(:metrics) m ON m.run_id=g.run_id AND m.gated_at=g.gated_at
-  WHERE g.needs_review=0
+  WHERE g.needs_review=0 AND g.reader_status IN ('legacy','paired')
 ), verified AS (
   SELECT * FROM counted
   WHERE copies=1 AND suite_digest=:suite_digest
@@ -289,7 +327,7 @@ function safePackage(pin: string) {
   );
 }
 
-function observedSetup(gate: string[], rows: string[][]): StudyObservedSetup | undefined {
+function observedSetup(gate: string[], rows: string[][], readerPlan?: StudyArmsPlan): StudyObservedSetup | undefined {
   const [id, comparison, arm, at, harness, version, model, policy, hash, skills, servers] = rows[0];
   if (
     !arm ||
@@ -333,12 +371,23 @@ function observedSetup(gate: string[], rows: string[][]): StudyObservedSetup | u
     mcpUsage: observedMcp(rows, mcpServers),
   };
   const [sdk, absent, image, scope] = rows[0].slice(14, 18);
+  if (
+    readerPlan &&
+    (scope !== 'ontology' ||
+      !gate[15] ||
+      !setup.policyDigestPrefix ||
+      !setup.harnessVersion ||
+      setup.harness !== (readerPlan.job_key === 'cap_harbor_codex' ? 'codex' : 'claude-code') ||
+      !setup.modelService ||
+      (model !== readerPlan.current_model && model !== readerPlan.current_model?.split('/')[1]))
+  )
+    return;
   if (sdk || absent || image || scope) {
     if (setup.skills?.length !== 0) return;
     if (scope) {
       if (
         scope !== 'ontology' ||
-        arm === 'current' ||
+        (arm === 'current' && !readerPlan) ||
         sdk ||
         absent ||
         image ||
@@ -382,8 +431,13 @@ function observedSetup(gate: string[], rows: string[][]): StudyObservedSetup | u
   return undefined;
 }
 
-function addObservedSetups(gates: string[][], runs: StudyReadoutRun[], results: string[][]) {
-  if (results.length > 2000 || results.some((r) => r.length !== 20 || Number(r[19]) !== results.length)) return;
+function addObservedSetups(
+  gates: string[][],
+  runs: StudyReadoutRun[],
+  results: string[][],
+  readerPlan?: StudyArmsPlan
+) {
+  if (results.length > 2000 || results.some((r) => r.length !== 20 || Number(r[19]) !== results.length)) return false;
   const byRun = new Map<string, string[][]>();
   for (const row of results) {
     const group = byRun.get(row[0]) ?? [];
@@ -392,9 +446,9 @@ function addObservedSetups(gates: string[][], runs: StudyReadoutRun[], results: 
   }
   for (const [i, run] of runs.entries()) {
     const group = byRun.get(run.runId);
-    if (!group) continue;
+    if (!group || gates[i][34] === 'pending') continue;
     try {
-      const setup = observedSetup(gates[i], group);
+      const setup = observedSetup(gates[i], group, readerPlan);
       if (setup) {
         const row = gates[i];
         if (
@@ -414,6 +468,17 @@ function addObservedSetups(gates: string[][], runs: StudyReadoutRun[], results: 
       // Malformed optional telemetry cannot suppress another run or its gate evidence.
     }
   }
+  // For paired readers the variant was checked separately in SQL. Compare
+  // the full settings hash, including the endpoint and full policy digest.
+  return (
+    !readerPlan ||
+    runs.every(
+      (run, i) =>
+        gates[i][34] === 'pending' ||
+        (run.observedSetup?.ontologyReadOnly &&
+          byRun.get(run.comparison)?.[0][8] === byRun.get(run.comparison + '-' + READER_ARM)?.[0][8])
+    )
+  );
 }
 
 function observedTasks(raw: string | null): StudyTaskObservation[] {
@@ -453,7 +518,7 @@ function runSummary(
 ): StudyReadoutRun {
   const [runId, comparison, legacy, rung, better, brokenKinds, rawCost] = row;
   if (
-    ![7, 25, 27, 30, 31, 33, 34].includes(row.length) ||
+    ![7, 25, 27, 30, 31, 33, 34, 35].includes(row.length) ||
     !runId?.trim() ||
     !comparison?.trim() ||
     !legacy?.trim() ||
@@ -891,8 +956,34 @@ function addComparisonMetrics(comparisons: VerifiedComparisons, results: string[
 export async function readStudyEvidence(
   oboRunSql: SqlRunner,
   catalog: string,
-  { studyId, revision, lockDigest, cardDigest, reportPair, baselineOnly, metrics }: LockedIdentity
+  { studyId, revision, lockDigest, cardDigest, armsPlan, reportPair, baselineOnly, metrics }: LockedIdentity
 ): Promise<StudyReadoutResponse> {
+  const unverifiedReaders = {
+    state: 'unavailable',
+    studyId,
+    reason:
+      'Studio could not verify the data readers and shared tool settings against this study revision. Check both setups before comparing results.',
+  } as const;
+  const readerPlan =
+    armsPlan && ('reader_pair' in armsPlan || armsPlan.arms.some((a) => 'reader_pair' in a)) ? armsPlan : undefined;
+  if (
+    readerPlan &&
+    (baselineOnly ||
+      reportPair ||
+      studioArmPinError(readerPlan, catalog) ||
+      !Number.isSafeInteger(readerPlan.attempts) ||
+      readerPlan.attempts < 1 ||
+      readerPlan.attempts > MAX_EVAL_ATTEMPTS ||
+      !readerPlan.n_concurrent ||
+      !Number.isSafeInteger(readerPlan.n_concurrent) ||
+      readerPlan.n_concurrent < 1 ||
+      readerPlan.n_concurrent > MAX_EVAL_CONCURRENT ||
+      !Number.isSafeInteger(revision) ||
+      revision < 1 ||
+      !READER_PIN.test(lockDigest) ||
+      !READER_PIN.test(cardDigest))
+  )
+    return unverifiedReaders;
   const identity = { study_id: studyId, lock_digest: lockDigest, card_digest: cardDigest };
   // Use the same latest receipt as launch. Never fall back past a failing calibration.
   const receipts = await oboRunSql(
@@ -917,6 +1008,7 @@ export async function readStudyEvidence(
   }
   const scope = {
     ...identity,
+    reader_pair: readerPlan?.arms[0].reader_pair ?? '',
     revision: String(revision),
     suite_digest: suite,
     gates: `${catalog}.cap_evals.harbor_gate_results`,
@@ -934,8 +1026,23 @@ export async function readStudyEvidence(
   if (!rows.length) return { state: 'confirmed_empty', studyId };
   if (rows.some((row) => row.length >= 25 && Number(row[14]) !== rows.length))
     throw new Error('Incomplete readout response.');
+  if (
+    rows.some((row) =>
+      readerPlan
+        ? !['paired', 'pending'].includes(row[34]) ||
+          !safeName(row[1]) ||
+          row[0] !== (row[7] === 'current' ? row[1] : row[1] + '-' + READER_ARM)
+        : row.length >= 35 && row[34] !== 'legacy'
+    )
+  )
+    return unverifiedReaders;
   // A gate verdict alone cannot resolve the study's individual claims.
-  const runs = rows.map((row) => runSummary(row, revision, suite, baselineOnly));
+  // Preserve arrival for the launch watcher without publishing a score until both readers are present.
+  const runs: StudyReadoutRun[] = rows.map((row) =>
+    row[34] === 'pending'
+      ? { runId: row[0], comparison: row[1], verdict: 'incomplete', costUsd: null }
+      : runSummary(row, revision, suite, baselineOnly)
+  );
   const comparisons =
     baselineOnly || reportPair
       ? new Map<string, VerifiedComparison>()
@@ -1016,9 +1123,9 @@ export async function readStudyEvidence(
       }
     }
   }
-  if (rows.some((row) => row[30] && row[28] === '0')) {
+  if (rows.some((row) => (readerPlan ? row[34] === 'paired' : row[30] && row[28] === '0'))) {
     try {
-      addObservedSetups(
+      const verified = addObservedSetups(
         rows,
         runs,
         await oboRunSql(SETUPS_SQL, {
@@ -1027,9 +1134,25 @@ export async function readStudyEvidence(
           image_pattern: STUDIO_RUNTIME_IMAGE_RE.source,
           image_catalog: catalog,
           ontology_tools: STUDIO_MCP_TOOLS,
-        })
+          current_variant: EXPLICIT_COMPONENTS.variant,
+          modeled_variant: EXPLICIT_COMPONENTS.variant + '+arm:' + READER_ARM,
+          ontology_server_pattern:
+            '^' +
+            STUDIO_MCP_SERVER.split('.').join('-') +
+            '=https://[a-zA-Z0-9_.-]+/ai-gateway/mcp-services/' +
+            STUDIO_MCP_SERVER.split('.').join('[.]') +
+            '$',
+        }),
+        readerPlan
       );
+      if (readerPlan) {
+        if (!verified) return unverifiedReaders;
+        for (const run of runs) {
+          if (run.observedSetup) run.observedSetup.readerPairRevision = revision;
+        }
+      }
     } catch {
+      if (readerPlan) return unverifiedReaders;
       // Older usage views and callers without telemetry access retain the main report.
     }
   }

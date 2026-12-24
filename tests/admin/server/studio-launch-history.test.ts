@@ -20,6 +20,7 @@ import { runSqlStatement, type ApiCall, type SqlRunner } from '@app/server/insta
 import { EXPLICIT_COMPONENTS, type LaunchEvalRunInput } from '@app/shared/action-types';
 import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
 import { studioLaunchHistory, type StudioLaunchRecord } from '@app/shared/studio-launch-history';
+import type { StudyArmsPlan } from '@app/shared/study-types';
 
 const env = {
   catalog: 'demo',
@@ -801,6 +802,304 @@ describe('Live calibration in verified Studio launch history', () => {
       expect(result.body).toEqual(refused);
       noReads(result);
     }
+  });
+});
+
+describe('Paired data readers in verified Studio launch history', () => {
+  const pair = 'f'.repeat(64);
+  const arm = { name: 'modeled-data', mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS, reader_pair: pair };
+  const pin = 'isolated_readers=' + pair;
+  const lookup = 'CAP_ONTOLOGY_LOOKUP_V1 job-99 unverified\n';
+  const failedTask = { ...harbor, state: { life_cycle_state: 'TERMINATED', result_state: 'FAILED' } };
+  const failed = { life: 'TERMINATED', result: 'FAILED', tasks: [deploy, failedTask] };
+  const output =
+    (logs = lookup) =>
+    () =>
+      Promise.resolve({ metadata, logs_truncated: false, logs });
+  const stopped = (reason: string) => ({
+    kind: 'measurement',
+    status: 'failed',
+    runId: '99',
+    stopped: { jobId: '42', reason },
+  });
+
+  function fixture(codex = true, changes: Partial<StudyArmsPlan> = {}) {
+    const arms_plan: StudyArmsPlan = {
+      job_key: codex ? 'cap_harbor_codex' : 'cap_harbor_regression',
+      current_model: codex ? 'openai/demo.cap_gateway.coding_astra' : 'anthropic/demo.cap_gateway.coding_default',
+      ...(codex && { reasoning_effort: 'high' }),
+      attempts: 3,
+      n_concurrent: 2,
+      shipped_components: 'none',
+      arms: [arm],
+      ...changes,
+    };
+    const valueCard = { claims: [{ ...card.claims[0], pre_registered_claim: 'better' as const }] };
+    const value_card_digest = computeValueCardDigest(valueCard);
+    const study_lock_digest = computeStudyLockDigest({ ...sealed, value_card_digest, arms_plan });
+    const row = [...spec];
+    row[8] = JSON.stringify(valueCard);
+    row[9] = value_card_digest;
+    row[15] = JSON.stringify(arms_plan);
+    row[16] = study_lock_digest;
+    const common = {
+      ...EXPLICIT_COMPONENTS,
+      study_lock_digest,
+      value_card_digest,
+      job_key: arms_plan.job_key,
+      model: arms_plan.current_model!,
+      reasoning_effort: arms_plan.reasoning_effort,
+    };
+    const item = launch(
+      'measurement',
+      'succeeded',
+      '99',
+      {
+        ...common,
+        attempts: 3,
+        n_concurrent: 2,
+        arms: [arm],
+        study_suite_digest: 'd'.repeat(64),
+      },
+      null
+    );
+    // The Job keeps ontology_access at its empty default. Only the sealed arm carries the reader reference.
+    item.params.ontology_access = '';
+    if (!codex) item.params.agent = 'claude-code';
+    const read = (options?: Parameters<typeof request>[1]) => request(item, { specs: [row], ...options });
+    return { item, read, row, common };
+  }
+
+  it.each([true, false])(
+    'recovers the audited run and reports a bound lookup stop without any access claim (Codex %s)',
+    async (codex) => {
+      const { read } = fixture(codex);
+      const logs =
+        'private output ' +
+        pair +
+        '\nCAP_READER_ACCESS_V1 preparing\n' +
+        'CAP_ONTOLOGY_ACCESS_V1 tools started\nCAP_ONTOLOGY_ACCESS_V1 tools verified\n' +
+        marker('current') +
+        marker('modeled-data') +
+        lookup +
+        'CAP_READER_ACCESS_V1 cleanup_requested\n';
+      const result = await read({ ...failed, output: output(logs) });
+      expect(result.status).toBe(200);
+      expect(studioLaunchHistory.parse(result.body).launches).toEqual([stopped('lookup_unverified')]);
+      expect(result.usageReads).toHaveLength(0);
+      expect(result.spApiCall).toHaveBeenCalledTimes(3);
+      expect(result.spApiCall).toHaveBeenLastCalledWith('GET', '/api/2.2/jobs/runs/get-output', { run_id: '102' });
+      expect(JSON.stringify(result.body)).not.toMatch(
+        /CAP_|private|isolated_readers|reader_pair|genie_one_mcp|ontology_search/
+      );
+      expect(JSON.stringify(result.body)).not.toContain(pair);
+      const recovered = await read({
+        ...failed,
+        result: 'SUCCESS',
+        tasks: [deploy, task('harbor', 102, true)],
+        output: output(logs),
+      });
+      expect(recovered.body).toHaveProperty('launches', [{ kind: 'measurement', status: 'succeeded', runId: '99' }]);
+      noReads(recovered);
+    }
+  );
+
+  it('recovers both setup names and retries without guessing why paired trials were excluded', async () => {
+    const { read } = fixture();
+    const logs =
+      marker('current') +
+      marker('modeled-data') +
+      '[modeled-data] [round 1] re-running 2 excluded trials\n[modeled-data] [round 1] harbor resume exit 0\n' +
+      '[modeled-data] [round 1] retry left 1 excluded trials\n' +
+      lookup;
+    const response = await read({ ...live, output: output(logs) });
+    expect(response.body).toHaveProperty('launches', [
+      {
+        kind: 'measurement',
+        status: 'running',
+        runId: '99',
+        measurement: {
+          jobId: '42',
+          phase: 'running',
+          startedAtMs,
+          cases: 14,
+          attempts: 3,
+          concurrency: 2,
+          setups: [
+            { name: 'current', rounds: [{ state: 'reported' }] },
+            { name: 'modeled-data', rounds: [{ state: 'retried', excluded: 2, remaining: 1, reason: 'other' }] },
+          ],
+        },
+      },
+    ]);
+    expect(response.usageReads[0].args.tags).toBe(JSON.stringify(['job-99', 'job-99-modeled-data']));
+    expect(JSON.stringify(response.body)).not.toContain(pair);
+  });
+
+  it('withholds the diagnosis on ambiguous, truncated, unavailable or unbound output and retries a fresh read', async () => {
+    const { read } = fixture();
+    for (const patch of [
+      { logs: lookup.trimEnd() },
+      { logs: 'quoted ' + lookup },
+      { logs: 'quoted\r' + lookup },
+      { logs: lookup + lookup },
+      { logs: lookup.replace('job-99', 'job-98') },
+      { logs: lookup + lookup.replace('unverified', 'observed') },
+      { logs: lookup.replace('unverified', 'observed') },
+      { logs: 'STUDIO_ONTOLOGY_LOOKUP_UNVERIFIED\n' },
+      { logs_truncated: true },
+      { metadata: { ...metadata, run_id: 101 } },
+      { metadata: { ...metadata, job_run_id: 98 } },
+      null,
+    ]) {
+      const result = await read({
+        ...failed,
+        output: () =>
+          patch
+            ? Promise.resolve({ metadata, logs: lookup, logs_truncated: false, ...patch })
+            : Promise.reject(new Error('private failure')),
+      });
+      expect(result.body).toHaveProperty('launches', [stopped('failed')]);
+      expect(JSON.stringify(result.body)).not.toMatch(/private|CAP_|LOOKUP/);
+    }
+    const refreshed = await read({ ...failed, output: output(lookup.replace('\n', '\r\n')) });
+    expect(refreshed.body).toHaveProperty('launches', [stopped('lookup_unverified')]);
+  });
+
+  it('never looks up output for a cancelled, skipped or timed out run or an unverified Harbor failure', async () => {
+    const { read } = fixture();
+    for (const [reason, options] of [
+      ['cancelled', { result: 'CANCELED' }],
+      ['timeout', { result: 'TIMEDOUT' }],
+      ['skipped', { life: 'SKIPPED' }],
+      ['failed', { tasks: [deploy, task('harbor', 102, true), { ...failedTask, task_key: 'gate', run_id: 103 }] }],
+      ['failed', { tasks: [deploy, failedTask, failedTask] }],
+      ['failed', { tasks: [deploy, { ...failedTask, run_id: 99 }] }],
+    ] as const) {
+      const result = await read({ ...failed, ...options, output: output() });
+      expect(result.body).toHaveProperty('launches', [stopped(reason)]);
+      noReads(result);
+    }
+  });
+
+  it.each([true, false])(
+    'checks paired calibration against its own controls and never expects reader access (Codex %s)',
+    async (codex) => {
+      const { row, common } = fixture(codex);
+      const calibration = launch('calibration', 'succeeded', '99', { ...common, n_concurrent: 4 });
+      const read = () => request(calibration, { specs: [row], ...live, output: output(lookup) });
+      expect((await read()).body).toHaveProperty('launches.0.calibration.setups', 3);
+      const terminal = await request(calibration, { specs: [row], ...failed, output: output(lookup) });
+      expect(terminal.body).toHaveProperty('launches', [{ kind: 'calibration', status: 'failed', runId: '99' }]);
+      noReads(terminal);
+      calibration.params.arms = JSON.stringify([arm]);
+      const drift = await read();
+      expect(drift.status).toBe(503);
+      noReads(drift);
+    }
+  );
+
+  it('recovers the separate known-answer check without accepting reader parameters', async () => {
+    const { row, common } = fixture();
+    const check = {
+      ...identity,
+      suite,
+      job_key: 'cap_known_answer' as const,
+      value_card_digest: common.value_card_digest,
+      study_lock_digest: common.study_lock_digest,
+    };
+    const item = launch('known_answer');
+    for (const audit of item.rows) {
+      audit[4] = computeKnownAnswerParamsSha256(check);
+      audit[5] = buildKnownAnswerParamsSummary(check).summary;
+    }
+    const read = () => request(item, { specs: [row], output: output() });
+    const complete = await read();
+    expect(complete.body).toHaveProperty('launches', [{ kind: 'known_answer', status: 'succeeded', runId: '99' }]);
+    noReads(complete);
+    item.params.reader_pair = pair;
+    const drift = await read();
+    expect(drift.status).toBe(503);
+    noReads(drift);
+  });
+
+  it('matches a pending reservation to its refusal without publishing the pair or looking up a run', async () => {
+    const { item, read } = fixture();
+    const outcome = item.rows.pop()!;
+    const pending = await read();
+    const [reservation] = studioLaunchHistory.parse(pending.body).launches;
+    expect(reservation).toMatchObject({ kind: 'measurement', status: 'pending', runId: null });
+    outcome[6] = 'refused';
+    outcome[7] = '';
+    item.rows.push(outcome);
+    const refused = await read();
+    expect(refused.body).toMatchObject({ launches: [], refusedReservations: [reservation.reservation] });
+    for (const result of [pending, refused]) {
+      expect(result.spApiCall).not.toHaveBeenCalled();
+      expect(JSON.stringify(result.body)).not.toContain(pair);
+    }
+  });
+
+  it('refuses wrong effective Job pins before active, failed or successful recovery', async () => {
+    const { reader_pair: _pair, ...withoutReader } = arm;
+    for (const params of [
+      { arms: JSON.stringify([withoutReader]) },
+      { arms: JSON.stringify([{ ...arm, reader_pair: 'a'.repeat(64) }]) },
+      { arms: JSON.stringify([{ ...arm, mcp_servers: 'other' }]) },
+      { arms: JSON.stringify([{ ...arm, mcp_tools: 'ontology_search' }]) },
+      { arms: JSON.stringify([{ ...arm, agent: 'codex' }]) },
+      { arms: JSON.stringify([arm, arm]) },
+      { model: 'openai/demo.cap_gateway.coding_codex' },
+      { reasoning_effort: 'medium' },
+      { attempts: '1' },
+      { n_concurrent: '4' },
+      { shipped_components: 'config' },
+      { variant: '' },
+      { study_suite_digest: 'd'.repeat(63) + '0' },
+      { study_revision: '1' },
+      { study_lock_digest: '0'.repeat(64) },
+      { ontology_access: 'tools' },
+      { ontology_access: pair },
+      { mcp_servers: STUDIO_MCP_SERVER },
+      { reader_pair: pair },
+      { pre_registered_claim: 'better' },
+      { change_ref: 'another' },
+    ]) {
+      const { item, read } = fixture();
+      Object.assign(item.params, params);
+      for (const options of [live, failed, { life: 'TERMINATED', result: 'SUCCESS' }]) {
+        const result = await read({ ...options, output: output() });
+        expect(result.status, JSON.stringify(params)).toBe(503);
+        expect(result.body).toEqual({ error: 'Could not verify recent study activity.' });
+        noReads(result);
+      }
+    }
+  });
+
+  it('requires the exact reader pin on both audit rows, the complete dispatch hash and a valid seal', async () => {
+    for (const changes of [
+      { arms: [{ ...arm, reader_pair: pair.toUpperCase() }] },
+      { arms: [{ ...arm, kind: 'harness' as const }] },
+      { current_model: 'openai/other.cap_gateway.coding_astra' },
+      { ontology_domain: 'Other' },
+      { n_concurrent: undefined },
+    ]) {
+      const result = await fixture(true, changes).read({ ...failed, output: output() });
+      expect(result.status).toBe(503);
+      expect(result.spApiCall).not.toHaveBeenCalled();
+    }
+    for (const replacement of ['', 'isolated_readers=' + 'a'.repeat(64), pin + ' ' + pin]) {
+      const { item, read } = fixture();
+      item.rows[1][5] = item.rows[1][5].replace(pin, replacement);
+      const result = await read({ ...failed, output: output() });
+      expect(result.status).toBe(503);
+      expect(result.spApiCall).not.toHaveBeenCalled();
+    }
+    const { item, read } = fixture();
+    for (const row of item.rows) row[4] = '7'.repeat(64);
+    const invalid = await read({ ...failed, output: output() });
+    expect(invalid.status).toBe(503);
+    noReads(invalid);
   });
 });
 

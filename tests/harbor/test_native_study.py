@@ -237,7 +237,12 @@ def fake_sandbox(monkeypatch, tmp_path, kwargs, *, verifier=False, reported=IMAG
         spec=SimpleNamespace(environment=SimpleNamespace(image_uri=reported) if reported else None))
     client = SimpleNamespace(config=SimpleNamespace(host=HOST), sandbox=api)
     monkeypatch.setenv("CAP_TRIAL_CLIENT_ID", "synthetic-trial")
-    monkeypatch.setattr(dbx, "trial_client", lambda _: client)
+
+    def selected_client(_, *, reader=False):
+        assert reader == bool(kwargs.get("reader_pair"))
+        return client
+
+    monkeypatch.setattr(dbx, "trial_client", selected_client)
     targets = ["/logs/verifier"] if verifier else ["/logs/verifier", "/logs/agent", "/logs/artifacts"]
     env = dbx.DatabricksSandboxEnvironment(
         task.paths.environment_dir, "local", paths.trial_dir.name + ("__verifier__default" if verifier else "__env"),

@@ -18,6 +18,7 @@ import { AlertTriangle, Play, ShieldCheck, X } from 'lucide-react';
 import { studioText } from '@/lib/studio-language';
 import { escapeInvisibleChars } from '@/lib/format';
 import type { StudySpecRevision } from '../../../../shared/study-types';
+import { DataComparisonReview, READER_CALIBRATION_NOTICE } from './Step7ComponentsReview';
 import { StudioLaunchResult } from './StudioLaunchResult';
 import { REPEATABILITY_NOTICE } from '@/lib/trust-check-actions';
 import type { TrustCheckLaunchKind, UseTrustCheckLaunchResult } from '@/lib/use-trust-check-launch';
@@ -242,9 +243,11 @@ export function StudyLaunchPlan({
       </div>
     </>
   );
+  const dataPlan = study?.arms_plan?.arms[0]?.reader_pair ? study.arms_plan : null;
+  const dataMeasurement = measurement && dataPlan;
   const access = card.study_binding?.ontology_access;
   const guidedLookup = measurement && access && study?.claims_matrix?.rows.some((r) => r.lookup);
-  const check = access && (
+  const ontologyCheck = access && (
     <p className="rounded-md border border-info-line bg-info-subtle p-2 text-sm" data-testid="trial-access-review">
       Before starting, I’ll use a temporary sandbox to check the three Unity Ontology tools as the trial identity
       {access === 'tools'
@@ -267,6 +270,14 @@ export function StudyLaunchPlan({
         </span>
       )}
     </p>
+  );
+  // Calibration uses the study's profile but its signed card contains only controls.
+  const check = dataMeasurement ? (
+    <DataComparisonReview plan={dataMeasurement} />
+  ) : dataPlan && card.action_name === 'launch_eval_run' ? (
+    <p className="text-sm">{READER_CALIBRATION_NOTICE}</p>
+  ) : (
+    ontologyCheck
   );
   if (guided) {
     const checking = card.action_name === 'launch_known_answer';
@@ -299,12 +310,15 @@ export function StudyLaunchPlan({
                 {cases ? cases + ' cases' : 'Case count unknown'} × {card.attempts} attempts × {configurations} setups
                 {cases ? ' = ' + cases * card.attempts * configurations + ' trials' : ''}
               </p>
-              <p>
-                Current · {agent}
-                {current && ' · ' + escapeInvisibleChars(current)}
-                {study?.arms_plan?.reasoning_effort === 'high' && ' · High reasoning on all setups'}
-              </p>
-              {measurement ? (
+              {!dataMeasurement && (
+                <p>
+                  Current · {agent}
+                  {current && ' · ' + escapeInvisibleChars(current)}
+                  {study?.arms_plan?.reasoning_effort === 'high' && ' · High reasoning on all setups'}
+                </p>
+              )}
+              {measurement &&
+                !dataPlan &&
                 card.arms.map((a) => (
                   <p key={a.name}>
                     {escapeInvisibleChars(a.name)} ·{' '}
@@ -320,15 +334,15 @@ export function StudyLaunchPlan({
                       ' · ' + (a.mcp_servers === 'system.ai.genie_one_mcp' ? 'Genie One' : 'Selected tools')}
                     {a.skills && ' · Selected skills'}
                   </p>
-                ))
-              ) : (
+                ))}
+              {!measurement && (
                 <p data-testid="calibration-review-notice">
                   {control
                     ? 'Includes an identical copy and a weaker copy instructed to plan only. Verify that it skipped implementation before interpreting the result.'
                     : 'Repeatability only. The ability to detect weaker work remains unverified.'}
                 </p>
               )}
-              {study?.arms_plan?.shipped_components === 'none' && (
+              {!dataMeasurement && study?.arms_plan?.shipped_components === 'none' && (
                 <p>Published skills and tools are excluded. Only explicitly selected additions apply.</p>
               )}
             </>

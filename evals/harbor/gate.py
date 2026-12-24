@@ -3342,16 +3342,31 @@ def summarize_interleaving(cand_rows, base_rows, extra_by_trial: dict | None = N
 
 
 def arm_tested_signature(row: Mapping[str, Any]) -> str:
-    """Canonical signature of what an arm tested for A/A detection (excluding `variant`).
+    """Runtime setup signature for A/A detection (excluding `variant`).
 
     Includes `arm_config_digest` (from `harbor_trials.labels['arm_config_digest']`, or `None` on legacy rows)
     so distinct BYO/SDK arms sharing model/policy/skills/MCPs (with `harness_version=None`) are never
     mislabelled as A/A noise, while a true A/A control arm (identical runtime setup, differing only in
-    `variant`) still matches `current`.
+    `variant`) still matches `current`. Reader labels alone cannot distinguish setups.
     """
     vals = [row.get(f) for f in UNDER_TEST if f != "variant"]
     vals.append(row.get("arm_config_digest"))
     return json.dumps(vals, sort_keys=True, default=str)
+
+
+def _verified_reader_pair(current: dict, candidate: dict) -> bool:
+    """Both judgments must verify the same sealed measurement before readers distinguish identical setups.
+
+    For a sealed reader plan, measurement_runner_diffs checks every attempt for stable, distinct
+    reader identities. Calibration uses the same sealed plan but does not run that check.
+    """
+    check = current.get("study_digest_check") or {}
+    if (check.get("observed_run_kind") != "measurement" or check.get("study_evidence_status") != "eligible"
+            or candidate.get("study_digest_check") != check):
+        return False
+    spec = current.get("study_latest_spec") or {}
+    native = (spec.get("arms_plan") or {}).get("native_arms") or []
+    return len(native) == 1 and bool(native[0].get("reader_pair")) and candidate.get("study_latest_spec") == spec
 
 
 def provenance_known_notes(harness: str | None, extra_rows: Sequence[Any]) -> list[str]:
@@ -4161,7 +4176,7 @@ def main() -> None:
     current = judge(a, spark, mlflow, F)
     if not candidates:
         return
-    # An arm with current's model, skills, MCP servers, policy, harness version and arm_config_digest measures noise (A/A).
+    # Compare runtime setups first. A distinct reader requires both arms' completed study checks below.
     tested = defaultdict(set)
     for r in (spark.table(a.trials_table).where(F.col("run_id").isin([a.run_id, *candidates]))
               .select(
@@ -4196,7 +4211,8 @@ def main() -> None:
             skipped[run_id] = str(e)
             print(f"{run_id}: not judged: {e}")
             continue
-        arms.append({**rep, "aa": tested[run_id] == tested[a.run_id]})
+        same_setup = tested[run_id] == tested[a.run_id]
+        arms.append({**rep, "aa": same_setup and not _verified_reader_pair(current, rep)})
     table = comparison_table(arms, margin=current["margin"], seed=int(hashlib.sha256(a.run_id.encode()).hexdigest(), 16) % 2**32,
                              skipped=skipped)
     md = comparison_markdown(table)

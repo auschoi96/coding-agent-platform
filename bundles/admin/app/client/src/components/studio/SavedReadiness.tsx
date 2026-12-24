@@ -74,10 +74,7 @@ export function SavedDraftActions({ study, disabled }: { study: StudySpecRevisio
               interpreting a missing answer.
             </li>
           </ol>
-          <p>
-            Studio needs support for separate readers before it can prepare this comparison. Reviewing the plan does not
-            grant access or start a run.
-          </p>
+          <p>Check the reader assignment below. Reviewing the plan does not grant access or start a run.</p>
           <h4 className="font-semibold">Cases in revision {study.revision_num}</h4>
           <ol className="list-decimal space-y-3 pl-5">
             {matrix.rows.map((row) => (

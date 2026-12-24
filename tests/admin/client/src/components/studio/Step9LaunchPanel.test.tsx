@@ -2,12 +2,14 @@ import { clearStudySubmissions, syncStudySubmissions } from '@/lib/study-submiss
 import { KitContext } from '@/lib/kit';
 import { StudyLaunchPlan } from '@/components/studio/TrustCheckLaunchCard';
 import { renderToStaticMarkup } from 'react-dom/server';
-import type { ActionConfirmCardData } from '@app/shared/action-types';
+import type { ActionConfirmCardData, PrepareActionResponse } from '@app/shared/action-types';
+import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
+import { setupDescription } from '@app/shared/studio-provision';
 // @vitest-environment node
 import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, mountReact } from '../../lib/test-dom';
-import type { StudyCalibrationReceipt, StudySpecRevision } from '@app/shared/study-types';
+import type { StudyArmsPlan, StudyCalibrationReceipt, StudySpecRevision } from '@app/shared/study-types';
 
 vi.mock('@databricks/appkit-ui/react', () => {
   const mk = (tag: string) => {
@@ -69,6 +71,17 @@ import { Step9LaunchPanel } from '@/components/studio/Step9LaunchPanel';
 const CARD_DIGEST = 'a'.repeat(64);
 const LOCK_DIGEST = 'b'.repeat(64);
 const SUITE_DIGEST = 'c'.repeat(64);
+const DATA_PLAN: StudyArmsPlan = {
+  job_key: 'cap_harbor_codex',
+  current_model: 'openai/test_cat.cap_gateway.coding_astra',
+  reasoning_effort: 'high',
+  attempts: 4,
+  n_concurrent: 2,
+  shipped_components: 'none',
+  arms: [
+    { name: 'modeled-data', mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS, reader_pair: 'd'.repeat(64) },
+  ],
+};
 const activity = (launches: unknown[] = []) =>
   Response.json({
     studyId: 'step9-ui-study',
@@ -175,7 +188,7 @@ function makeReceipt(): StudyCalibrationReceipt {
   };
 }
 
-function prepareResponse() {
+function prepareResponse(overrides: Partial<ActionConfirmCardData> = {}) {
   return new Response(
     JSON.stringify({
       confirm_token: 'tok-step9-1',
@@ -214,10 +227,21 @@ function prepareResponse() {
           study_suite_digest: SUITE_DIGEST,
           study_run_kind: 'measurement',
         },
+        ...overrides,
       },
     }),
     { status: 200, headers: { 'Content-Type': 'application/json' } }
   );
+}
+
+function dataReview(arms = DATA_PLAN.arms) {
+  return prepareResponse({
+    job_key: DATA_PLAN.job_key,
+    target_resource: 'cap_harbor_codex:77',
+    params_summary: `study=step9-ui-study effort=high isolated_readers=${arms[0].reader_pair}`,
+    arms,
+    cost_basis_note: '3 tasks × 4 attempts × 2 arms',
+  });
 }
 
 describe('Step9LaunchPanel', () => {
@@ -243,6 +267,7 @@ describe('Step9LaunchPanel', () => {
         renderToStaticMarkup(<StudyLaunchPlan guided={guided} card={card} study={study} measurement={measurement} />);
       expect(html(true)).toContain('Guided Ontology comparison');
       expect(html(true)).toContain('Calls earn no points');
+      expect(html(true)).not.toContain('live data reader');
       expect(html(false)).not.toContain('Guided Ontology comparison');
       study.claims_matrix!.rows = [];
       expect(html(true)).toContain('no declared lookup cases');
@@ -261,6 +286,102 @@ describe('Step9LaunchPanel', () => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
+
+  it.each([true, false])(
+    'discloses separate readers before and during measurement review (guided=%s)',
+    async (guided) => {
+      const broker = vi.fn().mockResolvedValueOnce(dataReview());
+      vi.stubGlobal('fetch', withHistory(broker));
+      const mounted = mountReact(
+        <Step9LaunchPanel
+          guided={guided}
+          canEdit
+          study={makeStudy({ arms_plan: DATA_PLAN })}
+          trustLoadState={{ kind: 'ready', calibrations: [makeReceipt()] }}
+        />,
+        dom.container
+      );
+      await settled();
+      const get = (id: string) => findByTestId(dom.container, id);
+      const disclosure = setupDescription(DATA_PLAN);
+      expect(get('data-comparison-review')?.textContent).toContain(disclosure);
+      expect(get('step9-confirm-card')).toBeUndefined();
+      expect(broker).not.toHaveBeenCalled();
+      await act(async () => {
+        reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({});
+        await Promise.resolve();
+      });
+      expect(broker).toHaveBeenCalledTimes(1);
+      expect(broker.mock.calls[0][0]).toBe('/api/cc/actions/prepare');
+      const request = broker.mock.calls[0][1] as { body: string };
+      expect(JSON.parse(request.body)).toMatchObject({
+        params: {
+          arms: DATA_PLAN.arms,
+          attempts: 4,
+          n_concurrent: 2,
+          reasoning_effort: 'high',
+          study_run_kind: 'measurement',
+        },
+      });
+      const review = get('step9-confirm-card')?.textContent;
+      expect(review).toContain(disclosure);
+      expect(review).toContain('no access to either live data reader');
+      if (guided) expect(review).toContain('3 cases × 4 attempts × 2 setups = 24 trials');
+      expect(review).not.toMatch(/Genie One|trial identity|Guided Ontology comparison|test_cat|reader_pair/);
+      expect(review).not.toContain(DATA_PLAN.arms[0].reader_pair);
+      expect(get('step9-estimated-cost')?.textContent).toBe('unknown');
+      expect(reactPropsOf(get('step9-confirm-btn')!)?.disabled).toBe(true);
+      act(() => reactPropsOf(get('step9-ack-unknown-cost')!)?.onChange?.({ target: { checked: true } }));
+      expect(reactPropsOf(get('step9-confirm-btn')!)?.disabled).toBe(false);
+      act(() => reactPropsOf(get('step9-cancel-btn')!)?.onClick?.({}));
+      expect(get('step9-confirm-card')).toBeUndefined();
+      expect(broker).toHaveBeenCalledTimes(1);
+      mounted.unmount();
+    }
+  );
+
+  it.each([true, false])('withholds confirmation if the prepared reader pair changed (guided=%s)', async (guided) => {
+    const other = { ...DATA_PLAN.arms[0], reader_pair: 'f'.repeat(64) };
+    const broker = vi.fn().mockResolvedValueOnce(dataReview([other]));
+    vi.stubGlobal('fetch', withHistory(broker));
+    const mounted = mountReact(
+      <Step9LaunchPanel
+        guided={guided}
+        canEdit
+        study={makeStudy({ arms_plan: DATA_PLAN })}
+        trustLoadState={{ kind: 'ready', calibrations: [makeReceipt()] }}
+      />,
+      dom.container
+    );
+    await settled();
+    const get = (id: string) => findByTestId(dom.container, id);
+    act(() => reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({}));
+    await settled();
+    expect(get('step9-launch-error')).toBeDefined();
+    expect(get('step9-confirm-btn')).toBeUndefined();
+    expect(dom.container.textContent).not.toContain(other.reader_pair);
+    act(() => reactPropsOf(get('step9-dismiss-btn')!)?.onClick?.({}));
+    expect(get('prepare-step9-launch-btn')).toBeDefined();
+    expect(broker).toHaveBeenCalledTimes(1);
+    mounted.unmount();
+  });
+
+  it.each([true, false])(
+    'distinguishes calibration controls from the live data comparison (guided=%s)',
+    async (guided) => {
+      const { card } = (await prepareResponse().json()) as PrepareActionResponse;
+      card.job_key = DATA_PLAN.job_key;
+      card.calibration_mode = true;
+      card.study_binding!.study_run_kind = 'calibration';
+      card.arms = [{ name: 'aa-null' }, { name: 'known-bad' }];
+      const html = renderToStaticMarkup(
+        <StudyLaunchPlan guided={guided} card={card} study={makeStudy({ arms_plan: DATA_PLAN })} />
+      );
+      expect(html).toContain('isolated consistency controls');
+      expect(html).toContain('no access to either live data reader');
+      expect(html).not.toMatch(/modeled-data|data-comparison-review|trial-access-review/);
+    }
+  );
 
   it.each(['pending', 'running', 'unknown', 'partial', 'failed', 'succeeded', 'mismatch', 'unavailable'])(
     'blocks another guided launch on return when the existing request is %s',

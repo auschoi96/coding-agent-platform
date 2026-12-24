@@ -31,6 +31,7 @@ import { createRejudgeHandler } from './rejudge';
 export const ACTIONS_CSRF_HEADER = 'x-cap-request';
 
 export interface ActionRoutesDeps {
+  readReaderFile?: import('../studio-readers').ReadReaderFile;
   assertSuiteReady?: typeof assertStudioSuiteReady;
   putStudioClaim?: ReturnType<typeof makeDefaultTaskVolumePutter>;
   confirmStore?: ActionConfirmStore;
@@ -122,6 +123,8 @@ export function registerActionRoutes(
     (method, path, query, payload) =>
       asUser(req, () => rawOboApiCall(method, path, query, payload));
 
+  const readersFor = (req: Request) => (path: string, limit: number) =>
+    asUser(req, () => (deps.readReaderFile ?? readVolumeStreamBounded)(path, limit));
   const checkSuiteFor = (req: Request) => (checks: Parameters<typeof assertStudioSuiteReady>[0], digest: string) =>
     (deps.assertSuiteReady ?? assertStudioSuiteReady)(checks, digest, (path, limit) =>
       asUser(req, () => readVolumeStreamBounded(path, limit))
@@ -176,7 +179,7 @@ export function registerActionRoutes(
   app.post('/api/cc/actions/prepare', (req, res) =>
     send(res, 200, async () => {
       checkCsrfAndJson(req);
-      return broker.prepareLaunchEval(oboSqlFor(req), req.body, oboApiFor(req), checkSuiteFor(req));
+      return broker.prepareLaunchEval(oboSqlFor(req), req.body, oboApiFor(req), checkSuiteFor(req), readersFor(req));
     })
   );
 
@@ -192,7 +195,8 @@ export function registerActionRoutes(
             const put = deps.putStudioClaim ?? makeDefaultTaskVolumePutter(env.workspaceUrl, env.catalog);
             return put(path, bytes, { overwrite: false });
           }),
-        checkSuiteFor(req)
+        checkSuiteFor(req),
+        readersFor(req)
       );
     })
   );

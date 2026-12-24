@@ -1693,6 +1693,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Optional governed MCP cassettes volume (/Volumes/<catalog>/cap_evals/mcp_cassettes) to sweep for 30-day expiry",
     )
     p.add_argument("--dry-run", action="store_true", help="Print expired example_ids without deleting volume files or updating rows")
+    p.add_argument("--reader-recovery", default="", help="Ask the operator Job to reconcile outstanding reader leases")
     p.add_argument("--ingest", action="store_true", help="Normalize and credential-redact one staged upload or named session")
     p.add_argument("--example-id", default="")
     p.add_argument("--source-kind", default="")
@@ -1747,6 +1748,15 @@ def main(argv: list[str] | None = None) -> None:
 
     prefix = "dry-run" if a.dry_run else "purged"
     errors: list[Exception] = []
+    if a.reader_recovery and not a.dry_run:
+        try:
+            from databricks.sdk import WorkspaceClient
+
+            from cap_harbor.reader_policy import request_recovery
+
+            request_recovery(WorkspaceClient(auth_type="runtime"), a.table, a.reader_recovery)
+        except Exception:
+            errors.append(RuntimeError("Unable to request reader access recovery"))
     try:
         from pyspark.sql import SparkSession
 

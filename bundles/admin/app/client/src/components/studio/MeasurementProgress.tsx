@@ -170,8 +170,8 @@ function SetupRow({
           <span className="text-muted-foreground">
             {' · '}
             {label}
-            {name === 'current' && plan?.shipped_components === 'none' && ' without published skills or MCP servers'}
-            {arm?.mcp_tools === STUDIO_MCP_TOOLS && ' configured for Unity Ontology'}
+            {name === 'current' && plan?.shipped_components === 'none' && !plan.arms[0]?.reader_pair && ' without published skills or MCP servers'}
+            {(plan?.arms[0]?.reader_pair || arm?.mcp_tools === STUDIO_MCP_TOOLS) && ' configured for Unity Ontology'}
           </span>
         </div>
         {phase === 'running' && (

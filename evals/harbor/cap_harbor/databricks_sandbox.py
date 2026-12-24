@@ -9,8 +9,8 @@ Otherwise the task's ``environment/Dockerfile`` is replayed on the sandbox's Ubu
 own Dockerfile replay.
 Run with ``-e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment``.
 
-A Sandbox runs with its creator's credential and mounts (gap 76), so the eval Job creates them as cap-trial, which can call the model
-services and nothing of the kit's: harbor_job.py passes CAP_TRIAL_CLIENT_ID and CAP_TRIAL_CLIENT_SECRET_FILE (a 0600 file in a private
+A Sandbox runs with its creator's credential and mounts (gap 76). The eval Job uses cap-trial or the arm's verified reader for a sealed
+data comparison. harbor_job.py passes CAP_TRIAL_CLIENT_ID and CAP_TRIAL_CLIENT_SECRET_FILE (a 0600 file in a private
 0700 temp folder, never a secret in Harbor's os.environ or --ek). Inside, Claude Code authenticates with the Sandbox's own refreshing token
 (SANDBOX_TOKEN_COMMAND), for the model through the eval drop-in's apiKeyHelper and for MCP through managed-mcp.json's headersHelper,
 so no token is passed into a trial.
@@ -146,12 +146,13 @@ def _read_secret_file(raw_path: str) -> str:
     return secret
 
 
-def trial_client(profile: str | None = None) -> WorkspaceClient:
+def trial_client(profile: str | None = None, *, reader=False) -> WorkspaceClient:
     """cap-trial's client when harbor_job.py passed its credential file, else the default (a local run with a profile)."""
     if client_id := os.environ.get("CAP_TRIAL_CLIENT_ID"):
         secret = _read_secret_file(os.environ.get("CAP_TRIAL_CLIENT_SECRET_FILE", ""))
         # An explicit auth type: another credential in the environment must not win (the SDK then skips its one-method check).
         return WorkspaceClient(config=Config(host=os.environ["DATABRICKS_HOST"], client_id=client_id,
+                                             **({"scopes": ["sandbox"]} if reader else {}),
                                              client_secret=secret, auth_type="oauth-m2m", http_adapter=SandboxTransport()))
     return WorkspaceClient(profile=profile, http_adapter=SandboxTransport())
 
@@ -484,15 +485,28 @@ class DatabricksSandboxOptions(EnvironmentOptions):
     absent_sdk_package: str = ""
     mcp_tools: str = ""
     ontology_control: bool = False
+    reader_pair: str = ""
 
     @model_validator(mode="after")
     def validate_native(self):
         choices = [bool(self.runtime_image or self.sdk_package), bool(self.absent_sdk_package),
                    bool(self.mcp_tools), self.ontology_control]
+        if self.reader_pair:
+            if (not arms.READER_PAIR_RE.fullmatch(self.reader_pair) or not self.mcp_tools or self.keep_sandbox
+                    or self.trial_arm not in (arms.CURRENT, arms.MODELED_DATA) or not self.trial_run_id):
+                raise ValueError("invalid paired reader Sandbox")
+            # The control gets the same live service and discovery probe as modeled-data.
+            server = arms.ONTOLOGY_SERVER
+            if (len(self.mcp_servers) != 1 or self.mcp_servers[0].keys() != {"name", "url"}
+                    or self.mcp_servers[0]["name"] != server.replace(".", "-")
+                    or not isinstance(self.mcp_servers[0]["url"], str)
+                    or not re.fullmatch(r"https://[A-Za-z0-9.-]+/ai-gateway/mcp-services/" + re.escape(server),
+                                        self.mcp_servers[0]["url"])):
+                raise ValueError("invalid paired reader service")
         if not any(choices):
             return self
         control = bool(self.absent_sdk_package or self.ontology_control)
-        if (sum(choices) != 1 or not self.trial_arm or control != (self.trial_arm == arms.CURRENT)
+        if (sum(choices) != 1 or not self.trial_arm or (not self.reader_pair and control != (self.trial_arm == arms.CURRENT))
                 or self.profile or self.claude_subagents_dir or self.claude_dropins_dir or self.claude_instructions_file
                 or bool(self.claude_settings_dirs) == bool(self.codex_managed_config)
                 or (self.codex_managed_config and not self.codex_requirements)):
@@ -555,6 +569,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         absent_sdk_package: str = "",
         mcp_tools: str = "",
         ontology_control: bool = False,
+        reader_pair: str = "",
         **kwargs,
     ):
         # Set before BaseEnvironment's __init__, which then keeps it: the job's kwargs were checked against the model already.
@@ -569,13 +584,13 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             "codex_model_catalog": codex_model_catalog, "mcp_servers": mcp_servers or [],
             "mcp_cassettes_dir": mcp_cassettes_dir, "trial_run_id": trial_run_id, "trial_arm": trial_arm,
             "runtime_image": runtime_image, "sdk_package": sdk_package, "absent_sdk_package": absent_sdk_package,
-            "mcp_tools": mcp_tools, "ontology_control": ontology_control,
+            "mcp_tools": mcp_tools, "ontology_control": ontology_control, "reader_pair": reader_pair,
         })
         if o.runtime_image or o.absent_sdk_package or o.mcp_tools or o.ontology_control:
             if not os.environ.get("CAP_TRIAL_CLIENT_ID"):
                 raise ValueError("native trials require the Job's trial identity")
             self._native = o
-        self._client = trial_client(o.profile)
+        self._client = trial_client(o.profile, reader=True) if o.reader_pair else trial_client(o.profile)
         self._mcp_servers = list(o.mcp_servers)
         self._mcp_cassettes_dir = Path(o.mcp_cassettes_dir) if o.mcp_cassettes_dir else None
         self._trial_run_id = o.trial_run_id

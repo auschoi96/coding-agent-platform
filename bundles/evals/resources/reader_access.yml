@@ -1,0 +1,106 @@
+resources:
+  jobs:
+    # The app and trial runners have no right to start or edit this job. The
+    # trigger accepts no parameters. Events confer no authority.
+    cap_studio_reader_access:
+      name: cap-studio-reader-access
+      description: >-
+        Activate and revoke time-limited access for one approved, enrolled
+        reader pair. Confirm the parent run, signed-in approval, exact seal and
+        controls independently. No model calls or changes to customer catalogs.
+      run_as:
+        service_principal_name: ${var.ci_application_id}
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
+      trigger:
+        pause_status: ${var.reader_access_pause_status}
+        file_arrival:
+          url: /Volumes/${var.catalog}/cap_evals/harbor_runs/_studio_reader_events/
+          min_time_between_triggers_seconds: 60
+      email_notifications:
+        on_failure:
+          - ${var.alert_email}
+      environments:
+        - environment_key: controller
+          spec:
+            environment_version: "4"
+            dependencies:
+              - databricks-sdk==0.168.0
+              - ../dist/cap_kit_evals-*.whl
+      tasks:
+        - task_key: manage
+          environment_key: controller
+          disable_auto_optimization: true
+          max_retries: 1
+          min_retry_interval_millis: 30000
+          timeout_seconds: 600
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/reader_controller.py
+              - --run
+              - "{{job.run_id}}"
+              - --catalog
+              - ${var.catalog}
+              - --env
+              - ${var.environment}
+              - --warehouse
+              - ${var.eval_warehouse_id}
+              - --ci-id
+              - ${var.ci_application_id}
+              - --eval-id
+              - ${var.eval_application_id}
+              - --trial-id
+              - ${var.trial_application_id}
+              - --codex
+              - ${resources.jobs.cap_harbor_codex.id}
+              - --claude
+              - ${resources.jobs.cap_harbor_regression.id}
+    cap_studio_reader_watch:
+      name: cap-studio-reader-watch
+      description: >-
+        Request reconciliation after a cancelled or stalled data comparison.
+        A file arms this check while a lease is open. No polling when idle.
+      run_as:
+        service_principal_name: ${var.eval_application_id}
+      max_concurrent_runs: 1
+      queue:
+        enabled: true
+      trigger:
+        pause_status: ${var.reader_access_pause_status}
+        file_arrival:
+          url: /Volumes/${var.catalog}/cap_evals/harbor_runs/_studio_reader_watch/
+          min_time_between_triggers_seconds: 300
+          wait_after_last_change_seconds: 300
+      email_notifications:
+        on_failure:
+          - ${var.alert_email}
+      environments:
+        - environment_key: watch
+          spec:
+            environment_version: "4"
+            dependencies:
+              - databricks-sdk==0.168.0
+              - ../dist/cap_kit_evals-*.whl
+      tasks:
+        - task_key: check
+          environment_key: watch
+          disable_auto_optimization: true
+          max_retries: 1
+          min_retry_interval_millis: 30000
+          timeout_seconds: 180
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/reader_watch.py
+              - --run
+              - "{{job.run_id}}"
+              - --catalog
+              - ${var.catalog}
+              - --env
+              - ${var.environment}
+              - --eval-id
+              - ${var.eval_application_id}

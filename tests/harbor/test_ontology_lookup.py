@@ -437,6 +437,17 @@ def test_needs_positive_search_response(tmp_path, harness, reply):
     assert reader.lookup_tools(tmp_path, harness) == set()
 
 
+@pytest.mark.parametrize("harness", ["claude-code", "codex"])
+def test_no_hits_prove_only_a_completed_search_for_paired_readers(tmp_path, harness):
+    blocks = _blocks({"pages": [], "errors": [], "snippets": []})
+    if harness == "claude-code":
+        _claude(tmp_path, edit=lambda events: events[-1]["message"]["content"][0].update(content=blocks))
+    else:
+        _codex(tmp_path, output=blocks)
+    assert reader.lookup_tools(tmp_path, harness) == set()
+    assert reader.lookup_tools(tmp_path, harness, completion_only=True) == {SEARCH}
+
+
 @pytest.mark.parametrize("change", [
     {"isSidechain": True}, {"agentId": "subagent"}, {"sessionId": "other"}, {"sessionId": None},
     {"is_copied_context": True}, {"isSidechain": None},

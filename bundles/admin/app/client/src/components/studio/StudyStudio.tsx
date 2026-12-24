@@ -87,6 +87,7 @@ import type { StudyReadoutLoadState } from './StudyReadoutView';
 import { useStudySubmission } from '@/lib/study-submission';
 import { GuidedSetup } from './GuidedSetup';
 import { SavedDraftActions, SavedReadiness } from './SavedReadiness';
+import { ReaderAccess } from './ReaderAccess';
 import { assessStudioReadiness, studioExecution, type StudioReadiness } from '../../../../shared/studio-readiness';
 import { codexDefaults } from '../../../../shared/studio-provision';
 import { criteriaRevision } from '@/lib/studio-criteria';
@@ -1241,8 +1242,26 @@ function StudioContent({
     current.metrics?.length
       ? current
       : null;
+  const dataStudy = current?.purpose_brief?.execution?.kind === 'data';
+  const readerAccess = dataStudy && current && canEdit && (
+    <ReaderAccess
+      key={JSON.stringify([kit?.user, activeCalKey, runStep])}
+      watching={runStep === 10}
+      study={current}
+      disabled={busy || chatDirty || hasUnsavedEdits || !!proposalReview.conflict}
+      onLock={
+        current.status === 'draft' && current.value_card ? () => void handleLockCard(current.value_card!) : undefined
+      }
+      onReviewCases={() => {
+        setActiveStep(5);
+        setMode('manual');
+      }}
+      onSeal={current.status === 'card_locked' ? (plan) => void handleSealStudy(plan) : undefined}
+    />
+  );
   const runPanels = current && (
     <>
+      {runStep >= 8 && readerAccess}
       {runStep === 8 && (
         <TrustCheckController
           guided={guidedRun}
@@ -1353,6 +1372,7 @@ function StudioContent({
       function savedActions(eligible: boolean, readiness?: StudioReadiness) {
         const canPrepare = eligible && current?.purpose_brief?.execution?.kind !== 'data';
         const pending = visibleChat && preparation?.key === activeCalKey ? preparation : undefined;
+        if (guidedSetup && dataStudy) return readerAccess;
         if (guidedSetup)
           return (
             <SetupView key={readinessKey} visible={visibleChat}>
@@ -1413,6 +1433,7 @@ function StudioContent({
               disabled={!visibleChat || busy || chatDirty || hasUnsavedEdits || !!proposalReview.conflict}
             />
             <CriteriaSummary card={card} />
+            {readerAccess}
             {!canPrepare &&
               draft.purpose_brief?.execution?.kind !== 'data' &&
               assessStudioReadiness(draft).execution.verification !== 'offline' && (
@@ -1765,7 +1786,8 @@ function StudioContent({
               {serverError.error} {serverError.nextAction}
             </p>
           )}
-          {guidedSetup && (
+          {guidedSetup && dataStudy && readerAccess}
+          {guidedSetup && !dataStudy && (
             <GuidedSetup
               key={JSON.stringify([kit?.user, activeCalKey])}
               study={guidedSetup}
@@ -3049,7 +3071,8 @@ function StudioContent({
         </section>
       ) : null}
 
-      {activeStep === 7 && (
+      {activeStep === 7 && dataStudy && !isStudyLocked && readerAccess}
+      {activeStep === 7 && (!dataStudy || isStudyLocked) && (
         <Card data-testid="study-step-7">
           <CardHeader>
             <div className="flex flex-wrap items-center justify-between gap-2">

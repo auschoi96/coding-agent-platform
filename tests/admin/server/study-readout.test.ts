@@ -1,7 +1,8 @@
 import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { canonicalMetricSpecSha256 } from '@app/shared/metric-lock';
-import type { StudyMetricTemplateSpec } from '@app/shared/study-types';
+import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
+import type { StudyArmsPlan, StudyMetricTemplateSpec } from '@app/shared/study-types';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { SqlRunner } from '@app/server/install-record';
 import { readStudyEvidence } from '@app/server/study-readout';
@@ -78,6 +79,7 @@ describe('Step 10 evidence selection', () => {
       .replace(/named_struct\(/g, 'json_object(')
       .replace('size(g.baseline_run_ids)', 'json_array_length(g.baseline_run_ids)')
       .replace('try_element_at(g.baseline_run_ids,1)', "json_extract(g.baseline_run_ids,'$[0]')")
+      .replace('try_element_at(t.mcp_servers,1)', "json_extract(t.mcp_servers,'$[0]')")
       .replace('array_sort(map_keys(t.rewards))', 'json(t.rewards)')
       .replace('to_json(array(', 'to_json(json_array(')
       .replace(
@@ -652,6 +654,237 @@ describe('Step 10 evidence selection', () => {
         evidence: { passRate: 0.75, baselineRate: 0.5, delta: 0.25, low: -0.1, high: 0.6 },
         comparisonMetrics: [expected],
       });
+    });
+    describe('current and modeled data with separate readers', () => {
+      const pair = 'e'.repeat(64);
+      const currentId = '6'.repeat(64);
+      const modeledId = '7'.repeat(64);
+      const arm = {
+        name: 'modeled-data',
+        mcp_servers: STUDIO_MCP_SERVER,
+        mcp_tools: STUDIO_MCP_TOOLS,
+        reader_pair: pair,
+      };
+      const armsPlan: StudyArmsPlan = {
+        job_key: 'cap_harbor_codex',
+        current_model: 'openai/test_cat.cap_gateway.coding_astra',
+        reasoning_effort: 'high',
+        attempts: 1,
+        n_concurrent: 2,
+        shipped_components: 'none',
+        arms: [arm],
+      };
+      const server = 'system-ai-genie_one_mcp=https://private.invalid/ai-gateway/mcp-services/' + STUDIO_MCP_SERVER;
+      const readPair = (reader = sql) => readStudyEvidence(reader, 'test_cat', { ...plan, armsPlan });
+      beforeEach(() => {
+        db.exec(`
+          UPDATE harbor_gate_results SET run_id='run-modeled-data', labels=json_set(labels,'$."card.arm"','modeled-data')
+            WHERE run_id='run-candidate';
+          UPDATE harbor_gate_metric_results SET run_id='run-modeled-data',labels=json_set(labels,'$.arm','modeled-data')
+            WHERE run_id='run-candidate';
+          UPDATE harbor_trial_usage SET run_id='run-modeled-data',labels=json_set(labels,'$.arm','modeled-data')
+            WHERE run_id='run-candidate';
+          UPDATE harbor_trial_usage SET harness='codex', harness_version='1.2.3',
+            model='test_cat.cap_gateway.coding_astra', reasoning_effort='high', policy_digest='${'f'.repeat(64)}',
+            variant='study:explicit-components' || CASE WHEN run_id='run' THEN '' ELSE '+arm:modeled-data' END,
+            mcp_servers='${JSON.stringify([server])}', skills='[]',
+            labels=json_set(labels,'$.study_reader_pair','${pair}', '$.mcp_tools','${STUDIO_MCP_TOOLS}',
+              '$.study_reader_id',CASE WHEN run_id='run' THEN '${currentId}' ELSE '${modeledId}' END);
+          UPDATE harbor_trial_usage SET labels=json_set(labels,'$.tools_used','Shell') WHERE run_id='run';
+          UPDATE harbor_trial_usage SET labels=json_set(labels,'$.tools_used','mcp__system_ai_genie_one_mcp__ontology_search')
+            WHERE trial_id='candidatea';
+        `);
+      });
+
+      it('verifies every attempt before releasing the gate, paired metric and sanitized telemetry', async () => {
+        const projected: string[][] = [];
+        const result = await readPair(async (statement, params) => {
+          const rows = await sql(statement, params);
+          projected.push(...rows);
+          return rows;
+        });
+        if (result.state !== 'partial') throw new Error('Expected reader comparison');
+        for (const run of result.runs) {
+          expect(run.observedSetup).toMatchObject({
+            readerPairRevision: 7,
+            ontologyReadOnly: true,
+            trials: 2,
+            modelService: 'test_cat.cap_gateway.coding_astra',
+          });
+        }
+        expect(result.runs.find((r) => r.runId === 'run')).toMatchObject({
+          verdict: 'incomplete',
+          observedSetup: { noPriorBaseline: true, mcpUsage: { knownTrials: 2, usedTrials: 0 } },
+        });
+        expect(result.runs.find((r) => r.runId === 'run-modeled-data')).toMatchObject({
+          verdict: 'better',
+          evidence: { arm: 'modeled-data', revision: 7, baselineRate: 0.5, passRate: 0.75, delta: 0.25 },
+          comparisonMetrics: [expected],
+          observedSetup: { mcpUsage: { knownTrials: 1, usedTrials: 1 } },
+        });
+        for (const value of [pair, currentId, modeledId, 'study_reader', 'private.invalid']) {
+          expect(JSON.stringify({ projected, result })).not.toContain(value);
+        }
+      });
+
+      it('accepts the native Claude service without a Codex effort and requires no tool calls for eligibility', async () => {
+        const claude: StudyArmsPlan = {
+          job_key: 'cap_harbor_regression',
+          current_model: 'anthropic/test_cat.cap_gateway.coding_default',
+          attempts: 1,
+          n_concurrent: 2,
+          shipped_components: 'none',
+          arms: [arm],
+        };
+        db.exec(`UPDATE harbor_trial_usage SET harness='claude-code', model='${claude.current_model}',
+          reasoning_effort=NULL, labels=json_remove(labels,'$.tools_used')`);
+        const readClaude = () => readStudyEvidence(sql, 'test_cat', { ...plan, armsPlan: claude });
+        const result = await readClaude();
+        if (result.state !== 'partial') throw new Error('Expected reader comparison');
+        expect(result.runs.find((r) => r.runId === 'run-modeled-data')).toMatchObject({
+          comparisonMetrics: [expected],
+          observedSetup: { readerPairRevision: 7, mcpUsage: null },
+        });
+        db.exec("UPDATE harbor_trial_usage SET reasoning_effort='high'");
+        expect(await readClaude()).toMatchObject({ state: 'unavailable' });
+      });
+
+      it('requires the original closed plan and rejects reader labels for legacy studies', async () => {
+        const readPlan = (input?: StudyArmsPlan) => readStudyEvidence(sql, 'test_cat', { ...plan, armsPlan: input });
+        for (const input of [
+          undefined,
+          {
+            ...armsPlan,
+            arms: [{ name: 'modeled-data', mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS }],
+          },
+          { ...armsPlan, arms: [{ ...arm, reader_pair: 'd'.repeat(64) }] },
+          { ...armsPlan, arms: [{ ...arm, reader_pair: '' }] },
+          { ...armsPlan, arms: [{ ...arm, name: 'another' }] },
+          { ...armsPlan, arms: [{ ...arm, model: armsPlan.current_model! }] },
+          { ...armsPlan, arms: [{ ...arm, mcp_tools: STUDIO_MCP_TOOLS + ',other' }] },
+          { ...armsPlan, arms: [arm, { name: 'another' }] },
+          { ...armsPlan, current_model: 'openai/elsewhere.cap_gateway.coding_astra' },
+          { ...armsPlan, reasoning_effort: undefined },
+          { ...armsPlan, attempts: 0 },
+          { ...armsPlan, n_concurrent: undefined },
+        ]) {
+          expect(await readPlan(input)).toMatchObject({ state: 'unavailable' });
+        }
+        db.exec("UPDATE harbor_trial_usage SET labels=json_remove(labels,'$.study_reader_pair')");
+        expect(await read()).toMatchObject({ state: 'unavailable' });
+        db.exec(
+          "UPDATE harbor_trial_usage SET labels=json_set(json_remove(labels,'$.study_reader_id'),'$.study_reader_pair','')"
+        );
+        expect(await read()).toMatchObject({ state: 'unavailable' });
+      });
+
+      it('keeps legacy Ontology comparisons candidate-only when both reader labels are absent', async () => {
+        const legacy = {
+          ...armsPlan,
+          arms: [{ name: arm.name, mcp_tools: arm.mcp_tools, mcp_servers: arm.mcp_servers }],
+        };
+        const readLegacy = () => readStudyEvidence(sql, 'test_cat', { ...plan, armsPlan: legacy });
+        db.exec("UPDATE harbor_trial_usage SET labels=json_remove(labels,'$.study_reader_id','$.study_reader_pair')");
+        expect(await readLegacy()).toMatchObject({ state: 'unavailable' });
+        db.exec(
+          "UPDATE harbor_trial_usage SET labels=json_remove(labels,'$.mcp_tools'),mcp_servers='[]' WHERE run_id='run'"
+        );
+        const result = await readLegacy();
+        if (result.state !== 'partial') throw new Error('Expected legacy tool comparison');
+        expect(result.runs.find((r) => r.runId === 'run')?.observedSetup?.mcpServers).toEqual([]);
+        expect(result.runs.find((r) => r.runId === 'run-modeled-data')).toMatchObject({
+          comparisonMetrics: [expected],
+          observedSetup: { ontologyReadOnly: true },
+        });
+        expect(JSON.stringify(result)).not.toContain('readerPairRevision');
+      });
+
+      it.each([
+        "labels=json_remove(labels,'$.study_reader_pair')",
+        "labels=json_remove(labels,'$.study_reader_id')",
+        "labels=json_remove(labels,'$.study_reader_pair','$.study_reader_id')",
+        "labels=json_set(labels,'$.study_reader_id','raw-principal-id')",
+        `labels=json_set(labels,'$.study_reader_id','${'B'.repeat(64)}')`,
+        `labels=json_set(labels,'$.study_reader_id','${modeledId}') WHERE run_id='run'`,
+        `labels=json_set(labels,'$.study_reader_id','${'9'.repeat(64)}'),reward_valid=0 WHERE trial_id='currentb'`,
+        `labels=json_set(labels,'$.study_reader_pair','${'8'.repeat(64)}'),reward_valid=0 WHERE trial_id='candidateb'`,
+        "labels=json_remove(labels,'$.mcp_tools') WHERE run_id='run'",
+        "labels=json_set(labels,'$.mcp_tools','other') WHERE run_id='run-modeled-data'",
+        "labels=json_set(labels,'$.sdk_package','extra==1.2')",
+        "labels=json_remove(labels,'$.arm_config_digest') WHERE run_id='run'",
+        "labels=json_set(labels,'$.configured_routing','unknown') WHERE run_id='run'",
+        "harness='claude-code',reasoning_effort=NULL",
+        'harness_version=NULL',
+        "model='openai/test_cat.cap_gateway.coding_codex'",
+        "reasoning_effort='medium'",
+        "variant='study:explicit-components'",
+        'policy_digest=NULL',
+        "policy_digest=substr(policy_digest,1,63)||'a' WHERE run_id='run'",
+        'skills=\'["extra@1"]\'',
+        "mcp_servers=replace(mcp_servers, 'private.invalid', 'different.invalid') WHERE run_id='run'",
+        "mcp_servers=replace(mcp_servers, 'ai-gateway', 'other')",
+      ])('withholds results on mismatched reader or setup evidence · %s', async (change) => {
+        db.exec('UPDATE harbor_trial_usage SET ' + change);
+        const result = await readPair();
+        expect(result).toMatchObject({ state: 'unavailable' });
+        expect(JSON.stringify(result)).not.toMatch(/raw-principal|study_reader|private.invalid|passRate|delta/);
+      });
+
+      it('checks identity stability across launches of the same revision', async () => {
+        gate({ arm: 'current', comparison: 'repeat' }, 3);
+        db.exec("UPDATE harbor_gate_results SET run_id='repeat' WHERE gated_at=3");
+        trial(
+          'repeat',
+          1,
+          { arm: 'current', comparison: 'repeat', study_reader_pair: pair, study_reader_id: '9'.repeat(64) },
+          suite,
+          'repeat'
+        );
+        expect(await readPair()).toMatchObject({ state: 'unavailable' });
+      });
+
+      it('keeps only arrival information while the matching revision is missing on one side', async () => {
+        db.exec(
+          "UPDATE harbor_trial_usage SET labels=json_set(labels,'$.study_revision','6') WHERE trial_id='currentb'"
+        );
+        expect(await readPair()).toEqual({
+          state: 'partial',
+          studyId: locked.studyId,
+          runs: [{ runId: 'run-modeled-data', comparison: 'run', verdict: 'incomplete', costUsd: null }],
+        });
+      });
+
+      it.each(['denied', 'stale', 'truncated', 'extra trial', 'new reader', 'changed scope'])(
+        'requires the full setup read even when it is %s',
+        async (mode) => {
+          const result = await readPair(async (statement, params) => {
+            if (!statement.includes('AS mcp_tools')) return sql(statement, params);
+            if (mode === 'denied') throw new Error('private details');
+            if (mode === 'stale') db.exec("UPDATE harbor_gate_results SET gated_at=5 WHERE run_id='run'");
+            if (mode === 'extra trial')
+              trial(
+                'late',
+                null,
+                {
+                  arm: 'current',
+                  arm_config_digest: '1'.repeat(64),
+                  study_reader_id: currentId,
+                  study_reader_pair: pair,
+                  mcp_tools: STUDIO_MCP_TOOLS,
+                },
+                suite,
+                'run'
+              );
+            if (mode === 'new reader')
+              db.exec(`UPDATE harbor_trial_usage SET labels=json_set(labels,'$.study_reader_id','${modeledId}')`);
+            if (mode === 'changed scope')
+              db.exec("UPDATE harbor_trial_usage SET labels=json_remove(labels,'$.mcp_tools')");
+            const rows = await sql(statement, params);
+            return mode === 'truncated' ? rows.slice(1) : rows;
+          });
+          expect(result).toMatchObject({ state: 'unavailable' });
+        }
+      );
     });
     it.each([
       `UPDATE harbor_gate_results SET baseline_run_ids='["other"]' WHERE run_id='run-candidate';

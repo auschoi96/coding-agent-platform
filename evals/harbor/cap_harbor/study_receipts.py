@@ -17,6 +17,11 @@ STUDY_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 DIGEST_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 STUDY_RUN_KINDS: frozenset[str] = frozenset({"calibration", "measurement"})
 RUNNER_PINS = ("runtime_image", "sdk_package", "absent_sdk_package", "mcp_tools")
+READER_LABELS = ("study_reader_pair", "study_reader_id")
+_READER_CONFLICTS = (
+    "ontology_control", "ontology_domain", "ontology_access", "byo_artifact_pinning",
+    "byo_requirements_digest", "byo_config_digest", "byo_wheelhouse_digest",
+)
 VERSIONED_SKILL = re.compile(r"skills/([a-z0-9][a-z0-9-]{0,62})/v[1-9][0-9]{0,2}")
 STUDY_LABEL_KEYS: tuple[str, ...] = (
     "study_id",
@@ -86,6 +91,39 @@ def _short(digest: str | None) -> str:
     return f"{s[:12]}..." if len(s) > 12 else s
 
 
+def _valid_reader_plan(plan: Any, specs_table: str) -> bool:
+    """Check the original sealed JSON before projecting away any unrecognized settings."""
+    from cap_harbor import arms
+
+    if not isinstance(plan, dict):
+        return False
+    keys = {"job_key", "current_model", "attempts", "n_concurrent", "shipped_components", "arms"}
+    if plan.get("job_key") == "cap_harbor_codex":
+        keys.add("reasoning_effort")
+        if plan.get("reasoning_effort") != "high":
+            return False
+        model = r"openai/([a-z0-9_]{1,255})\.cap_gateway\.coding_astra"
+    elif plan.get("job_key") == "cap_harbor_regression":
+        model = r"anthropic/([a-z0-9_]{1,255})\.cap_gateway\.coding_default"
+    else:
+        return False
+    if (set(plan) != keys or plan["shipped_components"] != "none"
+            or type(plan["attempts"]) is not int or not 1 <= plan["attempts"] <= 5
+            or type(plan["n_concurrent"]) is not int or not 1 <= plan["n_concurrent"] <= 4
+            or not isinstance(plan["current_model"], str)):
+        return False
+    service = re.fullmatch(model, plan["current_model"])
+    if not service or (specs_table.count(".") == 2 and specs_table.partition(".")[0] != service[1]):
+        return False
+    candidates = plan["arms"]
+    if not isinstance(candidates, list) or len(candidates) != 1 or not isinstance(candidates[0], dict):
+        return False
+    pair = candidates[0].get("reader_pair")
+    return (isinstance(pair, str) and arms.READER_PAIR_RE.fullmatch(pair) is not None
+            and candidates[0] == {"name": arms.MODELED_DATA, "mcp_servers": arms.ONTOLOGY_SERVER,
+                                  "mcp_tools": arms.ONTOLOGY_TOOLS, "reader_pair": pair})
+
+
 def load_latest_study_spec(spark, F, specs_table: str, study_id: str) -> dict[str, Any] | None:
     """Read the latest immutable revision for `study_id` from `cap_evals.study_specs_v1`.
 
@@ -119,9 +157,21 @@ def load_latest_study_spec(spark, F, specs_table: str, study_id: str) -> dict[st
     arms_plan_raw = _field(latest, "arms_plan_json")
     arms_plan: dict[str, Any] | None = None
     if isinstance(arms_plan_raw, str) and arms_plan_raw.strip():
+        # A duplicate field must not hide a reader binding or an override.
+        reader = duplicate = False
+
+        def plan_object(pairs):
+            nonlocal reader, duplicate
+            obj = dict(pairs)
+            reader = reader or "reader_pair" in obj
+            duplicate = duplicate or len(obj) != len(pairs)
+            return obj
+
         try:
-            ap = json.loads(arms_plan_raw)
-            if isinstance(ap, dict):
+            ap = json.loads(arms_plan_raw, object_pairs_hook=plan_object)
+            if reader and (duplicate or not _valid_reader_plan(ap, specs_table)):
+                arms_plan = {"invalid_reader_plan": True}
+            elif isinstance(ap, dict):
                 raw_arms = ap.get("arms") if isinstance(ap.get("arms"), list) else []
                 cand_names = [
                     str(item.get("name")).strip()
@@ -137,6 +187,7 @@ def load_latest_study_spec(spark, F, specs_table: str, study_id: str) -> dict[st
                     "current_model": str(ap.get("current_model") or "").strip() or None,
                     "candidate_arm_names": sorted(cand_names),
                     **({"reasoning_effort": ap["reasoning_effort"]} if "reasoning_effort" in ap else {}),
+                    **({"n_concurrent": ap["n_concurrent"]} if reader else {}),
                 }
                 # This summary goes into the gate report. Keep command settings out.
                 native = [s for s in raw_arms if isinstance(s, dict) and any(k in s for k in RUNNER_PINS)]
@@ -147,14 +198,14 @@ def load_latest_study_spec(spark, F, specs_table: str, study_id: str) -> dict[st
                         and set(raw_arms[0]) <= {"name", "kind", "agent", "model", "skills"}):
                     native = raw_arms
                 if native:
-                    keys = ("name", "agent", "model", "variant", "mcp_servers", "skills", *RUNNER_PINS)
+                    keys = ("name", "agent", "model", "variant", "mcp_servers", "skills", "reader_pair", *RUNNER_PINS)
                     arms_plan["native_arms"] = [{k: s[k] for k in keys if k in s} for s in native]
                     arms_plan["shipped_components"] = ap.get("shipped_components")
                 pair = ap.get("report_pair")
                 if isinstance(pair, dict) and all(isinstance(pair.get(k), str) for k in ("reference", "candidate")):
                     arms_plan["report_pair"] = {k: pair[k] for k in ("reference", "candidate")}
         except ValueError:
-            arms_plan = None
+            arms_plan = {"invalid_reader_plan": True} if reader or '"reader_pair"' in arms_plan_raw else None
 
     return {
         "study_id": str(_field(latest, "study_id") or study_id),
@@ -201,6 +252,8 @@ def measurement_runner_diffs(spark, F, trials_table: str, run_ids: list[str], la
     from cap_harbor import arms
 
     plan = (latest_spec or {}).get("arms_plan") or {}
+    if plan.get("invalid_reader_plan"):
+        return ["invalid sealed reader_pair"]
     native = plan.get("native_arms")
     trials = spark.table(trials_table).where(F.col("run_id").isin(run_ids))
 
@@ -209,10 +262,12 @@ def measurement_runner_diffs(spark, F, trials_table: str, run_ids: list[str], la
 
     if not native:
         # Legacy studies (including unlabelled standalone controls) have no native setup contract.
-        pins = trials.select(*(label(k) for k in RUNNER_PINS)).distinct().collect()
-        return [f"unexpected {k}" for k in RUNNER_PINS if any(_field(row, k) is not None for row in pins)]
+        forbidden = (*RUNNER_PINS, *READER_LABELS)
+        pins = trials.select(*(label(k) for k in forbidden)).distinct().collect()
+        return [f"unexpected {k}" for k in forbidden if any(_field(row, k) is not None for row in pins)]
 
     spec = native[0]
+    paired = "reader_pair" in spec
     candidate = spec.get("name")
     harness = {"cap_harbor_regression": "claude-code", "cap_harbor_codex": "codex"}.get(plan.get("job_key"))
     model = plan.get("current_model")
@@ -228,6 +283,9 @@ def measurement_runner_diffs(spark, F, trials_table: str, run_ids: list[str], la
         if (spec["mcp_tools"] != arms.ONTOLOGY_TOOLS or spec.get("mcp_servers") != arms.ONTOLOGY_SERVER
                 or "runtime_image" in spec or "sdk_package" in spec):
             return ["invalid sealed mcp_tools"]
+        if paired:
+            # Both readers have the same tools available. These settings say nothing about calls made.
+            control = spec
     else:
         if "mcp_servers" in spec:
             return ["unexpected sealed mcp_servers"]
@@ -238,20 +296,42 @@ def measurement_runner_diffs(spark, F, trials_table: str, run_ids: list[str], la
             return [str(exc)]
         control["absent_sdk_package"] = spec["sdk_package"]
 
+    if not run_ids:
+        return ["missing runner arm"]
     comparison = run_ids[0]
     variant = "study:explicit-components"
     expected = {
         comparison: ("current", control, variant),
         f"{comparison}-{candidate}": (candidate, spec, f"{variant}+arm:{candidate}"),
     }
-    routing = ("configured_primary_model", "configured_fallback_models", "configured_routing")
+    shared_labels = ("configured_primary_model", "configured_fallback_models", "configured_routing")
     keys = ("arm", "comparison", "arm_config_digest", "study_skill_path", "study_skill_digest",
-            *routing, *STUDY_LABEL_KEYS, *RUNNER_PINS)
+            *STUDY_LABEL_KEYS, *RUNNER_PINS, *READER_LABELS)
     shared = ("model", "harness_version", "reasoning_effort")
+    common: dict[str, Any] = {**study_labels, "comparison": comparison, "harness": harness}
+    if paired:
+        if (study_labels.get("study_run_kind") != "measurement"
+                or any(not study_labels.get(k) for k in STUDY_LABEL_KEYS)
+                or any(not DIGEST_HEX_RE.fullmatch(study_labels[k])
+                       for k in ("value_card_digest", "study_lock_digest", "study_suite_digest"))):
+            return ["missing or invalid reader study labels"]
+        if not arms.RUN_ID.fullmatch(comparison) or run_ids != list(expected):
+            return ["missing runner arm" if len(run_ids) < 2 else "unexpected runner arm"]
+        shared_labels += ("configured_aux_services", "harbor_version")
+        shared += ("suite_digest", "kit_commit")
+        keys += _READER_CONFLICTS
+        common.update(dict.fromkeys(_READER_CONFLICTS), study_reader_pair=spec["reader_pair"],
+                      suite_digest=study_labels["study_suite_digest"], study_skill_path=None, study_skill_digest=None, skills=[])
+    else:
+        common.update(dict.fromkeys(READER_LABELS))
+    if paired or "reasoning_effort" in plan:
+        common["reasoning_effort"] = plan.get("reasoning_effort")
+    # Include every distinct setup, even on excluded or invalid attempts. Project scalar labels before distinct.
     rows = trials.select("run_id", "harness", "variant", "skills", "mcp_servers", "policy_digest", *shared,
-                         *(label(k) for k in keys)).distinct().collect()
+                         *(label(k) for k in (*keys, *shared_labels))).distinct().collect()
     diffs = set()
     seen = set()
+    readers = {}
     for row in rows:
         if row.run_id not in expected:
             diffs.add("unexpected runner arm")
@@ -260,10 +340,16 @@ def measurement_runner_diffs(spark, F, trials_table: str, run_ids: list[str], la
         if row.run_id in seen:
             diffs.add(f"{name}.inconsistent runner settings")
         seen.add(row.run_id)
-        want = {**study_labels, "comparison": comparison, "arm": name, "harness": harness, "variant": want_variant,
-                **{k: settings.get(k) for k in RUNNER_PINS}}
-        if "reasoning_effort" in plan:
-            want["reasoning_effort"] = plan["reasoning_effort"]
+        want = {**common, "arm": name, "variant": want_variant, **{k: settings.get(k) for k in RUNNER_PINS}}
+        if paired:
+            for key in ("study_reader_id", "policy_digest", "arm_config_digest"):
+                value = _field(row, key)
+                if not isinstance(value, str) or not DIGEST_HEX_RE.fullmatch(value):
+                    diffs.add(f"{name}.{key}")
+            if not isinstance(row.harness_version, str) or not row.harness_version.strip():
+                diffs.add(f"{name}.harness_version")
+            if readers.setdefault(name, row.study_reader_id) != row.study_reader_id:
+                diffs.add(f"{name}.inconsistent study_reader_id")
         for key, value in want.items():
             if _field(row, key) != value:
                 diffs.add(f"{name}.{key}")
@@ -280,17 +366,22 @@ def measurement_runner_diffs(spark, F, trials_table: str, run_ids: list[str], la
         servers = row.mcp_servers or []
         if server := settings.get("mcp_servers"):
             pattern = rf"{re.escape(server.replace('.', '-'))}=https://[\w.-]+/ai-gateway/mcp-services/{re.escape(server)}"
-            if len(servers) != 1 or not re.fullmatch(pattern, servers[0] or ""):
+            if len(servers) != 1 or not re.fullmatch(pattern, servers[0] or "", re.ASCII if paired else 0):
                 diffs.add(f"{name}.mcp_servers")
         elif servers:
             diffs.add(f"{name}.mcp_servers")
     if seen != set(expected):
         diffs.add("missing runner arm")
-    # Only a tool candidate changes the managed MCP settings.
-    if "mcp_tools" not in spec:
+    if paired:
+        if readers.get("current") and readers.get("current") == readers.get(candidate):
+            diffs.add("study_reader_id must be distinct across arms")
+        # The runner hashes the setup separately from the reader identity.
+        shared += ("mcp_servers", "arm_config_digest")
+    # Only adding tools to one arm changes the managed MCP settings.
+    if paired or "mcp_tools" not in spec:
         shared += ("policy_digest",)
-    for key in (*shared, *routing):
-        if len({_field(row, key) for row in rows}) > 1:
+    for key in (*shared, *shared_labels):
+        if any(_field(row, key) != _field(rows[0], key) for row in rows[1:]):
             diffs.add(f"arms differ in {key}")
     # Harbor may record the model ID without the provider prefix from the Job parameter.
     if any(not row.model or (model and row.model not in (model, model.split("/", 1)[-1])) for row in rows):
@@ -440,9 +531,27 @@ def verify_study_digests(
             diffs.append(f"non-calibration arm(s) in calibration run: {','.join(bad_cal)}")
 
     arms_plan = latest_spec.get("arms_plan") if isinstance(latest_spec.get("arms_plan"), dict) else None
+    # The caller only runs the per-trial guard for an explicit measurement.
+    # A missing kind must not fall through to the legacy digest-only check.
+    reader_plan = arms_plan and (arms_plan.get("invalid_reader_plan") or any(
+        "reader_pair" in arm for arm in arms_plan.get("native_arms", ())
+    ))
+    if reader_plan and obs_kind is None:
+        plan_ok = False
+        diffs.append("missing study_run_kind for reader comparison")
     if obs_kind == "measurement" and arms_plan is not None:
         locked_attempts = arms_plan.get("attempts")
         att_str = str(observed_attempts).strip() if observed_attempts is not None else ""
+        if reader_plan:
+            if arms_plan.get("invalid_reader_plan") or st not in ("study_locked", "calibrated", "running", "completed"):
+                plan_ok = False
+                diffs.append("invalid sealed reader_pair")
+            if obs_rev_str != str(rev) or not obs_rev:
+                rev_ok = False
+                diffs.append("missing or invalid study_revision for reader comparison")
+            if not att_str:
+                plan_ok = False
+                diffs.append("missing attempts for reader comparison")
         if locked_attempts is not None and att_str:
             if not att_str.isdigit() or int(att_str) != int(locked_attempts):
                 plan_ok = False

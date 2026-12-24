@@ -1,4 +1,4 @@
-"""Single-run Sandbox maintenance check. Only the new synthetic Sandbox can be changed."""
+"""Run-bound maintenance checks for disposable synthetic resources."""
 
 from __future__ import annotations
 
@@ -21,6 +21,19 @@ from cap_harbor.sandbox_lifecycle import IDLE_MINUTES, TrialSandbox
 def _require(condition):
     if not condition:
         raise ValueError("Unverified maintenance check")
+
+
+def _workspace(a):
+    _require(a.sandbox_check in ("cleanup-v1", "readers-v1") and a.dry_run == "false"
+             and a.suite == a.suite_digest == a.check_id == a.ontology_access == a.diagnose_lookup == ""
+             and re.fullmatch(r"/Volumes/[a-zA-Z_0-9]+/cap_evals/harbor_runs", a.volume)
+             and Path(a.code_dir).resolve() == Path(__file__).resolve().parents[1])
+    return ontology_access.job_workspace(
+        a.job_run_id, "cap-known-answer",
+        parameters={"sandbox_check": a.sandbox_check, "dry_run": "false", "suite": "", "suite_digest": "",
+                    "ontology_access": "", "check_id": "", "diagnose_lookup": ""},
+        trial_secret=a.trial_secret, trial_client_id=a.trial_client_id,
+    )
 
 
 def _running(w, a):
@@ -66,10 +79,14 @@ def _permit(w, a):
     permit = ontology_lookup._parse(raw)
     start, end = permit["issued_at"], permit["expires_at"]
     _require(permit == {
-        "purpose": "cleanup-v1", "workspace_id": str(w.get_workspace_id()), "job_id": str(job_id),
+        "purpose": a.sandbox_check, "workspace_id": str(w.get_workspace_id()), "job_id": str(job_id),
         "run_id": a.job_run_id, "issued_at": start, "expires_at": end,
     } and type(start) is int and type(end) is int and start <= time.time() < end <= start + 900)
     return end, (job_id, task_id)
+
+
+def _recheck(w, a, expires_at, attempt):
+    _require(_running(w, a) == attempt and time.time() < expires_at)
 
 
 def _counts(api) -> dict[str, int]:
@@ -101,6 +118,10 @@ def _exercise(api, expires_at: int) -> None:
             raise TimeoutError
     finally:
         _require(lease.release() == "released")
+    _confirm_removed(lease)
+
+
+def _confirm_removed(lease: TrialSandbox) -> None:
     _require(lease.delete_accepted)
     # List omits deleting resources. Only Get returning NOT_FOUND proves removal.
     deadline = time.monotonic() + 120
@@ -114,29 +135,33 @@ def _exercise(api, expires_at: int) -> None:
     raise TimeoutError
 
 
-def check(a) -> None:
-    """Return fixed aggregate counts only. Never expose raw SDK errors, names or command output."""
+@contextlib.contextmanager
+def _quiet():
     os.environ.update(HARBOR_TELEMETRY="0", LITELLM_LOCAL_MODEL_COST_MAP="True", DATABRICKS_CLI_DISABLE_TELEMETRY="1")
-    stage = "job_binding"
     # The standalone wheel task owns this process. SDK handlers may have
     # captured stderr before redirection and can print secrets in debug mode.
     previous = logging.root.manager.disable
     try:
-        logging.disable(logging.CRITICAL)
+        logging.disable(max(previous, logging.CRITICAL))
         with open(os.devnull, "w") as sink, contextlib.redirect_stderr(sink), contextlib.redirect_stdout(sink):
-            _require(a.sandbox_check == "cleanup-v1" and a.dry_run == "false"
-                     and a.suite == a.suite_digest == a.check_id == a.ontology_access == a.diagnose_lookup == ""
-                     and re.fullmatch(r"/Volumes/[a-zA-Z_0-9]+/cap_evals/harbor_runs", a.volume)
-                     and Path(a.code_dir).resolve() == Path(__file__).resolve().parents[1])
-            w = ontology_access.job_workspace(
-                a.job_run_id, "cap-known-answer",
-                parameters={"sandbox_check": "cleanup-v1", "dry_run": "false", "suite": "", "suite_digest": "",
-                            "ontology_access": "", "check_id": "", "diagnose_lookup": ""},
-                trial_secret=a.trial_secret, trial_client_id=a.trial_client_id,
-            )
+            yield
+    finally:
+        logging.disable(previous)
+
+
+def check(a) -> None:
+    """Return fixed aggregate counts only. Never expose raw SDK errors, names or command output."""
+    if a.sandbox_check == "readers-v1":
+        from cap_harbor import reader_smoke
+
+        return reader_smoke.check(a)
+    stage = "job_binding"
+    try:
+        with _quiet():
+            w = _workspace(a)
             stage = "permit"
             expires_at, attempt = _permit(w, a)
-            _require(_running(w, a) == attempt and time.time() < expires_at)
+            _recheck(w, a, expires_at, attempt)
             stage = "trial_identity"
             from harbor_job import verified_trial_client
 
@@ -150,7 +175,5 @@ def check(a) -> None:
             after = _counts(trial.sandbox)
     except Exception:
         raise RuntimeError(f"SANDBOX_CHECK_UNAVAILABLE: {stage}") from None
-    finally:
-        logging.disable(previous)
     summary = {"before": before, "after": after, "removed": 1, "idle_minutes": IDLE_MINUTES}
     print("CAP_SANDBOX_CHECK_V1 " + json.dumps(summary, sort_keys=True), flush=True)

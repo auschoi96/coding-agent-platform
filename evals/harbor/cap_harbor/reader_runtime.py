@@ -1,0 +1,173 @@
+"""Reader activation in a governed Harbor measurement. No privileged client in this process."""
+from __future__ import annotations
+
+import contextlib
+import re
+import time
+
+from databricks.sdk import WorkspaceClient
+from databricks.sdk.core import Config
+
+from cap_harbor import reader_policy as policy
+from cap_harbor.reader_policy import ReaderError, require
+from cap_harbor.sandbox_lifecycle import SandboxTransport
+
+
+def _binding(w, a, labels, arms):
+    require(re.fullmatch(r"job-[1-9][0-9]{0,18}", a.run_id))
+    run = policy.live_run(w, a.run_id[4:])
+    policy.live_harbor(run)
+    job = w.jobs.get(job_id=run.job_id)
+    params = policy.run_params(run)
+    catalog = a.results_table.split(".")[0]
+    req = policy.request_for(str(run.run_id), catalog, params)
+    runner_id = w.current_user.me().user_name
+    codex = a.agent == "codex"
+    require(job.job_id == run.job_id and policy.is_uuid(runner_id) and job.run_as_user_name == runner_id
+            and runner_id != a.trial_client_id and a.agent in ("codex", "claude-code")
+            and job.settings.name == ("cap-harbor-codex" if codex else "cap-harbor-regression"))
+    require(len(arms) == 2 and tuple(arm.name for arm in arms) == policy.SIDES
+            and all(arm.reader_pair == req.pair and arm.model == params["model"] for arm in arms)
+            and a.results_table == f"{catalog}.cap_evals.harbor_trials"
+            and a.volume == f"/Volumes/{catalog}/cap_evals/harbor_runs"
+            and all(params[key] == labels[key] for key in policy.FIELDS)
+            and params["suite"] == a.suite and params["arms"] == a.arms
+            and params["attempts"] == str(a.attempts) and params["n_concurrent"] == str(a.n_concurrent))
+    task, = (t for t in job.settings.tasks if t.task_key == "harbor")
+    whl = task.python_wheel_task
+    argv = whl.parameters
+    require(whl.package_name == "cap_kit_evals" and whl.entry_point == "run" and argv[0] == "evals/harbor/harbor_job.py")
+    for flag, value in (("--trial-client-id", a.trial_client_id), ("--trial-secret", a.trial_secret),
+                        ("--run-id", "job-{{job.run_id}}"), ("--volume", a.volume), ("--results-table", a.results_table),
+                        ("--arms", "{{job.parameters.arms}}"), ("--kit-commit", a.kit_commit)):
+        require(value and argv.count(flag) == 1 and argv[argv.index(flag) + 1] == value)
+    root = f"/Volumes/{catalog}/cap_gateway/clients/policies"
+    if codex:
+        require(a.agent_kwarg == ["reasoning_effort=high"] and params["reasoning_effort"] == "high"
+                and a.policy_tier == f"{root}/codex/{req.env}")
+    else:
+        require(params["agent"] == a.agent and a.developer_settings == f"{root}/claude/{req.env}/managed-settings.d")
+    return req, params, runner_id
+
+
+def job_workspace(a, study_labels, arms):
+    try:
+        w = WorkspaceClient(config=Config(auth_type="runtime", http_timeout_seconds=20, retry_timeout_seconds=3))
+        _binding(w, a, study_labels, arms)
+        return w
+    except Exception:
+        raise ReaderError() from None
+
+
+def _ready(w, req, started):
+    # The operator Job serializes leases. A stale status or another run's
+    # successful preflight can never substitute for our run-specific receipt.
+    deadline = started + 300
+    while time.monotonic() < deadline:
+        raw = policy.read(w, req.activation, optional=True, limit=2048)
+        if raw:
+            ticket = policy.decode(raw)
+            require(set(ticket) == {"version", "run", "pair", "lock", "expires", "readers"}
+                    and ticket["version"] == 1 and ticket["run"] == req.run
+                    and ticket["lock"] == req.lock and ticket["pair"] == req.pair)
+            return ticket
+        state = policy.read(w, req.status, optional=True, limit=2048)
+        if state:
+            doc = policy.decode(state)
+            if doc["state"] not in ("preparing", "checking"):
+                raise ReaderError(doc.get("issue", "approval"))
+        time.sleep(4)
+    raise ReaderError("timeout")
+
+
+def _check_ticket(ticket, profile, forbidden):
+    ids = ticket["readers"]
+    require(type(ticket["expires"]) is int and time.time() < ticket["expires"] <= profile["expires_at"]
+            and ticket["expires"] <= time.time() + profile["minutes"] * 60, "timeout")
+    require(isinstance(ids, list) and len(ids) == 2 and all(policy.is_uuid(i) for i in ids)
+            and len(set(ids)) == 2 and set(ids).isdisjoint(forbidden), "reader")
+    for client_id, role in zip(ids, profile["readers"]):
+        require(role.get("application_id", client_id) == client_id, "reader")
+
+
+def _clients(w, req, ticket):
+    # Only the approved controller may create these two expiring UC secrets.
+    # A recipe, Job parameter or file can never supply a secret name.
+    policy.live(w)
+    host = w.config.host.rstrip("/")
+    clients, creds = [], {}
+    for index, client_id in enumerate(ticket["readers"]):
+        secret = w.secrets_uc.get_secret(req.secret(index), include_value=True).effective_value
+        require(isinstance(secret, str) and secret.strip(), "reader")
+        client = WorkspaceClient(config=Config(host=host, client_id=client_id, client_secret=secret, auth_type="oauth-m2m",
+                                              scopes=list(policy.READER_SCOPES),
+                                              http_timeout_seconds=55, retry_timeout_seconds=1, http_adapter=SandboxTransport()))
+        me = client.current_user.me()
+        require(client.config.host.rstrip("/") == host and client.config.auth_type == "oauth-m2m"
+                and me.user_name == client_id and not me.roles and not client.config.group_id
+                and not any((g.display or "").lower() == "admins" for g in me.groups or []), "reader")
+        clients.append(client)
+        creds[policy.SIDES[index]] = (client_id, secret)
+    return tuple(clients), creds
+
+
+def _verify(w, req, params):
+    from pyspark.sql import SparkSession
+
+    return policy.verify_study(w, req, params, SparkSession.builder.getOrCreate())[0]
+
+
+@contextlib.contextmanager
+def acquire(w, a, study_labels, arms):
+    """Acquire once for the comparison. The control and treatment never share an environment."""
+    from cap_harbor.reader_checks import ReaderCheckError, check_pair
+
+    started = time.monotonic()
+    print("CAP_READER_ACCESS_V1 preparing", flush=True)
+    try:
+        req, params, runner = _binding(w, a, study_labels, arms)
+        profile = _verify(w, req, params)
+        require(policy.read(w, req.status, optional=True, limit=2048) is None)
+    except Exception:
+        raise ReaderError() from None
+
+    event = "approval"
+    try:
+        try:
+            req.notice(w, "open")
+            ticket = _ready(w, req, started)
+            event = "reader"
+            _check_ticket(ticket, profile, {runner, a.trial_client_id})
+            clients, creds = _clients(w, req, ticket)
+            event = "access"
+            check_pair(clients, warehouse_id=profile["warehouse_id"], witnessed_keys=True,
+                       tables=tuple(tuple(r["tables"]) for r in profile["readers"]),
+                       protected=tuple(profile["protected"]), domains=tuple(r["domain"] for r in profile["readers"]))
+            require(_verify(w, req, params) == profile and policy.decode(policy.read(w, req.activation)) == ticket)
+            require(_binding(w, a, study_labels, arms) == (req, params, runner))
+            require(time.time() < ticket["expires"], "timeout")
+            req.notice(w, "running", seconds=time.monotonic() - started)
+        except (ReaderError, ReaderCheckError) as exc:
+            event = exc.issue
+            raise ReaderError(event) from None
+        except Exception:
+            raise ReaderError(event) from None
+        print(f"CAP_READER_ACCESS_V1 verified seconds={int(time.monotonic() - started)}", flush=True)
+        event = "close"
+        yield creds
+        if time.time() >= ticket["expires"]:
+            event = "timeout"
+            raise ReaderError(event)
+        try:
+            require(policy.decode(policy.read(w, req.activation)) == ticket, "access")
+        except Exception:
+            event = "access"
+            raise ReaderError(event) from None
+    finally:
+        try:
+            req.notice(w, event)
+            print("CAP_READER_ACCESS_V1 cleanup_requested", flush=True)
+        except Exception:
+            # Recovery rechecks the live Job and deadline. A missing delivery
+            # cannot become a positive cleanup receipt.
+            raise ReaderError("cleanup") from None

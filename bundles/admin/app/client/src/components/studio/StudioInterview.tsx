@@ -1225,7 +1225,7 @@ export function StudioInterview({
                 : direct
                   ? 'Choose Save revised criteria to update this draft.'
                   : 'Resolve the issue in the proposal before saving.'
-              : `This page shows saved revision ${study?.revision_num}. Preparation is unavailable for separate readers.`}
+              : `This page shows saved revision ${study?.revision_num}. Review the reader access plan in the saved study.`}
           </p>
         )}
         {error && (

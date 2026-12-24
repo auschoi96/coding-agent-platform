@@ -1104,6 +1104,7 @@ def test_cap_benchmark_retention_job_is_standalone_daily_and_always_unpaused():
         "--staging-volume", "/Volumes/${var.catalog}/cap_evals/upload_inbox",
         "--table", "${var.catalog}.cap_evals.benchmark_examples",
         "--cassettes-volume", "/Volumes/${var.catalog}/cap_evals/mcp_cassettes",
+        "--reader-recovery", "${var.environment}",
     ]
     bundle = yaml.safe_load((REPO_ROOT / "bundles" / "evals" / "databricks.yml").read_text(encoding="utf-8"))
     assert not any("retention" in k for k in (bundle.get("variables") or {}))

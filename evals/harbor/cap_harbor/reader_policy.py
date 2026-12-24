@@ -1,0 +1,318 @@
+"""The approved data comparison contract, shared by the runner and the access Job.
+
+The policy in cap_ops.inputs is written by the operator. It never comes from
+a task, a prompt, a trial, a Job parameter or the app. The signed-in approver
+can consent to that exact profile, and cannot expand it. All paths below
+are derived from installed constants, validated slugs and digests.
+"""
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import re
+import time
+import uuid
+from dataclasses import dataclass
+
+from databricks.sdk.errors import NotFound
+from databricks.sdk.service import jobs
+
+from cap_harbor.study_receipts import _valid_reader_plan
+
+ISSUES = ("reader", "warehouse", "model", "tools", "isolation", "access", "approval", "cleanup", "timeout", "handoff")
+ID = re.compile(r"[1-9][0-9]{0,18}")
+PIN = re.compile(r"[a-f0-9]{64}")
+STUDY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
+IDENT = re.compile(r"[a-z][a-z0-9_]{0,127}")
+KIT_CATALOG = re.compile(r"[A-Za-z0-9_]{1,255}")
+ENV = re.compile(r"[a-z][a-z0-9-]{0,31}")
+SUITE = re.compile(r"envs/([a-z][a-z0-9-]{0,31})/suites/[a-z0-9][a-z0-9_-]{0,63}\.yaml")
+SIDES = ("current", "modeled-data")
+FIELDS = ("study_id", "study_revision", "value_card_digest", "study_lock_digest", "study_run_kind", "study_suite_digest")
+# Driver-side control plane only. Trials receive the Sandbox's own managed
+# identity. No group, token, Job, grant, storage or workspace-management scope.
+READER_SCOPES = ("sandbox", "sql:restricted-query", "unity-catalog:read")
+
+
+class ReaderError(RuntimeError):
+    """A safe category only. Never format a platform error or query result."""
+
+    def __init__(self, issue="approval"):
+        self.issue = issue if issue in ISSUES else "access"
+        super().__init__("Studio reader check stopped (" + self.issue + ")")
+
+
+def require(ok, issue="approval"):
+    if not ok:
+        raise ReaderError(issue)
+
+
+def _unique(items):
+    result = dict(items)
+    require(len(items) == len(result))
+    return result
+
+
+def decode(blob):
+    value = json.loads(blob, object_pairs_hook=_unique, parse_constant=lambda _: require(False))
+    require(isinstance(value, dict))
+    return value
+
+
+def encode(value):
+    return json.dumps(value, sort_keys=True, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode()
+
+
+def sha(blob):
+    return hashlib.sha256(blob).hexdigest()
+
+
+def read(w, path, *, optional=False, limit=65536):
+    try:
+        with w.files.download(path).contents as stream:
+            payload = stream.read(limit + 1)
+    except NotFound:
+        if optional:
+            return None
+        raise ReaderError() from None
+    require(payload and len(payload) <= limit)
+    return payload
+
+
+def write(w, path, doc, *, replace=False):
+    w.files.upload(path, io.BytesIO(encode(doc)), overwrite=replace)
+
+
+def is_uuid(s):
+    try:
+        return isinstance(s, str) and str(uuid.UUID(s)) == s
+    except ValueError:
+        return False
+
+
+def live(w):
+    require(os.getenv("DATABRICKS_RUNTIME_VERSION") and w.config.auth_type == "runtime"
+            and re.fullmatch(r"https://[A-Za-z0-9.-]+/?", w.config.host))
+
+
+def live_run(w, run_id):
+    live(w)
+    require(ID.fullmatch(run_id))
+    run = w.jobs.get_run(run_id=int(run_id))
+    state = run.status.state if run.status else None
+    legacy = run.state.life_cycle_state if run.state else None
+    require(run.run_id == int(run_id) and run.job_run_id in (None, run.run_id)
+            and run.run_type == jobs.RunType.JOB_RUN and type(run.job_id) is int and run.job_id > 0
+            and (state or legacy) and state in (None, jobs.RunLifecycleStateV2State.RUNNING)
+            and legacy in (None, jobs.RunLifeCycleState.RUNNING))
+    return run
+
+
+def live_harbor(run):
+    task, = (t for t in run.tasks or [] if t.task_key == "harbor")
+    current = task.status.state if task.status else None
+    legacy = task.state.life_cycle_state if task.state else None
+    require((current or legacy) and current in (None, jobs.RunLifecycleStateV2State.RUNNING)
+            and legacy in (None, jobs.RunLifeCycleState.RUNNING) and task.attempt_number in (None, 0)
+            and run.attempt_number in (None, 0) and run.trigger == jobs.TriggerType.ONE_TIME
+            and all(i.type == jobs.RepairHistoryItemType.ORIGINAL for i in getattr(run, "repair_history", None) or []))
+
+
+def run_params(run):
+    params = {p.name: p.default if p.value is None else p.value for p in run.job_parameters}
+    require(len(params) == len(run.job_parameters))
+    return params
+
+
+def validate_profile(raw, workspace, catalog, env, study_id, *, now=None):
+    """Keep in sync with server/studio-readers.ts. Reject unknown fields and partial permissions."""
+    policy = decode(raw.decode("utf-8"))
+    require(set(policy) == {"version", "workspace_id", "study_id", "suite", "model", "warehouse_id", "expires_at",
+                            "minutes", "readers", "protected"})
+    require(ID.fullmatch(workspace) and policy["workspace_id"] == workspace and KIT_CATALOG.fullmatch(catalog)
+            and ENV.fullmatch(env) and STUDY.fullmatch(study_id) and policy["study_id"] == study_id
+            and type(policy["version"]) is int and policy["version"] == 1)
+    require(re.fullmatch(r"[a-f0-9]{16}", policy["warehouse_id"]), "warehouse")
+    require(policy["model"] in {f"openai/{catalog}.cap_gateway.coding_astra", f"anthropic/{catalog}.cap_gateway.coding_default"},
+            "model")
+    suite = SUITE.fullmatch(policy["suite"])
+    require(suite and suite[1] == env)
+    require(type(policy["minutes"]) is int and 15 <= policy["minutes"] <= 240
+            and type(policy["expires_at"]) is int
+            and (now if now is not None else time.time()) + policy["minutes"] * 60 < policy["expires_at"] <= 9007199254740991,
+            "timeout")
+    readers = policy["readers"]
+    require(isinstance(readers, list) and len(readers) == 2)
+    names, ids = set(), set()
+    for spec in readers:
+        common = {"tables", "label", "domain"}
+        require(set(spec) in (common | {"application_id"}, common | {"temporary_group_id"}))
+        require(re.fullmatch(r"[A-Za-z][A-Za-z0-9 _-]{0,47}", spec["label"]) and
+                (spec["domain"] == "tools" or PIN.fullmatch(spec["domain"])))
+        if "application_id" in spec:
+            require(is_uuid(spec["application_id"]))
+            ids.add(spec["application_id"])
+        else:
+            require(ID.fullmatch(spec["temporary_group_id"]))
+            ids.add(spec["temporary_group_id"])
+        names.add(spec["label"].strip().lower())
+    require(len(names) == len(ids) == 2, "isolation")
+    visited = {catalog.lower(), "system", "hive_metastore", "samples"}
+    total = 0
+    for tables in (readers[0]["tables"], readers[1]["tables"], policy["protected"]):
+        require(isinstance(tables, list) and tables and len(set(tables)) == len(tables))
+        total += len(tables)
+        require(total <= 64)
+        for name in tables:
+            parts = name.split(".")
+            require(len(parts) == 3 and all(IDENT.fullmatch(t) for t in parts))
+        catalogs = {t.split(".")[0] for t in tables}
+        require(not (visited & catalogs) and (tables is policy["protected"] or len(catalogs) == 1), "isolation")
+        visited.update(catalogs)
+    return policy
+
+
+@dataclass(frozen=True)
+class Request:
+    catalog: str
+    env: str
+    run: str
+    study: str
+    revision: int
+    lock: str
+    pair: str
+
+    def __post_init__(self):
+        require(KIT_CATALOG.fullmatch(self.catalog) and ENV.fullmatch(self.env) and ID.fullmatch(self.run) and
+                STUDY.fullmatch(self.study) and type(self.revision) is int and self.revision > 0 and
+                PIN.fullmatch(self.lock) and PIN.fullmatch(self.pair))
+
+    @property
+    def root(self):
+        return f"/Volumes/{self.catalog}/cap_ops/inputs/_studio_readers/{self.env}"
+
+    @property
+    def status(self):
+        return f"{self.root}/status/{self.lock}-{self.pair}.json"
+
+    @property
+    def activation(self):
+        return f"{self.root}/leases/{self.run}.json"
+
+    @property
+    def approval(self):
+        return f"/Volumes/{self.catalog}/cap_evals/study_config/reader-approval-{self.lock}-{self.pair}.json"
+
+    def secret(self, index):
+        require(index in (0, 1))
+        return f"{self.catalog}.cap_evals.cap_studio_reader_{self.run}_{index}"
+
+    def notice(self, w, event, *, seconds=None):
+        require(event in ("open", "running", "close", *ISSUES))
+        if event == "open":
+            w.files.create_directory(inbox(self.catalog))
+        marker = {"version": 1}
+        if event == "running" and seconds is not None:
+            marker["seconds"] = max(0, int(seconds))
+        write(w, f"{inbox(self.catalog)}/{event}-{self.run}.json", marker)
+
+    def consent(self, owner):
+        return {"version": 1, "study_id": self.study, "revision": self.revision, "lock": self.lock, "pair": self.pair,
+                "owner": sha(owner.encode())}
+
+    def profile(self, w):
+        raw = read(w, f"{self.root}/profiles/{self.study}.json")
+        require(sha(raw) == self.pair)
+        return validate_profile(raw, str(w.get_workspace_id()), self.catalog, self.env, self.study)
+
+    def status_record(self, state, seconds=0, issue=None):
+        return {"version": 1, "lock": self.lock, "pair": self.pair, "revision": self.revision, "state": state,
+                "seconds": max(0, int(seconds)), **({"issue": issue} if issue in ISSUES else {})}
+
+
+def inbox(catalog):
+    require(KIT_CATALOG.fullmatch(catalog))
+    return f"/Volumes/{catalog}/cap_evals/harbor_runs/_studio_reader_events"
+
+
+def watch_folder(catalog):
+    require(KIT_CATALOG.fullmatch(catalog))
+    return f"/Volumes/{catalog}/cap_evals/harbor_runs/_studio_reader_watch"
+
+
+def arm_watch(w, catalog):
+    w.files.create_directory(watch_folder(catalog))
+    write(w, f"{watch_folder(catalog)}/{time.time_ns()}.json", {"version": 1})
+
+
+def request_recovery(w, table, env):
+    """Reuse the nightly retention run. Write one wake-up only if a lease was left behind."""
+    live(w)
+    catalog = table.split(".")[0]
+    require(ENV.fullmatch(env) and KIT_CATALOG.fullmatch(catalog) and table == catalog + ".cap_evals.benchmark_examples")
+    try:
+        outstanding = any(not f.is_directory and re.fullmatch(r"[1-9][0-9]{0,18}\.json", f.name)
+                          for f in w.files.list_directory_contents(f"/Volumes/{catalog}/cap_ops/inputs/_studio_readers/{env}/pending"))
+    except NotFound:
+        return
+    if outstanding:
+        write(w, f"{inbox(catalog)}/sweep-{time.time_ns()}.json", {"version": 1})
+
+
+def request_for(run_id, catalog, params):
+    suite = SUITE.fullmatch(params["suite"])
+    require(suite and params["study_run_kind"] == "measurement" and ID.fullmatch(params["study_revision"])
+            and PIN.fullmatch(params["value_card_digest"]) and PIN.fullmatch(params["study_suite_digest"])
+            and params.get("shipped_components") == "none" and params.get("variant") == "study:explicit-components"
+            and not any(params.get(k) for k in ("skills", "mcp_servers", "subagents_dir", "ontology_access",
+                                               "measurement_group", "pre_registered_claim", "change_ref")))
+    arms = json.loads(params["arms"], object_pairs_hook=_unique)
+    require(isinstance(arms, list) and len(arms) == 1)
+    return Request(catalog, suite[1], run_id, params["study_id"], int(params["study_revision"]),
+                   params["study_lock_digest"], arms[0]["reader_pair"])
+
+
+def check_seal(req, params, row, calibration):
+    """Match submitted settings to the latest sealed revision and independently stored controls."""
+    require(row["study_id"] == req.study and row["revision_num"] == req.revision
+            and row["status"] in {"study_locked", "calibrated", "running"}
+            and row["owner_user"] and row["study_locked_by"] == row["owner_user"])
+    plan = decode(row["arms_plan_json"])
+    require(_valid_reader_plan(plan, req.catalog + ".cap_evals.study_specs_v1"))
+    payload = {k: row[k] for k in ("value_card_digest", "metrics_json", "claims_matrix_json", "environment_json", "arms_plan_json")}
+    # The columns are saved as canonical JSON. Preserve their exact spelling, including decimal values.
+    require(req.lock == row["study_lock_digest"] == sha(encode(payload)) and
+            params["value_card_digest"] == row["value_card_digest"] == sha(row["value_card_json"].encode()))
+    execution = decode(row["purpose_brief_json"])["execution"]
+    codex = plan["job_key"] == "cap_harbor_codex"
+    require(execution["kind"] == "data" and execution["verification"] == "live_workspace"
+            and execution["harness"] == ("codex" if codex else "claude-code")
+            and decode(row["environment_json"])["mode"] == "default_ubuntu"
+            and decode(row["claims_matrix_json"])["suite_name"] == params["suite"]
+            and plan["current_model"] == params["model"] and plan["arms"][0]["reader_pair"] == req.pair
+            and json.loads(params["arms"], object_pairs_hook=_unique) == plan["arms"]
+            and str(plan["attempts"]) == params["attempts"] and str(plan["n_concurrent"]) == params["n_concurrent"]
+            and (not codex or params["reasoning_effort"] == "high"))
+    require(calibration["overall_trust_status"] in {"pass", "warn"}
+            and calibration["suite_digest"] == params["study_suite_digest"])
+    return row["owner_user"]
+
+
+def verify_study(w, req, params, spark):
+    from pyspark.sql import functions as F
+
+    profile = req.profile(w)
+    require(profile["model"] == params["model"] and profile["suite"] == params["suite"])
+    latest = (spark.table(req.catalog + ".cap_evals.study_specs_v1").where(F.col("study_id") == req.study)
+              .orderBy(F.col("revision_num").desc()).limit(2).collect())
+    require(latest and (len(latest) == 1 or latest[0].revision_num != latest[1].revision_num))
+    receipts = (spark.table(req.catalog + ".cap_evals.study_calibration_v1")
+                .where((F.col("study_id") == req.study) & (F.col("study_lock_digest") == req.lock)
+                       & (F.col("value_card_digest") == params["value_card_digest"]))
+                .orderBy(F.col("recorded_at").desc()).limit(2).collect())
+    require(receipts and (len(receipts) == 1 or receipts[0].recorded_at != receipts[1].recorded_at))
+    owner = check_seal(req, params, latest[0], receipts[0])
+    require(read(w, req.approval, limit=2048) == encode(req.consent(owner)))
+    return profile, owner

@@ -2,6 +2,8 @@
 // Inspect submitted keys before any CSV normalization or optional-field projection.
 export const STUDIO_MCP_SERVER = 'system.ai.genie_one_mcp';
 export const STUDIO_MCP_TOOLS = 'ontology_get_asset_info,ontology_list_domains,ontology_search';
+export const READER_ARM = 'modeled-data';
+export const READER_PIN = /^[0-9a-f]{64}$/;
 
 export function validOntologyDomain(value: unknown): value is string {
   return (
@@ -17,7 +19,11 @@ export const STUDIO_RUNTIME_IMAGE_RE =
 export const STUDIO_SDK_PACKAGE_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*==[0-9]+(?:\.[0-9]+){1,3}$/;
 
 export function hasStudioArmPins(arm: unknown): boolean {
-  return !!arm && typeof arm === 'object' && ('runtime_image' in arm || 'sdk_package' in arm || 'mcp_tools' in arm);
+  return (
+    !!arm &&
+    typeof arm === 'object' &&
+    ('runtime_image' in arm || 'sdk_package' in arm || 'mcp_tools' in arm || 'reader_pair' in arm)
+  );
 }
 
 const PLAN_KEYS = new Set([
@@ -97,6 +103,47 @@ export function studioArmPinError(
   if (plan.arms.length !== 1 || plan.shipped_components !== 'none')
     return "Use one isolated candidate with shipped_components set to 'none'.";
   const arm = plan.arms[0] as Record<string, unknown>;
+  // A paired data study varies only the approved data reader. In particular,
+  // never interpret a partial reader proposal as the existing tool-on/off test.
+  if ('reader_pair' in arm) {
+    const model =
+      typeof plan.current_model === 'string' &&
+      /^(openai|anthropic)\/([a-z0-9_]{1,255})\.cap_gateway\.([a-z][a-z0-9_]{0,99})$/.exec(plan.current_model);
+    if (
+      !model ||
+      (catalog !== undefined && catalog !== model[2]) ||
+      !(
+        (plan.job_key === 'cap_harbor_codex' &&
+          model[1] === 'openai' &&
+          model[3] === 'coding_astra' &&
+          plan.reasoning_effort === 'high') ||
+        (plan.job_key === 'cap_harbor_regression' &&
+          model[1] === 'anthropic' &&
+          model[3] === 'coding_default' &&
+          plan.reasoning_effort === undefined)
+      ) ||
+      Object.keys(plan).some(
+        (key) =>
+          ![
+            'job_key',
+            'current_model',
+            'reasoning_effort',
+            'attempts',
+            'n_concurrent',
+            'shipped_components',
+            'arms',
+          ].includes(key)
+      ) ||
+      Object.keys(arm).length !== 4 ||
+      typeof arm.reader_pair !== 'string' ||
+      !READER_PIN.test(arm.reader_pair) ||
+      arm.name !== READER_ARM ||
+      arm.mcp_servers !== STUDIO_MCP_SERVER ||
+      arm.mcp_tools !== STUDIO_MCP_TOOLS
+    )
+      return 'Use the approved reader pair, identical model and read-only Ontology tools with no other overrides.';
+    return null;
+  }
   if (typeof arm.name !== 'string' || arm.name === 'current' || !/^[a-z][a-z0-9-]{0,39}$/.test(arm.name))
     return 'Give the isolated candidate a valid name other than current.';
   if (Object.keys(plan).some((key) => !PLAN_KEYS.has(key)) || Object.keys(arm).some((key) => !ARM_KEYS.has(key)))

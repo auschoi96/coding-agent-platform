@@ -17,6 +17,7 @@ import type { StudySpecRevision, StudyDesign, StudyArmsPlan, StudyArmDraft } fro
 
 export type DiscoveryState = 'checked' | 'unavailable' | 'partial';
 export interface StudioInventory {
+  readers?: Pick<import('./studio-readers').ReaderReview, 'state' | 'issue' | 'minutes' | 'seconds'>;
   registry?: {
     state: DiscoveryState;
     matches: Array<{ name: string; tag: string; digest: string; accelerated: boolean }>;
@@ -173,10 +174,9 @@ export function offlineBlocker(study: StudyScope): string | null {
   return null;
 }
 
-// Both arms currently run as the same trial identity. The tool-on / tool-off
-// preset changes access to the tool, so it cannot isolate the data treatment.
-const DATA_COMPARISON_BLOCKER =
-  'Design only. Studio cannot yet run the same tools under separate data readers for these two setups.';
+// The offline generator cannot substitute a simulated answer for paired access
+// to live data. Use an enrolled reader pair and a verified benchmark.
+const DATA_COMPARISON_BLOCKER = 'Design only until the separate data readers and a verified benchmark are ready.';
 
 export function assessStudioReadiness(
   study: StudyScope,
@@ -188,11 +188,20 @@ export function assessStudioReadiness(
   const attempts = study.value_card?.planned_attempts ?? study.arms_plan?.attempts ?? null;
   const suggestedPlan = suggestInstalledSetup(study, inventory);
   const planned = study.arms_plan ?? suggestedPlan;
-  const setups = planned ? 1 + planned.arms.length : null;
+  const setups = planned
+    ? 1 + planned.arms.length
+    : execution.kind === 'data' && inventory.readers?.state === 'available'
+      ? 2
+      : null;
   const total = attempts && setups && taskCount ? taskCount * attempts * setups : null;
   const blocker = offlineBlocker(study);
   const reasons: string[] = [];
-  if (blocker) reasons.push(blocker);
+  if (blocker)
+    reasons.push(
+      execution.kind === 'data' && inventory.readers?.state === 'available'
+        ? 'Reader assignment found. Review the benchmark and access before measurement.'
+        : blocker
+    );
   if (!taskCount) reasons.push('There are no cases to verify yet.');
   // Only the installed suite listing can identify the exact remaining batch.
   // AgentSetup and prepareMissingTests check every missing row and the batch limit.
@@ -224,7 +233,7 @@ export function assessStudioReadiness(
           : 'I couldn’t verify access to a runnable version of ' + target + '.'
     );
   }
-  if (!planned) reasons.push('The setups to compare have not been verified.');
+  if (!planned && execution.kind !== 'data') reasons.push('The setups to compare have not been verified.');
   if (study.arms_plan && !study.arms_plan.baseline_only && hasRuntime && !needsRuntime)
     reasons.push('A runtime is specified. Version, execution and access still need verification.');
   if (ontologyRequested(study) && !suggestedPlan && !study.arms_plan)
@@ -251,8 +260,15 @@ export function assessStudioReadiness(
   else if (suite && suite.proofCount !== suite.taskCount)
     reasons.push('The installed benchmark still needs verification.');
   function describeNextAction() {
-    if (execution.kind === 'data')
-      return 'Save this draft for review. Before running, verify the benchmark version, matching facts, isolated readers and identical tools. Keep the independent answers private and available only to the grader.';
+    if (execution.kind === 'data') {
+      if (inventory.readers?.state === 'available')
+        return 'Review the two assigned readers. Confirm the benchmark and scoring rules, then approve temporary access separately.';
+      if (inventory.readers?.state === 'approved')
+        return 'Temporary access is approved for one measurement. Launch and runtime checks are separate.';
+      if (inventory.readers?.state === 'missing')
+        return 'Ask the workspace administrator to register a reader pair for this study. You can keep reviewing the design.';
+      return 'Verify the benchmark version, matching facts, isolated readers and identical tools. Keep the independent answers private and available only to the grader.';
+    }
     if (blocker) {
       if (suggestedPlan?.arms[0]?.runtime_image && execution.verification === 'clean_install')
         return 'I found a build image. Testing the customer’s installation still needs a separate clean environment. I can keep that goal or draft an output-only check.';
@@ -389,7 +405,7 @@ function matchesSdk(study: StudyScope, target: string | undefined, arm: StudyArm
 // for an executable, or waive the broker's deployment and spend checks.
 export function studioSetupError(study: StudyScope, plan: StudyArmsPlan): string | null {
   const declared = study.purpose_brief?.execution;
-  if (declared?.kind === 'data') return DATA_COMPARISON_BLOCKER;
+  if (declared?.kind === 'data' && !plan.arms?.[0]?.reader_pair) return DATA_COMPARISON_BLOCKER;
   const intent = studioExecution(study);
   const nativeError = nativeSetupError(study, plan);
   if (nativeError) return nativeError;

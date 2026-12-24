@@ -4,11 +4,15 @@ import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
 import type { ApiCall, AsUser, SqlRunner } from '@app/server/install-record';
 import type { AppActionsEnv, KitEnv } from '@app/server/kit';
+import { VolumeReadError } from '@app/server/volume-stream';
+import { readerApproval } from '@app/server/studio-readers';
+import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
 import type {
   StudyArmsPlan,
   StudyClaimsMatrix,
   StudyEnvironmentSpec,
   StudyMetricTemplateSpec,
+  StudyPurposeBrief,
   StudyValueCard,
 } from '@app/shared/study-types';
 import { computeStudyLockDigest, computeValueCardDigest } from '@app/server/studies';
@@ -30,6 +34,8 @@ const ALT_SUITE_DIGEST = 'd'.repeat(64);
 const DEFAULT_MODEL = 'anthropic/test_cat.cap_gateway.coding_default';
 const ALT_MODEL = 'anthropic/test_cat.cap_gateway.coding_alt';
 const CODEX_MODEL = 'openai/test_cat.cap_gateway.coding_default';
+const ASTRA_SERVICE = 'test_cat.cap_gateway.coding_astra';
+const APPROVER = 'approver@example.com';
 const DEFAULT_SUITE = 'suites/smoke.yaml';
 
 const TEST_ENV: KitEnv & { warehouse: string } = {
@@ -39,7 +45,7 @@ const TEST_ENV: KitEnv & { warehouse: string } = {
   probeAppId: 'probe-1',
   evalAppId: EVAL_APP_ID,
   workspaceUrl: 'https://example.databricks.com',
-  warehouse: 'wh-123',
+  warehouse: '0123456789abcdef',
   workspaceId: '123',
 };
 
@@ -69,6 +75,9 @@ interface SealedFixture {
   arms_plan: StudyArmsPlan;
   value_card_digest: string;
   study_lock_digest: string;
+  purpose_brief: StudyPurposeBrief | null;
+  owner_user: string;
+  study_locked_by: string;
 }
 
 function makeSealedStudy(
@@ -157,6 +166,9 @@ function makeSealedStudy(
     arms_plan,
     value_card_digest,
     study_lock_digest,
+    purpose_brief: null,
+    owner_user: APPROVER,
+    study_locked_by: APPROVER,
   };
 }
 
@@ -176,6 +188,8 @@ function createStudyHarness(
     getCalibration?: () => CalReceiptFixture | null;
     getCalibrations?: () => CalReceiptFixture[];
     putStudioClaim?: ActionRoutesDeps['putStudioClaim'];
+    readReaderFile?: ActionRoutesDeps['readReaderFile'];
+    readSuiteBytes?: ActionRoutesDeps['readSuiteBytes'];
     dailySpend?: number[];
     activeRuns?: boolean[];
     loseResponse?: boolean;
@@ -196,7 +210,7 @@ function createStudyHarness(
   const studySqlQueries: Array<{ tbl: string; statement: string; params: Record<string, string> }> = [];
 
   const oboRunSql: SqlRunner = vi.fn((statement: string, params: Record<string, string> = {}) => {
-    if (/SELECT\s+current_user\(\)/i.test(statement)) return Promise.resolve([['approver@example.com']]);
+    if (/SELECT\s+current_user\(\)/i.test(statement)) return Promise.resolve([[APPROVER]]);
     if (/is_account_group_member/i.test(statement)) return Promise.resolve([['true']]);
     if (/read_files\(/i.test(statement) && /kill-switch\.json/i.test(statement)) {
       return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
@@ -218,7 +232,11 @@ function createStudyHarness(
                 agent: 'CODING_AGENT_CODEX',
                 config: {
                   models: {
-                    model_services: ['test_cat.cap_gateway.coding_default', 'test_cat.cap_gateway.coding_alt'],
+                    model_services: [
+                      'test_cat.cap_gateway.coding_default',
+                      'test_cat.cap_gateway.coding_alt',
+                      ASTRA_SERVICE,
+                    ],
                   },
                 },
               },
@@ -250,6 +268,9 @@ function createStudyHarness(
           JSON.stringify(spec.environment),
           JSON.stringify(spec.arms_plan),
           spec.study_lock_digest,
+          JSON.stringify(spec.purpose_brief),
+          spec.owner_user,
+          spec.study_locked_by,
         ])
       );
     }
@@ -326,6 +347,8 @@ function createStudyHarness(
 
   registerActionRoutes(app, asUser, TEST_ENV, {
     putStudioClaim: opts.putStudioClaim,
+    readReaderFile: opts.readReaderFile,
+    readSuiteBytes: opts.readSuiteBytes,
     spApiCall,
     oboApiCall: (method, path, query, body) => {
       if (path.includes('/software-artifacts/')) throw new Error('Registry metadata is unavailable OBO');
@@ -864,6 +887,435 @@ describe('Once-only Studio launches', () => {
     });
     return { putStudioClaim, saved };
   }
+
+  describe('Controlled data comparisons', () => {
+    const suite = 'envs/dev/suites/orders.yaml';
+    const root = '/Volumes/test_cat/cap_ops/inputs/_studio_readers/dev';
+    const applicationId = '44444444-5555-6666-7777-888888888888';
+    const groupId = '98765432101234567';
+    const phases = ['check', 'calibration', 'measurement'] as const;
+
+    function readerStudy(harness: 'codex' | 'claude-code' = 'codex', profileChanges: Record<string, unknown> = {}) {
+      const codex = harness === 'codex';
+      const model = codex ? 'openai/' + ASTRA_SERVICE : DEFAULT_MODEL;
+      const job_key = codex ? 'cap_harbor_codex' : 'cap_harbor_regression';
+      const sealed = makeSealedStudy({
+        suite_name: suite,
+        job_key,
+        current_model: model,
+        n_concurrent: 2,
+        explicitComponents: true,
+      });
+      sealed.purpose_brief = {
+        summary: 'Compare answers from current and modeled orders.',
+        execution: { kind: 'data', verification: 'live_workspace', harness },
+        pillars: [],
+        citations: [],
+        out_of_scope: [],
+      };
+      const profile = {
+        version: 1,
+        study_id: sealed.study_id,
+        workspace_id: TEST_ENV.workspaceId,
+        warehouse_id: TEST_ENV.warehouse,
+        suite,
+        model,
+        expires_at: Math.floor(Date.now() / 1000) + 3660,
+        minutes: 60,
+        readers: [
+          { label: 'Current', application_id: applicationId, tables: ['original.sales.orders'], domain: 'tools' },
+          { label: 'Modeled', temporary_group_id: groupId, tables: ['modeled.sales.orders'], domain: 'a'.repeat(64) },
+        ],
+        protected: ['grading.private.answers'],
+        ...profileChanges,
+      };
+      const bytes = Buffer.from(JSON.stringify(profile) + '\n');
+      const pair = createHash('sha256').update(bytes).digest('hex');
+      const arm = {
+        name: 'modeled-data',
+        mcp_servers: STUDIO_MCP_SERVER,
+        mcp_tools: STUDIO_MCP_TOOLS,
+        reader_pair: pair,
+      };
+      sealed.arms_plan.arms = [arm];
+      if (codex) sealed.arms_plan.reasoning_effort = 'high';
+      sealed.study_lock_digest = computeStudyLockDigest(sealed);
+      const approval = readerApproval(TEST_ENV, sealed, pair);
+      const profilePath = root + '/profiles/' + sealed.study_id + '.json';
+      const statusPath = root + '/status/' + sealed.study_lock_digest + '-' + pair + '.json';
+      const files = new Map([
+        [profilePath, bytes],
+        [approval.path, approval.body],
+      ]);
+      const readReaderFile = vi.fn<NonNullable<ActionRoutesDeps['readReaderFile']>>((path, limit) => {
+        const file = files.get(path);
+        if (!file)
+          return Promise.reject(new VolumeReadError('missing_file', 404, 'Missing fixture', 'Check the profile.'));
+        if (file.length > limit) throw new Error('Reader file exceeds the requested limit.');
+        return Promise.resolve(file);
+      });
+      const store = storage();
+      const broker = () =>
+        createStudyHarness({
+          getStudy: () => sealed,
+          getCalibration,
+          putStudioClaim: store.putStudioClaim,
+          readReaderFile,
+          readSuiteBytes: (path) =>
+            path === 'evals/harbor/' + suite ? 'tasks:\n  - path: tasks/custom/orders\n' : null,
+        });
+      const binding = {
+        study_id: sealed.study_id,
+        study_revision: sealed.revision_num,
+        value_card_digest: sealed.value_card_digest,
+        study_lock_digest: sealed.study_lock_digest,
+      };
+      const common = {
+        ...binding,
+        job_key,
+        suite,
+        model,
+        attempts: 3,
+        n_concurrent: 2,
+        shipped_components: 'none',
+        ...(codex && { reasoning_effort: 'high' }),
+      };
+      const requests = {
+        check: { ...check, params: { ...binding, job_key: 'cap_known_answer', suite } },
+        calibration: {
+          ...calibration,
+          params: { ...common, arms: calibration.params.arms, calibration_mode: true, study_run_kind: 'calibration' },
+        },
+        measurement: {
+          ...measurement,
+          params: { ...common, arms: [arm], study_run_kind: 'measurement', study_suite_digest: CAL_SUITE_DIGEST },
+        },
+      };
+      return {
+        ...store,
+        broker,
+        requests,
+        sealed,
+        binding,
+        arm,
+        pair,
+        files,
+        profilePath,
+        approval,
+        statusPath,
+        readReaderFile,
+      };
+    }
+
+    type ReaderFixture = ReturnType<typeof readerStudy>;
+    type ReaderHarness = ReturnType<typeof createStudyHarness>;
+
+    function expectNoLaunch(f: ReaderFixture, h: ReaderHarness) {
+      expect(h.oboRunSql).not.toHaveBeenCalledWith(expect.stringMatching(/COALESCE\(SUM\(/i), expect.anything());
+      expect(h.auditInserts).toHaveLength(0);
+      expect(f.putStudioClaim).not.toHaveBeenCalled();
+      expect(h.spApiCall).not.toHaveBeenCalled();
+      expect(h.runNowCalls).toHaveLength(0);
+    }
+
+    function changeApproval(f: ReaderFixture, patch: Record<string, unknown>) {
+      const record = JSON.parse(f.approval.body.toString()) as Record<string, unknown>;
+      f.files.set(f.approval.path, Buffer.from(JSON.stringify({ ...record, ...patch })));
+    }
+
+    // Compare a fresh review with a previously signed one after the same change.
+    async function expectBlocked(
+      f: ReaderFixture,
+      change: (fixture: ReaderFixture) => void,
+      phase: (typeof phases)[number] = 'measurement'
+    ) {
+      const h = f.broker();
+      const request = f.requests[phase];
+      const prep = await h.callRoute(prepare, request);
+      expect(prep.status, String(prep.body.error)).toBe(200);
+      vi.mocked(h.oboRunSql).mockClear();
+      vi.mocked(h.spApiCall).mockClear();
+      change(f);
+      const denied = await h.callRoute(prepare, request);
+      const drift = await h.callRoute(confirm, {
+        confirm_token: prep.body.confirm_token,
+        acknowledge_unknown_cost: true,
+      });
+      expect([denied.status, drift.status]).toEqual([409, 409]);
+      expect(denied.body.confirm_token).toBeUndefined();
+      expect(denied.body.error).toMatch(/reader approval/i);
+      expect(drift.body.code).toBe('STUDY_PLAN_DRIFT');
+      expect(drift.body.error).toMatch(/reader approval/i);
+      expectNoLaunch(f, h);
+    }
+
+    describe.each(['codex', 'claude-code'] as const)('%s', (harness) => {
+      it.each(phases)('signs and dispatches %s with only the reviewed inputs', async (phase) => {
+        const f = readerStudy(harness);
+        const h = f.broker();
+        const sign = vi.spyOn(h.confirmStore, 'sign');
+        const request = f.requests[phase];
+        const prep = await h.callRoute(prepare, request);
+        expect(prep.status, String(prep.body.error)).toBe(200);
+        expect(f.putStudioClaim).not.toHaveBeenCalled();
+        expect(h.auditInserts).toHaveLength(0);
+        expect(h.runNowCalls).toHaveLength(0);
+        const measuring = phase === 'measurement';
+        const checking = phase === 'check';
+        const arms = measuring ? [f.arm] : checking ? [] : calibration.params.arms;
+        const binding = {
+          ...f.binding,
+          study_run_kind: measuring ? 'measurement' : 'calibration',
+          ...(measuring && { study_suite_digest: CAL_SUITE_DIGEST }),
+        };
+        const [signed] = sign.mock.calls[0];
+        expect(signed.study_binding).toStrictEqual(binding);
+        expect(h.studySqlQueries[0].statement).toMatch(
+          /study_lock_digest,\s*purpose_brief_json,\s*owner_user,\s*study_locked_by/i
+        );
+        expect(prep.body.card).toMatchObject({
+          arms,
+          studio_once: true,
+          study_binding: binding,
+          params_sha256: signed.params_sha256,
+        });
+        if (measuring) {
+          expect(signed.validated_params?.arms).toStrictEqual(arms);
+          expect(signed.params_summary).toContain('isolated_readers=' + f.pair);
+        } else {
+          expect(JSON.stringify([signed, prep.body.card])).not.toContain(f.pair);
+        }
+        const result = await h.callRoute(confirm, {
+          confirm_token: prep.body.confirm_token,
+          acknowledge_unknown_cost: true,
+        });
+        expect(result.status, String(result.body.error)).toBe(200);
+        expect(h.runNowCalls).toHaveLength(1);
+        const [run] = h.runNowCalls;
+        expect(run.job_id).toBe(checking ? 9001 : harness === 'codex' ? 4002 : 4001);
+        expect(run.idempotency_token).toMatch(/^[a-f0-9]{64}$/);
+        if (checking) {
+          expect(run.job_parameters).toStrictEqual({ suite, dry_run: 'false' });
+        } else {
+          const params = run.job_parameters as Record<string, string>;
+          expect({ ...params, arms: JSON.parse(params.arms) as unknown }).toStrictEqual({
+            ...binding,
+            study_revision: String(binding.study_revision),
+            suite,
+            arms,
+            attempts: '3',
+            n_concurrent: '2',
+            model: f.sealed.arms_plan.current_model,
+            shipped_components: 'none',
+            variant: 'study:explicit-components',
+            ...(harness === 'codex' && { reasoning_effort: 'high' }),
+          });
+        }
+        expect(f.putStudioClaim).toHaveBeenCalledTimes(1);
+        expect(JSON.parse([...f.saved.values()][0].toString())).toStrictEqual({
+          actionId: result.body.action_id,
+          paramsDigest: signed.params_sha256,
+        });
+        expect(h.auditInserts.map((row) => row.status)).toEqual(['started', 'succeeded']);
+        expect(h.auditInserts.map((row) => row.params_summary)).toEqual([signed.params_summary, signed.params_summary]);
+        for (const path of [f.profilePath, f.approval.path, f.statusPath]) {
+          expect(f.readReaderFile.mock.calls.filter(([file]) => file === path)).toHaveLength(2);
+        }
+        const exposed = JSON.stringify([signed, prep.body.card, run, h.auditInserts, result.body]);
+        for (const value of [
+          applicationId,
+          groupId,
+          'original.sales.orders',
+          'modeled.sales.orders',
+          'grading.private.answers',
+        ]) {
+          expect(exposed).not.toContain(value);
+        }
+      });
+    });
+
+    it('reserves the measurement once across independently signed manual and guided reviews', async () => {
+      const f = readerStudy();
+      const first = f.broker();
+      const second = f.broker();
+      const { action_name, params } = f.requests.measurement;
+      const manual = await first.callRoute(prepare, { action_name, params });
+      const guided = await second.callRoute(prepare, f.requests.measurement);
+      expect([manual.status, guided.status]).toEqual([200, 200]);
+      expect(f.saved.size).toBe(0);
+      const launch = await first.callRoute(confirm, {
+        confirm_token: manual.body.confirm_token,
+        acknowledge_unknown_cost: true,
+      });
+      expect(launch.status).toBe(200);
+      expect(first.runNowCalls[0].idempotency_token).toMatch(/^[a-f0-9]{64}$/);
+      const duplicate = await second.callRoute(confirm, {
+        confirm_token: guided.body.confirm_token,
+        acknowledge_unknown_cost: true,
+      });
+      expect(duplicate.status).toBe(503);
+      expect(f.putStudioClaim).toHaveBeenCalledTimes(2);
+      expect(f.saved.size).toBe(1);
+      expect(second.runNowCalls).toHaveLength(0);
+    });
+
+    it.each(phases)('requires an unused owner approval for %s before spend, audit or dispatch', async (phase) => {
+      await expectBlocked(readerStudy(), (f) => f.files.delete(f.approval.path), phase);
+      await expectBlocked(readerStudy(), (f) => changeApproval(f, { owner: '0'.repeat(64) }), phase);
+    });
+
+    const changes: [string, (f: ReaderFixture) => void][] = [
+      ['missing profile', (f) => f.files.delete(f.profilePath)],
+      [
+        'different profile bytes',
+        (f) => f.files.set(f.profilePath, Buffer.concat([f.files.get(f.profilePath)!, Buffer.from('\n')])),
+      ],
+      ['approval for a different pair', (f) => changeApproval(f, { pair: ALT_SUITE_DIGEST })],
+      ['approval for another lock', (f) => changeApproval(f, { lock: ALT_SUITE_DIGEST })],
+      ['approval for an older revision', (f) => changeApproval(f, { revision: f.sealed.revision_num - 1 })],
+      ['unexpected approval field', (f) => changeApproval(f, { application_id: applicationId })],
+      [
+        'a different owner with their own valid approval',
+        (f) => {
+          f.sealed.owner_user = 'other@example.com';
+          f.sealed.study_locked_by = f.sealed.owner_user;
+          const approval = readerApproval(TEST_ENV, f.sealed, f.pair);
+          f.files.set(approval.path, approval.body);
+        },
+      ],
+      [
+        'different sealer',
+        (f) => {
+          f.sealed.study_locked_by = 'other@example.com';
+        },
+      ],
+      [
+        'different requested harness',
+        (f) => {
+          f.sealed.purpose_brief!.execution!.harness = 'claude-code';
+        },
+      ],
+      [
+        'missing data purpose',
+        (f) => {
+          f.sealed.purpose_brief = null;
+        },
+      ],
+      [
+        'already released readers',
+        (f) =>
+          f.files.set(
+            f.statusPath,
+            Buffer.from(
+              JSON.stringify({
+                version: 1,
+                pair: f.pair,
+                revision: f.sealed.revision_num,
+                lock: f.sealed.study_lock_digest,
+                state: 'released',
+              })
+            )
+          ),
+      ],
+    ];
+    it.each(changes)('stops preparation and confirmation for %s', async (_label, change) => {
+      await expectBlocked(readerStudy(), change);
+    });
+
+    it('requires an explicit native harness even for the default Claude profile', async () => {
+      await expectBlocked(readerStudy('claude-code'), (f) => {
+        Object.assign(f.sealed.purpose_brief!.execution!, { harness: 'unknown' });
+      });
+    });
+
+    it('requires the entire access window to fit, even while the signed review is still fresh', async () => {
+      const now = Date.now();
+      const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+      try {
+        await expectBlocked(readerStudy(), () => clock.mockReturnValue(now + 60_000));
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it.each([
+      { warehouse_id: 'fedcba9876543210' },
+      { workspace_id: '777' },
+      { suite: 'envs/dev/suites/other.yaml' },
+      { application_id: applicationId },
+    ])('refuses an invalid profile even with matching bytes in the lock and approval (%j)', async (changes) => {
+      const f = readerStudy('codex', changes);
+      const h = f.broker();
+      const denied = await h.callRoute(prepare, f.requests.measurement);
+      expect(denied.status).toBe(409);
+      expect(denied.body.error).toMatch(/reader approval/i);
+      expect(denied.body.confirm_token).toBeUndefined();
+      expectNoLaunch(f, h);
+    });
+
+    it('checks the submitted digest and harness against the approved lock before spending', async () => {
+      const f = readerStudy();
+      const h = f.broker();
+      const request = f.requests.measurement;
+      const other = { ...request, params: { ...request.params, arms: [{ ...f.arm, reader_pair: ALT_SUITE_DIGEST }] } };
+      const digest = await h.callRoute(prepare, other);
+      expect(digest.status).toBe(409);
+      expect(digest.body.error).toMatch(/candidate arms/i);
+      const { reasoning_effort: _effort, ...common } = request.params;
+      const harness = await h.callRoute(prepare, {
+        ...request,
+        params: { ...common, job_key: 'cap_harbor_regression', model: DEFAULT_MODEL },
+      });
+      expect(harness.status).toBe(409);
+      expect(harness.body.error).toMatch(/job_key mismatch/i);
+      expectNoLaunch(f, h);
+    });
+
+    it('refuses client-selected identities, unknown fields and malformed reader pins before study lookup', async () => {
+      const f = readerStudy();
+      const h = f.broker();
+      const { measurement: request } = f.requests;
+      for (const override of [
+        { application_id: applicationId },
+        { temporary_group_id: groupId },
+        { reader_name: 'other' },
+      ]) {
+        for (const launch of Object.values(f.requests)) {
+          const response = await h.callRoute(prepare, { ...launch, params: { ...launch.params, ...override } });
+          expect(response.status).toBe(400);
+        }
+        const params = { ...request.params, arms: [{ ...f.arm, ...override }] };
+        expect((await h.callRoute(prepare, { ...request, params })).status).toBe(400);
+      }
+      for (const reader_pair of ['A'.repeat(64), 'a'.repeat(63), '', null]) {
+        const params = { ...request.params, arms: [{ ...f.arm, reader_pair }] };
+        expect((await h.callRoute(prepare, { ...request, params })).status).toBe(400);
+      }
+      expect(h.studySqlQueries).toHaveLength(0);
+      expect(f.readReaderFile).not.toHaveBeenCalled();
+      expectNoLaunch(f, h);
+    });
+
+    it.each([{ reader_pair: ALT_SUITE_DIGEST }, { application_id: applicationId }, { temporary_group_id: groupId }])(
+      'refuses reader overrides at confirmation (%j)',
+      async (override) => {
+        const f = readerStudy();
+        const h = f.broker();
+        const prep = await h.callRoute(prepare, f.requests.measurement);
+        expect(prep.status).toBe(200);
+        vi.mocked(h.oboRunSql).mockClear();
+        vi.mocked(h.spApiCall).mockClear();
+        const denied = await h.callRoute(confirm, {
+          confirm_token: prep.body.confirm_token,
+          acknowledge_unknown_cost: true,
+          ...override,
+        });
+        expect(denied.status).toBe(400);
+        expectNoLaunch(f, h);
+      }
+    );
+  });
+
   it('reviews four workers for calibration only and reserves the same launch across worker counts', async () => {
     const sealed = makeSealedStudy({ n_concurrent: 2 });
     const { putStudioClaim, saved } = storage();
@@ -994,16 +1446,18 @@ describe('Once-only Studio launches', () => {
     expect(putStudioClaim).toHaveBeenCalledTimes(1);
     expect(h.runNowCalls).toHaveLength(1);
   });
-  it('separates the three decisions, preserves manual repeats and never forwards a client-selected idempotency token', async () => {
+  it('separates the three decisions, preserves manual repeats and rejects a client-selected idempotency token', async () => {
     const { putStudioClaim, saved } = storage();
     const h = createStudyHarness({ getStudy, getCalibration, putStudioClaim });
     for (const request of [check, calibration, measurement]) {
       const card = await h.callRoute(prepare, request);
-      const receipt = await h.callRoute(confirm, {
-        confirm_token: card.body.confirm_token,
-        studio_once: true,
-        idempotency_token: 'ignore-this',
-      });
+      const consent = { confirm_token: card.body.confirm_token, studio_once: true };
+      const before = h.runNowCalls.length;
+      const override = await h.callRoute(confirm, { ...consent, idempotency_token: 'ignore-this' });
+      expect(override.status).toBe(400);
+      expect(h.runNowCalls).toHaveLength(before);
+      expect(putStudioClaim).toHaveBeenCalledTimes(before);
+      const receipt = await h.callRoute(confirm, consent);
       expect(receipt.status).toBe(200);
     }
     expect(saved.size).toBe(3);

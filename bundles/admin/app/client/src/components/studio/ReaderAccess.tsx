@@ -1,0 +1,588 @@
+import { useContext, useEffect, useLayoutEffect, useReducer, useRef, useState } from 'react';
+import { Button } from '@databricks/appkit-ui/react';
+import { escapeInvisibleChars } from '@/lib/assistant';
+import { AUTH_FAILURE_EVENT, KitContext } from '@/lib/kit';
+import { installedStudyTasks } from '@/lib/studio-operations';
+import { setupSuiteUrl } from '@/lib/studio-setup';
+import { useStudioVisibility } from '@/lib/studio-visibility';
+import { validateStep7ArmsPlanClient } from '@/lib/studies';
+import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
+import { studioArmPinError } from '../../../../shared/studio-arm-pins';
+import { READER_PERMISSIONS, type ReaderReview } from '../../../../shared/studio-readers';
+import { studioSetupError } from '../../../../shared/studio-readiness';
+import { canonicalJsonStringify, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
+
+interface Props {
+  study: StudySpecRevision;
+  disabled: boolean;
+  watching?: boolean;
+  onLock?: () => void;
+  onReviewCases?: () => void;
+  onSeal?: (plan: StudyArmsPlan) => void;
+  onApproved?: () => void;
+}
+
+const status = {
+  missing: 'No reader profile is registered for this study.',
+  unavailable: 'Studio couldn’t verify the reader profile.',
+  expired: 'The registration has expired or has too little time left for the full access window.',
+  changed: 'The registered readers or comparison settings no longer match this study.',
+  available: 'Two readers are registered for review.',
+  approved: 'Temporary access approved for one measurement. Launch requires separate confirmation.',
+  preparing: 'Preparing temporary reader access.',
+  checking: 'Checking each reader’s access and isolation.',
+  running: 'Measurement in progress.',
+  cleaning: 'Removing temporary access. Cleanup is still in progress.',
+  released: 'Temporary access released.',
+  attention: 'Cleanup is incomplete. Ask an admin to check remaining grants and reader accounts now.',
+  blocked: 'Reader access is blocked. Check with an admin before trying another measurement.',
+} satisfies Record<ReaderReview['state'], string>;
+
+const diagnosis = {
+  reader: 'A reader identity could not be verified.',
+  warehouse: 'Check access to the SQL warehouse.',
+  model: 'Check access to the selected model service.',
+  tools: 'The required read-only Ontology tools could not be verified.',
+  isolation: 'Studio could not verify that each reader sees only its assigned data.',
+  access: 'The required data access could not be verified.',
+  approval: 'The approval is missing or no longer valid for this measurement.',
+  cleanup: 'Removal of temporary access has not been verified.',
+  timeout: 'The time limit was reached. Verify cleanup before continuing.',
+  handoff: 'Studio could not confirm the handoff to the measurement. Check its status before retrying.',
+} satisfies Record<NonNullable<ReaderReview['issue']>, string>;
+
+const permissions = {
+  warehouse: 'warehouse use',
+  catalog: 'kit catalog use',
+  schema: 'Gateway schema use',
+  model: 'model execution',
+} as const;
+
+type Profile = ReaderReview &
+  Required<Pick<ReaderReview, 'plan' | 'pair' | 'suite' | 'readers' | 'warehouse' | 'minutes' | 'expiresAt'>>;
+
+function hasProfile(review: ReaderReview): review is Profile {
+  const { readers, plan, pair, suite, warehouse, minutes, expiresAt } = review;
+  const named = (value: unknown) => typeof value === 'string' && value.trim().length > 0;
+  return !!(
+    pair &&
+    plan?.arms?.[0]?.reader_pair === pair &&
+    !studioArmPinError(plan) &&
+    named(suite) &&
+    named(warehouse) &&
+    minutes &&
+    Number.isSafeInteger(minutes) &&
+    minutes > 0 &&
+    expiresAt &&
+    Number.isSafeInteger(expiresAt) &&
+    expiresAt > 0 &&
+    Number.isFinite(new Date(expiresAt * 1000).getTime()) &&
+    Array.isArray(readers) &&
+    readers.length === 2 &&
+    readers.every(
+      (side) =>
+        named(side?.label) &&
+        named(side.catalog) &&
+        Number.isInteger(side.objects) &&
+        side.objects > 0 &&
+        (side.mode === 'existing' || side.mode === 'temporary')
+    ) &&
+    readers[0].catalog !== readers[1].catalog
+  );
+}
+
+function matchesSeal(review: Profile, study: StudySpecRevision) {
+  return Boolean(
+    study.study_lock_digest &&
+      study.claims_matrix?.suite_name === review.suite &&
+      canonicalJsonStringify(study.arms_plan) === canonicalJsonStringify(review.plan)
+  );
+}
+
+function profileDeadline(review: Profile) {
+  // The entire measurement window must fit before the registration expires.
+  return (review.expiresAt - review.minutes * 60) * 1000;
+}
+
+function Timestamp({ seconds }: { seconds: number }) {
+  const date = new Date(seconds * 1000);
+  return <time dateTime={date.toISOString()}>{date.toLocaleString(undefined, { timeZoneName: 'short' })}</time>;
+}
+
+function LastChecked() {
+  const [checkedAt] = useState(() => Math.floor(Date.now() / 1000));
+  return (
+    <p className="text-xs text-muted-foreground tabular-nums">
+      Last checked <Timestamp seconds={checkedAt} />
+    </p>
+  );
+}
+
+// An incomplete request is deliberately invalid as an enrollment. An admin
+// chooses the dedicated identities, allowed probes and expiration separately.
+function RegistrationRequest({ review }: { review: ReaderReview }) {
+  const details = review.registration;
+  if (!details || review.state !== 'missing') return null;
+  const request = {
+    version: 1,
+    workspace_id: details.workspace,
+    study_id: review.studyId,
+    suite: details.suite,
+    model: details.model,
+    warehouse_id: details.warehouse,
+    minutes: 120,
+    expires_at: null,
+    readers: ['current', 'modeled'].map((label) => ({ label, application_id: null, tables: [], domain: 'tools' })),
+    protected: [],
+  };
+  return (
+    <div className="space-y-1">
+      <a
+        className="text-link underline"
+        download={review.studyId + '.json'}
+        href={'data:application/json;charset=utf-8,' + encodeURIComponent(JSON.stringify(request, null, 2))}
+      >
+        Download access request for an admin
+      </a>
+      <p className="text-xs text-muted-foreground">
+        Includes study and workspace settings. No credentials or case contents. Refresh access after registration.
+      </p>
+    </div>
+  );
+}
+
+function Scope({ profile }: { profile: Profile }) {
+  const { readers, plan, warehouse, minutes, expiresAt, suite } = profile;
+  return (
+    <div className="space-y-3">
+      <div className="grid gap-2 sm:grid-cols-2">
+        {readers.map((side, index) => (
+          <div key={side.catalog} className="min-w-0 rounded-lg border border-border bg-muted/20 p-3">
+            <h4 className="font-semibold">{index === 0 ? 'Current data' : 'Modeled data'}</h4>
+            <p>
+              {escapeInvisibleChars(side.label)} · {side.mode === 'temporary' ? 'Temporary reader' : 'Existing reader'}
+            </p>
+            <p>
+              Catalog · <code>{escapeInvisibleChars(side.catalog)}</code>
+            </p>
+            <p>
+              {side.objects} approved {side.objects === 1 ? 'object' : 'objects'}
+            </p>
+            {side.mode === 'temporary' && <p>Joins its approved data group for this measurement.</p>}
+          </div>
+        ))}
+      </div>
+      <div className="space-y-1">
+        <p>
+          Benchmark · <code>{escapeInvisibleChars(suite)}</code>
+        </p>
+        <p>SQL warehouse · {escapeInvisibleChars(warehouse)}</p>
+        <p>
+          Model · {plan.job_key === 'cap_harbor_codex' ? 'Codex · Astra · High reasoning' : 'Claude Code'} ·{' '}
+          {plan.current_model}
+        </p>
+        <p>Access window · {minutes} minutes</p>
+        <p>
+          Registration expires · <Timestamp seconds={expiresAt} />
+        </p>
+      </div>
+      <p>
+        Both sides use the same cases, model and read-only Ontology tools for domain listing, search and asset lookup.
+        Studio checks access and isolation before measurement.
+      </p>
+      <div>
+        <h4 className="font-semibold">Studio adds only missing permissions</h4>
+        <ul className="list-disc pl-5">
+          {READER_PERMISSIONS.map((permission) => (
+            <li key={permission}>{permission}</li>
+          ))}
+        </ul>
+      </div>
+      <p>
+        Each reader uses dedicated, short-lived credentials. Cleanup revokes these credentials and removes only the
+        grants Studio added. Existing readers and preexisting grants are preserved.
+        {readers.some((side) => side.mode === 'temporary') && (
+          <>
+            {' '}
+            Cleanup removes each temporary reader from its data group and deactivates it. An account admin must then
+            delete it.
+          </>
+        )}
+      </p>
+      <p>
+        Approval covers one measurement only. Known-answer and consistency checks use standard controls with no live
+        data.
+      </p>
+    </div>
+  );
+}
+
+// Studio owns each lock request and sets disabled until it settles. Consume
+// the click synchronously, before Studio can render that pending state.
+function LockButton({
+  disabled,
+  profile,
+  action,
+  children,
+}: {
+  disabled: boolean;
+  profile: Profile;
+  action: () => void;
+  children: string;
+}) {
+  const ready = useRef(false);
+  useLayoutEffect(() => {
+    ready.current = !disabled;
+    return () => {
+      ready.current = false;
+    };
+  }, [disabled, profile]);
+  function lock() {
+    if (!ready.current || Date.now() >= profileDeadline(profile)) return;
+    ready.current = false;
+    action();
+  }
+  return (
+    <Button type="button" size="sm" disabled={disabled} onClick={lock}>
+      {children}
+    </Button>
+  );
+}
+
+// A scoped 403 on reader or benchmark review must leave the Studio editor
+// intact. Only a sign-in failure should reset the surrounding conversation.
+function useReviewRead<T>(url: string | null, timeoutMs: number) {
+  const [request, reload] = useReducer((n: number) => n + 1, 0);
+  const [result, setResult] = useState<{ url: string; request: number; data: T | null; status: number }>();
+  useEffect(() => {
+    if (!url) return;
+    const controller = new AbortController();
+    const receive = (status: number, data: T | null) => {
+      if (controller.signal.aborted) return;
+      if (status === 401) window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+      setResult({ url, request, data, status });
+    };
+    const timer = setTimeout(() => {
+      receive(408, null);
+      controller.abort();
+    }, timeoutMs);
+    void fetch(url, { signal: controller.signal, cache: 'no-store' })
+      .then(async (response) => receive(response.status, response.ok ? ((await response.json()) as T) : null))
+      .catch(() => receive(0, null))
+      .finally(() => clearTimeout(timer));
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [url, request, timeoutMs]);
+  const current = result?.url === url ? result : undefined;
+  const loading = !!url && current?.request !== request;
+  return { data: current?.data ?? null, loading, denied: !loading && current?.status === 403, reload };
+}
+
+function Seal({ study, disabled, onSeal, profile }: Props & { profile: Profile }) {
+  const kit = useContext(KitContext);
+  const match = study.claims_matrix?.suite_name === profile.suite;
+  const count = study.claims_matrix?.rows.length ?? 0;
+  const listing = useReviewRead<BenchmarkSuitesResponse>(
+    match && count ? setupSuiteUrl(study, kit?.target) : null,
+    120_000
+  );
+  if (!match)
+    return <p role="alert">Choose the registered benchmark in the case editor before sealing this comparison.</p>;
+  if (!count) return <p>Add cases to the registered benchmark before sealing.</p>;
+  if (listing.loading) return <p role="status">Checking the installed cases and their proof…</p>;
+  // Uploaded drafts and manually recorded proof cannot establish that the installed
+  // benchmark has the reviewed cases, scoring rules and passing proof.
+  const check = installedStudyTasks(study, listing.data);
+  if (check.state !== 'ready') {
+    const advice = {
+      unavailable: 'Studio couldn’t verify the installed benchmark. Refresh to check again.',
+      different: 'The installed cases or scoring rules differ from the saved plan.',
+      manual: 'Review the benchmark and scoring rules in the case editor.',
+      missing: 'Install and prove the saved cases before sealing the comparison.',
+      partial: 'Some saved cases still need to be installed and proven.',
+      unproven: 'Some installed cases still need matching proof.',
+    };
+    return <p role="status">{advice[check.state]}</p>;
+  }
+  const { plan } = profile;
+  if (
+    studioSetupError(study, plan) ||
+    !validateStep7ArmsPlanClient(study, plan, study.metrics, study.claims_matrix, study.environment, kit?.catalog).ok
+  )
+    return <p role="alert">Review the saved criteria, checks and run settings before sealing this plan.</p>;
+  return (
+    <div className="space-y-2">
+      <p>
+        {count} verified {count === 1 ? 'case' : 'cases'} × {plan.attempts}{' '}
+        {plan.attempts === 1 ? 'attempt' : 'attempts'} × 2 readers · {count * plan.attempts * 2} planned trials. Sealing
+        fixes the cases and run settings. Access approval and launch are separate steps.
+      </p>
+      <LockButton disabled={disabled} profile={profile} action={() => onSeal?.(plan)}>
+        Seal comparison plan
+      </LockButton>
+    </div>
+  );
+}
+
+const POLL_LIMIT = 60;
+const STALE = 'This study or reader profile changed. Reopen the latest revision and review access again.';
+const UNCERTAIN = 'Studio couldn’t confirm the approval. Refresh access before trying again.';
+
+function ReaderPanel(props: Props) {
+  const { study, disabled, watching, onLock, onReviewCases, onSeal, onApproved } = props;
+  const { opened, visible } = useStudioVisibility();
+  const url = `/api/cc/studies/${encodeURIComponent(study.study_id)}/reader-access`;
+  const { data, loading, denied, reload } = useReviewRead<ReaderReview>(opened ? url : null, 30_000);
+  const [posted, setPosted] = useState<ReaderReview>();
+  const [failure, setFailure] = useState<string>();
+  const [checked, setChecked] = useState(false);
+  const confirmation = useRef<HTMLInputElement>(null);
+  const [sending, setSending] = useState(false);
+  const post = useRef<AbortController | null>(null);
+  const [polls, setPolls] = useState(0);
+  const [now, setNow] = useState(Date.now);
+  const snapshot = posted ?? data;
+  const stale = snapshot && (snapshot.studyId !== study.study_id || snapshot.revision !== study.revision_num);
+  const review = stale ? null : snapshot;
+  const profile = review && hasProfile(review) ? review : null;
+  const sealed = study.status === 'study_locked';
+  const deadline =
+    profile && (profile.state === 'available' || profile.state === 'approved') ? profileDeadline(profile) : null;
+  let state = review?.state;
+  if (state === 'available' || state === 'approved') {
+    if (!profile) state = 'unavailable';
+    else if (sealed && !matchesSeal(profile, study)) state = 'changed';
+    else if (deadline !== null && now >= deadline) state = 'expired';
+  }
+  const waiting = watching && state === 'approved' && !review?.issue;
+  const active =
+    waiting || state === 'preparing' || state === 'checking' || state === 'running' || state === 'cleaning';
+  // The driver records setup time immediately after both live probes pass.
+  // Zero means no verified duration. The controller preserves it after cleanup.
+  const preparedIn =
+    (state === 'running' || state === 'released') && !review?.issue && Number.isSafeInteger(review?.seconds)
+      ? review?.seconds
+      : undefined;
+
+  useEffect(() => {
+    if (deadline === null || now >= deadline) return;
+    // Browser timers take a signed 32-bit delay. A longer registration must
+    // not become a zero-delay timeout.
+    const timer = setTimeout(() => setNow(Date.now()), Math.min(2_147_483_647, Math.max(0, deadline - Date.now())));
+    return () => clearTimeout(timer);
+  }, [deadline, now]);
+
+  useEffect(() => {
+    if (!visible || !active || loading || polls >= POLL_LIMIT) return;
+    const timer = setTimeout(() => {
+      setPolls((n) => n + 1);
+      setPosted(undefined);
+      reload();
+    }, 15_000);
+    return () => clearTimeout(timer);
+  }, [visible, active, loading, polls, reload]);
+
+  useLayoutEffect(() => () => post.current?.abort(), []);
+
+  function refresh() {
+    if (loading || sending) return;
+    setFailure(undefined);
+    setPosted(undefined);
+    setChecked(false);
+    setNow(Date.now());
+    setPolls(0);
+    reload();
+  }
+
+  const problem =
+    failure ||
+    (stale
+      ? STALE
+      : denied
+        ? 'Only the study owner with approver access can review these readers.'
+        : !loading && !review
+          ? 'Studio couldn’t check reader access. Your saved cases are unchanged. Refresh to try again.'
+          : null);
+  const available = !loading && !problem && !review?.issue && state === 'available' && profile;
+  const busy = disabled || !visible || sending;
+  const needsAdmin = state === 'missing' || state === 'unavailable' || state === 'expired' || state === 'changed';
+
+  async function approve() {
+    if (
+      !available ||
+      !sealed ||
+      !checked ||
+      !confirmation.current?.checked ||
+      busy ||
+      post.current ||
+      Date.now() >= profileDeadline(available)
+    )
+      return;
+    const controller = new AbortController();
+    post.current = controller;
+    setChecked(false);
+    setSending(true);
+    const timer = setTimeout(() => controller.abort(), 30_000);
+    try {
+      const response = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-CAP-Request': '1', 'X-Requested-With': 'fetch' },
+        body: JSON.stringify({ revision: study.revision_num, pair: available.pair, approve: true }),
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        setFailure(response.status === 403 ? 'Approver access is required. Refresh to check your access.' : UNCERTAIN);
+        return;
+      }
+      const next = (await response.json()) as ReaderReview;
+      controller.signal.throwIfAborted();
+      if (
+        next.studyId !== study.study_id ||
+        next.revision !== study.revision_num ||
+        (next.pair !== undefined && next.pair !== available.pair)
+      ) {
+        setFailure(STALE);
+        return;
+      }
+      if (next.state !== 'approved') {
+        if (next.state === 'available') setFailure(UNCERTAIN);
+        else setPosted(next);
+        return;
+      }
+      if (!hasProfile(next) || !matchesSeal(next, study) || next.issue || Date.now() >= profileDeadline(next)) {
+        setFailure(UNCERTAIN);
+        return;
+      }
+      setPosted(next);
+    } catch {
+      setFailure(UNCERTAIN);
+      return;
+    } finally {
+      clearTimeout(timer);
+      post.current = null;
+      setSending(false);
+    }
+    onApproved?.();
+  }
+
+  if (!opened) return null;
+  return (
+    <section
+      className="space-y-3 rounded-xl border border-border bg-card p-4 text-sm [overflow-wrap:anywhere]"
+      data-testid="reader-access"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h3 className="text-base font-semibold">Reader access · Revision {study.revision_num}</h3>
+        <Button type="button" size="sm" variant="outline" disabled={loading || sending} onClick={refresh}>
+          Refresh access
+        </Button>
+      </div>
+      {problem ? (
+        <p role="alert">{problem}</p>
+      ) : loading && !active ? (
+        <p role="status">Checking reader access…</p>
+      ) : (
+        state && (
+          <>
+            <div role={state === 'attention' || state === 'blocked' ? 'alert' : 'status'} className="space-y-1">
+              <p className="font-medium">
+                {waiting ? 'Access approved for one measurement. Waiting for reader setup.' : status[state]}
+              </p>
+              {review?.issue && <p>{diagnosis[review.issue]}</p>}
+              {review?.needed?.map((keys, index) => (
+                <p key={index === 0 ? 'current' : 'modeled-data'}>
+                  {index === 0 ? 'Current data' : 'Modeled data'} ·{' '}
+                  {keys.length
+                    ? 'Needed ' + keys.map((key) => permissions[key]).join(', ')
+                    : 'Already had the required execution permissions'}
+                </p>
+              ))}
+              {review?.handoff && (
+                <p>
+                  Temporary readers were deactivated. An account admin can review the deletion handoff for run{' '}
+                  {review.handoff}.
+                </p>
+              )}
+              {preparedIn != null && preparedIn > 0 && (
+                <p>
+                  Access preparation took {preparedIn} {preparedIn === 1 ? 'second' : 'seconds'}.
+                </p>
+              )}
+              {!loading && !sending && <LastChecked />}
+              {active && polls === POLL_LIMIT && !loading && (
+                <p>Automatic updates paused. Refresh access for the latest status.</p>
+              )}
+            </div>
+            {needsAdmin && (
+              <p>
+                Ask an admin to register two distinct readers, their data scopes, the benchmark, model and warehouse for
+                this study. Your saved cases are unchanged.
+              </p>
+            )}
+            {review && <RegistrationRequest review={review} />}
+            {profile && <Scope profile={profile} />}
+            {available && study.status === 'draft' && onLock && (
+              <div className="space-y-2">
+                <p>Locking fixes the saved success criteria. It grants no access and starts no tests.</p>
+                <LockButton disabled={busy} profile={available} action={onLock}>
+                  Lock success criteria
+                </LockButton>
+              </div>
+            )}
+            {available && study.status === 'card_locked' && onSeal && (
+              <Seal {...props} profile={available} disabled={busy} />
+            )}
+            {available && sealed && (
+              <div className="space-y-3 border-t pt-3">
+                <label className="flex items-start gap-2">
+                  <input
+                    type="checkbox"
+                    className="mt-1"
+                    ref={confirmation}
+                    checked={checked}
+                    disabled={busy}
+                    onChange={(event) => setChecked(event.target.checked)}
+                  />
+                  <span>
+                    I reviewed both readers, their data scopes, temporary permissions and cleanup for this one
+                    measurement.
+                  </span>
+                </label>
+                <p>Approval records your decision. It does not launch a measurement.</p>
+                <Button type="button" size="sm" disabled={busy || !checked} onClick={() => void approve()}>
+                  {sending ? 'Saving approval…' : 'Approve temporary access'}
+                </Button>
+              </div>
+            )}
+          </>
+        )
+      )}
+      {study.status === 'card_locked' && onReviewCases && (
+        <Button type="button" size="sm" variant="outline" disabled={busy} onClick={busy ? undefined : onReviewCases}>
+          Review cases and benchmark
+        </Button>
+      )}
+    </section>
+  );
+}
+
+// Entering measurement re-reads persisted approval even when the sealed
+// revision and URL stay the same. An earlier POST cannot override that GET.
+export function ReaderAccess(props: Props) {
+  const { study } = props;
+  if (study.purpose_brief?.execution?.kind !== 'data') return null;
+  return (
+    <ReaderPanel
+      key={JSON.stringify([
+        study.study_id,
+        study.revision_num,
+        study.status,
+        study.study_lock_digest,
+        !!props.watching,
+      ])}
+      {...props}
+    />
+  );
+}

@@ -407,6 +407,8 @@ export interface StudyArmDraft {
   runtime_image?: string;
   sdk_package?: string;
   mcp_tools?: string;
+  /** Reference to the reviewed environment for both setups. The app accepts no credential fields. */
+  reader_pair?: string;
   variant?: string;
   subagents_dir?: string;
   instructions_file?: string;
@@ -587,6 +589,8 @@ export interface StudyObservedSetup {
   absentSdkPackage?: string;
   runtimeImageDigest?: string;
   ontologyReadOnly?: true;
+  /** Verified independent readers for both setups of this sealed revision. */
+  readerPairRevision?: number;
   /** Every recorded attempt stopped before agent execution. Includes any automatic retries. */
   startupFailure?: 'sandbox' | 'ontology_discovery';
   /** Current is missing historical results only. Never set for integrity or coverage gaps. */
@@ -1818,6 +1822,7 @@ export function projectStudyArmToBrokerSpec(arm: StudyArmDraft): EvalArmSpec {
     ...(arm.runtime_image !== undefined ? { runtime_image: arm.runtime_image } : {}),
     ...(arm.sdk_package !== undefined ? { sdk_package: arm.sdk_package } : {}),
     ...(arm.mcp_tools !== undefined ? { mcp_tools: arm.mcp_tools } : {}),
+    ...(arm.reader_pair !== undefined ? { reader_pair: arm.reader_pair } : {}),
     ...(arm.variant ? { variant: arm.variant } : {}),
     ...(arm.subagents_dir ? { subagents_dir: arm.subagents_dir } : {}),
     ...(arm.instructions_file ? { instructions_file: arm.instructions_file } : {}),
