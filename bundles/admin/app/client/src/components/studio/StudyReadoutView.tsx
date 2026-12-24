@@ -34,12 +34,14 @@ import { formatMetricDelta, formatMetricInterval, formatMetricValue } from '@/li
 import { shortDigest, verdictToTone } from '@/lib/study-readout';
 import {
   COST_UNAVAILABLE_LABEL,
+  UNVERIFIED_READERS,
   formatReadoutRunCost,
   isZeroWidthTie,
   measurementSummary,
   ontologyUsage,
   startupFailureNote,
   readoutPercent,
+  readoutMatchesReaders,
   SDK_EVIDENCE_NOTE,
   setupComparisons,
   studyResultsV1,
@@ -75,6 +77,7 @@ function eligibleEvidence(study: StudySpecRevision, run: StudyReadoutRun) {
 function CustomerMetrics({ study, run }: { study: StudySpecRevision; run: StudyReadoutRun }) {
   if (!study.metrics?.length || study.arms_plan?.baseline_only || study.arms_plan?.report_pair) return null;
   const scores = new Map(run.comparisonMetrics?.map((score) => [score.name, score]));
+  const setups = run.observedSetup?.readerPairRevision ? ['Current data', 'Modeled data'] : ['Current', 'Candidate'];
   const declines = study.metrics.filter((metric) => {
     const score = scores.get(metric.name);
     if (!score) return false;
@@ -96,7 +99,7 @@ function CustomerMetrics({ study, run }: { study: StudySpecRevision; run: StudyR
         </caption>
         <thead className="text-xs text-muted-foreground">
           <tr>
-            {['Metric', 'Current', 'Candidate', 'Change', '95% interval for change', 'Shared tasks'].map((label) => (
+            {['Metric', ...setups, 'Change', '95% interval for change', 'Shared tasks'].map((label) => (
               <th key={label} scope="col" className="px-2 py-1 font-medium">
                 {label}
               </th>
@@ -271,6 +274,7 @@ function textReport(
     `Study results · Revision ${results.revision}`,
     '',
     summary,
+    ...(results.readerComparison ? [results.readerComparison] : []),
     ...(notice ? [notice.guidance] : []),
     '',
     'This report covers recorded measurement runs for this revision. Costs are estimated list prices in USD.',
@@ -284,6 +288,7 @@ function textReport(
     );
     const setup = run.observedSetup;
     if (setup) {
+      if (run.dataSetup) lines.push(run.dataSetup);
       lines.push(
         `${setup.harness ?? 'Agent unknown'} · ${setup.trials} trials · Observed models · ${setup.destinationModels.join(', ') || 'unverified'}`,
         `The gateway verified model routing in ${setup.gatewayVerifiedTrials} of ${setup.trials} trials.`
@@ -298,7 +303,7 @@ function textReport(
       if (setup.startupFailure) lines.push(startupFailureNote(setup));
       else if (setup.ontologyReadOnly) {
         lines.push('Unity Ontology read-only access configured via Genie One MCP.', ontologyUsage(setup));
-        if (!run.mcpInterpretation) lines.push('These records do not confirm a Genie answer.');
+        if (!run.mcpInterpretation && !run.dataSetup) lines.push('These records do not confirm a Genie answer.');
       }
       if (setup.mcpUsage)
         lines.push(
@@ -330,6 +335,13 @@ function textReport(
         )?.tieNote;
         if (tieNote) lines.push(tieNote);
       }
+    } else if (
+      setup?.noPriorBaseline &&
+      comparisons.some((c) => c.readers === 'paired' && c.current?.runId === run.runId && c.paired)
+    ) {
+      lines.push(
+        'The rates come from the matched comparison. The current run has an incomplete standalone verdict because it has no prior baseline.'
+      );
     } else lines.push('No verified score available.');
     if (run.pair)
       lines.push(
@@ -354,12 +366,16 @@ function textReport(
 
 export function StudyReadoutView({
   study,
-  loadState,
+  loadState: received,
   busy = false,
   onRefresh,
   guided = false,
   focusRun,
 }: StudyReadoutViewProps) {
+  const loadState: StudyReadoutLoadState =
+    received.kind === 'partial' && !readoutMatchesReaders(study, received.runs)
+      ? { kind: 'unavailable', reason: UNVERIFIED_READERS }
+      : received;
   if (guided && loadState.kind !== 'partial') {
     const failed = loadState.kind === 'query_failed';
     const message =

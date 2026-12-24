@@ -95,6 +95,12 @@ variables:
       UNPAUSED runs the Claude Code eval Job after every applied change (cap-evals-on-change, a file arrival trigger on the clients volume's change
       manifest); PAUSED keeps the trigger without running it. The default suite replays its tasks' Dockerfiles, so it needs no task images.
     default: PAUSED
+  reader_access_pause_status:
+    description: >-
+      Listen for private, one-use reader requests. No standing compute or
+      automatic grants. Access requires operator enrollment, a signed-in
+      approval and a confirmed measurement. Pause only with no open leases.
+    default: UNPAUSED
   alert_email:
     description: Who the eval drift alerts notify.
   integrity_reviewers:

@@ -74,6 +74,10 @@ export function nativeSetupError(study: StudyScope, plan: StudyArmsPlan) {
   if (!candidate || (!candidate.runtime_image && !candidate.mcp_tools)) return null;
   if (!defaultStudioEnvironment(study.environment) || ('subject' in study && study.subject.byo_runtime))
     return 'Use the standard task environment for this comparison. A custom workflow needs its own setup.';
+  if (candidate.reader_pair)
+    return intent?.kind === 'data' && intent.verification === 'live_workspace'
+      ? null
+      : 'Separate readers require a live data comparison.';
   if (candidate.mcp_tools) return ontologyRequested(study) ? null : 'The requested tool must match Unity Ontology.';
   const spec = requestedPackage(intent?.target);
   const [pkg, version] = candidate.sdk_package?.split('==') ?? [];
@@ -179,6 +183,7 @@ export function isOntologySetup(plan: StudyArmsPlan) {
     !plan.baseline_only &&
     plan.shipped_components === 'none' &&
     plan.arms.length === 1 &&
+    !plan.arms[0].reader_pair &&
     plan.arms[0].mcp_servers === STUDIO_MCP_SERVER &&
     plan.arms[0].mcp_tools === STUDIO_MCP_TOOLS
   );
@@ -186,6 +191,8 @@ export function isOntologySetup(plan: StudyArmsPlan) {
 
 export function setupDescription(plan?: StudyArmsPlan | null): string | null {
   const arm = plan?.arms[0];
+  if (arm?.reader_pair)
+    return 'Both setups use the same model and three read-only Unity Ontology tools. Each uses a different approved reader. Before measurement, Studio checks both readers and stops if their access overlaps. Afterward it removes temporary access. Access alone cannot establish whether an answer was correct.';
   if (arm?.runtime_image && arm.sdk_package)
     return (
       'Only the second setup gets the image for ' +

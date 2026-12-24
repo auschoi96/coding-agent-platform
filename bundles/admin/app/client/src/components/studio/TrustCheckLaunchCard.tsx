@@ -18,6 +18,7 @@ import { AlertTriangle, Play, ShieldCheck, X } from 'lucide-react';
 import { studioText } from '@/lib/studio-language';
 import { escapeInvisibleChars } from '@/lib/format';
 import type { StudySpecRevision } from '../../../../shared/study-types';
+import { DataComparisonReview, READER_CALIBRATION_NOTICE } from './Step7ComponentsReview';
 import { StudioLaunchResult } from './StudioLaunchResult';
 import { REPEATABILITY_NOTICE } from '@/lib/trust-check-actions';
 import type { TrustCheckLaunchKind, UseTrustCheckLaunchResult } from '@/lib/use-trust-check-launch';
@@ -242,9 +243,26 @@ export function StudyLaunchPlan({
       </div>
     </>
   );
+  const dataPlan = study?.arms_plan?.arms[0]?.reader_pair ? study.arms_plan : null;
+  const dataMeasurement = measurement && dataPlan;
+  const configurations = card.arms.length + 1;
+  const tasks =
+    (guided || dataMeasurement) && card.cost_basis_note.match(/(\d+) (?:own-work )?tasks × (\d+) attempts × (\d+) arm/);
+  const exact =
+    tasks && Number(tasks[2]) === card.attempts && Number(tasks[3]) === configurations ? Number(tasks[1]) : 0;
+  const cases = exact || new Set(study?.claims_matrix?.rows.map((row) => row.task_slug)).size;
+  const scope = (
+    <p>
+      {exact ? '' : 'Planned scope · '}
+      {cases ? cases + (dataMeasurement && cases === 1 ? ' case' : ' cases') : 'Case count unknown'} × {card.attempts}{' '}
+      {dataMeasurement && card.attempts === 1 ? 'attempt' : 'attempts'} × {configurations} setups
+      {cases ? ' = ' + cases * card.attempts * configurations + ' trials' : ''}
+      {dataMeasurement && ` · ${card.n_concurrent} ${card.n_concurrent === 1 ? 'worker' : 'workers'} per setup`}
+    </p>
+  );
   const access = card.study_binding?.ontology_access;
   const guidedLookup = measurement && access && study?.claims_matrix?.rows.some((r) => r.lookup);
-  const check = access && (
+  const ontologyCheck = access && (
     <p className="rounded-md border border-info-line bg-info-subtle p-2 text-sm" data-testid="trial-access-review">
       Before starting, I’ll use a temporary sandbox to check the three Unity Ontology tools as the trial identity
       {access === 'tools'
@@ -268,14 +286,25 @@ export function StudyLaunchPlan({
       )}
     </p>
   );
+  // Calibration uses the study's profile but its signed card contains only controls.
+  const check = dataMeasurement ? (
+    <div className="space-y-2 text-sm">
+      {!guided && scope}
+      <DataComparisonReview plan={dataMeasurement} />
+      <p>
+        In the first round, Studio must verify that each setup completed a fresh Ontology search or page lookup on at
+        least one scored task. Tool or domain discovery alone is insufficient. A search with no hits counts only as
+        evidence that the search completed.
+      </p>
+      <p>If either setup lacks this evidence, scoring stops. First-round charges may apply.</p>
+    </div>
+  ) : dataPlan && card.action_name === 'launch_eval_run' ? (
+    <p className="text-sm">{READER_CALIBRATION_NOTICE}</p>
+  ) : (
+    ontologyCheck
+  );
   if (guided) {
     const checking = card.action_name === 'launch_known_answer';
-    const count = new Set(study?.claims_matrix?.rows.map((row) => row.task_slug)).size;
-    const configurations = card.arms.length + 1;
-    const tasks = card.cost_basis_note.match(/(\d+) (?:own-work )?tasks × (\d+) attempts × (\d+) arm/);
-    const exact =
-      tasks && Number(tasks[2]) === card.attempts && Number(tasks[3]) === configurations ? Number(tasks[1]) : 0;
-    const cases = exact || count;
     const current = study?.arms_plan?.current_model?.split('.').at(-1);
     const agent = card.job_key === 'cap_harbor_codex' ? 'Codex' : 'Claude Code';
     const control = card.arms.some((a) => a.name === 'known-bad' && a.instructions_file);
@@ -294,17 +323,16 @@ export function StudyLaunchPlan({
             <p>{cases ? cases + ' planned cases' : 'Case count unavailable'} · no model calls</p>
           ) : (
             <>
-              <p>
-                {exact ? '' : 'Planned scope · '}
-                {cases ? cases + ' cases' : 'Case count unknown'} × {card.attempts} attempts × {configurations} setups
-                {cases ? ' = ' + cases * card.attempts * configurations + ' trials' : ''}
-              </p>
-              <p>
-                Current · {agent}
-                {current && ' · ' + escapeInvisibleChars(current)}
-                {study?.arms_plan?.reasoning_effort === 'high' && ' · High reasoning on all setups'}
-              </p>
-              {measurement ? (
+              {scope}
+              {!dataMeasurement && (
+                <p>
+                  Current · {agent}
+                  {current && ' · ' + escapeInvisibleChars(current)}
+                  {study?.arms_plan?.reasoning_effort === 'high' && ' · High reasoning on all setups'}
+                </p>
+              )}
+              {measurement &&
+                !dataPlan &&
                 card.arms.map((a) => (
                   <p key={a.name}>
                     {escapeInvisibleChars(a.name)} ·{' '}
@@ -320,15 +348,15 @@ export function StudyLaunchPlan({
                       ' · ' + (a.mcp_servers === 'system.ai.genie_one_mcp' ? 'Genie One' : 'Selected tools')}
                     {a.skills && ' · Selected skills'}
                   </p>
-                ))
-              ) : (
+                ))}
+              {!measurement && (
                 <p data-testid="calibration-review-notice">
                   {control
                     ? 'Includes an identical copy and a weaker copy instructed to plan only. Verify that it skipped implementation before interpreting the result.'
                     : 'Repeatability only. The ability to detect weaker work remains unverified.'}
                 </p>
               )}
-              {study?.arms_plan?.shipped_components === 'none' && (
+              {!dataMeasurement && study?.arms_plan?.shipped_components === 'none' && (
                 <p>Published skills and tools are excluded. Only explicitly selected additions apply.</p>
               )}
             </>

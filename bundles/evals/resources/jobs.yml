@@ -1256,6 +1256,8 @@ resources:
         diagnose_lookup request is read-only. It requires a matching short-lived request in the protected study_config volume.
         sandbox_check=cleanup-v1 uses a separate per-run permit there to count visible Sandboxes and create and
         remove one temporary Sandbox. It runs no commands and cannot be combined with a suite or another check.
+        readers-v1 requires a separate run-specific permit to check empty synthetic table access, denial,
+        read-only tool discovery and cleanup. It grants no privileges and runs no model.
       run_as:
         service_principal_name: ${var.eval_application_id}
       max_concurrent_runs: 1
@@ -1345,6 +1347,8 @@ resources:
               - ${var.catalog}.cap_evals.benchmark_examples
               - --cassettes-volume
               - /Volumes/${var.catalog}/cap_evals/mcp_cassettes
+              - --reader-recovery
+              - ${var.environment}
 
     cap_benchmark_intake:
       name: cap-benchmark-intake

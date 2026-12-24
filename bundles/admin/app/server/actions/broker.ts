@@ -78,6 +78,7 @@ import type { BenchmarkSuiteProfileSummary } from '../../shared/benchmark-types'
 import { getClaimRefusalReason, hasValidSuiteMargin } from '../../shared/claim-eligibility';
 import { calibrationIssue, selectLatestCalibrationReceipt } from '../../shared/study-calibration';
 import { ontologyAccessScope } from '../studio-access';
+import { reviewReaders, type ReaderSource, type ReaderEnv } from '../studio-readers';
 import {
   STUDY_CALIBRATION_TABLE,
   STUDY_ID_RE,
@@ -1024,6 +1025,7 @@ function validateArmSpec(raw: unknown, catalog: string, target = ''): EvalArmSpe
   if (typeof raw.runtime_image === 'string') spec.runtime_image = raw.runtime_image;
   if (typeof raw.sdk_package === 'string') spec.sdk_package = raw.sdk_package;
   if (typeof raw.mcp_tools === 'string') spec.mcp_tools = raw.mcp_tools;
+  if (typeof raw.reader_pair === 'string') spec.reader_pair = raw.reader_pair;
   if (raw.variant !== undefined) {
     spec.variant = validateVariant(raw.variant, `arm ${name} variant`);
   }
@@ -1602,6 +1604,7 @@ export function validatePrepareRequest(
         a.runtime_image,
         a.sdk_package,
         a.mcp_tools,
+        a.reader_pair,
         effVariant,
         effSubagents,
         armInstructions ?? '',
@@ -1877,6 +1880,7 @@ function canonicalizeArmForStudyCompare(arm: EvalArmSpec | StudyArmDraft): Recor
   if (arm.runtime_image !== undefined) out.runtime_image = arm.runtime_image;
   if (arm.sdk_package !== undefined) out.sdk_package = arm.sdk_package;
   if (arm.mcp_tools !== undefined) out.mcp_tools = arm.mcp_tools;
+  if (arm.reader_pair !== undefined) out.reader_pair = arm.reader_pair;
   const variant = normStr(arm.variant);
   if (variant) out.variant = variant;
   const subagents = normStr(arm.subagents_dir);
@@ -1920,6 +1924,7 @@ function recomputeStudyDigestsFromRow(row: {
 }
 
 export async function resolveAndVerifyStudyBindingObo(opts: {
+  readers?: { env: ReaderEnv; read?: ReaderSource; user: string };
   oboRunSql: SqlRunner;
   catalog: string;
   mode: 'eval' | 'known_answer';
@@ -1959,7 +1964,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
       [
         'SELECT revision_num, status, value_card_json, value_card_digest,',
         '       metrics_json, claims_matrix_json, environment_json,',
-        '       arms_plan_json, study_lock_digest',
+        '       arms_plan_json, study_lock_digest, purpose_brief_json, owner_user, study_locked_by',
         'FROM IDENTIFIER(:tbl)',
         'WHERE study_id = :study_id',
         'ORDER BY revision_num DESC, created_at DESC',
@@ -2001,6 +2006,9 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
     environmentJsonRaw,
     armsPlanJsonRaw,
     storedLockRaw,
+    purposeRaw,
+    owner,
+    sealer,
   ] = specRows[0];
   const revNum = Number(revRaw);
   const status = typeof statusRaw === 'string' ? statusRaw.trim() : '';
@@ -2027,7 +2035,9 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
   let claimsMatrix: StudyClaimsMatrix;
   let environment: StudyEnvironmentSpec;
   let armsPlan: StudyArmsPlan;
+  let purpose: import('../../shared/study-types').StudyPurposeBrief | null;
   try {
+    purpose = purposeRaw ? (JSON.parse(purposeRaw) as typeof purpose) : null;
     valueCard = JSON.parse(String(valueCardJsonRaw ?? '')) as StudyValueCard;
     metrics = JSON.parse(String(metricsJsonRaw ?? '')) as StudyMetricTemplateSpec[];
     claimsMatrix = JSON.parse(String(claimsMatrixJsonRaw ?? '')) as StudyClaimsMatrix;
@@ -2118,6 +2128,39 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
         pinError ?? 'Isolated candidates require the default Ubuntu task environment.',
         409,
         'Review and seal the study setup again.',
+        driftCode
+      );
+  }
+  if (purpose?.execution?.kind === 'data' || armsPlan?.arms?.[0]?.reader_pair !== undefined) {
+    const access = opts.readers;
+    if (
+      !access?.read ||
+      access.user !== owner ||
+      owner !== sealer ||
+      access.env.catalog !== opts.catalog ||
+      purpose?.execution?.kind !== 'data' ||
+      !armsPlan?.arms?.[0]?.reader_pair ||
+      (
+        await reviewReaders(
+          access.env,
+          {
+            study_id: opts.study_id,
+            revision_num: revNum,
+            owner_user: owner,
+            study_lock_digest: storedLockDigest,
+            value_card: valueCard,
+            purpose_brief: purpose,
+            claims_matrix: claimsMatrix,
+            arms_plan: armsPlan,
+          },
+          access.read
+        )
+      ).state !== 'approved'
+    )
+      throw new ActionRefused(
+        'This comparison needs a current, unused reader approval from the study owner.',
+        409,
+        'Open the saved study, review the two readers and approve temporary access before preparing a launch.',
         driftCode
       );
   }
@@ -2757,6 +2800,7 @@ export function buildParamsSummary(
     if (a.runtime_image) parts.push(`arm_runtime_image=${a.runtime_image}`);
     if (a.sdk_package) parts.push(`arm_sdk_package=${a.sdk_package}`);
     if (a.mcp_tools) parts.push(`arm_mcp_tools=${a.mcp_tools}`);
+    if (a.reader_pair) parts.push('isolated_readers=' + a.reader_pair);
     if (a.subagents_dir) parts.push(`arm_subagents_dir=${a.subagents_dir}`);
     if (a.instructions_file) parts.push(`arm_instructions_file=${a.instructions_file}`);
     if (a.claude_dropins_dir) parts.push(`arm_claude_dropins_dir=${a.claude_dropins_dir}`);
@@ -4576,7 +4620,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
   async function prepareKnownAnswer(
     oboRunSql: SqlRunner,
     body: unknown,
-    studioOnce: boolean
+    studioOnce: boolean,
+    readReaders?: ReaderSource
   ): Promise<PrepareActionResponse> {
     const { action_name, params: rawParams } = validateKnownAnswerPrepareRequest(body);
     const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
@@ -4587,6 +4632,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     let params: LaunchKnownAnswerInput = rawParams;
     if (rawParams.study_id) {
       studyBinding = await resolveAndVerifyStudyBindingObo({
+        readers: { env, user: clickedBy, read: readReaders },
         oboRunSql,
         catalog: env.catalog,
         mode: 'known_answer',
@@ -4676,7 +4722,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     oboRunSql: SqlRunner,
     body: unknown,
     oboApiCall?: ApiCall,
-    checkSuite: CheckCurrentSuite = uncheckedSuite
+    checkSuite: CheckCurrentSuite = uncheckedSuite,
+    readReaders?: ReaderSource
   ): Promise<PrepareActionResponse> {
     const studioSuite = isObj(body) && body.studio_suite !== undefined;
     if (studioSuite && isObj(body)) {
@@ -4713,7 +4760,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       body = request;
     }
     if (isObj(body) && body.action_name === 'launch_known_answer') {
-      return prepareKnownAnswer(oboRunSql, body, studioOnce);
+      return prepareKnownAnswer(oboRunSql, body, studioOnce, readReaders);
     }
     const effectiveOboApiCall = requireOboApiCall(oboApiCall);
     const { action_name, params: rawParams } = validatePrepareRequest(body, env.catalog, env.target);
@@ -4732,6 +4779,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     let params: LaunchEvalRunInput = gateway?.runnerOverride ? { ...rawParams, ...gateway.runnerOverride } : rawParams;
     if (rawParams.study_id) {
       studyBinding = await resolveAndVerifyStudyBindingObo({
+        readers: { env, user: clickedBy, read: readReaders },
         oboRunSql,
         catalog: env.catalog,
         mode: 'eval',
@@ -4972,20 +5020,14 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     body: unknown,
     oboApiCall?: ApiCall,
     createStudioClaim?: (path: string, bytes: Buffer) => Promise<void>,
-    checkSuite: CheckCurrentSuite = uncheckedSuite
+    checkSuite: CheckCurrentSuite = uncheckedSuite,
+    readReaders?: ReaderSource
   ): Promise<ConfirmActionResponse> {
     if (!isObj(body)) {
       throw new ActionRefused('Request body must be a JSON object', 400, 'Submit a valid confirmation payload.');
     }
     rejectForbiddenKeys(body, 'confirm');
-    if (
-      hasStudioArmPins(body) ||
-      'params' in body ||
-      'study_binding' in body ||
-      'ontology_access' in body ||
-      'ontology_domain' in body ||
-      Object.keys(body).some((key) => ALLOWED_LAUNCH_PARAM_KEYS.has(key))
-    )
+    if (Object.keys(body).some((key) => !['confirm_token', 'studio_once', 'acknowledge_unknown_cost'].includes(key)))
       throw new ActionRefused('Confirmation cannot override the reviewed inputs.', 400, 'Review the action again.');
 
     const effectiveOboApiCall = requireOboApiCall(oboApiCall);
@@ -5000,7 +5042,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const payload = verified.payload;
     // A switch to the manual editor cannot lower a restriction signed at review.
     // A switch to chat can add the same restriction to a manually prepared study.
-    const studioOnce = payload.studio_once || body.studio_once === true;
+    const studioOnce =
+      payload.studio_once || body.studio_once === true || !!payload.validated_params?.arms[0]?.reader_pair;
     if (
       (body.studio_once !== undefined && body.studio_once !== true) ||
       (studioOnce &&
@@ -5125,6 +5168,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       if (payload.study_binding) {
         if (payload.action_name === 'launch_known_answer' && kaParams) {
           await resolveAndVerifyStudyBindingObo({
+            readers: { env, user: clickedBy, read: readReaders },
             oboRunSql,
             catalog: env.catalog,
             mode: 'known_answer',
@@ -5139,6 +5183,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           });
         } else if (evalParams) {
           await resolveAndVerifyStudyBindingObo({
+            readers: { env, user: clickedBy, read: readReaders },
             oboRunSql,
             catalog: env.catalog,
             mode: 'eval',

@@ -92,6 +92,14 @@ import {
 } from './install-record';
 import { errorMessage, type KitEnv } from './kit';
 import { readStudyEvidence } from './study-readout';
+import {
+  matchingReaderPlan,
+  readerApproval,
+  reviewReaders,
+  readerSource,
+  type ReaderSource,
+  type ReadReaderFile,
+} from './studio-readers';
 import { validateMetricTemplates, type MetricTemplateSpec } from './metric-template';
 import {
   VolumeReadError,
@@ -119,6 +127,8 @@ export interface StudyRoutesDeps {
   registryApiCall?: ApiCall;
   oboRunSql?: SqlRunner;
   readDenylistObo?: ReadDenylistObo;
+  readReaderFile?: ReadReaderFile;
+  readerModelEnabled?: ReaderSource['enabled'];
   putVolumeFile?: typeof putVolumeFileAsUser;
   getAuthenticate?: () => (headers: Headers) => Promise<void> | void;
   nowIso?: () => string;
@@ -756,6 +766,7 @@ export function validateArmsPlan(raw: unknown, catalog?: string): StudyArmsPlan 
       ...(typeof a.runtime_image === 'string' ? { runtime_image: a.runtime_image } : {}),
       ...(typeof a.sdk_package === 'string' ? { sdk_package: a.sdk_package } : {}),
       ...(typeof a.mcp_tools === 'string' ? { mcp_tools: a.mcp_tools } : {}),
+      ...(typeof a.reader_pair === 'string' ? { reader_pair: a.reader_pair } : {}),
       ...(typeof a.variant === 'string' && a.variant.trim() ? { variant: a.variant.trim() } : {}),
       ...(subagentsDir ? { subagents_dir: subagentsDir } : {}),
       ...(instructionsFile ? { instructions_file: instructionsFile } : {}),
@@ -1286,6 +1297,7 @@ export async function readVerifiedStudyResults(
     revision: latest.revision_num,
     lockDigest: study_lock_digest,
     cardDigest: value_card_digest,
+    armsPlan: arms_plan,
     reportPair: arms_plan.report_pair,
     baselineOnly: arms_plan.baseline_only,
     metrics,
@@ -1439,6 +1451,99 @@ export function registerStudyRoutes(
       });
     }
   };
+
+  const readerFiles = (req: Request) =>
+    readerSource(
+      env,
+      (method, path, query, body) => asUser(req, () => databricksRequest(method, path, query, body)),
+      (path, limit) => asUser(req, () => (deps.readReaderFile ?? readVolumeStreamBounded)(path, limit)),
+      deps.readerModelEnabled
+    );
+
+  // The only write is the human's decision in study_config. Admin enrollment,
+  // trial credentials and actual grants are never writable by this surface.
+  async function readerAccess(req: Request, approving: boolean) {
+    requireReadyCatalog();
+    const studyId = validateStudyId(req.params.id);
+    const sql = oboSqlFor(req);
+    const { user } = await verifyStudyAccess(sql, env, 'require-approver');
+    const study = await fetchLatestRevision(sql, studyId, true);
+    if (!study || study.owner_user !== user || study.purpose_brief?.execution?.kind !== 'data')
+      throw new StudyRefused('Only the owner of a saved data comparison can review its readers.', 403);
+    const read = readerFiles(req);
+    const review = await reviewReaders(env, study, read, Date.parse(nowIso()));
+    if (!approving) return review;
+    if (
+      !isPlainObject(req.body) ||
+      Object.keys(req.body).length !== 3 ||
+      req.body.approve !== true ||
+      req.body.revision !== study.revision_num ||
+      !review.pair ||
+      review.pair !== req.body.pair ||
+      study.status !== 'study_locked' ||
+      study.study_locked_by !== user ||
+      !study.value_card ||
+      !study.value_card_digest ||
+      !study.metrics ||
+      !study.claims_matrix ||
+      !study.environment ||
+      !study.arms_plan ||
+      computeValueCardDigest(study.value_card) !== study.value_card_digest ||
+      computeStudyLockDigest({
+        value_card_digest: study.value_card_digest,
+        metrics: study.metrics,
+        claims_matrix: study.claims_matrix,
+        environment: study.environment,
+        arms_plan: study.arms_plan,
+      }) !== study.study_lock_digest ||
+      !matchingReaderPlan(review, study.arms_plan, study.claims_matrix.suite_name)
+    )
+      throw new StudyRefused('The reader plan changed or has already been reviewed. Refresh this study.', 409);
+    const approval = readerApproval(env, study, review.pair);
+    try {
+      // The volume is shared by approvers. The immutable audit commit's
+      // author, checked by the operator Job, is the authority for this click.
+      const digest = createHash('sha256').update(approval.body).digest('hex');
+      await sql(
+        `INSERT INTO IDENTIFIER(:table)
+         (action_id, clicked_at, clicked_by, action_name, target_resource, params_sha256, params_summary, confirm_token_id, status)
+         SELECT :digest, current_timestamp(), current_user(), 'approve_reader_access', 'studio-readers',
+                :digest, 'one measurement', :digest, 'approved'
+         WHERE NOT EXISTS (SELECT 1 FROM IDENTIFIER(:table) WHERE action_name = 'approve_reader_access' AND action_id = :digest)`,
+        { table: env.catalog + '.cap_obs.app_actions_v1', digest }
+      );
+      await asUser(req, async () => {
+        const authenticate =
+          deps.getAuthenticate?.() ?? ((headers: Headers) => getExecutionContext().client.config.authenticate(headers));
+        await (deps.putVolumeFile ?? putVolumeFileAsUser)({
+          workspaceUrl: env.workspaceUrl,
+          catalog: env.catalog,
+          volumePath: approval.path,
+          body: approval.body,
+          authenticate,
+          overwrite: false,
+          principalKind: 'user',
+          orgId: env.workspaceId,
+        });
+      });
+    } catch {
+      throw new StudyRefused(
+        'I could not confirm the approval was saved. Refresh the access review before trying again.',
+        409
+      );
+    }
+    return reviewReaders(env, study, read, Date.parse(nowIso()));
+  }
+  app.get('/api/cc/studies/:id/reader-access', (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    return send(res, 200, () => readerAccess(req, false));
+  });
+  app.post('/api/cc/studies/:id/reader-access', (req, res) =>
+    send(res, 200, async () => {
+      checkCsrfAndJson(req);
+      return withStudyWriteLock(validateStudyId(req.params.id), () => readerAccess(req, true));
+    })
+  );
 
   // List latest revision of each study (approvers see drafts via study_specs_v1; eval_readers see locked-only view).
   app.get('/api/cc/studies', (req, res) =>
@@ -1901,6 +2006,14 @@ export function registerStudyRoutes(
           armsPlan
         );
         if (unsupported) throw new StudyRefused(unsupported, 400);
+        if (armsPlan.arms[0]?.reader_pair) {
+          const reviewed = await reviewReaders(env, latest, readerFiles(req), Date.parse(nowIso()));
+          if (latest.owner_user !== user || !matchingReaderPlan(reviewed, armsPlan, claimsMatrix.suite_name))
+            throw new StudyRefused(
+              'The registered readers, benchmark or access window changed. Review access again.',
+              409
+            );
+        }
         if (armsPlan.baseline_only && (latest.subject.byo_runtime || environment.byo_runtime_pin))
           throw new StudyRefused(
             'A current-only measurement uses the published harness. A custom runtime requires a named candidate.',

@@ -658,3 +658,60 @@ def test_cleanup_wrong_trial_identity_never_lists_sandboxes(env, cleanup, capsys
     assert capsys.readouterr() == ("", "")
     env.api.list_sandboxes.assert_not_called()
     env.api.create_sandbox.assert_not_called()
+
+
+@pytest.fixture
+def readers(env, cleanup, monkeypatch):
+    # Same deployed Job and protected permit location as cleanup-v1.
+    from cap_harbor import reader_smoke
+
+    monkeypatch.setattr(reader_smoke, "WorkspaceClient", env.client)
+    monkeypatch.setattr(reader_smoke, "Config", SimpleNamespace)
+    volume = "/Volumes/example/cap_evals/harbor_runs"
+    cleanup.args[cleanup.args.index(str(env.volume))] = volume
+    wheel = cleanup.task.python_wheel_task.parameters
+    wheel[wheel.index(str(env.volume))] = volume
+    cleanup.args[cleanup.args.index("--sandbox-check=cleanup-v1")] = "--sandbox-check=readers-v1"
+    for args in (cleanup.args, wheel):
+        args.extend(["--image-schema", "example.cap_images"])
+    next(p for p in cleanup.run.job_parameters if p.name == "sandbox_check").value = "readers-v1"
+    cleanup.permit["purpose"] = "readers-v1"
+    return cleanup
+
+
+@pytest.mark.parametrize("case", [
+    "wrong-purpose", "expired", "other-run", "unknown-param", "retry", "repair", "stopped", "wrong-mode",
+    "--suite=suites/smoke.yaml", "--suite-digest=" + DIGEST, "--check-id=job-1", "--ontology-access=tools",
+    "--dry-run=true", "--diagnose-lookup=" + DIGEST, "--model=other", "--image-schema=other.cap_images",
+    "--volume=/Volumes/other/cap_evals/harbor_runs", "--volume=/Volumes/../cap_evals/harbor_runs",
+])
+def test_reader_smoke_refuses_before_trial_or_warehouse_access(env, readers, capsys, case):
+    args = readers.args
+    if case == "wrong-purpose":
+        readers.permit["purpose"] = "cleanup-v1"
+    elif case == "expired":
+        readers.permit["expires_at"] = 125
+    elif case == "other-run":
+        readers.permit["run_id"] = "43"
+    elif case == "unknown-param":
+        readers.run.job_parameters.append(jobs.JobParameter(name="unexpected", value=PRIVATE))
+    elif case == "retry":
+        readers.run.tasks[0].attempt_number = 1
+    elif case == "repair":
+        readers.run.repair_history = [jobs.RepairHistoryItem(type=jobs.RepairHistoryItemType.REPAIR)]
+    elif case == "stopped":
+        readers.run.status.state = jobs.RunLifecycleStateV2State.TERMINATED
+    elif case == "wrong-mode":
+        next(p for p in readers.run.job_parameters if p.name == "sandbox_check").value = "cleanup-v1"
+    else:
+        args.append(case)
+    with pytest.raises(RuntimeError, match="SANDBOX_CHECK_UNAVAILABLE: (job_binding|permit)") as failure:
+        known_answer.main(args)
+    assert failure.value.__context__ is None
+    out, err = capsys.readouterr()
+    assert err == "" and PRIVATE not in out and out.startswith("CAP_READER_SMOKE_V1 ")
+    assert json.loads(out.split(" ", 1)[1])["status"] == "failed"
+    env.w.secrets_uc.get_secret.assert_not_called()
+    env.w.warehouses.list.assert_not_called()
+    env.api.create_sandbox.assert_not_called()
+    known_answer.run_known_answer_check.assert_not_called()

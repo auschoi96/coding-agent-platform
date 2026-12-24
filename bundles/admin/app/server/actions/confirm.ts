@@ -185,6 +185,7 @@ function parseArmSpecs(rawArms: unknown): EvalArmSpec[] | null {
     if (typeof item.runtime_image === 'string') spec.runtime_image = item.runtime_image;
     if (typeof item.sdk_package === 'string') spec.sdk_package = item.sdk_package;
     if (typeof item.mcp_tools === 'string') spec.mcp_tools = item.mcp_tools;
+    if (typeof item.reader_pair === 'string') spec.reader_pair = item.reader_pair;
     if (typeof item.variant === 'string') spec.variant = item.variant;
     if (typeof item.subagents_dir === 'string') spec.subagents_dir = item.subagents_dir;
     if (typeof item.instructions_file === 'string') spec.instructions_file = item.instructions_file;
@@ -419,6 +420,7 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
   if (parsedArms.some(hasStudioArmPins)) {
     if (
       !parsedStudyBinding ||
+      (parsedArms[0]?.reader_pair && parsedStudyBinding.ontology_access !== undefined) ||
       parsedStudyBinding.study_run_kind !== 'measurement' ||
       !parsedStudyBinding.study_suite_digest ||
       Object.entries(parsedStudyBinding).some(([key, value]) => key !== 'ontology_access' && vp[key] !== value) ||

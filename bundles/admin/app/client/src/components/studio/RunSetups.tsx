@@ -1,6 +1,7 @@
 import { Link, useInRouterContext } from 'react-router';
 import { escapeInvisibleChars } from '@/lib/format';
 import {
+  READER_EVIDENCE_NOTE,
   SDK_EVIDENCE_NOTE,
   formatReadoutRunCost,
   isGenieService,
@@ -237,9 +238,14 @@ export function RunSetups({
     return guided ? <p>Recorded setup details are unavailable.</p> : null;
   return (
     <div className="space-y-4" data-testid="observed-setups">
-      {comparisons.map(({ id, group, current, others, comparison, paired, matched, tieNote, mcp }, index) => {
+      {comparisons.map(({ id, group, current, others, comparison, paired, matched, tieNote, mcp, readers }, index) => {
         const active = focusRun ? id === focusRun : index === 0;
-        const currentTitle = comparison?.observedSetup?.ontologyReadOnly ? 'Current · control' : 'Current';
+        const currentTitle =
+          readers === 'paired'
+            ? 'Current data'
+            : comparison?.observedSetup?.ontologyReadOnly
+              ? 'Current · control'
+              : 'Current';
         const hasGenie = group.some(
           (r) => !r.observedSetup?.ontologyReadOnly && r.observedSetup?.mcpServers?.some(isGenieService)
         );
@@ -247,6 +253,7 @@ export function RunSetups({
         const content = (
           <>
             {!active && <McpNotice mcp={mcp} />}
+            {readers === 'paired' && <p className="text-sm">{READER_EVIDENCE_NOTE}</p>}
             {paired && (
               <p className="text-sm" data-testid="observed-paired-rates">
                 {paired.delta === 0
@@ -264,7 +271,13 @@ export function RunSetups({
             <div className="grid gap-3 lg:grid-cols-2">
               {ordered.map((r) => {
                 const title =
-                  r === current ? currentTitle : r.evidence?.arm ? escapeInvisibleChars(r.evidence.arm) : 'Candidate';
+                  r === current
+                    ? currentTitle
+                    : readers === 'paired'
+                      ? 'Modeled data'
+                      : r.evidence?.arm
+                        ? escapeInvisibleChars(r.evidence.arm)
+                        : 'Candidate';
                 const score = paired ? (r === current ? paired.baselineRate : paired.passRate) : null;
                 return (
                   <section
@@ -295,7 +308,8 @@ export function RunSetups({
                     )}
                     {r.observedSetup?.ontologyReadOnly && !r.observedSetup.startupFailure && (
                       <p className="text-sm">
-                        {ontologyUsage(r.observedSetup)} {!mcp && 'These records do not confirm a Genie answer.'}
+                        {ontologyUsage(r.observedSetup)}{' '}
+                        {!mcp && readers !== 'paired' && 'These records do not confirm a Genie answer.'}
                       </p>
                     )}
                     {guided && r.observedSetup ? (

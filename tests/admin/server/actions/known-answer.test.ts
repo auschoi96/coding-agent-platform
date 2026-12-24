@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { parse as parseYaml } from 'yaml';
 import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
 import type { ApiCall, AsUser, SqlRunner } from '@app/server/install-record';
@@ -232,10 +233,11 @@ describe('Studio P4-1: launch_known_answer broker action & non-circular calibrat
     expect(ALLOWED_CALIBRATION_ARM_NAMES).toEqual(['aa-null', 'known-bad', 'known-good-oracle-hint']);
 
     const jobsYml = fs.readFileSync(JOBS_YML, 'utf8');
-    const kaBlockStart = jobsYml.indexOf('cap_known_answer:');
-    expect(kaBlockStart).toBeGreaterThan(0);
-    const kaBlock = jobsYml.slice(kaBlockStart, kaBlockStart + 1800);
-    expect(kaBlock).toContain('name: cap-known-answer');
+    const config = parseYaml(jobsYml) as {
+      resources: { jobs: { cap_known_answer: { name: string; parameters: unknown[] } } };
+    };
+    const kaBlock = config.resources.jobs.cap_known_answer;
+    expect(kaBlock.name).toBe('cap-known-answer');
 
     const jobParams = buildKnownAnswerJobParameters({
       job_key: 'cap_known_answer',
@@ -251,7 +253,7 @@ describe('Studio P4-1: launch_known_answer broker action & non-circular calibrat
       dry_run: 'true',
     });
     for (const key of Object.keys(jobParams)) {
-      expect(kaBlock).toContain(`name: ${key}`);
+      expect(kaBlock.parameters).toContainEqual(expect.objectContaining({ name: key }));
     }
   });
 

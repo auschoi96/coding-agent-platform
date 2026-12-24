@@ -84,6 +84,61 @@ describe('Step7ArmsEditor (lossless Step 7 editable arms[])', () => {
     dom.cleanup();
   });
 
+  it.each([true, false])('reviews fixed reader profiles without editing or replacing them (Codex=%s)', (codex) => {
+    const digest = 'e'.repeat(64);
+    const arm = { name: 'modeled-data', mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS };
+    const plan: StudyArmsPlan = {
+      job_key: codex ? 'cap_harbor_codex' : 'cap_harbor_regression',
+      current_model: codex
+        ? 'openai/test_cat.cap_gateway.coding_astra'
+        : 'anthropic/test_cat.cap_gateway.coding_default',
+      ...(codex && { reasoning_effort: 'high' }),
+      attempts: 3,
+      n_concurrent: 1,
+      shipped_components: 'none',
+      arms: [{ ...arm, reader_pair: digest }],
+    };
+    const change = vi.fn();
+    const replace = vi.fn();
+    const view = (armsPlan: StudyArmsPlan, locked = false) => (
+      <Step7ArmsEditor
+        armsPlan={armsPlan}
+        isStudyLocked={locked}
+        canEdit
+        busy={false}
+        subagentsDir="/Volumes/test_cat/cap_evals/study_config/subagents/demo"
+        onChange={change}
+        onProposeCanonicalByoArms={replace}
+      />
+    );
+    const mounted = mountReact(view(plan), dom.container);
+    const controls = () =>
+      findNodes(dom.container, (node) => /^(INPUT|SELECT|BUTTON|TEXTAREA)$/.test(node.tagName ?? ''));
+    for (const locked of [false, true]) {
+      mounted.rerender(view(plan, locked));
+      expect(controls()).toHaveLength(0);
+      expect(dom.container.textContent).toContain('Read-only setup · 3 attempts per task · 1 worker per setup');
+      expect(dom.container.textContent).toContain(
+        codex ? 'Codex · Astra · High reasoning' : 'Claude Code · Native model'
+      );
+      expect(dom.container.textContent).toContain('three read-only Unity Ontology tools');
+      expect(dom.container.textContent).not.toContain(digest);
+      expect(dom.container.textContent).not.toMatch(/test_cat|Only the second setup|MCP servers/);
+    }
+    // Malformed reader assignments must not fall back to editable, single-reader Ontology controls.
+    mounted.rerender(view({ ...plan, arms: [{ ...arm, reader_pair: '' }] }));
+    expect(controls()).toHaveLength(0);
+    expect(findNodes(dom.container, (node) => node.getAttribute?.('role') === 'alert')).toHaveLength(1);
+    // A name alone does not select a reader profile.
+    mounted.rerender(view({ ...plan, arms: [arm] }));
+    expect(byId(dom.container, 'step7-ontology-domain')).toBeDefined();
+    expect(byTestId(dom.container, 'step7-add-arm-btn')).toBeDefined();
+    expect(byTestId(dom.container, 'propose-canonical-byo-arms-btn')).toBeDefined();
+    expect(change).not.toHaveBeenCalled();
+    expect(replace).not.toHaveBeenCalled();
+    mounted.unmount();
+  });
+
   it('offers high effort only for Codex and clears it on default or harness change', async () => {
     const initial: StudyArmsPlan = { job_key: 'cap_harbor_codex', attempts: 2, arms: [], baseline_only: true };
     const onChange = vi.fn<(plan: StudyArmsPlan) => void>();

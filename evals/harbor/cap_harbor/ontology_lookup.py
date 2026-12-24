@@ -89,29 +89,34 @@ def _ok(meta: dict) -> bool:
     )
 
 
-def _payload(value, depth=0):
+def _payload(value, depth=0, *, completion_only=False):
     """Unwrap only JSON MCP replies. Diagnostics and metadata never supply the data."""
     if depth > 8 or not value:
         return None
     if isinstance(value, str):
         text = value.strip()
-        return _payload(_parse(text), depth + 1) if text.startswith(("{", "[")) else None
+        return _payload(_parse(text), depth + 1, completion_only=completion_only) if text.startswith(("{", "[")) else None
     if isinstance(value, list):
-        return _payload(value[0], depth + 1) if len(value) == 1 else None
+        return _payload(value[0], depth + 1, completion_only=completion_only) if len(value) == 1 else None
     if not isinstance(value, dict) or not _ok(value) or not _ok(value.get("metadata", {})) or "message" in value:
         return None
     fields = [key for key in _WRAPPERS if key in value]
     if "type" in value:
         if fields or value["type"] not in ("text", "output_text", "input_text") or not isinstance(value.get("text"), str):
             return None
-        return _payload(value["text"], depth + 1)
+        return _payload(value["text"], depth + 1, completion_only=completion_only)
     if fields:
-        parts = [_payload(value[key], depth + 1) for key in fields]
+        parts = [_payload(value[key], depth + 1, completion_only=completion_only) for key in fields]
         return parts[0] if all(part == parts[0] for part in parts) else None
     # Managed structuredContent may retain null optional fields that its text
     # copy omits. Validate both, then compare the fields identifying the reply.
     if "pages" in value:
         pages = value["pages"]
+        # A controlled comparison may deliberately have no modeled page on
+        # one side. Carry an exact, completed no-match through all native
+        # consistency checks. It can never stand for a successful retrieval.
+        if completion_only and value == {"pages": [], "errors": [], "snippets": []}:
+            return {"pages": []}
         if (value.get("errors") != [] or not isinstance(value.get("snippets"), list)
                 or not all(isinstance(s, dict) and _ok(s) for s in value["snippets"])
                 or not isinstance(pages, list) or not pages or "asset_id" in value):
@@ -134,7 +139,7 @@ def _consistent(meta, data):
     """An optional native copy of the reply must agree. Metadata alone is never evidence."""
     if isinstance(meta, dict) and not any(key in meta for key in _WRAPPERS):
         return _ok(meta) and meta.get("type") != "error" and "message" not in meta
-    return _payload(meta) == data
+    return _payload(meta, completion_only=data == {"pages": []}) == data
 
 
 def _text(value):
@@ -203,7 +208,8 @@ def _claude_names(agent: Path, session: str, calls: dict) -> set[str]:
                 seen.add(cid)
             else:
                 if (cid not in seen or cid in answered or block.get("name", name) != name
-                        or _payload(block["content"]) != data or not _consistent(event.get("toolUseResult", {}), data)):
+                        or _payload(block["content"], completion_only=data == {"pages": []}) != data
+                        or not _consistent(event.get("toolUseResult", {}), data)):
                     raise ValueError
                 answered.add(cid)
     return {name for name, _, _ in calls.values()} if answered == calls.keys() else set()
@@ -339,7 +345,7 @@ def _codex_names(agent: Path, doc, calls: dict, *, requests_only: bool = False,
             if frames and cid in frames:
                 if payload["output"] != frames[cid]:
                     raise ValueError
-            elif _payload(payload["output"]) != data:
+            elif _payload(payload["output"], completion_only=data == {"pages": []}) != data:
                 raise ValueError
             answered.add(cid)
         else:
@@ -386,7 +392,7 @@ def codex_call_names(trial_dir: Path, trajectory: dict) -> set[str] | None:
         return None
 
 
-def _matched(harness, extra, call, result, frames):
+def _matched(harness, extra, call, result, frames, *, completion_only=False):
     """Both converters can synthesize a call for an orphan reply. Require request metadata."""
     if not result or not result.content or result.subagent_trajectory_ref:
         return None
@@ -417,25 +423,26 @@ def _matched(harness, extra, call, result, frames):
         frame, content = content, content[header.end():]
     elif raw:
         content = content.partition("\n\n[metadata] ")[0]
-    data = _payload(content)
+    data = _payload(content, completion_only=completion_only)
     if raw and (raw.get("tool_use_id") != call.tool_call_id or raw.get("name", call.function_name) != call.function_name
-                or _payload(raw.get("content")) != data):
+                or _payload(raw.get("content"), completion_only=completion_only) != data):
         return None
     if not data or not _consistent(meta.get("tool_use_result", {}), data):
         return None
-    if not _valid_reply(call.function_name, call.arguments, data):
+    if not _valid_reply(call.function_name, call.arguments, data, completion_only=completion_only):
         return None
     if frame is not None:
         frames[call.tool_call_id] = frame
     return data
 
 
-def _valid_reply(name, args, data):
+def _valid_reply(name, args, data, *, completion_only=False):
     """The same argument and return-value contract for every supported wire format."""
     if not isinstance(args, dict) or not data:
         return False
     if _CODEX[name] == _TOOLS["ontology_search"]:
-        if "pages" not in data or args.keys() - {"user_question", "search_query", "max_results"}:
+        if ("pages" not in data or (not completion_only and not data["pages"])
+                or args.keys() - {"user_question", "search_query", "max_results"}):
             return False
         if not all(isinstance(args.get(k), str) and args[k].strip() for k in ("user_question", "search_query")):
             return False
@@ -498,7 +505,7 @@ def _mcp_metadata(record):
                for m in (record.get("_meta", {}), record.get("metadata", {})))
 
 
-def _nested_reply(item):
+def _nested_reply(item, *, completion_only=False):
     """A real MCP result envelope, independently checked for each sibling call."""
     result = item.get("result")
     if (item.get("status") != "completed" or not _ok(item) or not _mcp_metadata(item) or not isinstance(result, dict)
@@ -522,8 +529,9 @@ def _nested_reply(item):
         if not bodies or any(not isinstance(b, dict) or "type" in b or not _mcp_metadata(b)
                              or any(key in b for key in _WRAPPERS) for b in bodies):
             return False
-        data = [_payload(b) for b in bodies]
-        return all(d == data[0] for d in data) and _valid_reply(item["tool"], item.get("arguments"), data[0])
+        data = [_payload(b, completion_only=completion_only) for b in bodies]
+        return all(d == data[0] for d in data) and _valid_reply(
+            item["tool"], item.get("arguments"), data[0], completion_only=completion_only)
     except (ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
         return False
 
@@ -564,7 +572,7 @@ def _exec_source(p: dict, declared: bool) -> bool:
     return p.get("namespace") == "functions" or (declared and p.get("namespace", "") == "")
 
 
-def _nested_names(agent: Path, doc, *, requests_only: bool = False) -> set[str]:
+def _nested_names(agent: Path, doc, *, requests_only: bool = False, completion_only=False) -> set[str]:
     """Bind native tool completions to one fresh, completed Codex turn.
 
     A nested item has its own ID, not the parent call ID. Require it inside
@@ -655,7 +663,7 @@ def _nested_names(agent: Path, doc, *, requests_only: bool = False) -> set[str]:
             continue
         if requests_only:
             names.add(f"{_NAMESPACE}__{tool}")
-        elif tool in _TOOLS and _nested_reply(item):
+        elif tool in _TOOLS and _nested_reply(item, completion_only=completion_only):
             names.add(_TOOLS[tool])
     if pending or not finished or answered != wrappers.keys():
         raise ValueError
@@ -673,7 +681,7 @@ def _document(raw, harness):
     return doc
 
 
-def _evidence(agent: Path, harness: str) -> set[str]:
+def _evidence(agent: Path, harness: str, *, completion_only=False) -> set[str]:
     text = _read(agent / "trajectory.json")
     # Bound schema validation work on malformed arrays before building model errors.
     if text.count(",") > 100_000:
@@ -701,24 +709,25 @@ def _evidence(agent: Path, harness: str) -> set[str]:
             seen.add(cid)
             if not current or not fresh or step.source != "agent" or step.llm_call_count != 1 or name not in allowed:
                 continue
-            if data := _matched(harness, extra, call, replies.get(cid), frames):
+            if data := _matched(harness, extra, call, replies.get(cid), frames, completion_only=completion_only):
                 calls[cid] = (name, call.arguments, data)
     if harness == "codex":
         named = _codex_names(agent, doc, calls, frames=frames) if calls else set()
-        return named | _nested_names(agent, doc)
+        return named | _nested_names(agent, doc, completion_only=completion_only)
     return _claude_names(agent, doc.session_id, calls) if calls else set()
 
 
-def lookup_tools(trial_dir: Path, harness: str) -> set[str]:
+def lookup_tools(trial_dir: Path, harness: str, *, completion_only=False) -> set[str]:
     """Return canonical lookup calls with matching managed search hits or knowledge pages.
 
     The caller verifies the fresh trial, configuration and receipt. A reply
     establishes neither the page retrieved nor the correctness of an answer.
+    Only paired reader entry checks allow a verified search with no hits.
     """
     try:
         agent = trial_dir / "agent"
         if harness not in ("claude-code", "codex") or trial_dir.is_symlink() or agent.is_symlink():
             return set()
-        return _evidence(agent, harness)
+        return _evidence(agent, harness, completion_only=completion_only)
     except (OSError, ValueError, TypeError, KeyError, AttributeError, RecursionError, OverflowError):
         return set()

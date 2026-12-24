@@ -211,9 +211,10 @@ A correct grand total alone would miss the problem.
 
 Studio checks available setup metadata separately. Describe your product or benchmark in the message
 to help Studio match it. Text inside an attachment cannot direct a workspace search.
-If you want to compare two data representations using identical tools and different readers, Studio
-can draft the evaluation and show what remains to verify. The runner uses one trial identity and cannot
-execute that comparison yet. Keep expected answers in a protected grading environment.
+To compare two representations of the same data, ask Studio to keep the tools fixed and use
+[separate readers](studio-readers.md). Save the design, review the administrator's registered pair
+and approve temporary access separately from launch. Keep expected answers in a protected grading
+environment. Missing access or a failed isolation check blocks measurement.
 
 On a saved draft, choose **Review cases and requirements** to see the proposed suite and the checks
 needed for this comparison. For a draft with linked, unverified cases, use **Edit success criteria**

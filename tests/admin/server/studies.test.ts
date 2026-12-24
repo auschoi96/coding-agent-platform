@@ -249,6 +249,175 @@ describe('Isolated candidate study plans', () => {
   };
   const plan = { ...makeValidArms(), shipped_components: 'none' as const, arms: [sdk] };
 
+  it('binds one access decision to the current owner, enrollment bytes, seal and workspace', async () => {
+    const { app, dispatch } = createFakeApp();
+    const owner = 'owner@example.invalid';
+    const url = '/api/cc/studies/data-study/reader-access';
+    const headers = { 'content-type': 'application/json', 'x-cap-request': '1' };
+    const profile = {
+      version: 1,
+      workspace_id: BASE_ENV.workspaceId,
+      study_id: 'data-study',
+      warehouse_id: BASE_ENV.warehouse,
+      suite: makeValidMatrix().suite_name,
+      model: 'openai/test_cat.cap_gateway.coding_astra',
+      expires_at: Math.floor(Date.now() / 1000) + 7200,
+      minutes: 60,
+      readers: [
+        {
+          label: 'Left',
+          application_id: '12345678-1234-4321-8765-000000000001',
+          domain: 'tools',
+          tables: ['left.sales.t1'],
+        },
+        { label: 'Right', temporary_group_id: '911', domain: 'tools', tables: ['right.sales.t1'] },
+      ],
+      protected: ['private.answers.expected'],
+    };
+    const raw = Buffer.from(JSON.stringify(profile));
+    const pair = createHash('sha256').update(raw).digest('hex');
+    const arms_plan = validateArmsPlan(
+      {
+        job_key: 'cap_harbor_codex',
+        shipped_components: 'none',
+        current_model: profile.model,
+        reasoning_effort: 'high',
+        attempts: 4,
+        n_concurrent: 2,
+        arms: [{ ...tools, name: 'modeled-data', reader_pair: pair }],
+      },
+      BASE_ENV.catalog
+    );
+    const card = makeValidCard();
+    const shape = {
+      value_card_digest: computeValueCardDigest(card),
+      metrics: makeValidMetrics(),
+      claims_matrix: makeValidMatrix(),
+      environment: makeValidEnv(),
+      arms_plan,
+    };
+    const lock = computeStudyLockDigest(shape);
+    const brief = { execution: { kind: 'data', verification: 'live_workspace', harness: 'codex' } };
+    const fields = [
+      profile.study_id,
+      '3',
+      'study_locked',
+      '8',
+      owner,
+      '',
+      '{}',
+      JSON.stringify(brief),
+      JSON.stringify(card),
+      shape.value_card_digest,
+      '',
+      owner,
+      JSON.stringify(shape.metrics),
+      JSON.stringify(shape.claims_matrix),
+      JSON.stringify(shape.environment),
+      JSON.stringify(arms_plan),
+      lock,
+      '',
+      owner,
+      '',
+    ];
+    const root = '/Volumes/test_cat/cap_ops/inputs/_studio_readers/prod';
+    const policyPath = root + '/profiles/data-study.json';
+    const consentPath = '/Volumes/test_cat/cap_evals/study_config/reader-approval-' + lock + '-' + pair + '.json';
+    const files = new Map<string, Uint8Array>();
+    let actor = owner;
+    let enabled = true;
+    let audited = false;
+    const sql: SqlRunner = (st, params) => {
+      if (st.includes('INSERT INTO')) {
+        expect(st).toContain("'approve_reader_access'");
+        expect(params?.table).toBe('test_cat.cap_obs.app_actions_v1');
+        expect(params?.digest).toMatch(/^[a-f0-9]{64}$/);
+        audited = true;
+        return Promise.resolve([]);
+      }
+      return Promise.resolve(
+        st.includes('current_user()') ? [[actor]] : st.includes('is_account_group_member') ? [['true']] : [fields]
+      );
+    };
+    const put = vi.fn(
+      ({
+        volumePath,
+        body,
+        overwrite,
+        principalKind,
+      }: Parameters<typeof import('@app/server/benchmarks').putVolumeFileAsUser>[0]) => {
+        expect([volumePath, overwrite, principalKind]).toEqual([consentPath, false, 'user']);
+        expect(files.has(volumePath)).toBe(false);
+        expect(audited).toBe(true);
+        files.set(volumePath, body);
+        return Promise.resolve();
+      }
+    );
+    registerStudyRoutes(app, (_req, fn) => fn(), BASE_ENV, {
+      oboRunSql: sql,
+      getAuthenticate: () => () => {},
+      putVolumeFile: put,
+      readerModelEnabled: () => Promise.resolve(enabled),
+      readReaderFile: (path) => {
+        const bytes = files.get(path);
+        if (!bytes) return Promise.reject(new volume.VolumeReadError('missing_file', 404, '', ''));
+        return Promise.resolve(bytes);
+      },
+    });
+    const get = () => dispatch('GET', url);
+    const body = { pair, revision: 3, approve: true };
+    const approve = (overrides = {}) => dispatch('POST', url, { headers, body: { ...body, ...overrides } });
+    expect((await get()).body).toMatchObject({ state: 'missing' });
+    files.set(policyPath, raw);
+    actor = 'other@example.invalid';
+    expect((await get()).status).toBe(403);
+    expect((await approve()).status).toBe(403);
+    actor = owner;
+    const review = (await get()).body;
+    enabled = false;
+    expect((await get()).body).toMatchObject({ state: 'unavailable', issue: 'model' });
+    expect((await approve()).status).toBe(409);
+    enabled = true;
+    expect(review).toMatchObject({
+      state: 'available',
+      pair,
+      plan: arms_plan,
+      readers: [{ mode: 'existing' }, { mode: 'temporary' }],
+    });
+    expect(JSON.stringify(review)).not.toMatch(/private|application_id|temporary_group_id|\.t1/);
+    expect((await dispatch('POST', url, { body })).status).toBe(400);
+    for (const invalid of [{ approve: false }, { revision: 2 }, { pair: 'e'.repeat(64) }, { principal: 'someone' }])
+      expect((await approve(invalid)).status).toBe(409);
+    files.set(policyPath, Buffer.from(JSON.stringify({ ...profile, minutes: 30 })));
+    expect((await approve()).status).toBe(409);
+    files.set(policyPath, raw);
+    expect(put).not.toHaveBeenCalled();
+    expect((await approve()).body).toMatchObject({ state: 'approved' });
+    expect(put).toHaveBeenCalledTimes(1);
+    expect((await approve()).status).toBe(409);
+    expect(put).toHaveBeenCalledTimes(1);
+    expect(Buffer.from(files.get(consentPath)!).toString()).toBe(
+      canonicalJsonStringify({
+        version: 1,
+        study_id: 'data-study',
+        revision: 3,
+        lock,
+        pair,
+        owner: createHash('sha256').update(owner).digest('hex'),
+      })
+    );
+    files.set(
+      root + '/status/' + lock + '-' + pair + '.json',
+      Buffer.from(JSON.stringify({ version: 1, revision: 3, pair, lock, state: 'attention', issue: 'cleanup' }))
+    );
+    expect((await get()).body).toMatchObject({ state: 'attention', issue: 'cleanup' });
+    expect((await approve()).status).toBe(409);
+    files.set(policyPath, Buffer.from(JSON.stringify({ ...profile, secret_name: null })));
+    expect((await get()).body).toMatchObject({ state: 'attention', issue: 'cleanup' });
+    files.delete(root + '/status/' + lock + '-' + pair + '.json');
+    expect((await get()).body).toMatchObject({ state: 'unavailable' });
+  });
+
   it('keeps explicit high effort on Codex plans only, including native Ontology', () => {
     for (const arms of [[tools], makeValidArms().arms, []]) {
       const codex = {
@@ -651,7 +820,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     }
   );
 
-  it.each(['', '/revisions', '/lock-card', '/lock-study', '/byo-config-stage'])(
+  it.each(['', '/revisions', '/lock-card', '/lock-study', '/byo-config-stage', '/reader-access'])(
     'keeps protected reads and writes behind both caller checks on POST studies%s',
     async (suffix) => {
       const { app, dispatch } = createFakeApp();

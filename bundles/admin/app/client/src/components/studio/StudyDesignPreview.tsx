@@ -264,7 +264,7 @@ export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; 
     : blockers[0] || 'Preparation is blocked.';
   const action =
     execution.kind === 'data' && 'status' in study
-      ? `Revision ${study.revision_num} is saved. You can review this comparison while preparation is unavailable.`
+      ? `Revision ${study.revision_num} is saved. Review the assigned readers and the benchmark before locking the comparison.`
       : heading === nextAction
         ? 'Ask the agent how to adapt these cases or edit the design.'
         : nextAction;

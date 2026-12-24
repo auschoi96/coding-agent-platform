@@ -1,0 +1,345 @@
+"""Closed, serial, operator-owned lifecycle Job for explicitly enrolled studies.
+
+A file-arrival event is only a wake-up. Only a live
+approved parent Job can acquire access. The app has no run permission here.
+The existing daily retention Job can request recovery, never create access.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import logging
+import os
+import re
+import sys
+import time
+from dataclasses import asdict
+from pathlib import Path
+
+from databricks.sdk import WorkspaceClient
+from databricks.sdk.core import Config
+from databricks.sdk.errors import NotFound
+from databricks.sdk.service import jobs
+
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from cap_harbor import reader_policy as policy
+from cap_harbor.reader_grants import WorkspaceAccess, model_group
+from cap_harbor.reader_policy import ReaderError, Request, require
+
+_EVENTS = re.compile(r"(open|running|close|sweep|" + "|".join(policy.ISSUES) + r")-([1-9][0-9]{0,18})\.json")
+_PENDING = re.compile(r"([1-9][0-9]{0,18})\.json")
+
+
+def _files(w, directory, pattern):
+    try:
+        for item in w.files.list_directory_contents(directory):
+            if not item.is_directory and item.path == f"{directory}/{item.name}" and (match := pattern.fullmatch(item.name)):
+                yield match.groups()
+    except NotFound:
+        return
+
+
+def _verify_controller(w, args):
+    run = policy.live_run(w, args.run)
+    job = w.jobs.get(job_id=run.job_id)
+    require(job.job_id == run.job_id and job.settings.name == "cap-studio-reader-access"
+            and job.settings.max_concurrent_runs == 1 and not run.job_parameters
+            and run.trigger == jobs.TriggerType.FILE_ARRIVAL
+            and job.run_as_user_name == args.ci_id == w.current_user.me().user_name
+            and all(policy.is_uuid(s) for s in (args.ci_id, args.eval_id, args.trial_id))
+            and len({args.ci_id, args.eval_id, args.trial_id}) == 3)
+    require(policy.ID.fullmatch(args.codex) and policy.ID.fullmatch(args.claude) and args.codex != args.claude
+            and policy.ENV.fullmatch(args.env) and policy.KIT_CATALOG.fullmatch(args.catalog)
+            and re.fullmatch(r"[0-9a-f]{16}", args.warehouse))
+    wheel, = (t.python_wheel_task for t in job.settings.tasks if t.task_key == "manage")
+    require(wheel.package_name == "cap_kit_evals" and wheel.entry_point == "run"
+            and wheel.parameters[0] == "evals/harbor/cap_harbor/reader_controller.py")
+    for key, expected in vars(args).items():
+        flag = "--" + key.replace("_", "-")
+        require(wheel.parameters.count(flag) == 1 and
+                wheel.parameters[wheel.parameters.index(flag) + 1] == ("{{job.run_id}}" if key == "run" else expected))
+
+
+def _verify_authors(w, req, owner, versions, history):
+    """Trust the append authors and their ordering, never a writable user column."""
+    require(all(type(n) is int and n >= 0 for n in versions) and versions[0] < versions[1] < versions[2])
+    require(len(history) == 3 and {c.version for c in history} == set(versions))
+    require(all(c.operation == "WRITE" and c.operationParameters.get("mode") == "Append"
+                and c.userName == owner for c in history))
+    user_id, = {str(c.userId) for c in history}
+    require(policy.ID.fullmatch(user_id))
+    user = w.api_client.do("GET", "/api/2.0/preview/scim/v2/Users/" + user_id)
+    require(user.get("userName") == owner and user.get("active") is True)
+    group = f"cap-approvers-{w.get_workspace_id()}-{req.env}"
+    endpoint = "/api/2.0/account/scim/v2/Groups"
+    response = w.api_client.do("GET", endpoint, query={"filter": f'displayName eq "{group}"', "attributes": "id,displayName"})
+    entry, = response["Resources"]
+    require(entry["displayName"] == group and policy.ID.fullmatch(entry["id"]))
+    info = w.api_client.do("GET", endpoint + "/" + entry["id"])
+    require(info["displayName"] == group and any(
+        str(m.get("value")) == user_id and (m.get("$ref") or "").startswith("Users/") for m in info["members"]
+    ))
+
+
+def _confirm_dispatch(w, spark, req, job_id, job_key, owner, params):
+    from pyspark.sql import functions as F
+
+    table = req.catalog + ".cap_obs.app_actions_v1"
+    audit = spark.table(table).select("action_name", "action_id", "target_resource", "status", "params_summary",
+                                      "params_sha256", "clicked_by", "result_run_id",
+                                      F.col("_metadata.row_commit_version").alias("commit"))
+    digest = policy.sha(policy.encode(req.consent(owner)))
+    approval, = (audit.where((F.col("action_id") == digest) & (F.col("params_sha256") == digest)
+                             & (F.col("action_name") == "approve_reader_access")
+                             & (F.col("status") == "approved") & (F.col("target_resource") == "studio-readers"))
+                 .limit(2).collect())
+    launch, = (audit.where((F.col("result_run_id") == req.run) & (F.col("action_name") == "launch_eval_run")
+                           & (F.col("status") == "succeeded") & (F.col("target_resource") == f"{job_key}:{job_id}"))
+               .limit(2).collect())
+    start, = (audit.where((F.col("action_id") == launch.action_id) & (F.col("action_name") == "launch_eval_run")
+                          & (F.col("status") == "started") & (F.col("target_resource") == launch.target_resource))
+              .limit(2).collect())
+    require(approval.clicked_by == start.clicked_by == launch.clicked_by == owner and
+            start.params_summary == launch.params_summary and start.params_sha256 == launch.params_sha256)
+    versions = [approval.commit, start.commit, launch.commit]
+    history = spark.sql(f"DESCRIBE HISTORY `{req.catalog}`.cap_obs.app_actions_v1").where(F.col("version").isin(versions)).limit(4).collect()
+    _verify_authors(w, req, owner, versions, history)
+    fields = launch.params_summary.split()
+    for k, v in {"job": job_key, "study": req.study, "study_rev": req.revision, "study_lock": req.lock[:12],
+                 "suite": params["suite"], "study_run_kind": "measurement", "study_suite": params["study_suite_digest"][:12],
+                 "arms": "current,modeled-data", "isolated_readers": req.pair, "model": params["model"]}.items():
+        require([x for x in fields if x.startswith(k + "=")] == [f"{k}={v}"])
+
+
+def _authorize(w, args, run_id):
+    from pyspark.sql import SparkSession
+
+    run = policy.live_run(w, run_id)
+    policy.live_harbor(run)
+    params = policy.run_params(run)
+    req = policy.request_for(run_id, args.catalog, params)
+    job = w.jobs.get(job_id=run.job_id)
+    codex = str(job.job_id) == args.codex
+    key = "cap_harbor_codex" if codex else "cap_harbor_regression"
+    require(job.job_id == run.job_id and str(job.job_id) in {args.claude, args.codex} and req.env == args.env
+            and job.settings.name == key.replace("_", "-") and job.run_as_user_name == args.eval_id
+            and (params.get("agent", "codex") == ("codex" if codex else "claude-code"))
+            and params["model"].startswith("openai/" if codex else "anthropic/"))
+    spark = SparkSession.builder.getOrCreate()
+    profile, owner = policy.verify_study(w, req, params, spark)
+    _confirm_dispatch(w, spark, req, job.job_id, key, owner, params)
+    require(profile["warehouse_id"] == args.warehouse, "warehouse")
+    # Only existence, never a table definition, a reference value or a row.
+    # The two readers independently witness one another's positive tables.
+    return req, profile
+
+
+def _terminal(w, run_id):
+    run = w.jobs.get_run(run_id=int(run_id))
+    require(run.run_id == int(run_id))
+    # A parent can spend a while in the gate after the Harbor task exits.
+    task, = (t for t in run.tasks if t.task_key == "harbor")
+    for entry in (run, task):
+        if entry.status and entry.status.state in (jobs.RunLifecycleStateV2State.TERMINATING,
+                                                  jobs.RunLifecycleStateV2State.TERMINATED):
+            return True
+        if entry.state and entry.state.life_cycle_state in (jobs.RunLifeCycleState.TERMINATED, jobs.RunLifeCycleState.SKIPPED,
+                                                            jobs.RunLifeCycleState.INTERNAL_ERROR, jobs.RunLifeCycleState.TERMINATING):
+            return True
+    return False
+
+
+class Controller:
+    def __init__(self, w, args):
+        self.w = w
+        self.args = args
+        self.root = f"/Volumes/{args.catalog}/cap_ops/inputs/_studio_readers/{args.env}"
+        self.queue = policy.inbox(args.catalog)
+
+    def _access(self, req, lease):
+        def persist():
+            policy.write(self.w, f"{self.root}/pending/{req.run}.json", lease, replace=True)
+
+        require(re.fullmatch(r"[0-9a-f]{16}", lease["warehouse"]), "warehouse")
+        return WorkspaceAccess(self.w, req, lease, persist, eval_id=self.args.eval_id,
+                               excluded=(self.args.ci_id, self.args.trial_id, self.args.eval_id), warehouse_id=lease["warehouse"])
+
+    def _status(self, req, lease, state, issue=None):
+        status = req.status_record(state, lease.get("ready_seconds", 0), issue)
+        if len(lease["items"]) == 2 and all("needed" in item for item in lease["items"]):
+            status["needed"] = [item["needed"] for item in lease["items"]]
+        if state in ("released", "blocked") and any(i.get("deactivated") for i in lease["items"]):
+            status["handoff"] = req.run
+        policy.write(self.w, req.status, status, replace=True)
+
+    def finish(self, req, lease, issue=None):
+        # Cleanup is independent of profile validity, study visibility and
+        # Job status. Revoking the profile must never strand an active lease.
+        access = self._access(req, lease)
+        lease["closing"] = True
+        if issue:
+            lease["issue"] = issue
+        try:
+            access.persist()
+            self._status(req, lease, "cleaning")
+        finally:
+            try:
+                access.release()
+            except Exception:
+                self._status(req, lease, "attention", "cleanup")
+                raise ReaderError("cleanup") from None
+        with contextlib.suppress(NotFound):
+            self.w.files.delete(req.activation)
+        require(policy.read(self.w, req.activation, optional=True) is None, "cleanup")
+        lease["released"] = int(time.time())
+        # Private handoff for the account admin. Never delete an account,
+        # never include an existing reader or any credential values.
+        retired = [{"name": i["name"], "application_id": i["app"], "id": i["id"]}
+                   for i in lease["items"] if i.get("deactivated")]
+        if retired:
+            policy.write(self.w, f"{self.root}/handoffs/{req.run}.json",
+                         {"workspace": lease["workspace"], "run": req.run, "deactivated": retired}, replace=True)
+        policy.write(self.w, f"{self.root}/history/{req.run}.json", lease, replace=True)
+        state = "attention" if lease.get("issue") == "cleanup" else "blocked" if lease.get("issue") else "released"
+        self._status(req, lease, state, lease.get("issue"))
+        self.w.files.delete(f"{self.root}/pending/{req.run}.json")
+
+    def start(self, run_id, active):
+        req, profile = _authorize(self.w, self.args, run_id)
+        if policy.read(self.w, req.status, optional=True, limit=2048):
+            return  # Already spent or in recovery. Replays cannot acquire again.
+        if any(spec.get("application_id") in active for spec in profile["readers"]):
+            policy.write(self.w, req.status, req.status_record("blocked", issue="reader"))
+            return
+        now = int(time.time())
+        lease = {"request": asdict(req), "started": now, "expires": now + profile["minutes"] * 60, "warehouse": self.args.warehouse,
+                 "workspace": profile["workspace_id"], "model": profile["model"], "items": []}
+        policy.write(self.w, f"{self.root}/pending/{req.run}.json", lease)
+        try:
+            policy.write(self.w, req.status, req.status_record("preparing"))
+            self._prepare(req, profile)
+            policy.arm_watch(self.w, req.catalog)
+            self._access(req, lease).provision(profile)
+            # A cancelled or changed study cannot receive a late activation.
+            same, checked = _authorize(self.w, self.args, run_id)
+            self._prepare(same, checked)
+            require(same == req and checked == profile and time.time() < lease["expires"])
+            require(not _terminal(self.w, req.run))
+            ids = [item["app"] for item in lease["items"]]
+            require(len(set(ids)) == len(ids) == 2)
+            self._status(req, lease, "checking")
+            policy.write(self.w, req.activation, {"version": 1, "run": run_id, "pair": req.pair, "lock": req.lock,
+                                                  "expires": lease["expires"], "readers": ids})
+            active.update(ids)
+        except Exception as exc:
+            issue = exc.issue if isinstance(exc, ReaderError) else "access"
+            self.finish(req, lease, issue)
+            raise ReaderError(issue) from None
+
+    def _prepare(self, req, profile):
+        try:
+            require(all(self.w.tables.exists(full_name=name).table_exists is True for name in profile["protected"]), "access")
+        except Exception:
+            raise ReaderError("access") from None
+        try:
+            profile["model_group"] = model_group(self.w, req, profile["model"], self.args.kit_folder, self.args.eval_id)
+        except Exception:
+            raise ReaderError("model") from None
+
+    def process(self):
+        for folder in ("pending", "leases", "status", "history", "handoffs"):
+            self.w.files.create_directory(f"{self.root}/{folder}")
+        events = {}
+        for event, run in _files(self.w, self.queue, _EVENTS):
+            events.setdefault(run, set()).add(event)
+        # Always reconcile the existing journal first, even after a hard
+        # cancellation with no closing event. Never authorize via an event.
+        active, seen, failed = set(), set(), set()
+        failures = 0
+        for (run,) in _files(self.w, self.root + "/pending", _PENDING):
+            seen.add(run)
+            try:
+                lease = policy.decode(policy.read(self.w, f"{self.root}/pending/{run}.json"))
+                req = Request(**lease["request"])
+                require(req.root == self.root and req.run == run and str(self.w.get_workspace_id()) == lease["workspace"])
+                signals = events.get(run, set())
+                if "running" in signals and "ready_seconds" not in lease:
+                    # Unsigned driver timing is display-only. It cannot
+                    # select an identity, release a grant or extend access.
+                    with contextlib.suppress(Exception):
+                        marker = policy.decode(policy.read(self.w, f"{self.queue}/running-{run}.json", limit=128))
+                        if type(marker.get("seconds")) is int and 0 <= marker["seconds"] <= 14400:
+                            lease["ready_seconds"] = marker["seconds"]
+                issue = next((i for i in policy.ISSUES if i in signals), None)
+                if lease["expires"] <= time.time():
+                    issue = issue or "timeout"
+                if not issue and "close" not in signals and not lease.get("closing") and _terminal(self.w, run):
+                    issue = "cleanup"
+                if issue or "close" in signals or lease.get("closing"):
+                    self.finish(req, lease, issue)
+                elif policy.read(self.w, req.activation, optional=True) is None:
+                    self.finish(req, lease, "handoff")
+                else:
+                    active.update(item["app"] for item in lease["items"])
+                    if "running" in signals:
+                        self._access(req, lease).persist()
+                        self._status(req, lease, "running")
+            except Exception:
+                failures += 1
+                failed.add(run)
+                continue
+        # A broken journal might hide an existing reader. Keep new runs out.
+        stopped = failures != 0
+        for run, signals in events.items():
+            if run in failed:
+                continue  # Retain a close request through transient recovery failure.
+            try:
+                if "open" in signals and run not in seen and not (signals - {"open", "sweep"}):
+                    if stopped:
+                        continue
+                    try:
+                        self.start(run, active)
+                    except (ReaderError, NotFound, KeyError, TypeError, ValueError):
+                        # A stale or unauthorized wake-up never overrides
+                        # another approved run or replays its own approval.
+                        failures += 1
+                        if policy.read(self.w, f"{self.root}/pending/{run}.json", optional=True):
+                            stopped = True
+                            continue
+                for signal in signals:
+                    with contextlib.suppress(NotFound):
+                        self.w.files.delete(f"{self.queue}/{signal}-{run}.json")
+            except Exception:
+                stopped = True
+                failures += 1
+        require(not failures, "cleanup")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser()
+    for flag in ("run", "catalog", "env", "ci-id", "eval-id", "trial-id", "warehouse", "codex", "claude", "kit-folder"):
+        parser.add_argument("--" + flag, required=True)
+    return parser
+
+
+def main():
+    args = build_parser().parse_args()
+    # Never surface a permissions reply, secret response, SDK error or data
+    # identifier through a Job's log/error handler.
+    failed = False
+    logging.disable(logging.CRITICAL)
+    try:
+        with open(os.devnull, "w") as sink, contextlib.redirect_stderr(sink), contextlib.redirect_stdout(sink):
+            w = WorkspaceClient(config=Config(auth_type="runtime", retry_timeout_seconds=1, http_timeout_seconds=20))
+            _verify_controller(w, args)
+            Controller(w, args).process()
+    except Exception:
+        failed = True
+    if failed:
+        raise RuntimeError("Studio reader access or cleanup needs operator review.")
+
+
+if __name__ == "__main__":
+    main()

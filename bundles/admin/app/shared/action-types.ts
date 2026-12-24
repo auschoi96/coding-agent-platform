@@ -112,6 +112,7 @@ export const ALLOWED_ARM_SPEC_KEYS: ReadonlySet<string> = new Set<keyof EvalArmS
   'runtime_image',
   'sdk_package',
   'mcp_tools',
+  'reader_pair',
   'variant',
   'subagents_dir',
   'instructions_file',
@@ -134,6 +135,8 @@ export interface EvalArmSpec {
   runtime_image?: string;
   sdk_package?: string;
   mcp_tools?: string;
+  /** Digest of the administrator's approved reader assignment. Never an identity or a path. */
+  reader_pair?: string;
   variant?: string;
   /** Governed Claude Code subagents directory mounted 0444 under $CLAUDE_CONFIG_DIR/agents/ (Claude Code only). */
   subagents_dir?: string;

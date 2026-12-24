@@ -3,10 +3,17 @@
 
 import { useCallback, useEffect, useState } from 'react';
 import { z } from 'zod';
+import { MAX_EVAL_ATTEMPTS, MAX_EVAL_CONCURRENT } from '../../../shared/action-types';
 import { METRIC_NAME_RE } from '../../../shared/metric-spec-contract';
 import { studyPairSchema } from '../../../shared/study-pair';
 import { hasMeasurementRows } from '../../../shared/studio-launch-history';
-import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS, STUDIO_SDK_PACKAGE_RE } from '../../../shared/studio-arm-pins';
+import {
+  READER_ARM,
+  STUDIO_MCP_SERVER,
+  STUDIO_MCP_TOOLS,
+  STUDIO_SDK_PACKAGE_RE,
+  studioArmPinError,
+} from '../../../shared/studio-arm-pins';
 import { getStudyReadout, StudyApiError } from '@/lib/studies';
 import { createVisibilityAwareScheduler, nextMeasureWatchPollDelayMs } from '@/lib/poll-visibility';
 import { formatSettledCostUsd } from '@/lib/study-readout';
@@ -29,6 +36,11 @@ export const readoutPercent = (rate: number) => (100 * rate).toFixed(1) + '%';
 
 export const SDK_EVIDENCE_NOTE =
   'These settings describe intended SDK availability. Package presence or absence and actual SDK use remain unverified.';
+
+export const READER_EVIDENCE_NOTE =
+  'Studio verified distinct data readers. Both setups had the same model service and the same three read-only Unity Ontology tools configured. A call alone cannot show which data came back or explain a score difference.';
+export const UNVERIFIED_READERS =
+  'Studio could not match both data readers to this study revision. Reload the study before comparing results.';
 
 export function isZeroWidthTie({ delta, low, high }: Pick<StudyRunEvidence, 'delta' | 'low' | 'high'>) {
   return delta === 0 && low === 0 && high === 0;
@@ -87,7 +99,110 @@ function explainTie(matched: ReturnType<typeof matchedTasks>, suggestRetest: boo
     : note;
 }
 
-export function comparisonEvidence(study: StudySpecRevision, id: string, group: StudyReadoutRun[]) {
+type ReadoutScope = Pick<StudySpecRevision, 'arms_plan' | 'revision_num'>;
+
+export function hasReaderPlan(plan: ReadoutScope['arms_plan']) {
+  return !!plan && ('reader_pair' in plan || plan.arms?.some((arm) => 'reader_pair' in arm));
+}
+
+// A revision is the only reader attestation sent by the server. Check it on
+// both sides, including an unscored first current run. Arm names alone cannot
+// turn a legacy tool comparison into a data comparison (or vice versa).
+function readerBinding(
+  study: ReadoutScope,
+  id: string,
+  group: StudyReadoutRun[],
+  current: StudyReadoutRun | undefined,
+  comparison: StudyReadoutRun | undefined,
+  paired: StudyRunEvidence | undefined
+) {
+  const plan = study.arms_plan;
+  if (!plan || !hasReaderPlan(plan)) {
+    return group.some((run) => run.observedSetup?.readerPairRevision !== undefined) ? 'invalid' : 'legacy';
+  }
+  if (
+    studioArmPinError(plan) ||
+    !Number.isSafeInteger(plan.attempts) ||
+    plan.attempts < 1 ||
+    plan.attempts > MAX_EVAL_ATTEMPTS ||
+    !plan.n_concurrent ||
+    !Number.isSafeInteger(plan.n_concurrent) ||
+    plan.n_concurrent < 1 ||
+    plan.n_concurrent > MAX_EVAL_CONCURRENT ||
+    !isSafeObservedName(id)
+  )
+    return 'invalid';
+  const modeledId = id + '-' + READER_ARM;
+  const only = group[0];
+  if (
+    group.length === 1 &&
+    [id, modeledId].includes(only.runId) &&
+    only.verdict === 'incomplete' &&
+    only.costUsd === null &&
+    !only.observedSetup &&
+    !only.evidence &&
+    !only.pair &&
+    !only.comparisonMetrics
+  )
+    return 'pending';
+  const base = current?.observedSetup;
+  const modeled = comparison?.observedSetup;
+  if (
+    !current ||
+    !comparison ||
+    comparison.runId !== modeledId ||
+    !base ||
+    !modeled ||
+    base.harnessVersion !== modeled.harnessVersion ||
+    base.policyDigestPrefix !== modeled.policyDigestPrefix ||
+    base.mcpServers?.[0] !== modeled.mcpServers?.[0] ||
+    modeled.noPriorBaseline ||
+    (base.noPriorBaseline && (current.evidence || current.verdict !== 'incomplete'))
+  )
+    return 'invalid';
+  for (const run of group) {
+    const s = run.observedSetup;
+    const ev = run.evidence;
+    if (
+      !s?.ontologyReadOnly ||
+      s.readerPairRevision !== study.revision_num ||
+      !s.harnessVersion ||
+      !s.policyDigestPrefix ||
+      s.harness !== (plan.job_key === 'cap_harbor_codex' ? 'codex' : 'claude-code') ||
+      s.modelService !== plan.current_model?.split('/')[1] ||
+      run.comparison !== id ||
+      run.originalReference ||
+      run.referenceAfterExclusion ||
+      run.pair ||
+      (ev &&
+        (ev.revision !== study.revision_num ||
+          ev.arm !== (run === current ? 'current' : READER_ARM) ||
+          ev.unpinned ||
+          ev.configDigest ||
+          ev.requirementsDigest ||
+          ev.wheelhouseDigest))
+    )
+      return 'invalid';
+    // A narrative, table or download must not preserve a directional claim
+    // when only a standalone score survives the gate checks.
+    if (
+      (run.comparisonMetrics?.length ||
+        ev?.baselineRate != null ||
+        ev?.delta != null ||
+        ev?.low != null ||
+        ev?.high != null ||
+        ['safe', 'better', 'worse', 'no_breakage'].includes(run.verdict)) &&
+      (run !== comparison ||
+        !paired ||
+        (current.evidence &&
+          (current.evidence.passRate === null || Math.abs(current.evidence.passRate - paired.baselineRate!) > 1e-12)))
+    )
+      return 'invalid';
+  }
+  return 'paired';
+}
+
+export function comparisonEvidence(study: ReadoutScope, id: string, group: StudyReadoutRun[]) {
   const baseline = study.arms_plan?.baseline_only;
   const pair = study.arms_plan?.report_pair;
   const current = group.find((r) => r.runId === id);
@@ -121,33 +236,41 @@ export function comparisonEvidence(study: StudySpecRevision, id: string, group: 
     Math.abs(ev.passRate - ev.baselineRate - ev.delta) < 1e-8
       ? ev
       : undefined;
-  return { current, others, comparison, paired };
+  const readers = readerBinding(study, id, group, current, comparison, paired);
+  return { current, others, comparison, paired: readers === 'invalid' ? undefined : paired, readers };
 }
 
 // Group projected runs before interpreting configuration or tool evidence.
-function measurements(study: StudySpecRevision, runs: StudyReadoutRun[]) {
+function measurements(study: ReadoutScope, runs: StudyReadoutRun[]) {
   const groups = new Map<string, StudyReadoutRun[]>();
   for (const run of runs) {
     if (!groups.has(run.comparison)) groups.set(run.comparison, []);
     groups.get(run.comparison)!.push(run);
   }
   return [...groups].map(([id, group]) => {
-    const { current, others, comparison, paired } = comparisonEvidence(study, id, group);
-    const mcp = paired && current && comparison ? interpretMcp(current, comparison) : undefined;
-    return { id, group, current, others, comparison, paired, mcp };
+    const { current, others, comparison, paired, readers } = comparisonEvidence(study, id, group);
+    const mcp = readers === 'legacy' && paired && current && comparison ? interpretMcp(current, comparison) : undefined;
+    return { id, group, current, others, comparison, paired, mcp, readers };
   });
 }
 
+export function readoutMatchesReaders(study: ReadoutScope, runs: StudyReadoutRun[]) {
+  if (!hasReaderPlan(study.arms_plan)) return runs.every((run) => run.observedSetup?.readerPairRevision === undefined);
+  return measurements(study, runs.map(projectReadoutRun)).every(({ readers }) => readers !== 'invalid');
+}
+
 export function setupComparisons(study: StudySpecRevision, runs: StudyReadoutRun[]) {
-  return measurements(study, runs.map(projectReadoutRun)).map((measurement) => {
-    const { current, comparison, paired, mcp } = measurement;
-    const matched = paired && current && comparison ? matchedTasks(paired, current, comparison) : undefined;
-    const tieNote =
-      paired && isZeroWidthTie(paired) && comparison?.verdict === 'inconclusive' && matched
-        ? explainTie(matched, !mcp || mcp.status === 'called')
-        : undefined;
-    return { ...measurement, matched, tieNote };
-  });
+  return measurements(study, runs.map(projectReadoutRun))
+    .filter(({ readers }) => readers !== 'invalid')
+    .map((measurement) => {
+      const { current, comparison, paired, mcp } = measurement;
+      const matched = paired && current && comparison ? matchedTasks(paired, current, comparison) : undefined;
+      const tieNote =
+        paired && isZeroWidthTie(paired) && comparison?.verdict === 'inconclusive' && matched
+          ? explainTie(matched, !mcp || mcp.status === 'called')
+          : undefined;
+      return { ...measurement, matched, tieNote };
+    });
 }
 
 // Only summarize one measurement at a time. A result for another run must
@@ -156,7 +279,9 @@ export function measurementSummary(study: StudySpecRevision, runs: StudyReadoutR
   const id = focusRun ?? runs[0]?.comparison;
   const [measurement] = measurements(study, runs.filter((r) => r.comparison === id).map(projectReadoutRun));
   if (!id || !measurement) return 'No matching measurement is available yet.';
-  const { group, current, comparison, paired, mcp } = measurement;
+  const { group, current, comparison, paired, mcp, readers } = measurement;
+  if (readers === 'invalid') return UNVERIFIED_READERS;
+  if (readers === 'pending') return 'Both reader results are needed before comparing current and modeled data.';
   const startup = group.find((r) => r.observedSetup?.startupFailure);
   if (startup?.observedSetup?.startupFailure) {
     const cause =
@@ -197,6 +322,13 @@ export function measurementSummary(study: StudySpecRevision, runs: StudyReadoutR
   if (!paired || !comparison || !current)
     return 'Review each measured setup. There is no single verified comparison to summarize.';
   const uncertainty = comparison.verdict === 'inconclusive' ? ' The comparison is inconclusive.' : '';
+  if (readers === 'paired') {
+    const change =
+      paired.delta === 0
+        ? 'The pass rates tied.'
+        : `The difference was ${paired.delta! > 0 ? '+' : ''}${(100 * paired.delta!).toFixed(1)} percentage points.`;
+    return `Mean task pass rates were ${readoutPercent(paired.baselineRate!)} with the current data reader and ${readoutPercent(paired.passRate!)} with the modeled data reader. ${change}${uncertainty}`;
+  }
   const caveat = mcp && mcp.status !== 'called' ? ' ' + mcp.summary : '';
   if (paired.delta === 0) return `Both setups averaged ${readoutPercent(paired.passRate!)}.${uncertainty}${caveat}`;
   const direction = paired.delta! > 0 ? 'higher' : 'lower';
@@ -273,6 +405,7 @@ const observedSetupSchema: z.ZodType<StudyObservedSetup> = z
       .regex(/^sha256:[0-9a-f]{64}$/)
       .optional(),
     ontologyReadOnly: z.literal(true).optional(),
+    readerPairRevision: z.int().positive().optional(),
     startupFailure: z.enum(['sandbox', 'ontology_discovery']).optional(),
     trials: z.int().positive(),
     noPriorBaseline: z.literal(true).optional(),
@@ -309,6 +442,14 @@ function setupFields({
   const result = observedSetupSchema.safeParse(observedSetup);
   if (!result.success) return {};
   const s = result.data;
+  const current = runId === comparison;
+  if (
+    s.readerPairRevision !== undefined &&
+    (!s.ontologyReadOnly ||
+      (!current && runId !== comparison + '-' + READER_ARM) ||
+      (evidence && (evidence.revision !== s.readerPairRevision || evidence.arm !== (current ? 'current' : READER_ARM))))
+  )
+    return {};
   if (
     s.startupFailure &&
     (verdict !== 'incomplete' ||
@@ -318,14 +459,14 @@ function setupFields({
       s.mcpUsage?.usedTrials ||
       (s.startupFailure === 'ontology_discovery' && !s.ontologyReadOnly))
   ) {
+    if (s.readerPairRevision) return {};
     delete s.startupFailure;
   }
   if (s.sdkPackage || s.absentSdkPackage || s.runtimeImageDigest || s.ontologyReadOnly) {
-    const current = runId === comparison;
     if (s.skills?.length !== 0 || (evidence && (evidence.arm === 'current') !== current)) return {};
     if (s.ontologyReadOnly) {
       if (
-        current ||
+        (current && !s.readerPairRevision) ||
         s.sdkPackage ||
         s.absentSdkPackage ||
         s.runtimeImageDigest ||
@@ -443,15 +584,25 @@ export function ontologyUsage(setup: StudyObservedSetup) {
   if (!usage) return 'Unity Ontology calls unknown. No complete tool records.';
   const services = usage.services.filter((s) => isGenieService(s.name));
   const tools = services.flatMap((s) => s.tools.filter((t) => ontologyTools.has(t.name)));
-  if (tools.length && (services.length > 1 || tools.length !== services[0].tools.length)) {
-    return (
-      'Unity Ontology calls by tool · ' +
-      tools.map((t) => `${t.name} in ${t.trials} ${t.trials === 1 ? 'trial' : 'trials'}`).join(', ') +
-      '. Trial counts can overlap.'
-    );
-  }
   const trials = tools.length ? services[0].trials : 0;
-  return `Unity Ontology calls recorded in ${trials} of ${usage.knownTrials} trials with tool records.`;
+  const counts =
+    tools.length && (services.length > 1 || tools.length !== services[0].tools.length)
+      ? 'Unity Ontology calls by tool · ' +
+        tools.map((t) => `${t.name} in ${t.trials} ${t.trials === 1 ? 'trial' : 'trials'}`).join(', ') +
+        '. Trial counts can overlap.'
+      : `Unity Ontology calls recorded in ${trials} of ${usage.knownTrials} trials with tool records.`;
+  if (!setup.readerPairRevision) return counts;
+  const partial = usage.knownTrials < setup.trials;
+  const lookup = tools.some((tool) => tool.name === 'ontology_search' || tool.name === 'ontology_get_asset_info');
+  const activity = lookup
+    ? 'Unity Ontology search or asset lookup was recorded.'
+    : (tools.length ? 'Domain discovery was recorded. ' : '') +
+      (partial
+        ? 'Search and asset lookup remain unverified.'
+        : 'No Unity Ontology search or asset lookup was recorded.');
+  return (
+    counts + ' ' + activity + (partial ? ` Tool records cover ${usage.knownTrials} of ${setup.trials} trials.` : '')
+  );
 }
 
 function isValidReadoutRun(raw: unknown): raw is GateRun {
@@ -601,10 +752,21 @@ export function parseStudyReadoutResponse(raw: unknown, expectedStudyId: string)
         reason: 'Study readout returned invalid run summary rows.',
       };
     }
+    const runs = obj.runs.map(projectReadoutRun);
+    if (
+      obj.runs.some(
+        ({ observedSetup }, i) =>
+          observedSetup &&
+          typeof observedSetup === 'object' &&
+          'readerPairRevision' in observedSetup &&
+          !runs[i].observedSetup?.readerPairRevision
+      )
+    )
+      return { state: 'query_failed', studyId: expectedStudyId, reason: UNVERIFIED_READERS };
     return {
       state: 'partial',
       studyId: expectedStudyId,
-      runs: obj.runs.map(projectReadoutRun),
+      runs,
     };
   }
   return {
@@ -687,10 +849,13 @@ export function studyResultsV1(study: StudySpecRevision, state: StudyReadoutLoad
   const baselineOnly = study.arms_plan?.baseline_only;
   const runIds = new Set(state.runs.map((r) => r.runId));
   const runs = state.runs.map(projectReadoutRun);
-  const mcpByCandidate = new Map(measurements(study, runs).map(({ comparison, mcp }) => [comparison, mcp]));
+  const groups = measurements(study, runs);
+  if (groups.some((g) => g.readers === 'invalid') || groups.every((g) => g.readers === 'pending')) return null;
+  const mcpByCandidate = new Map(groups.map(({ comparison, mcp }) => [comparison, mcp]));
   return {
     version: 1,
     revision: study.revision_num,
+    ...(groups.some((g) => g.readers === 'paired') && { readerComparison: READER_EVIDENCE_NOTE }),
     metrics,
     runs: runs.map((run) => {
       const ev = ['broken', 'incomplete', 'not_tested', 'sandbox_void'].includes(run.verdict.toLowerCase())
@@ -711,6 +876,9 @@ export function studyResultsV1(study: StudySpecRevision, state: StudyReadoutLoad
       return {
         runId: run.runId,
         ...(run.observedSetup && { observedSetup: run.observedSetup }),
+        ...(run.observedSetup?.readerPairRevision && {
+          dataSetup: run.runId === run.comparison ? 'Current data' : 'Modeled data',
+        }),
         ...(mcp && { mcpInterpretation: mcp }),
         currentRunId: runIds.has(run.comparison) ? run.comparison : null,
         verdict: exportVerdicts.has(run.verdict) ? run.verdict : null,
@@ -875,6 +1043,11 @@ export function useStudyReadout(
         const parsed = parseStudyReadoutResponse(raw, studyId);
         if (parsed.state === 'partial' && parsed.runs.some((r) => r.evidence && r.evidence.revision !== revisionNum))
           throw new Error('Study changed. Reload Studio before reviewing the evidence.');
+        if (
+          parsed.state === 'partial' &&
+          !readoutMatchesReaders({ arms_plan: plan ?? null, revision_num: revisionNum ?? 0 }, parsed.runs)
+        )
+          throw new Error(UNVERIFIED_READERS);
         loadState = mapReadoutResponseToLoadState(parsed);
       } catch (err) {
         if (controller.signal.aborted) return;

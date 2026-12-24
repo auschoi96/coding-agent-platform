@@ -10,6 +10,7 @@ export function ontologyAccessScope(plan: StudyArmsPlan): string | undefined {
   const arm = plan.arms[0];
   if (
     plan.arms.length !== 1 ||
+    arm.reader_pair !== undefined ||
     plan.shipped_components !== 'none' ||
     arm.mcp_servers !== STUDIO_MCP_SERVER ||
     arm.mcp_tools !== STUDIO_MCP_TOOLS

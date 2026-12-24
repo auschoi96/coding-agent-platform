@@ -177,7 +177,7 @@ export function isBareCurrentArmPlaceholder(arm: StudyArmsPlan['arms'][number]):
     Boolean(arm.model?.trim()) ||
     Boolean(arm.skills?.trim()) ||
     Boolean(arm.mcp_servers?.trim()) ||
-    Boolean(arm.mcp_tools || arm.runtime_image || arm.sdk_package) ||
+    Boolean(arm.mcp_tools || arm.reader_pair || arm.runtime_image || arm.sdk_package) ||
     Boolean(arm.variant?.trim()) ||
     Boolean(arm.subagents_dir?.trim()) ||
     Boolean(arm.instructions_file?.trim()) ||

@@ -2,8 +2,8 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Application, Request } from 'express';
 import { z } from 'zod';
-import { EXPLICIT_COMPONENTS } from '../shared/action-types';
-import { matchesStudioEffort, studioEffortError } from '../shared/studio-arm-pins';
+import { EXPLICIT_COMPONENTS, type LaunchEvalRunInput } from '../shared/action-types';
+import { defaultStudioEnvironment, matchesStudioEffort, studioEffortError } from '../shared/studio-arm-pins';
 import {
   calibrationActivity,
   calibrationStatus,
@@ -26,8 +26,11 @@ import {
   ActionRefused,
   APP_ACTIONS_TABLE,
   EXPECTED_BROKER_JOB_NAMES,
+  buildJobParameters,
+  buildParamsSummary,
   computeKnownAnswerParamsSha256,
   computeParamsSha256,
+  validateCalibrationArms,
 } from './actions/broker';
 import { buildRepairJobParameters, isActiveLifeCycleState } from './actions/rejudge';
 import {
@@ -40,7 +43,13 @@ import {
   type SqlRunner,
 } from './install-record';
 import type { KitEnv } from './kit';
-import { computeStudyLockDigest, computeValueCardDigest, rowToStudyRevision, verifyStudyAccess } from './studies';
+import {
+  computeStudyLockDigest,
+  computeValueCardDigest,
+  rowToStudyRevision,
+  validateArmsPlan,
+  verifyStudyAccess,
+} from './studies';
 import { observedRounds } from './studio-rounds';
 import { accessReport, ontologyAccessScope } from './studio-access';
 
@@ -270,7 +279,6 @@ async function readCalibration(
 async function readMeasurement(
   run: VerifiedRun,
   params: Record<string, string>,
-  action: Audit,
   history: Awaited<ReturnType<typeof receipts>>,
   output: ReadOutput,
   sql: SqlRunner,
@@ -279,14 +287,7 @@ async function readMeasurement(
   const status = runPhase(run);
   const { plan, cases } = history;
   const concurrency = plan.n_concurrent ?? 2;
-  if (
-    !status ||
-    params.attempts !== String(plan.attempts) ||
-    params.n_concurrent !== String(concurrency) ||
-    (params.arms?.length ?? 0) > 32768 ||
-    !sameSetups(plan, run, params, action)
-  )
-    return;
+  if (!status || params.attempts !== String(plan.attempts) || params.n_concurrent !== String(concurrency)) return;
   const names = measurementSetupNames(plan);
   const basic = measurementStatus.safeParse({
     ...status,
@@ -300,7 +301,15 @@ async function readMeasurement(
     output(status.harbor.run_id),
     observedActivity(sql, catalog, run.run_id, names, status.startedAtMs, true),
   ]);
-  const reports = observedRounds(logs, names, plan.attempts, cases);
+  // The paired runner omits exception types. Preserve the count and let the
+  // existing round parser validate sequence, retry and remaining exclusions.
+  const roundLogs = history.paired
+    ? logs?.replace(
+        /^(\[(?:current|modeled-data)\] \[round \d{1,3}\] re-running [1-9]\d{0,2} excluded trials)(?=\r?\n)/gm,
+        '$1 (other)'
+      )
+    : logs;
+  const reports = observedRounds(roundLogs, names, plan.attempts, cases);
   for (const setup of basic.data.setups) {
     const rounds = reports?.get(setup.name);
     if (rounds?.length) setup.rounds = rounds;
@@ -329,6 +338,7 @@ function sameSetups(plan: StudyArmsPlan, run: VerifiedRun, params: Record<string
     const calibration = action.kind === 'calibration';
     if ((params.arms?.length ?? 0) > 32768) return false;
     const arms: unknown = JSON.parse(params.arms || '[]');
+    if (!matchesPlanArms(arms, plan, calibration)) return false;
     const price = action.estimate === 'unknown' ? null : Number(action.estimate);
     // An omitted setting in the sealed plan inherits the Job default at launch.
     // The effective value alone cannot distinguish that default from an override.
@@ -338,11 +348,42 @@ function sameSetups(plan: StudyArmsPlan, run: VerifiedRun, params: Record<string
     };
     // The broker hashes the full calibrated digest at confirmation. Rebuild
     // that exact payload. The audit label alone contains only a short prefix.
+    const submitted: LaunchEvalRunInput = {
+      job_key: plan.job_key,
+      suite: params.suite,
+      attempts: calibration ? Number(params.attempts) : plan.attempts,
+      n_concurrent: Number(params.n_concurrent),
+      arms,
+      ...(plan.current_model ? { model: plan.current_model } : {}),
+      ...(plan.reasoning_effort ? { reasoning_effort: plan.reasoning_effort } : {}),
+      ...(plan.shipped_components === 'none' ? EXPLICIT_COMPONENTS : {}),
+      study_id: params.study_id,
+      study_revision: Number(params.study_revision),
+      study_lock_digest: params.study_lock_digest,
+      value_card_digest: params.value_card_digest,
+      ...(params.study_suite_digest && { study_suite_digest: params.study_suite_digest }),
+      ...(calibration && { calibration_mode: true }),
+      study_run_kind: calibration ? 'calibration' : 'measurement',
+    };
+    if (plan.arms[0]?.reader_pair) {
+      if (calibration) validateCalibrationArms(arms);
+      else if (submitted.n_concurrent !== plan.n_concurrent) return false;
+      // Reader launches have an explicit model and no independent access
+      // check or setup overrides. Ignore only empty Job defaults and the
+      // harness selector checked below.
+      const actual = Object.fromEntries(
+        Object.entries(params).filter(([key, value]) => key !== 'agent' && value !== '')
+      );
+      if (
+        !isDeepStrictEqual(actual, buildJobParameters(submitted)) ||
+        action.summary !== buildParamsSummary(submitted, price).summary
+      )
+        return false;
+    }
     return (
       !!action.estimate &&
       (price === null || (Number.isFinite(price) && price >= 0)) &&
       ((calibration && !params.study_suite_digest) || /^[a-f0-9]{64}$/.test(params.study_suite_digest)) &&
-      matchesPlanArms(arms, plan, calibration) &&
       (arms.length > 0 ? JSON.stringify(arms) === params.arms : !params.arms) &&
       (params.shipped_components || 'config') === (plan.shipped_components ?? 'config') &&
       (params.variant || '') === (plan.shipped_components === 'none' ? EXPLICIT_COMPONENTS.variant : '') &&
@@ -356,26 +397,7 @@ function sameSetups(plan: StudyArmsPlan, run: VerifiedRun, params: Record<string
       !params.skills &&
       !params.mcp_servers &&
       !params.subagents_dir &&
-      computeParamsSha256(
-        {
-          job_key: plan.job_key,
-          suite: params.suite,
-          attempts: calibration ? Number(params.attempts) : plan.attempts,
-          n_concurrent: Number(params.n_concurrent),
-          arms,
-          ...(plan.current_model ? { model: plan.current_model } : {}),
-          ...(plan.reasoning_effort ? { reasoning_effort: plan.reasoning_effort } : {}),
-          ...(plan.shipped_components === 'none' ? EXPLICIT_COMPONENTS : {}),
-          study_id: params.study_id,
-          study_revision: Number(params.study_revision),
-          study_lock_digest: params.study_lock_digest,
-          value_card_digest: params.value_card_digest,
-          ...(params.study_suite_digest && { study_suite_digest: params.study_suite_digest }),
-          ...(calibration && { calibration_mode: true }),
-          study_run_kind: calibration ? 'calibration' : 'measurement',
-        },
-        price
-      ) === action.hash
+      computeParamsSha256(submitted, price) === action.hash
     );
   } catch {
     return false;
@@ -391,6 +413,7 @@ type Audit = {
   start: string;
   target: string;
   hash: string;
+  summary: string;
   estimate: string;
   terminal?: string;
   runId?: string;
@@ -421,6 +444,17 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
     computeStudyLockDigest({ value_card_digest, claims_matrix, metrics, environment, arms_plan }) !== study_lock_digest
   )
     throw new Error('Unverified study');
+
+  // Inspect the original seal before projection. Dropping a malformed pin
+  // must never turn a two-reader measurement into a classic tool study.
+  const paired = 'reader_pair' in arms_plan || arms_plan.arms.some((arm) => 'reader_pair' in arm);
+  if (
+    paired &&
+    (!arms_plan.n_concurrent ||
+      !defaultStudioEnvironment(environment) ||
+      !isDeepStrictEqual(validateArmsPlan(arms_plan, env.catalog), arms_plan))
+  )
+    throw new Error('Unverified reader plan');
 
   // Audit success means dispatch only. Pair each reservation with its own outcome before choosing
   // the latest launch. An unresolved reservation, even an older one, must never look like absence.
@@ -460,11 +494,14 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
     if (known && fields.includes('dry_run=true')) continue;
     const kind = known ? 'known_answer' : fields.includes('study_run_kind=calibration') ? 'calibration' : 'measurement';
     const key = known ? 'cap_known_answer' : arms_plan.job_key;
+    const readerPins = fields.filter((field) => field.startsWith('isolated_readers='));
+    const expectedPins = paired && kind === 'measurement' ? ['isolated_readers=' + arms_plan.arms[0].reader_pair] : [];
     if (
       target.split(':')[0] !== key ||
       !fields.includes('job=' + key) ||
       (!fields.includes('suite=' + claims_matrix.suite_name) && !fields.some((f) => f.startsWith('suites='))) ||
       (!known && !fields.includes('study_run_kind=' + kind)) ||
+      !isDeepStrictEqual(readerPins, expectedPins) ||
       !matchesStudioEffort(summary, known ? undefined : arms_plan.reasoning_effort)
     )
       throw new Error('Wrong configuration');
@@ -475,13 +512,14 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       const reservation = createHash('sha256')
         .update(JSON.stringify([user, study_lock_digest, action, at, kind, hash]))
         .digest('hex');
-      byAction.set(action, { kind, start: at, target, hash, estimate, reservation });
+      byAction.set(action, { kind, start: at, target, hash, summary, estimate, reservation });
     } else if (
       prev &&
       !prev.terminal &&
       prev.kind === kind &&
       prev.target === target &&
       prev.hash === hash &&
+      (!paired || prev.summary === summary) &&
       prev.estimate === estimate &&
       ['succeeded', 'failed', 'refused'].includes(status)
     ) {
@@ -518,8 +556,19 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
     cases: claims_matrix.rows.length,
     job: arms_plan.job_key,
     plan: arms_plan,
+    paired,
     latest,
   };
+}
+
+// Harbor emits one parent-run marker after checking both readers in round
+// one. A partial line, duplicate or conflicting report cannot explain a stop.
+function pairedLookupStopped(logs: string | undefined, runId: string) {
+  const prefix = 'CAP_ONTOLOGY_LOOKUP_V1';
+  const lines = logs?.split(/\r?\n/);
+  if (!lines || lines.pop()?.startsWith(prefix)) return false;
+  const markers = lines.filter((line) => line.startsWith(prefix));
+  return markers.length === 1 && markers[0] === `${prefix} job-${runId} unverified`;
 }
 
 // The caller cannot supply a run ID. Only look up targets selected by the caller's OBO audit and sealed study.
@@ -570,6 +619,10 @@ async function statusOf(
   // Pre-upgrade jobs without a named domain have no check on record.
   if ((params.ontology_access || history.plan.ontology_domain) && params.ontology_access !== expected)
     throw new Error('Different access check');
+  const matched =
+    kind === 'known_answer' ||
+    (kind === 'calibration' && key !== 'cap_harbor_codex' && !history.paired) ||
+    sameSetups(history.plan, run, params, action);
   if (kind === 'known_answer') {
     // The check receives no study parameters. Recompute the full broker hash using the sealed
     // identity and actual run parameters. The shortened digest in the audit text alone is insufficient.
@@ -583,14 +636,25 @@ async function statusOf(
       study_lock_digest: identity.studyLockDigest,
       value_card_digest: identity.valueCardDigest,
     });
-    if (params.dry_run !== 'false' || hash !== action.hash) throw new Error('Different check');
+    if (
+      params.dry_run !== 'false' ||
+      hash !== action.hash ||
+      (history.paired &&
+        (params.arms ||
+          params.reader_pair ||
+          params.mcp_servers ||
+          params.mcp_tools ||
+          params.sandbox_check ||
+          params.diagnose_lookup))
+    )
+      throw new Error('Different check');
   } else if (
     params.study_id !== identity.studyId ||
     params.study_revision !== String(identity.revision) ||
     params.study_lock_digest !== identity.studyLockDigest ||
     params.value_card_digest !== identity.valueCardDigest ||
     params.study_run_kind !== kind ||
-    (kind === 'calibration' && key === 'cap_harbor_codex' && !sameSetups(history.plan, run, params, action)) ||
+    ((history.paired || kind === 'calibration') && !matched) ||
     params.measurement_group
   )
     throw new Error('Different study');
@@ -615,13 +679,18 @@ async function statusOf(
       ? await readCalibration(run, params, history.cases, output, usage, env.catalog)
       : undefined;
   const measurement =
-    kind === 'measurement' && status === 'running'
-      ? await readMeasurement(run, params, action, history, output, usage, env.catalog)
+    kind === 'measurement' && status === 'running' && matched
+      ? await readMeasurement(run, params, history, output, usage, env.catalog)
       : undefined;
   const latest =
     history.latest.get('measurement') ?? history.latest.get('calibration') ?? history.latest.get('known_answer');
   let access: StudioLaunchRecord['access'];
-  if (latest === action && expected && params.ontology_access === expected) {
+  const readerFailure =
+    history.paired &&
+    kind === 'measurement' &&
+    state.life_cycle_state === 'TERMINATED' &&
+    state.result_state === 'FAILED';
+  if (latest === action && (readerFailure || (expected && params.ontology_access === expected))) {
     let taskEnded = false;
     if (status !== 'unknown' && logs === undefined) {
       const tasks = runTasks.safeParse(run.tasks).data;
@@ -631,17 +700,24 @@ async function statusOf(
         tasks &&
         task &&
         task.state.life_cycle_state === 'TERMINATED' &&
+        (!readerFailure || task.state.result_state === 'FAILED') &&
         new Set(tasks.map((t) => t.run_id)).size === tasks.length &&
         new Set(tasks.map((t) => t.task_key)).size === tasks.length &&
         !tasks.some((t) => t.run_id === run.run_id) &&
-        (kind !== 'measurement' || sameSetups(history.plan, run, params, action))
+        matched
       ) {
         taskEnded = true;
         await output(task.run_id);
       }
     }
-    access = accessReport(logs, expected, status === 'running' && !taskEnded);
+    if (expected) access = accessReport(logs, expected, status === 'running' && !taskEnded);
   }
+  const lookupStopped =
+    kind === 'measurement' &&
+    status === 'failed' &&
+    (readerFailure
+      ? pairedLookupStopped(logs, runId)
+      : expected && logs?.split(/\r?\n/).includes(`CAP_ONTOLOGY_LOOKUP_V1 job-${runId} unverified`));
   const stopped: StudioLaunchRecord['stopped'] =
     kind === 'measurement' && status === 'failed'
       ? {
@@ -653,7 +729,7 @@ async function statusOf(
                 ? 'timeout'
                 : state.life_cycle_state === 'SKIPPED'
                   ? 'skipped'
-                  : expected && logs?.split(/\r?\n/).includes(`CAP_ONTOLOGY_LOOKUP_V1 job-${runId} unverified`)
+                  : lookupStopped
                     ? 'lookup_unverified'
                     : 'failed',
         }

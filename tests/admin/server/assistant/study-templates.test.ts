@@ -23,7 +23,7 @@ function example(id: string) {
 }
 
 describe('Studio workflow templates', () => {
-  it('keeps both readers on the same tools and allows review while the runner cannot isolate them', () => {
+  it('keeps both readers on the same tools and allows review before registering an isolated pair', () => {
     const { draft, readiness } = example('data_comparison_v1');
     expect(draft.arms_plan).toBeNull();
     expect(readiness).toMatchObject({

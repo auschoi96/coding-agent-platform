@@ -8,6 +8,7 @@ import { compileMetricTemplatesToTaskArtifacts, validateMetricTemplates } from '
 import { installedMetrics } from '@app/server/assistant/installed-metrics';
 import { taskPlanContext } from '@app/server/assistant/study-task-files';
 import { matchesInstalledMetrics } from '@app/shared/studio-metrics';
+import { READER_ARM, STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
 import { assessStudioReadiness } from '@app/shared/studio-readiness';
 import { createHash } from 'node:crypto';
 import { deflateRawSync } from 'node:zlib';
@@ -1064,12 +1065,15 @@ describe('study step proposal authority', () => {
     expect(proposalText(repeat)).not.toMatch(/better|worse|improvement/);
   });
 
-  function comparisonResults(wrapOutput: AssistantToolDeps['wrapOutput'] = (_source, data) => JSON.stringify(data)) {
-    const snapshot = lockedResultsSnapshot({
+  function comparisonResults(
+    wrapOutput: AssistantToolDeps['wrapOutput'] = (_source, data) => JSON.stringify(data),
+    armsPlan: StudyArmsPlan = {
       job_key: 'cap_harbor_regression',
       attempts: 2,
       arms: [{ name: 'candidate', skills: 'example' }],
-    });
+    }
+  ) {
+    const snapshot = lockedResultsSnapshot(armsPlan);
     const tasks = JSON.stringify([
       { name: 'private-task', checksum: 'v1', metrics: ['metric.private-metric'], prompt: 'private prompt' },
       { name: 'other-task', checksum: 'v2', metrics: [], body: 'private body' },
@@ -1078,7 +1082,7 @@ describe('study step proposal authority', () => {
       const current = arm === 'current';
       const digest = (current ? 'a' : 'b').repeat(64);
       return [
-        current ? 'job-2' : 'job-2-candidate',
+        current ? 'job-2' : 'job-2-' + arm,
         'job-2',
         current ? 'no_baseline' : 'no_regression',
         current ? 'incomplete' : 'inconclusive',
@@ -1104,7 +1108,7 @@ describe('study step proposal authority', () => {
       ];
     };
     const current = gate('current');
-    const candidate = gate('candidate');
+    const candidate = gate(armsPlan.arms[0].name);
     const setups = [current, candidate].map((r) => [
       r[0],
       r[1],
@@ -1189,6 +1193,42 @@ describe('study step proposal authority', () => {
       ],
     });
     expect(proposalText(result)).not.toMatch(/private|other-task|@|prompt|body/);
+    expect(proposalText(result)).not.toContain('readerPairRevision');
+  });
+
+  it('summarizes both verified readers by revision without exposing reader pins or private setup details', async () => {
+    const pair = 'e'.repeat(64);
+    const model = 'anthropic/test_cat.cap_gateway.coding_default';
+    const { current, candidate, setups, read } = comparisonResults(undefined, {
+      job_key: 'cap_harbor_regression',
+      current_model: model,
+      attempts: 2,
+      n_concurrent: 2,
+      shipped_components: 'none',
+      arms: [{ name: READER_ARM, mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS, reader_pair: pair }],
+    });
+    candidate[15] = candidate[16] = current[15];
+    current[34] = candidate[34] = 'paired';
+    for (const setup of setups) {
+      setup[6] = model;
+      setup[9] = '[]';
+      setup[10] = '["system-ai-genie_one_mcp"]';
+      setup[17] = 'ontology';
+    }
+    const result = await read();
+    expect(proposalText(result)).toContain('distinct readers with the same runtime');
+    expect(JSON.parse(proposalText(result))).toMatchObject({
+      runs: [
+        {
+          arm: READER_ARM,
+          setup: { readerPairRevision: 1, ontologyReadOnly: true },
+          pairedComparison: { currentPassRate: 0.5 },
+        },
+        { arm: 'current', setup: { readerPairRevision: 1, ontologyReadOnly: true, noPriorBaseline: true } },
+      ],
+    });
+    expect(proposalText(result)).not.toContain(pair);
+    expect(proposalText(result)).not.toMatch(/study_reader|reader_pair|private|runtimeDigest/);
   });
 
   it.each([

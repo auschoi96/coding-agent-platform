@@ -217,6 +217,7 @@ KIT_TF_REQUIRED = frozenset({
 KIT_TF_OPTIONAL = frozenset({
     "extra_model_services",
     "developer_owned_model_services",
+    "study_reader_model_services",
     "trace_writers",
     "trace_row_filter_function",
     "trace_readers",
@@ -242,6 +243,7 @@ KIT_TF_LISTS = frozenset({
     "eval_readers",
     "extra_model_services",
     "developer_owned_model_services",
+    "study_reader_model_services",
     "trace_writers",
     "trace_readers",
     "transcript_readers",
@@ -1859,14 +1861,13 @@ def _run_edit_inputs(
                 _apply_document_op(new_ks, op_entry)
 
         # Defense-in-depth invariant: terraform.trace_table may never change via edit_inputs.
-        old_trace_table = (old_kit.get("terraform") or {}).get("trace_table") if isinstance(old_kit.get("terraform"), dict) else None
-        new_trace_table = (new_kit.get("terraform") or {}).get("trace_table") if isinstance(new_kit.get("terraform"), dict) else None
-        if not _strict_equal(old_trace_table, new_trace_table):
+        old_tf = old_kit["terraform"] if isinstance(old_kit.get("terraform"), dict) else {}
+        new_tf = new_kit["terraform"] if isinstance(new_kit.get("terraform"), dict) else {}
+        if not _strict_equal(old_tf.get("trace_table"), new_tf.get("trace_table")):
             raise ValueError("kit.yaml terraform.trace_table cannot be edited via edit_inputs (never auto-filled)")
 
-        # If extra_model_services or pilot_model_service_users changed, verify against anchored bundles/core + installed overlay and refuse cap_assistant.
-        old_extra = (old_kit.get("terraform") or {}).get("extra_model_services") if isinstance(old_kit.get("terraform"), dict) else None
-        new_extra = (new_kit.get("terraform") or {}).get("extra_model_services") if isinstance(new_kit.get("terraform"), dict) else None
+        # Verify changes to service grants against anchored bundles/core and the installed overlay.
+        old_extra, new_extra = old_tf.get("extra_model_services"), new_tf.get("extra_model_services")
         defined_services: dict[str, str] | None = None
         if not _strict_equal(old_extra, new_extra):
             if isinstance(new_extra, list):
@@ -1881,8 +1882,15 @@ def _run_edit_inputs(
                             f"terraform.extra_model_services lists {svc!r}, which is not defined in bundles/core"
                         )
 
-        old_pilot = (old_kit.get("terraform") or {}).get("pilot_model_service_users") if isinstance(old_kit.get("terraform"), dict) else None
-        new_pilot = (new_kit.get("terraform") or {}).get("pilot_model_service_users") if isinstance(new_kit.get("terraform"), dict) else None
+        readers = new_tf.get("study_reader_model_services")
+        if isinstance(readers, list) and readers and not _strict_equal(old_tf.get("study_reader_model_services"), readers):
+            if defined_services is None:
+                defined_services = _load_anchored_model_services(release, env, installed_dir=installed)
+            for svc in readers:
+                if not isinstance(svc, str) or svc not in defined_services:
+                    raise ValueError(f"terraform.study_reader_model_services lists {svc!r}, which is not defined in bundles/core")
+
+        old_pilot, new_pilot = old_tf.get("pilot_model_service_users"), new_tf.get("pilot_model_service_users")
         if not _strict_equal(old_pilot, new_pilot) and isinstance(new_pilot, dict):
             if defined_services is None:
                 defined_services = _load_anchored_model_services(release, env, installed_dir=installed)

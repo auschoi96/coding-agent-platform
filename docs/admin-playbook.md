@@ -306,6 +306,9 @@ has no error-code column), or the budget block (its response is undocumented). T
   for Ontology access checks. A stopped Sandbox retains its home directory. Check any unconfirmed deletion
   with the trial identity's administrator, including after a hard driver failure. Preserve intentionally retained
   Sandboxes and never use a name prefix alone to decide what to delete.
+- **Paired data studies.** Follow [reader enrollment and cleanup](studio-readers.md) to review
+  a time-limited pair. Registration alone authorizes no access. The operator retains responsibility
+  for unresolved permissions and account-level deletion.
 - **Optional model-free check.** An operator and an approver can verify the cleanup path in `cap-known-answer`.
   Leave the suite and other parameters at their defaults and set only `sandbox_check=cleanup-v1`. As soon as
   Jobs issues the parent run ID, the approver creates `/Volumes/<catalog>/cap_evals/study_config/sandbox-cleanup-<run_id>.json`.
@@ -315,6 +318,11 @@ has no error-code column), or the budget block (its response is undocumented). T
   no commands in the Sandbox and makes no model requests. The `CAP_SANDBOX_CHECK_V1` result counts resources
   visible to the trial identity and confirms removal of its one new Sandbox by direct lookup. It leaves all
   prior resources untouched. A missing result means cleanup was unconfirmed.
+  For the separate reader check, use `readers-v1` for both `sandbox_check` and the permit purpose.
+  It uses one new empty table in the kit schema and one temporary Sandbox. It checks SQL access,
+  denial, metadata visibility and Ontology tool discovery, then verifies removal. Review the fixed
+  outcomes and elapsed times in `CAP_READER_SMOKE_V1`. This check uses existing kit identities.
+  It does not provision a pair, run a model or validate a customer's data.
 - **Upgrade to a new release:** get the new release's zip and its anchor file from your Databricks account team, then choose either:
   - **Job-first path (no notebook import for ordinary releases):**
     1. Verify the downloaded release zip locally (`--verify-release --expect <to_anchor>`), build or verify `cap_kit_ops-*.whl` (`ops/build_ops_wheel.py`, checking its `RECORD` SHA-256), and upload both to `/Volumes/<catalog>/cap_ops/releases/<to_anchor>/`.

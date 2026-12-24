@@ -23,6 +23,25 @@ locals {
     for pair in setproduct(local.kit.trace_writers, local.agent_trace_tables) : "${pair[0]}|${pair[1]}" => { principal = pair[0], table = pair[1] }
   }
   pilot_principals = distinct(flatten(values(local.kit.pilot_model_service_users)))
+  # Study groups already exist. Only the service grant below uses them. The controller leases membership.
+  # Check eligibility independently of the kill switch so an emergency kill always remains possible.
+  study_reader_model_groups = {
+    for svc in setintersection(local.kit.study_reader_model_services, local.model_services, ["coding_astra", "coding_default"]) :
+    svc => "cap-study-model-${local.kit.workspace_id}-${var.environment}-${svc}"
+    if !contains(local.kit.developer_owned_model_services, svc) && !contains(keys(local.kit.pilot_model_service_users), svc)
+  }
+  # Keep these groups dedicated even when disabled. Deployment ACLs use groups/<name>.
+  study_reader_role_conflicts = [
+    for principal in flatten([
+      local.kit.model_service_users, local.pilot_principals, local.kit.eval_job_deployers, local.kit.beta_skill_users,
+      local.kit.obs_readers, local.kit.eval_readers, local.kit.trace_writers, local.kit.trace_readers,
+      local.kit.transcript_readers, local.kit.secret_recorders, local.kit.command_center_group,
+      [for policy in values(local.kit.grant_policies) : policy.to_principals],
+      try(local.kit_bundles_src.admin.admin_user, null),
+      try(split(",", local.kit_bundles_src.evals.session_reviewers), []),
+      try(split(",", local.kit_bundles_src.evals.integrity_reviewers), []),
+    ]) : principal if can(regex("(?i)^(groups/)?cap-study-model-[0-9]+-[a-z][a-z0-9-]*-coding_(astra|default)$", trimspace(principal)))
+  ]
   # Services listed in pilot_model_service_users are restricted to their named principals only (never granted to model_service_users
   # unless explicitly listed there). Killed services drop out via local.live_model_services so a 1-file kill-switch.json edit always
   # revokes EXECUTE on pilot services too; unknown or developer-owned pilot entries are refused in outputs.tf.
@@ -40,6 +59,10 @@ locals {
           for p in toset(principals) : { key = "${p}|${svc}", principal = p, service = svc }
         ] if contains(setsubtract(local.live_model_services, local.kit.developer_owned_model_services), svc)
       ]) : pair.key => { principal = pair.principal, service = pair.service }
+    },
+    {
+      for svc, group in local.study_reader_model_groups :
+      "${group}|${svc}" => { principal = group, service = svc } if contains(local.live_model_services, svc)
     },
   )
   catalog_users = setsubtract(

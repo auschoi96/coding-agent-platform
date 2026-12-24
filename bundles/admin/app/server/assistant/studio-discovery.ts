@@ -170,6 +170,59 @@ async function snapshot({ catalog, target, readVolumeFileBytesObo }: InstallRead
 }
 type Snapshot = Awaited<ReturnType<typeof snapshot>>;
 
+/** Only a dedicated, single-service group governed by the installed kill switch may be used. */
+export async function readerModelEnabled(input: InstallReader, workspace: string, model: string) {
+  const { inputs, release } = await installed(input);
+  const files = await snapshot(input, inputs);
+  const leaf = model.split('.').pop();
+  if (leaf !== 'coding_astra' && leaf !== 'coding_default') return false;
+  const name = 'cap-study-model-' + workspace + '-' + input.target + '-' + leaf;
+  const [config, disabled, published] = await Promise.all(
+    ['kit.yaml', 'kill-switch.json', 'coding-agent-config.json'].map((file) =>
+      files.read('config/' + input.target + '/' + file, 1024 * 1024)
+    )
+  );
+  const kit = z
+    .object({
+      catalog: z.string(),
+      workspace_id: z.string(),
+      terraform: z.object({
+        model_service_users: z.array(z.string()),
+        study_reader_model_services: z.array(z.enum(['coding_astra', 'coding_default'])).default([]),
+        pilot_model_service_users: z.record(z.string(), z.array(z.string())).default({}),
+        developer_owned_model_services: z.array(z.string()).default([]),
+      }),
+    })
+    .parse(parsePlainKitYaml(config));
+  const killed = z
+    .object({ killed_model_services: z.array(z.string()) })
+    .parse(parseJsonStrict(disabled, 'Model availability'));
+  const group = kit.terraform.pilot_model_service_users;
+  const agent = leaf === 'coding_astra' ? 'CODING_AGENT_CODEX' : 'CODING_AGENT_CLAUDE_CODE';
+  const agents = z
+    .object({ enabled_agents: z.array(z.object({ agent: z.string(), config: z.unknown() })) })
+    .parse(parseJsonStrict(published, 'Published agent settings'))
+    .enabled_agents.filter((v) => v.agent === agent);
+  if (agents.length !== 1) return false;
+  const offers = z.object({ models: z.object({ model_services: z.array(z.string()) }) }).parse(agents[0].config)
+    .models.model_services;
+  const names = new Set([leaf, input.catalog + '.cap_gateway.' + leaf, model]);
+  const after = await installed(input);
+  return (
+    inputs === after.inputs &&
+    release === after.release &&
+    kit.catalog === input.catalog &&
+    kit.workspace_id === workspace &&
+    kit.terraform.study_reader_model_services.includes(leaf) &&
+    !Object.prototype.hasOwnProperty.call(group, leaf) &&
+    !kit.terraform.developer_owned_model_services.includes(leaf) &&
+    !kit.terraform.model_service_users.includes(name) &&
+    !Object.values(group).some((list) => list.includes(name)) &&
+    offers.some((v) => names.has(v)) &&
+    !killed.killed_model_services.some((v) => names.has(v))
+  );
+}
+
 const suiteSchema = z.strictObject({
   environment: z.strictObject({ force_build: z.boolean() }).optional(),
   tasks: z

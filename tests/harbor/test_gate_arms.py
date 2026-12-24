@@ -1,5 +1,7 @@
 """J2a: each candidate arm judged against current, the comparison table and the pick (gate.py)."""
 
+import pytest
+
 import gate
 
 PRICES = {"gpt-6.1-sol": {"input": 2.20, "cache_read": 0.11, "output": 11.00, "source": "fitted, m15-calibration.md", "kind": "fitted"}}
@@ -805,3 +807,75 @@ def test_byo_distinct_arm_config_digest_is_not_aa_while_identical_digest_is_aa(m
     gate.main()
     out_aa = capsys.readouterr().out
     assert "| aanull (A/A) |" in out_aa
+
+
+@pytest.mark.parametrize("case", [
+    "verified", "same-reader", "mixed-reader", "wrong-pair", "wrong-lock",
+    "ordinary", "forged", "calibration", "forged-calibration",
+])
+def test_only_verified_reader_measurements_distinguish_identical_setups(monkeypatch, capsys, case):
+    """Run the gate with identical runtime digests. Even excluded attempts must agree on the reader."""
+    import json
+    import sys
+
+    from cap_harbor import arms
+    from test_gate import fake_gate_env, usage_row
+
+    calibration = case.endswith("calibration")
+    ordinary = case in ("ordinary", "forged")
+    pair = "a" * 64
+    model = "openai/kit.cap_gateway.coding_astra"
+    study = {"study_id": "demo", "study_revision": "1", "value_card_digest": "1" * 64,
+             "study_lock_digest": "2" * 64, "study_suite_digest": "3" * 64,
+             "study_run_kind": "calibration" if calibration else "measurement"}
+    candidate = {"name": "modeled-data"}
+    if not ordinary:
+        candidate.update(mcp_servers=arms.ONTOLOGY_SERVER, mcp_tools=arms.ONTOLOGY_TOOLS, reader_pair=pair)
+    plan = {"job_key": "cap_harbor_codex", "current_model": model, "reasoning_effort": "high",
+            "attempts": 1, "n_concurrent": 2, "shipped_components": "none", "arms": [candidate]}
+    spec = {"study_id": "demo", "revision_num": 1, "status": "study_locked", "arms_plan_json": json.dumps(plan),
+            "value_card_digest": study["value_card_digest"],
+            "study_lock_digest": "9" * 64 if case == "wrong-lock" else study["study_lock_digest"]}
+    server = f"{arms.ONTOLOGY_SERVER.replace('.', '-')}=https://ws.example/ai-gateway/mcp-services/{arms.ONTOLOGY_SERVER}"
+    names = ["current", "aa-null", "known-bad"] if calibration else ["current", "modeled-data"]
+    runs, rows = [], []
+    for name in names:
+        run = "job-1" if name == "current" else f"job-1-{name}"
+        runs.append(run)
+        variant = "study:explicit-components" + ("" if name == "current" else f"+arm:{name}")
+        for i in range(4):
+            labels = {**study, "comparison": "job-1", "arm": name, "arm_config_digest": "8" * 64}
+            if not ordinary and not calibration:
+                labels["mcp_tools"] = arms.ONTOLOGY_TOOLS
+            if case not in ("ordinary", "calibration"):
+                labels["study_reader_pair"] = pair
+                labels["study_reader_id"] = "b" * 64 if name == "current" or case == "same-reader" else "c" * 64
+                if name == "modeled-data" and i == 3:
+                    if case == "mixed-reader":
+                        labels["study_reader_id"] = "d" * 64
+                    if case == "wrong-pair":
+                        labels["study_reader_pair"] = "e" * 64
+            rows.append({**usage_row(run, f"t{i}__0", f"t{i}", 1.0), "reward_valid": i != 3,
+                         "suite_digest": study["study_suite_digest"], "harness": "codex", "harness_version": "1.0",
+                         "model": model, "reasoning_effort": "high", "policy_digest": "7" * 64,
+                         "variant": variant, "skills": [], "mcp_servers": [server] if "mcp_tools" in labels else [],
+                         "labels": labels})
+
+    writes = fake_gate_env(monkeypatch, {"v": rows, "t": rows, "specs": [spec]}, logged_runs=runs)
+    monkeypatch.setattr(sys, "argv", [
+        "gate.py", "--run-id", "job-1", "--trials-table", "t", "--usage-view", "v", "--experiment", "e",
+        "--study-specs-table", "specs", "--attempts", "1", "--print-only",
+    ])
+    gate.main()
+    output = capsys.readouterr().out
+    assert writes == []
+    if calibration:
+        assert "| aa-null (A/A) |" in output and "| known-bad (A/A) |" in output
+        assert '"known_bad_verdict": "unverified"' in output
+    else:
+        status = "eligible" if case in ("verified", "ordinary") else "ineligible"
+        assert output.count(f'"card.study_evidence_status": "{status}"') == 2
+        if case == "verified":
+            assert "| modeled-data |" in output and "(A/A)" not in output
+        else:
+            assert "| modeled-data (A/A) |" in output

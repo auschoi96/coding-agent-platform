@@ -656,6 +656,12 @@ class Pred:
     def __and__(self, other):
         return Pred(lambda r: self.test(r) and other.test(r))
 
+    def __or__(self, other):
+        return Pred(lambda r: self.test(r) or other.test(r))
+
+    def alias(self, name):
+        return Col(name, self.test, name)
+
 
 class Col:
     def __init__(self, name, get=None, alias=None):
@@ -666,6 +672,9 @@ class Col:
 
     def eqNullSafe(self, value):
         return Pred(lambda r: self.get(r) == value)
+
+    def isNotNull(self):
+        return Pred(lambda r: self.get(r) is not None)
 
     def getItem(self, key):
         return Col(key, lambda r: (self.get(r) or {}).get(key))

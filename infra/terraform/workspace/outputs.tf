@@ -123,6 +123,14 @@ output "killed_model_services" {
     error_message = "${local.kit_path}: terraform.pilot_model_service_users cannot name a model service listed in ${local.coding_agent_config_file} (every non-pilot developer would get 403; remove it from coding-agent-config.json and let pilot users select it by name): ${join(", ", local.piloted_in_coding_agent_config)}."
   }
   precondition {
+    condition     = length(local.study_reader_model_groups) == length(local.kit.study_reader_model_services)
+    error_message = "${local.kit_path}: terraform.study_reader_model_services accepts only distinct, installed, kit-owned coding_astra or coding_default services. Remove any pilot or developer-owned service from this list."
+  }
+  precondition {
+    condition     = length(local.study_reader_role_conflicts) == 0
+    error_message = "${local.kit_path}: dedicated cap-study-model groups cannot hold other kit roles. Remove them from principal lists and use terraform.study_reader_model_services for single-service EXECUTE."
+  }
+  precondition {
     condition     = local.admin_app_sp == null || !contains(setunion(local.beta_skill_readers, local.kit.model_service_users, local.pilot_principals, local.kit.eval_readers), local.admin_app_sp)
     error_message = "${local.kit_path}: the command center app service principal (${coalesce(local.admin_app_sp, "<unset>")}) cannot also be listed in model_service_users, pilot_model_service_users, beta_skill_users, or eval_readers (it holds scoped metadata/item-meta grants only, and duplicate databricks_grant resources conflict)."
   }

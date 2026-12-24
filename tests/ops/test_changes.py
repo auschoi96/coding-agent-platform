@@ -440,6 +440,7 @@ def test_kit_yaml_schema_keys_match_kit_tf_and_refuse_unknown_keys(changes):
 
     expected_top = tf_list("kit_top_required") | tf_list("kit_top_optional") | {"terraform", "model_labels", "bundles"}
     expected_tf = tf_list("kit_tf_required") | tf_list("kit_tf_optional")
+    assert "study_reader_model_services" in tf_list("kit_tf_optional") & tf_list("kit_tf_lists")
     expected_policy = tf_list("kit_policy_required") | tf_list("kit_policy_strings")
     assert changes.KIT_TOP_KEYS == expected_top
     assert changes.KIT_TF_KEYS == expected_tf
@@ -464,6 +465,48 @@ def test_kit_yaml_schema_keys_match_kit_tf_and_refuse_unknown_keys(changes):
     assert changes.check_kit_yaml(base, {**base, "bundles": {"unknown_bundle": {"pw": "supersecret"}}}) == [
         "kit.yaml bundles.unknown_bundle: no such bundle (admin, core, evals, telemetry)"
     ]
+
+
+def test_study_reader_model_services_opt_in_and_removal_are_access_changes(changes):
+    tf = {"model_service_users": ["developers"], "extra_model_services": ["coding_astra"]}
+    base = {"terraform": tf}
+    enabled = {"terraform": {**tf, "study_reader_model_services": ["coding_astra", "coding_default"]}}
+    empty = {"terraform": {**tf, "study_reader_model_services": []}}
+    old = inputs()
+    new = {**old, f"config/{ENV}/kit.yaml": ("100644", b"changed\n")}
+    for before, after in [(base, enabled), (enabled, empty), (enabled, base)]:
+        assert changes.check_kit_yaml(before, after) == []
+        line, = changes.report(old, new, ENV, (before, after))
+        assert "[access changed: terraform.study_reader_model_services" in line
+        assert "EXECUTE" in line and "coding_astra" in line and "coding_default" in line
+
+
+@pytest.mark.parametrize("services, other", [
+    (None, {}), ("coding_default", {}), ({"coding_default": []}, {}), ([1], {}), (["coding_default"] * 2, {}),
+    (["coding_fast"], {}), (["cap_assistant"], {}), (["coding_astra"], {}),
+    (["coding_default"], {"developer_owned_model_services": ["coding_default"]}),
+    (["coding_astra"], {"extra_model_services": ["coding_astra"], "pilot_model_service_users": {"coding_astra": []}}),
+])
+def test_study_reader_model_services_must_be_installed_and_kit_owned(changes, services, other):
+    tf = {"study_reader_model_services": services, **other}
+    assert any("terraform.study_reader_model_services" in p for p in changes.check_kit_yaml({}, {"terraform": tf}))
+
+
+def test_study_model_groups_cannot_hold_other_roles_even_when_disabled(changes):
+    group = "cap-study-model-123-prod-us-coding_default"
+    for key in ("model_service_users", "obs_readers", "eval_readers", "trace_readers", "trace_writers",
+                "transcript_readers", "beta_skill_users", "secret_recorders"):
+        assert changes.check_kit_yaml({}, {"terraform": {key: [group]}})
+    for doc in [
+        {"terraform": {"pilot_model_service_users": {"coding_fast": [group]}}},
+        {"terraform": {"eval_job_deployers": [f" Groups/{group.upper()} "]}},
+        {"terraform": {"grant_policies": {"role": {"to_principals": [group]}}}},
+        {"command_center_group": group},
+        {"bundles": {"admin": {"admin_user": group}}},
+        {"bundles": {"evals": {"session_reviewers": f"someone, {group}"}}},
+    ]:
+        assert any("cap-study-model" in p for p in changes.check_kit_yaml({}, doc))
+    assert changes.check_kit_yaml({}, {"model_labels": {"coding_default": group}}) == []
 
 
 # ---- overlaid Harbor YAML (the owner's allowlist) ----

@@ -19,6 +19,7 @@ import {
   Skeleton,
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, Play, RefreshCw, ShieldCheck } from 'lucide-react';
+import { DataComparisonReview } from './Step7ComponentsReview';
 import { ActivityNotice, StudioLaunchResult, TrialAccess } from './StudioLaunchResult';
 import { MeasurementProgress, MeasurementStopped, MeasurementSubmitted } from './MeasurementProgress';
 import { incompleteLaunch, useStudyActivity, useStudioOnce } from '@/lib/study-submission';
@@ -29,7 +30,8 @@ import { formatTrustPct, selectLatestMatchingCalibrationReceipt } from '@/lib/tr
 import { useStudyLaunch } from '@/lib/use-study-launch';
 import { StudyLaunchPlan, UnknownCost } from '@/components/studio/TrustCheckLaunchCard';
 import type { TrustCheckLoadState } from '@/components/studio/TrustCheckPanel';
-import type { StudySpecRevision } from '../../../../shared/study-types';
+import { studioArmPinError } from '../../../../shared/studio-arm-pins';
+import { canonicalJsonStringify, type StudySpecRevision } from '../../../../shared/study-types';
 
 export interface Step9LaunchPanelProps {
   study: StudySpecRevision;
@@ -56,6 +58,7 @@ export function Step9LaunchPanel({
 }: Step9LaunchPanelProps) {
   const kit = useContext(KitContext);
   const catalog = kit?.catalog?.trim() || undefined;
+  const dataPlan = study.arms_plan?.arms[0]?.reader_pair !== undefined ? study.arms_plan : null;
   const studioOnce = useStudioOnce(guided);
   const activity = useStudyActivity(
     study,
@@ -80,8 +83,8 @@ export function Step9LaunchPanel({
     catalog,
     beforeConfirm: visible ? activity.verify : () => Promise.resolve(false),
     onLaunchSucceeded: (runId) => {
-      if (guided) onMeasurementStarted?.(runId);
-      else onRefreshCalibrations?.();
+      if (guided || dataPlan) onMeasurementStarted?.(runId);
+      if (!guided) onRefreshCalibrations?.();
     },
   });
 
@@ -95,7 +98,12 @@ export function Step9LaunchPanel({
       return (
         <div className="space-y-2">
           <TrialAccess check={measured.access} domain={study.arms_plan?.ontology_domain} />
-          <MeasurementStopped runId={measured.runId} stopped={measured.stopped} refresh={activity.refresh} />
+          <MeasurementStopped
+            runId={measured.runId}
+            stopped={measured.stopped}
+            paired={!!dataPlan}
+            refresh={activity.refresh}
+          />
         </div>
       );
     if (measured?.runId && (measured.status === 'succeeded' || measured.status === 'running')) {
@@ -187,6 +195,34 @@ export function Step9LaunchPanel({
   }
 
   if (state.kind === 'submitted') return <MeasurementSubmitted />;
+  // Manual launches can use the broker without Studio's single-submission checks.
+  // Never describe the sealed readers in place of a different prepared setup.
+  const review = state.kind === 'confirming_card' ? state.prepared.card : null;
+  if (
+    review &&
+    (dataPlan || review.arms?.[0]?.reader_pair !== undefined) &&
+    (!dataPlan ||
+      studioArmPinError(dataPlan, catalog) ||
+      review.action_name !== 'launch_eval_run' ||
+      review.calibration_mode ||
+      review.study_binding?.ontology_access !== undefined ||
+      review.job_key !== dataPlan.job_key ||
+      review.attempts !== dataPlan.attempts ||
+      (dataPlan.n_concurrent !== undefined && review.n_concurrent !== dataPlan.n_concurrent) ||
+      canonicalJsonStringify(review.arms) !== canonicalJsonStringify(dataPlan.arms))
+  ) {
+    return (
+      <Alert variant="destructive" data-testid="step9-launch-error">
+        <AlertTitle>Measurement is on hold</AlertTitle>
+        <AlertDescription className="space-y-2">
+          <p>The prepared setup differs from the locked data comparison. Review the settings before trying again.</p>
+          <Button type="button" variant="outline" size="sm" onClick={launch.dismiss} data-testid="step9-dismiss-btn">
+            Return to review
+          </Button>
+        </AlertDescription>
+      </Alert>
+    );
+  }
   const isConfirmStep = state.kind === 'confirming_card' || state.kind === 'submitting_confirm';
   const showResultOnly =
     state.kind === 'confirmed' &&
@@ -273,18 +309,19 @@ export function Step9LaunchPanel({
         </Alert>
       )}
 
-      {guided
-        ? !isConfirmStep && (
-            <>
-              <p className="text-sm">
-                {contextResult.context.candidateArms.length
-                  ? `Current setup vs. ${contextResult.context.candidateArms.map((arm) => arm.name).join(', ')}`
-                  : 'Current setup only'}{' '}
-                · {contextResult.context.attempts} attempts per task
-              </p>
-            </>
-          )
-        : studyDetails}
+      {!guided && studyDetails}
+      {guided && !isConfirmStep && (
+        <p className="text-sm">
+          {dataPlan
+            ? 'Both setups'
+            : contextResult.context.candidateArms.length
+              ? `Current setup vs. ${contextResult.context.candidateArms.map((arm) => arm.name).join(', ')}`
+              : 'Current setup only'}{' '}
+          · {contextResult.context.attempts} {dataPlan && contextResult.context.attempts === 1 ? 'attempt' : 'attempts'}{' '}
+          per task
+        </p>
+      )}
+      {dataPlan && !isConfirmStep && <DataComparisonReview plan={dataPlan} />}
     </div>
   );
   return (

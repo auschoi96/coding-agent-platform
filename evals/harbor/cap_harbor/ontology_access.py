@@ -6,7 +6,7 @@ import shlex
 import time
 import uuid
 from pathlib import Path
-from typing import NoReturn
+from typing import Callable, NoReturn
 
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
@@ -58,7 +58,8 @@ def job_workspace(run_id: str, job_name: str, *, parameters: dict[str, str],
     caller's own runtime credentials, and the deployed wheel's fixed trial arguments.
     """
     scope = parameters["ontology_access"]
-    maintenance = parameters.get("sandbox_check") == "cleanup-v1" and not scope and job_name == "cap-known-answer"
+    mode = parameters.get("sandbox_check")
+    maintenance = mode in ("cleanup-v1", "readers-v1") and not scope and job_name == "cap-known-answer"
     if not maintenance:
         validate_scope(scope)
     try:
@@ -66,7 +67,8 @@ def job_workspace(run_id: str, job_name: str, *, parameters: dict[str, str],
             raise ValueError
         # No laptop profile, token or auth fallback.
         if maintenance:
-            w = WorkspaceClient(config=Config(auth_type="runtime", http_timeout_seconds=10, retry_timeout_seconds=1))
+            w = WorkspaceClient(config=Config(auth_type="runtime", http_timeout_seconds=55 if mode == "readers-v1" else 10,
+                                              retry_timeout_seconds=1))
         else:
             w = WorkspaceClient(auth_type="runtime")
         if w.config.auth_type != "runtime":
@@ -118,7 +120,12 @@ def job_workspace(run_id: str, job_name: str, *, parameters: dict[str, str],
         failed_setup(scope)
 
 
-def _probe(trial: WorkspaceClient, scope: str) -> str:
+class UnconfirmedSandboxCleanup(RuntimeError):
+    """No caller should mistake an unresolved resource for a missing tool."""
+
+
+def _probe(trial: WorkspaceClient, scope: str, *, confirm_removed: Callable[[TrialSandbox], None] | None = None,
+           before_exec: Callable[[], None] | None = None) -> str:
     if not os.environ.get("DATABRICKS_RUNTIME_VERSION") or trial.config.auth_type != "oauth-m2m":
         return "unavailable"
     command = shlex.join([
@@ -147,6 +154,8 @@ def _probe(trial: WorkspaceClient, scope: str) -> str:
             time.sleep(3)
         if current.spec and current.spec.environment and current.spec.environment.image_uri:
             return "unavailable"
+        if before_exec is not None:
+            before_exec()
         result = api.execute_command_sync(name, "/bin/bash", args=["-c", script], execution_timeout=Duration(seconds=40))
         if (result.status != sb.ExecuteCommandStatus.EXECUTE_COMMAND_STATUS_COMPLETED
                 or result.truncated or result.stderr not in (None, "") or type(result.exit_code) is not int):
@@ -158,8 +167,14 @@ def _probe(trial: WorkspaceClient, scope: str) -> str:
         return "unavailable"
     finally:
         # A failed deletion invalidates even a successful probe.
-        if lease.release() != "released":
-            raise RuntimeError("Unconfirmed Ontology Sandbox deletion")
+        try:
+            released = lease.release() == "released"
+        except Exception:
+            released = False
+        if not released:
+            raise UnconfirmedSandboxCleanup("Unconfirmed Ontology Sandbox deletion") from None
+        if confirm_removed is not None:
+            confirm_removed(lease)
 
 
 def require_access(scope: str, trial: WorkspaceClient) -> None:

@@ -4276,6 +4276,11 @@ describe('Studio checks the current workspace before making promises', () => {
           expect(options.mcpServers).toEqual({});
           expect(options.tools).toEqual([]);
           expect(options.systemPrompt).toContain('Keep that version');
+          expect(options.systemPrompt).toContain('one setup at a time');
+          expect(options.systemPrompt).toContain('separately reviewed study');
+          expect(options.systemPrompt).toContain('registers the reader pair');
+          expect(options.systemPrompt).toContain('approves temporary access separately from launch');
+          expect(options.systemPrompt).not.toContain('Studio cannot run it yet');
           async function* stream(): AsyncGenerator<SDKMessage> {
             yield await Promise.resolve(makeSuccessResult({}, 'Keep the reviewed coverage metric.'));
           }

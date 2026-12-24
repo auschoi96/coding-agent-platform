@@ -84,9 +84,10 @@ import { Step7ArmsEditor } from './Step7ArmsEditor';
 import { Step9LaunchPanel } from './Step9LaunchPanel';
 import { StudyReadoutPanel } from './StudyReadoutPanel';
 import type { StudyReadoutLoadState } from './StudyReadoutView';
-import { useStudySubmission } from '@/lib/study-submission';
+import { incompleteLaunch, useStudySubmission } from '@/lib/study-submission';
 import { GuidedSetup } from './GuidedSetup';
 import { SavedDraftActions, SavedReadiness } from './SavedReadiness';
+import { ReaderAccess } from './ReaderAccess';
 import { assessStudioReadiness, studioExecution, type StudioReadiness } from '../../../../shared/studio-readiness';
 import { codexDefaults } from '../../../../shared/studio-provision';
 import { criteriaRevision } from '@/lib/studio-criteria';
@@ -394,7 +395,10 @@ function StudioContent({
 
   const activeStudy = studies.find((s) => s.study_id === activeStudyId) ?? studies[0] ?? null;
   const trustSubmission = useStudySubmission(creatingNew ? null : activeStudy, 'trust').submission;
-  const measurementSubmission = useStudySubmission(creatingNew ? null : activeStudy, 'measurement').submission;
+  const { submission: measurementSubmission, key: measurementScope } = useStudySubmission(
+    creatingNew ? null : activeStudy,
+    'measurement'
+  );
   const busy = saving || trustSubmission?.state === 'pending' || measurementSubmission?.state === 'pending';
 
   useEffect(() => {
@@ -1241,8 +1245,45 @@ function StudioContent({
     current.metrics?.length
       ? current
       : null;
+  const dataStudy = current?.purpose_brief?.execution?.kind === 'data';
+  const waitingForRun = measurement?.scope === measurementScope ? measurement.runId : undefined;
+  // Pass the exact confirmed run so that later cancellation can supersede
+  // its receipt even when the reader controller never starts.
+  const receipt =
+    measurementSubmission?.kind === 'measurement' && measurementSubmission.state === 'received'
+      ? measurementSubmission.result
+      : undefined;
+  const submittedRun =
+    receipt?.action_name === 'launch_eval_run' &&
+    receipt.job_key === current?.arms_plan?.job_key &&
+    !incompleteLaunch(receipt) &&
+    /^[1-9]\d*$/.test(receipt.run_id)
+      ? receipt.run_id
+      : undefined;
+  const readerAccess = dataStudy && current && canEdit && (
+    <ReaderAccess
+      key={JSON.stringify([measurementScope, waitingForRun ?? submittedRun])}
+      submittedRun={!waitingForRun || waitingForRun === submittedRun ? submittedRun : undefined}
+      resume={
+        current.study_lock_digest && !receipt && measurementSubmission?.state !== 'pending'
+          ? { runId: waitingForRun }
+          : undefined
+      }
+      study={current}
+      disabled={busy || chatDirty || hasUnsavedEdits || !!proposalReview.conflict}
+      onLock={
+        current.status === 'draft' && current.value_card ? () => void handleLockCard(current.value_card!) : undefined
+      }
+      onReviewCases={() => {
+        setActiveStep(5);
+        setMode('manual');
+      }}
+      onSeal={current.status === 'card_locked' ? (plan) => void handleSealStudy(plan) : undefined}
+    />
+  );
   const runPanels = current && (
     <>
+      {runStep >= 8 && readerAccess}
       {runStep === 8 && (
         <TrustCheckController
           guided={guidedRun}
@@ -1254,7 +1295,7 @@ function StudioContent({
           onRefresh={() => void refreshCalibrations(current.study_id, current.revision_num)}
           onProceedStep9={() => setActiveStep(9)}
           onMeasurementStarted={(runId) => {
-            setMeasurement({ scope: activeCalKey, runId });
+            setMeasurement({ scope: measurementScope, runId });
             setActiveStep(10);
           }}
         />
@@ -1270,7 +1311,7 @@ function StudioContent({
           onRefreshCalibrations={() => void refreshCalibrations(current.study_id, current.revision_num)}
           onGoStep8={() => setActiveStep(8)}
           onMeasurementStarted={(runId) => {
-            setMeasurement({ scope: activeCalKey, runId });
+            setMeasurement({ scope: measurementScope, runId });
             setActiveStep(10);
           }}
         />
@@ -1281,7 +1322,7 @@ function StudioContent({
           study={current}
           overrideLoadState={readoutLoadState}
           busy={busy}
-          waitingForRun={measurement?.scope === activeCalKey ? measurement.runId : undefined}
+          waitingForRun={waitingForRun}
           watchLatest={canEdit && conversational && current.status !== 'archived'}
           visible={inStudio}
           onWaitingChange={setWaitingForMeasurement}
@@ -1353,6 +1394,7 @@ function StudioContent({
       function savedActions(eligible: boolean, readiness?: StudioReadiness) {
         const canPrepare = eligible && current?.purpose_brief?.execution?.kind !== 'data';
         const pending = visibleChat && preparation?.key === activeCalKey ? preparation : undefined;
+        if (guidedSetup && dataStudy) return readerAccess;
         if (guidedSetup)
           return (
             <SetupView key={readinessKey} visible={visibleChat}>
@@ -1413,6 +1455,7 @@ function StudioContent({
               disabled={!visibleChat || busy || chatDirty || hasUnsavedEdits || !!proposalReview.conflict}
             />
             <CriteriaSummary card={card} />
+            {readerAccess}
             {!canPrepare &&
               draft.purpose_brief?.execution?.kind !== 'data' &&
               assessStudioReadiness(draft).execution.verification !== 'offline' && (
@@ -1765,7 +1808,8 @@ function StudioContent({
               {serverError.error} {serverError.nextAction}
             </p>
           )}
-          {guidedSetup && (
+          {guidedSetup && dataStudy && readerAccess}
+          {guidedSetup && !dataStudy && (
             <GuidedSetup
               key={JSON.stringify([kit?.user, activeCalKey])}
               study={guidedSetup}
@@ -3049,7 +3093,8 @@ function StudioContent({
         </section>
       ) : null}
 
-      {activeStep === 7 && (
+      {activeStep === 7 && dataStudy && !isStudyLocked && readerAccess}
+      {activeStep === 7 && (!dataStudy || isStudyLocked) && (
         <Card data-testid="study-step-7">
           <CardHeader>
             <div className="flex flex-wrap items-center justify-between gap-2">

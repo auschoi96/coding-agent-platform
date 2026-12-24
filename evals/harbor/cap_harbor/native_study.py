@@ -18,6 +18,20 @@ def validate_context(a, candidate, kind: str) -> None:
         raise ValueError("native candidates require the policy tier without driver overlays")
     if candidate.runtime_image and arms.image_schema(candidate.runtime_image) != a.image_schema:
         raise ValueError("runtime_image is outside the Job's trusted image_schema")
+    if candidate.reader_pair:
+        table = re.fullmatch(r"([a-z0-9_]{1,255})\.cap_evals\.harbor_trials", a.results_table or "")
+        if a.ontology_access:
+            raise ValueError("--ontology-access must be empty for paired readers")
+        if (not table or not re.fullmatch(r"job-[1-9][0-9]{0,18}", a.run_id)
+                or a.skills or a.mcp_servers or a.allow_fallback_route or not a.trial_client_id.strip()
+                or not 1 <= a.attempts <= 5 or not 1 <= a.n_concurrent <= 4):
+            raise ValueError("paired readers require a Studio measurement Job without component or access overrides")
+        catalog = table[1]
+        if a.agent == "codex":
+            if a.model != f"openai/{catalog}.cap_gateway.coding_astra" or a.agent_kwarg != ["reasoning_effort=high"]:
+                raise ValueError("paired Codex readers require coding_astra with high reasoning effort")
+        elif a.model != f"anthropic/{catalog}.cap_gateway.coding_default":
+            raise ValueError("paired Claude Code readers require the approved Claude service")
     if a.agent == "claude-code":
         if a.agent_kwarg or a.codex_config or a.codex_model_catalog:
             raise ValueError("unexpected Claude Code driver overrides")
@@ -85,7 +99,7 @@ def check_matching_settings(control, candidate) -> None:
                 if not path.is_file():
                     continue
                 key = path.relative_to(plan.local_out)
-                if candidate.arm.mcp_tools:
+                if candidate.arm.mcp_tools and not candidate.arm.reader_pair:
                     if path.name in ("57-trial-mcp.json", "59-native-permissions.json"):
                         continue  # Generated solely from the validated server and tool lists.
                     if path.name in ("requirements.toml", "managed_config.toml"):
@@ -104,8 +118,23 @@ def check_evidence(root: Path, arm: arms.Arm) -> None:
     """A missing setup receipt must never reach the results table as a valid reward."""
     from harbor.models.trial.result import TrialResult
 
+    settings = arm.native_settings()
     for path in root.glob("*/*/result.json"):
         result = TrialResult.model_validate_json(path.read_text())
+        if not arm.reader_pair and not result.reward_valid:
+            continue
+        kwargs = result.config.environment.kwargs
+        if any(kwargs.get(k) != v for k, v in settings.items()):
+            raise ValueError("missing or mismatched native study setup evidence")
+        if arm.reader_pair:
+            from cap_harbor.databricks_sandbox import pinned_reader_service
+
+            # Even failed setup attempts carry the requested configuration.
+            # They can lack a receipt, but cannot be attributed to another arm.
+            if (kwargs.get("trial_run_id") != arm.run_id or kwargs.get("trial_arm") != arm.name
+                    or not pinned_reader_service(kwargs.get("mcp_servers"))
+                    or any(kwargs.get(k) for k in ("runtime_image", "sdk_package", "absent_sdk_package", "ontology_control"))):
+                raise ValueError("mismatched paired reader trial")
         if not result.reward_valid:
             continue
         expected = {"arm": arm.name, "trial": result.trial_name}
@@ -117,14 +146,31 @@ def check_evidence(root: Path, arm: arms.Arm) -> None:
         else:
             expected.update(mcp_servers=[])
         receipt = path.with_name("runtime-evidence.json")
-        kwargs = result.config.environment.kwargs
-        if (not receipt.is_file() or receipt.is_symlink() or json.loads(receipt.read_text()) != expected
-                or any(kwargs.get(k) != v for k, v in arm.native_settings().items())):
+        if not receipt.is_file() or receipt.is_symlink() or json.loads(receipt.read_text()) != expected:
             raise ValueError("missing or mismatched native study setup evidence")
 
 
-def validate_suite(code_dir: Path, suite: str, expected_digest: str, is_canary) -> dict[str, tuple[str, str, str]]:
-    """Use Harbor's exact task checksums and the non-canary digest used by results.trial_rows."""
+def check_reader_rows(rows: list[dict], a, host: str, tasks: dict[str, str], canaries: set[str]) -> None:
+    """Check every attempt, including invalid rewards and exclusions, before publishing either side."""
+    server = arms.ONTOLOGY_SERVER
+    mcp = [f"{server.replace('.', '-')}={host}/ai-gateway/mcp-services/{server}"]
+    expected = {(i, name, checksum) for i in range(1, a.attempts + 1) for name, checksum in tasks.items()}
+    observed = set()
+    for row in rows:
+        if (row["harness"] != a.agent or not row["harness_version"] or row["model"] not in (a.model, a.model.split("/", 1)[1])
+                or row["reasoning_effort"] != ("high" if a.agent == "codex" else None)
+                or row["skills"] or row["mcp_servers"] != mcp or not row["policy_digest"]
+                or row["suite_digest"] != a.study_suite_digest.strip().lower()):
+            raise ValueError("Unexpected paired reader trial setup")
+        if row["task_name"] not in canaries:
+            observed.add((row["round_id"], row["task_name"], row["task_checksum"]))
+    if not expected or observed != expected:
+        raise ValueError("Paired reader trials do not match the sealed tasks and rounds")
+
+
+def validate_suite(code_dir: Path, suite: str, expected_digest: str, is_canary, *,
+                   paired: bool = False) -> dict[str, tuple[str, str, str]] | dict[str, str]:
+    """Return tagged cases for tool studies or every sealed non-canary task checksum for a reader comparison."""
     import yaml
     from harbor.models.task.task import Task
 
@@ -143,7 +189,7 @@ def validate_suite(code_dir: Path, suite: str, expected_digest: str, is_canary) 
         env = doc["environment"]
         if not isinstance(env, dict) or set(env) != {"force_build"} or not isinstance(env["force_build"], bool):
             raise ValueError("only a boolean environment.force_build is supported")
-    checksums = set()
+    scored = {}
     names = set()
     lookups = {}
     for entry in doc["tasks"]:
@@ -166,8 +212,10 @@ def validate_suite(code_dir: Path, suite: str, expected_digest: str, is_canary) 
         names.add(task.name)
         native_replay_plan(task.paths.environment_dir, cfg.environment)
         if not is_canary(path):
-            checksums.add(task.checksum)
+            scored[task.name] = task.checksum
             if "studio_lookup_metric" in cfg.metadata or "studio_lookup_digest" in cfg.metadata:
+                if paired:
+                    raise ValueError("paired reader studies cannot use guided lookup cases")
                 metric = cfg.metadata.get("studio_lookup_metric")
                 digest = cfg.metadata.get("studio_lookup_digest")
                 from cap_harbor.benchmark_metrics import METRIC_NAME_RE
@@ -175,9 +223,9 @@ def validate_suite(code_dir: Path, suite: str, expected_digest: str, is_canary) 
                         or not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest)):
                     raise ValueError("incomplete lookup metadata")
                 lookups[task.name] = (task.checksum, metric, digest)
-    if not checksums or hashlib.sha256("\n".join(sorted(checksums)).encode()).hexdigest() != expected_digest:
+    if not scored or hashlib.sha256("\n".join(sorted(set(scored.values()))).encode()).hexdigest() != expected_digest:
         raise ValueError("local tasks do not match the sealed study_suite_digest")
-    return lookups
+    return scored if paired else lookups
 
 
 def bind_lookups(matrix: dict, tagged: dict[str, tuple[str, str, str]]) -> dict[str, str]:
@@ -228,12 +276,13 @@ def sealed_lookups(results_table, labels, suite, tagged):
 
 
 def observed_lookup(root: Path, arm: arms.Arm, harness: str, targets: dict[str, str]) -> bool:
-    """An invocation on a scored, tagged case, never discovery or a control. No reward threshold."""
+    """Verify a scored first-round lookup on a tagged case or on either side of a reader comparison."""
     from harbor.models.trial.result import TrialResult
     from cap_harbor.ontology_lookup import lookup_tools
     from cap_harbor.benchmark_metrics import incomplete_required_grading
 
-    if not targets or arm.name == "current" or arm.mcp_tools != arms.ONTOLOGY_TOOLS:
+    if (not targets or (arm.name == arms.CURRENT and not arm.reader_pair)
+            or arm.mcp_tools != arms.ONTOLOGY_TOOLS or arm.mcp_servers != (arms.ONTOLOGY_SERVER,)):
         return False
     check_evidence(root, arm)
     for path in (root / "round-01").glob("*/result.json"):
@@ -244,6 +293,7 @@ def observed_lookup(root: Path, arm: arms.Arm, harness: str, targets: dict[str, 
                 and trial.trial_name == path.parent.name and trial.agent_info.name == harness
                 and trial.agent_result is not None and not trial.config.agent.load_trajectory
                 and not trial.config.source_trial and settings.get("trial_arm") == arm.name
-                and settings.get("trial_run_id") == arm.run_id and lookup_tools(path.parent, harness)):
+                and settings.get("trial_run_id") == arm.run_id
+                and lookup_tools(path.parent, harness, **({"completion_only": True} if arm.reader_pair else {}))):
             return True
     return False

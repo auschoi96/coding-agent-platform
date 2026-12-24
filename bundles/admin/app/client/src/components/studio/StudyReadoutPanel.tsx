@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { StudyReadoutView, type StudyReadoutLoadState } from '@/components/studio/StudyReadoutView';
-import { hasStudyRun, useStudyReadout } from '@/lib/use-study-readout';
+import { hasReaderPlan, hasStudyRun, useStudyReadout } from '@/lib/use-study-readout';
 import { useStudyActivity, useStudyIdentity, useStudioOnce } from '@/lib/study-submission';
 import { MeasurementProgress, MeasurementStopped, MeasurementSubmitted } from './MeasurementProgress';
 import { ActivityNotice, TrialAccess } from './StudioLaunchResult';
@@ -54,7 +54,9 @@ export function StudyReadoutPanel({
         (runNumber &&
           !tracking &&
           'I couldn’t verify the submitted measurement. Check its status before starting again.'));
-  const plan = watch ? study.arms_plan : undefined;
+  // Reader results always require both sides and the sealed plan, including
+  // when a saved study opens without a launch watcher.
+  const plan = watch || hasReaderPlan(study.arms_plan) ? study.arms_plan : undefined;
   const readout = useStudyReadout(
     study.study_id,
     study.revision_num,
@@ -81,7 +83,12 @@ export function StudyReadoutPanel({
       return (
         <div className="space-y-2">
           {check}
-          <MeasurementStopped runId={tracking.runId} stopped={tracking.stopped} refresh={activity.refresh} />
+          <MeasurementStopped
+            runId={tracking.runId}
+            stopped={tracking.stopped}
+            refresh={activity.refresh}
+            paired={hasReaderPlan(study.arms_plan)}
+          />
         </div>
       );
     return <ActivityNotice message={blocked} refresh={activity.refresh} />;

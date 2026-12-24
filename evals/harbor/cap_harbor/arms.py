@@ -10,11 +10,14 @@ judges `current` only."""
 import hashlib
 import json
 import re
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Sequence
 
 CURRENT = "current"
+MODELED_DATA = "modeled-data"
+READER_PAIR_RE = re.compile(r"[0-9a-f]{64}")
 # harbor_job's control variant: the run without the kit's policy tier, which is the whole run's (every arm has it or none does).
 CONTROL = "no-policy-tier"
 NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
@@ -28,6 +31,7 @@ KEYS = frozenset({
     "skills",
     "mcp_servers",
     "mcp_tools",
+    "reader_pair",
     "runtime_image",
     "sdk_package",
     "variant",
@@ -78,10 +82,12 @@ class Arm:
     # Derived for current only. Neither is accepted from the Job parameter.
     absent_sdk_package: str = ""
     ontology_control: bool = False
+    # A profile digest shared by both arms. No reader identity or secret reference.
+    reader_pair: str = ""
 
     def native_settings(self) -> dict:
         return {k: getattr(self, k) for k in (
-            "runtime_image", "sdk_package", "absent_sdk_package", "mcp_tools", "ontology_control"
+            "runtime_image", "sdk_package", "absent_sdk_package", "mcp_tools", "ontology_control", "reader_pair"
         ) if getattr(self, k)}
 
 
@@ -108,7 +114,7 @@ def image_schema(image: str) -> str:
 
 
 def _native_candidate(spec: dict, current: Arm, count: int) -> dict:
-    if not {"runtime_image", "sdk_package", "mcp_tools"}.intersection(spec):
+    if not {"runtime_image", "sdk_package", "mcp_tools", "reader_pair"}.intersection(spec):
         return {}
     if count != 1 or current.agent not in ("claude-code", "codex"):
         raise ValueError("native studies require one candidate against Claude Code or Codex current")
@@ -117,6 +123,13 @@ def _native_candidate(spec: dict, current: Arm, count: int) -> dict:
             or current.claude_dropins_dir or any(getattr(current, k) for k in _COMMAND_ONLY_KEYS)
             or current.variant != "study:explicit-components"):
         raise ValueError("native studies require the same harness and model without other components or overlays")
+    if "reader_pair" in spec:
+        pair = spec["reader_pair"]
+        if (not isinstance(pair, str) or not READER_PAIR_RE.fullmatch(pair)
+                or spec != {"name": MODELED_DATA, "mcp_servers": ONTOLOGY_SERVER,
+                            "mcp_tools": ONTOLOGY_TOOLS, "reader_pair": pair}):
+            raise ValueError("reader_pair requires the exact modeled-data arm and a lowercase SHA-256 digest")
+        return {"reader_pair": pair, "mcp_tools": ONTOLOGY_TOOLS}
     if set(spec) - {"name", "agent", "model", "mcp_servers", "runtime_image", "sdk_package", "mcp_tools"}:
         raise ValueError("native studies refuse other arm overrides")
     if "mcp_tools" in spec:
@@ -133,7 +146,7 @@ def _native_candidate(spec: dict, current: Arm, count: int) -> dict:
 
 def _arm_object(pairs: list[tuple]) -> dict:
     spec = dict(pairs)
-    if len(spec) != len(pairs) and {"runtime_image", "sdk_package", "mcp_tools"}.intersection(spec):
+    if len(spec) != len(pairs) and {"runtime_image", "sdk_package", "mcp_tools", "reader_pair"}.intersection(spec):
         raise ValueError("duplicate native arm fields")
     return spec
 
@@ -226,7 +239,10 @@ def parse(
         if unknown := sorted(set(spec) - KEYS):
             raise ValueError(f"arm {name!r}: unknown keys {', '.join(unknown)} (allowed: {', '.join(sorted(KEYS))})")
         native = _native_candidate(spec, current, len(listed))
-        if native:
+        if "reader_pair" in native:
+            # The only difference is the verified reader assigned by the parent Job.
+            arms[0] = replace(current, mcp_servers=(ONTOLOGY_SERVER,), **native)
+        elif native:
             arms[0] = replace(current, absent_sdk_package=native.get("sdk_package", ""), ontology_control="mcp_tools" in native)
         own = spec.get("variant", f"arm:{name}")
         if not isinstance(own, str) or not own:
@@ -315,8 +331,9 @@ def manifest_path(volume: Path, comparison: str) -> Path:
     return Path(volume) / f"{comparison}.arms.json"
 
 
-def write_manifest(volume: Path, comparison: str, arms: list[Arm], digests: dict[str, str]) -> Path:
-    """The run's arms, written before any arm starts. Refuses an existing manifest: a run id is used once."""
+def write_manifest(volume: Path, comparison: str, arms: list[Arm], digests: dict[str, str], *,
+                   rollback: ExitStack | None = None) -> Path:
+    """Publish the run's arms once. Reader pairs defer publication until both arms have finished."""
     path = manifest_path(volume, comparison)
     body = {"schema": 1, "comparison": comparison,
             "arms": [
@@ -335,6 +352,8 @@ def write_manifest(volume: Path, comparison: str, arms: list[Arm], digests: dict
                 for a in arms
             ]}
     with path.open("x") as f:
+        if rollback is not None:
+            rollback.callback(path.unlink)
         f.write(json.dumps(body, indent=1) + "\n")
     return path
 

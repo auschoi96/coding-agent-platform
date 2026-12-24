@@ -9,8 +9,8 @@ Otherwise the task's ``environment/Dockerfile`` is replayed on the sandbox's Ubu
 own Dockerfile replay.
 Run with ``-e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment``.
 
-A Sandbox runs with its creator's credential and mounts (gap 76), so the eval Job creates them as cap-trial, which can call the model
-services and nothing of the kit's: harbor_job.py passes CAP_TRIAL_CLIENT_ID and CAP_TRIAL_CLIENT_SECRET_FILE (a 0600 file in a private
+A Sandbox runs with its creator's credential and mounts (gap 76). The eval Job uses cap-trial or the arm's verified reader for a sealed
+data comparison. harbor_job.py passes CAP_TRIAL_CLIENT_ID and CAP_TRIAL_CLIENT_SECRET_FILE (a 0600 file in a private
 0700 temp folder, never a secret in Harbor's os.environ or --ek). Inside, Claude Code authenticates with the Sandbox's own refreshing token
 (SANDBOX_TOKEN_COMMAND), for the model through the eval drop-in's apiKeyHelper and for MCP through managed-mcp.json's headersHelper,
 so no token is passed into a trial.
@@ -55,7 +55,7 @@ from harbor.environments.tar_transfer import (
 from harbor.models.environment_type import EnvironmentType
 
 from cap_harbor import arms
-from cap_harbor.sandbox_lifecycle import IDLE_MINUTES, SandboxTransport, TrialSandbox
+from cap_harbor.sandbox_lifecycle import IDLE_MINUTES, READER_LEASE_DIR, SandboxTransport, TrialSandbox
 
 # Linux caps one argv string at 128 KiB; exec-sync returns at most 512 KiB of stdout.
 _ARG_CHUNK = 96 * 1024
@@ -146,14 +146,40 @@ def _read_secret_file(raw_path: str) -> str:
     return secret
 
 
-def trial_client(profile: str | None = None) -> WorkspaceClient:
+def trial_client(profile: str | None = None, *, reader=False) -> WorkspaceClient:
     """cap-trial's client when harbor_job.py passed its credential file, else the default (a local run with a profile)."""
     if client_id := os.environ.get("CAP_TRIAL_CLIENT_ID"):
         secret = _read_secret_file(os.environ.get("CAP_TRIAL_CLIENT_SECRET_FILE", ""))
         # An explicit auth type: another credential in the environment must not win (the SDK then skips its one-method check).
         return WorkspaceClient(config=Config(host=os.environ["DATABRICKS_HOST"], client_id=client_id,
+                                             **({"scopes": ["sandbox"]} if reader else {}),
                                              client_secret=secret, auth_type="oauth-m2m", http_adapter=SandboxTransport()))
     return WorkspaceClient(profile=profile, http_adapter=SandboxTransport())
+
+
+def _reader_lease_dir() -> Path:
+    """Only the Job's private sibling of the credential file may hold reader markers."""
+    directory = Path(os.environ.get(READER_LEASE_DIR, ""))
+    secret = Path(os.environ.get("CAP_TRIAL_CLIENT_SECRET_FILE", ""))
+    if not directory.is_absolute() or directory != secret.parent / "leases":
+        raise ValueError("Missing private reader lease directory")
+    for path in (directory.parent, directory):
+        try:
+            info = path.lstat()
+        except OSError:
+            raise ValueError("Invalid private reader lease directory") from None
+        if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
+            raise ValueError("Invalid private reader lease directory")
+    return directory
+
+
+def pinned_reader_service(servers) -> bool:
+    server = arms.ONTOLOGY_SERVER
+    return (isinstance(servers, list) and len(servers) == 1 and isinstance(servers[0], dict)
+            and servers[0].keys() == {"name", "url"} and servers[0]["name"] == server.replace(".", "-")
+            and isinstance(servers[0]["url"], str)
+            and re.fullmatch(r"https://[A-Za-z0-9.-]+/ai-gateway/mcp-services/" + re.escape(server),
+                             servers[0]["url"]) is not None)
 
 
 def managed_mcp(servers: list[dict[str, Any]]) -> dict:
@@ -484,15 +510,23 @@ class DatabricksSandboxOptions(EnvironmentOptions):
     absent_sdk_package: str = ""
     mcp_tools: str = ""
     ontology_control: bool = False
+    reader_pair: str = ""
 
     @model_validator(mode="after")
     def validate_native(self):
         choices = [bool(self.runtime_image or self.sdk_package), bool(self.absent_sdk_package),
                    bool(self.mcp_tools), self.ontology_control]
+        if self.reader_pair:
+            if (not arms.READER_PAIR_RE.fullmatch(self.reader_pair) or not self.mcp_tools or self.keep_sandbox
+                    or self.trial_arm not in (arms.CURRENT, arms.MODELED_DATA) or not self.trial_run_id):
+                raise ValueError("invalid paired reader Sandbox")
+            # The control gets the same live service and discovery probe as modeled-data.
+            if not pinned_reader_service(self.mcp_servers):
+                raise ValueError("invalid paired reader service")
         if not any(choices):
             return self
         control = bool(self.absent_sdk_package or self.ontology_control)
-        if (sum(choices) != 1 or not self.trial_arm or control != (self.trial_arm == arms.CURRENT)
+        if (sum(choices) != 1 or not self.trial_arm or (not self.reader_pair and control != (self.trial_arm == arms.CURRENT))
                 or self.profile or self.claude_subagents_dir or self.claude_dropins_dir or self.claude_instructions_file
                 or bool(self.claude_settings_dirs) == bool(self.codex_managed_config)
                 or (self.codex_managed_config and not self.codex_requirements)):
@@ -524,6 +558,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
     _trial_run_id: str | None = None
     _trial_arm: str | None = None
     _native: DatabricksSandboxOptions | None = None
+    _reader_dir: Path | None = None
 
     def __init__(
         self,
@@ -555,6 +590,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         absent_sdk_package: str = "",
         mcp_tools: str = "",
         ontology_control: bool = False,
+        reader_pair: str = "",
         **kwargs,
     ):
         # Set before BaseEnvironment's __init__, which then keeps it: the job's kwargs were checked against the model already.
@@ -569,13 +605,17 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             "codex_model_catalog": codex_model_catalog, "mcp_servers": mcp_servers or [],
             "mcp_cassettes_dir": mcp_cassettes_dir, "trial_run_id": trial_run_id, "trial_arm": trial_arm,
             "runtime_image": runtime_image, "sdk_package": sdk_package, "absent_sdk_package": absent_sdk_package,
-            "mcp_tools": mcp_tools, "ontology_control": ontology_control,
+            "mcp_tools": mcp_tools, "ontology_control": ontology_control, "reader_pair": reader_pair,
         })
         if o.runtime_image or o.absent_sdk_package or o.mcp_tools or o.ontology_control:
             if not os.environ.get("CAP_TRIAL_CLIENT_ID"):
                 raise ValueError("native trials require the Job's trial identity")
             self._native = o
-        self._client = trial_client(o.profile)
+        if o.reader_pair:
+            self._reader_dir = _reader_lease_dir()
+        elif READER_LEASE_DIR in os.environ:
+            raise ValueError("Missing paired reader settings")
+        self._client = trial_client(o.profile, reader=True) if o.reader_pair else trial_client(o.profile)
         self._mcp_servers = list(o.mcp_servers)
         self._mcp_cassettes_dir = Path(o.mcp_cassettes_dir) if o.mcp_cassettes_dir else None
         self._trial_run_id = o.trial_run_id
@@ -681,7 +721,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=self._inactivity_timeout_min * 60)),
                 environment=sb.EnvironmentSpec(image_uri=boot_uri) if boot_uri else None,
             )
-            self._lease = TrialSandbox(self._client.sandbox)
+            # Both the verifier and agent create fresh Sandboxes here.
+            self._lease = TrialSandbox(self._client.sandbox, reader_dir=self._reader_dir)
             lease = self._lease
             await asyncio.to_thread(lease.create, spec)
             running = await self._wait_running(lease)
@@ -726,9 +767,12 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             await self._install_codex_settings()
             if native:
                 await self._verify_native(native)
-        # Harbor shields stop(delete=config.environment.delete) in both the agent
-        # and verifier finalizers, even when start is cancelled. Leave the lease
-        # available for that call so cancellation also honors --no-delete.
+        except asyncio.CancelledError:
+            # Paired access is temporary even if startup was interrupted. Other
+            # runs retain Harbor's normal finalizer and --no-delete behavior.
+            if self._reader_dir is not None:
+                await asyncio.shield(self.stop(delete=True))
+            raise
         except Exception as exc:
             await asyncio.shield(self.stop(delete=True))
             if isinstance(exc, SandboxBuildFailedError):
@@ -1014,6 +1058,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 raise SandboxBuildFailedError("Could not verify the running trial Sandbox")
             state = str(s.status.state if s.status else "")
             if "FAIL" in state or "ERROR" in state or "STOP" in state or time.monotonic() > deadline:
+                if self._reader_dir is not None:
+                    raise SandboxBuildFailedError("Reader Sandbox did not start")
                 raise SandboxBuildFailedError(f"Sandbox {lease.name} did not start: {state}")
             if state.endswith("RUNNING"):
                 return s
@@ -1029,11 +1075,11 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             self.logger.warning("Could not collect MCP replay evidence before Sandbox cleanup")
         finally:
             self._sandbox_name = None
-            if lease is not None and delete and not self._keep_sandbox:
+            if lease is not None and (self._reader_dir is not None or (delete and not self._keep_sandbox)):
                 status = await asyncio.shield(asyncio.to_thread(lease.release))
                 if status != "released":
-                    # Keep the handle so a later stop can try again. The
-                    # platform idle timeout remains in force if the Job exits.
+                    # Keep the handle for a later stop and the paired reader
+                    # marker for the parent Job if Harbor exits first.
                     self.logger.error("Trial Sandbox deletion not confirmed: %s", status)
                 elif self._lease is lease:
                     self._lease = None
@@ -1138,6 +1184,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             )
         except (DatabricksError, OSError) as exc:
             # A failed Sandbox API call is the sandbox's failure, not the agent's: HealthcheckError is in Harbor's sandbox group (re-run, not graded).
+            if self._reader_dir is not None:
+                raise HealthcheckError("Reader Sandbox request failed") from None
             raise HealthcheckError(f"Databricks Sandbox request failed: {type(exc).__name__}: {exc}") from exc
         code = r.exit_code if r.exit_code is not None else -1
         return code, r.stdout or "", r.stderr or ""
