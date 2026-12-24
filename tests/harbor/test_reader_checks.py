@@ -468,7 +468,7 @@ def test_probe_failure_joins_both_cleanups_and_suppresses_details(pair, case, ca
         api.execute_command_sync.return_value.truncated = True
     elif case == "cleanup":
         api.delete_sandbox.side_effect = TimeoutError(PRIVATE)
-    _fails(pair, "timeout" if case == "command" else "tools", probed=True)
+    _fails(pair, {"command": "timeout", "cleanup": "cleanup"}.get(case, "tools"), probed=True)
     for sandbox in (api, peer):
         name = "sandboxes/" + sandbox.create_sandbox.call_args.kwargs["sandbox_id"]
         if case == "cleanup" and sandbox is api:

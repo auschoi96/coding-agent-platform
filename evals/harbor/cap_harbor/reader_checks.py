@@ -223,6 +223,8 @@ def _both(pool: ThreadPoolExecutor, check, clients, scopes, fallback: str) -> No
     def worker(side):
         try:
             check(clients[side], scopes[side], scopes[1 - side])
+        except ontology_access.UnconfirmedSandboxCleanup:
+            return "cleanup"
         except _TIMEOUTS:
             return "timeout"
         except Unauthenticated:

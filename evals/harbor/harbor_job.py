@@ -1523,7 +1523,9 @@ def run_arms(plans: list[ArmPlan], run_one, cap: float | None = None, poll: floa
                         break
                     time.sleep(poll)
                     waited += poll
-                if reason:
+                # The task cache can be published between listing and
+                # observing the worker exit. Recheck after that barrier.
+                if reason and not any(before.local_out.glob("*/lock.json")):
                     for rest in plans[i:]:
                         outcomes[rest.arm.name] = ArmOutcome(returncode=1, error=f"not started: {reason}")
                     print(f"arms {', '.join(r.arm.name for r in plans[i:])} not started: {reason}")
@@ -1750,7 +1752,7 @@ def run_interleaved_arms(
                             break
                         time.sleep(min(poll, reader.remaining()) if reader is not None else poll)
                         waited += poll
-                    if reason:
+                    if reason and not any(before.local_out.glob("*/lock.json")):
                         for rest in ordered[i:]:
                             errors[rest.arm.name] = f"not started: {reason}"
                         print(f"arms {', '.join(r.arm.name for r in ordered[i:])} not started: {reason}")

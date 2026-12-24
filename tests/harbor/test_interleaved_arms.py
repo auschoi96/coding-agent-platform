@@ -38,6 +38,32 @@ def _make_plans(tmp_path: Path, names: list[str]) -> list[harbor_job.ArmPlan]:
     ]
 
 
+def test_recheck_cache_when_worker_finishes_while_listing(tmp_path, monkeypatch):
+    plans = _make_plans(tmp_path, ["current", "cand"])
+    published = threading.Event()
+    original = Path.glob
+    first = True
+
+    def listing(path, pattern):
+        nonlocal first
+        if first and path == plans[0].local_out and pattern == "*/lock.json":
+            first = False
+            assert published.wait(5)
+            return iter(())  # The listing snapshot preceded the cache write.
+        return original(path, pattern)
+
+    def run(plan, _round, _mode):
+        folder = plan.local_out / "round-01"
+        folder.mkdir(parents=True)
+        (folder / "lock.json").write_text("{}")
+        published.set()
+        return 0, 0
+
+    monkeypatch.setattr(Path, "glob", listing)
+    result = harbor_job.run_interleaved_arms(plans, 1, run, lambda *_: harbor_job.ArmOutcome(0, 0), cap=0)
+    assert set(result) == {"current", "cand"} and not any(o.error for o in result.values())
+
+
 def test_h4_round_cmd_arm_order_and_barrier_interleaving(tmp_path: Path):
     """Multi-arm rounds execute attempt-by-attempt with a round barrier (all arms finish round r before any arm
     starts round r+1) and rotate arm start order across rounds after round 1 caches tasks."""

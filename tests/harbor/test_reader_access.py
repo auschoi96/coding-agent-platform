@@ -215,6 +215,19 @@ def test_interrupted_job_is_swept_without_approval_or_user_session(pair):
     assert s.req.activation not in s.w.files
 
 
+def test_probe_cleanup_warning_survives_successful_permission_revocation(pair, monkeypatch):
+    def unresolved(*args, **kwargs):
+        raise reader_checks.ReaderCheckError("cleanup")
+
+    monkeypatch.setattr(reader_checks, "check_pair", unresolved)
+    with pytest.raises(p.ReaderError, match="cleanup"):
+        with runtime.acquire(pair.w, NS(trial_client_id=TRIAL), {}, ()):
+            pytest.fail("unconfirmed preflight cleanup permitted measurement")
+    pair.controller.process()
+    assert pair.state() == "attention" and p.decode(pair.w.files[pair.req.status])["issue"] == "cleanup"
+    assert pair.audit == ["open", "release"] and pair.req.activation not in pair.w.files
+
+
 def test_cancelled_before_start_and_unauthorized_events_cannot_provision(pair):
     s = pair
     s.req.notice(s.w, "open")

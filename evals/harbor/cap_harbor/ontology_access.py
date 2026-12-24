@@ -120,6 +120,10 @@ def job_workspace(run_id: str, job_name: str, *, parameters: dict[str, str],
         failed_setup(scope)
 
 
+class UnconfirmedSandboxCleanup(RuntimeError):
+    """No caller should mistake an unresolved resource for a missing tool."""
+
+
 def _probe(trial: WorkspaceClient, scope: str, *, confirm_removed: Callable[[TrialSandbox], None] | None = None,
            before_exec: Callable[[], None] | None = None) -> str:
     if not os.environ.get("DATABRICKS_RUNTIME_VERSION") or trial.config.auth_type != "oauth-m2m":
@@ -163,8 +167,12 @@ def _probe(trial: WorkspaceClient, scope: str, *, confirm_removed: Callable[[Tri
         return "unavailable"
     finally:
         # A failed deletion invalidates even a successful probe.
-        if lease.release() != "released":
-            raise RuntimeError("Unconfirmed Ontology Sandbox deletion")
+        try:
+            released = lease.release() == "released"
+        except Exception:
+            released = False
+        if not released:
+            raise UnconfirmedSandboxCleanup("Unconfirmed Ontology Sandbox deletion") from None
         if confirm_removed is not None:
             confirm_removed(lease)
 
