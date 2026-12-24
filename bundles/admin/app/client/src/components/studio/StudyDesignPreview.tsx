@@ -262,7 +262,12 @@ export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; 
       ? 'Success criteria locked'
       : 'Eligible for test preparation'
     : blockers[0] || 'Preparation is blocked.';
-  const action = heading === nextAction ? 'Ask the agent how to adapt these cases or edit the design.' : nextAction;
+  const action =
+    execution.kind === 'data' && 'status' in study
+      ? `Revision ${study.revision_num} is saved. You can review this comparison while preparation is unavailable.`
+      : heading === nextAction
+        ? 'Ask the agent how to adapt these cases or edit the design.'
+        : nextAction;
   return (
     <section
       className="space-y-1 rounded-lg border border-border p-3 text-sm [overflow-wrap:anywhere]"

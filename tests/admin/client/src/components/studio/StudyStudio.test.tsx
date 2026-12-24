@@ -1176,7 +1176,71 @@ describe('StudyStudio interactive editing and navigation', () => {
     return study;
   }
 
-  it.each(['linked', 'different check', 'changed claim', 'changed attempts', 'proof', 'refused save', 'stale checks'])(
+  function mockCriteriaReview(study: StudySpecRevision, revised: StudyValueCard, scenario?: string) {
+    const proposal = {
+      proposalKind: 'study_step_proposal',
+      studyId: study.study_id,
+      expectedRevision: study.revision_num,
+      persisted: false,
+      guardrailsChecked: [],
+      step: 3,
+      field: 'value_card',
+      before: study.value_card,
+      payload: revised,
+    };
+    const events = [
+      { type: 'study_step_proposal', proposal },
+      {
+        type: 'done',
+        sessionId: 'sess-edit',
+        message: { role: 'assistant', text: 'Review the new pass condition.' },
+        usage: { priceStatus: 'unknown', inputTokens: 1, outputTokens: 1 },
+      },
+    ];
+    const writes: string[] = [];
+    const patches: Partial<StudySpecRevision>[] = [];
+    let saved = study;
+    vi.stubGlobal('fetch', (path: string, init?: RequestInit) => {
+      if (init?.method && init.method !== 'GET') writes.push(path);
+      if (path.endsWith('/readiness'))
+        return Promise.resolve(
+          Response.json({
+            studyId: saved.study_id,
+            revision: saved.revision_num,
+            readiness: assessStudioReadiness(saved),
+          })
+        );
+      if (path.endsWith('/chat'))
+        return Promise.resolve(new Response(events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('')));
+      if (path.endsWith('/revisions') && typeof init?.body === 'string') {
+        const patch = JSON.parse(init.body) as Partial<StudySpecRevision>;
+        patches.push(patch);
+        if (scenario === 'refused save') return Promise.resolve(Response.json({ error: 'Refused' }, { status: 400 }));
+        saved = { ...study, ...patch, revision_num: 2 };
+        if (scenario === 'stale checks') saved.metrics = study.metrics;
+        if (scenario === 'different suite')
+          saved.claims_matrix = {
+            ...study.claims_matrix!,
+            suite_name: 'envs/prod/suites/unrelated.yaml',
+          };
+        return Promise.resolve(Response.json({ study: saved }));
+      }
+      return Promise.resolve(Response.json({}, { status: 503 }));
+    });
+    return { writes, patches };
+  }
+
+  it.each([
+    'linked',
+    'different check',
+    'changed claim',
+    'changed attempts',
+    'removed limits',
+    'proof',
+    'refused save',
+    'stale checks',
+    'different suite',
+  ])(
     'reviews corrections before approving a saved design and only saves matching criteria and checks together (%s)',
     async (scenario) => {
       const study = completeWorkflow();
@@ -1185,51 +1249,12 @@ describe('StudyStudio interactive editing and navigation', () => {
       if (scenario === 'different check') study.metrics![0].description = 'Count rows only.';
       if (scenario === 'changed claim') revised.claims[0].claim_id = 'C2';
       if (scenario === 'changed attempts') revised.planned_attempts = 4;
+      if (scenario === 'removed limits') {
+        study.value_card!.non_productivity_caveat = 'Only this dataset was tested.';
+        delete revised.non_productivity_caveat;
+      }
       if (scenario === 'proof') study.claims_matrix!.rows[0].proof_status = makeValidMatrix().rows[0].proof_status;
-      const proposal = {
-        proposalKind: 'study_step_proposal',
-        studyId: study.study_id,
-        expectedRevision: study.revision_num,
-        persisted: false,
-        guardrailsChecked: [],
-        step: 3,
-        field: 'value_card',
-        before: study.value_card,
-        payload: revised,
-      };
-      const events = [
-        { type: 'study_step_proposal', proposal },
-        {
-          type: 'done',
-          sessionId: 'sess-edit',
-          message: { role: 'assistant', text: 'Review the new pass condition.' },
-          usage: { priceStatus: 'unknown', inputTokens: 1, outputTokens: 1 },
-        },
-      ];
-      const writes: string[] = [];
-      let saved = study;
-      let patch: Partial<StudySpecRevision> | undefined;
-      vi.stubGlobal('fetch', (path: string, init?: RequestInit) => {
-        if (init?.method === 'POST') writes.push(path);
-        if (path.endsWith('/readiness'))
-          return Promise.resolve(
-            Response.json({
-              studyId: saved.study_id,
-              revision: saved.revision_num,
-              readiness: assessStudioReadiness(saved),
-            })
-          );
-        if (path.endsWith('/chat'))
-          return Promise.resolve(new Response(events.map((e) => 'data: ' + JSON.stringify(e) + '\n\n').join('')));
-        if (path.endsWith('/revisions') && typeof init?.body === 'string') {
-          patch = JSON.parse(init.body) as Partial<StudySpecRevision>;
-          if (scenario === 'refused save') return Promise.resolve(Response.json({ error: 'Refused' }, { status: 400 }));
-          saved = { ...study, ...patch, revision_num: 2 };
-          if (scenario === 'stale checks') saved.metrics = study.metrics;
-          return Promise.resolve(Response.json({ study: saved }));
-        }
-        return Promise.resolve(Response.json({}, { status: 503 }));
-      });
+      const { writes, patches } = mockCriteriaReview(study, revised, scenario);
       const dom = installTestDom();
       const mounted = mountConversation(dom, study);
       const node = (id: string) => byTestId(dom.container, id);
@@ -1244,16 +1269,25 @@ describe('StudyStudio interactive editing and navigation', () => {
         await changeVal(node('studio-message'), 'Check types too.');
         if (scenario !== 'proof') expect(propsOf(approve())?.disabled).toBe(true);
         await act(async () => {
-          propsOf(node('studio-composer')!)!.onSubmit!({ preventDefault: vi.fn() });
+          propsOf(node('studio-composer')!)!.onSubmit!({
+            preventDefault: vi.fn(),
+          });
           await Promise.resolve();
         });
         expect(node('studio-proposal-summary')?.textContent).toContain(revised.claims[0].claim_text);
         expect(node('studio-activity')).toBeUndefined();
         expect(approve()).toBeUndefined();
         expect(writes).toEqual(['/api/cc/assistant/chat']);
-        if (!['linked', 'refused save', 'stale checks'].includes(scenario)) {
+        if (!['linked', 'refused save', 'stale checks', 'different suite'].includes(scenario)) {
           expect(node('studio-accept-proposal')).toBeUndefined();
           expect(node('study-step-proposal-card')?.textContent).toContain('saved design');
+          if (scenario === 'removed limits' || scenario === 'changed attempts') {
+            const label = scenario === 'removed limits' ? 'Restore saved limits' : 'Keep saved attempt count';
+            await clickBtn(findAll(dom.container, (n) => n.tagName === 'BUTTON' && n.textContent === label)[0]);
+            expect(node('studio-accept-proposal')?.textContent).toContain('Save revised criteria');
+            expect(node('studio-proposal-summary')?.textContent).toContain(revised.claims[0].claim_text);
+            expect(patches).toEqual([]);
+          }
           await clickBtn(node('study-proposal-reject-btn'));
           expect(node('studio-activity')?.textContent).toContain(study.value_card!.claims[0].claim_text);
           expect(writes).toEqual(['/api/cc/assistant/chat']);
@@ -1275,10 +1309,13 @@ describe('StudyStudio interactive editing and navigation', () => {
         expect(node('studio-accept-proposal')?.textContent).toContain('Save revised criteria');
         await clickBtn(node('studio-accept-proposal'));
         expect(writes).toEqual(['/api/cc/assistant/chat', '/api/cc/studies/sql-migration-study/revisions']);
-        expect(patch).toEqual({
+        expect(patches[0]).toEqual({
           current_step: 3,
           expected_revision: 1,
-          value_card: { ...revised, claims: [{ ...revised.claims[0], claim_text: description }] },
+          value_card: {
+            ...revised,
+            claims: [{ ...revised.claims[0], claim_text: description }],
+          },
           metrics: [{ ...study.metrics![0], description }],
           purpose_brief: {
             ...study.purpose_brief,
@@ -1288,7 +1325,7 @@ describe('StudyStudio interactive editing and navigation', () => {
         if (scenario !== 'linked') {
           expect(node('studio-proposal-summary')?.textContent).toContain(description);
           expect(approve()).toBeUndefined();
-          if (scenario === 'stale checks') expect(dom.container.textContent).toContain('Could not verify');
+          if (scenario !== 'refused save') expect(dom.container.textContent).toContain('Could not verify');
         } else {
           expect(node('study-step-proposal-card')).toBeUndefined();
           expect(node('studio-activity')?.textContent).toContain(description);
@@ -1300,6 +1337,256 @@ describe('StudyStudio interactive editing and navigation', () => {
       }
     }
   );
+
+  function savedDataComparison() {
+    const study = completeWorkflow();
+    const metric = study.metrics![0];
+    const claim = study.value_card!.claims[0];
+    const names = ['rows', 'totals', 'currency', 'dates', 'duplicates'];
+    const summary = 'Compare answers to the same questions on two versions of the sales data.';
+    study.study_id = 'sales-data-comparison';
+    study.subject.subject_ref = summary;
+    study.arms_plan = null;
+    study.metrics = names.map((name) => ({
+      ...metric,
+      name,
+      template_id: name,
+      description: `The report matches the reference data for ${name}.`,
+    }));
+    study.purpose_brief = {
+      summary,
+      execution: {
+        kind: 'data',
+        verification: 'live_workspace',
+        harness: 'codex',
+      },
+      citations: [{ source: 'Study intake', ref: summary }],
+      out_of_scope: [],
+      pillars: study.metrics.map(({ name, description }, i) => ({
+        id: `P${i + 1}`,
+        title: name,
+        description,
+      })),
+    };
+    study.value_card = {
+      planned_attempts: 3,
+      non_productivity_caveat: 'Results cover the tested work and recorded checks only.',
+      claims: study.metrics.map(({ name, description }, i) => ({
+        ...claim,
+        claim_id: `C${i + 1}`,
+        sequence_order: i + 1,
+        pre_registered_claim: 'better',
+        claim_text: description,
+        ground_truth_ref: `Compare ${name} with the reference ledger.`,
+        falsifier_rule: `Reject a mismatch in ${name}.`,
+      })),
+    };
+    study.claims_matrix = {
+      suite_name: `envs/prod/suites/${study.study_id}.yaml`,
+      rows: [...names, 'rows', 'totals'].map((name, i) => {
+        const claim_id = study.value_card!.claims[names.indexOf(name)].claim_id;
+        return {
+          origin: 'uploaded',
+          report_only_metrics: [],
+          task_slug: `sales-${i + 1}`,
+          work_type: 'analysis',
+          prompt_goal: `Report sales ${name} for month ${i + 1}.`,
+          claim_id,
+          claims_covered: [claim_id],
+          required_metrics: [name],
+          gating_reward_rule: `${name} == 1`,
+        };
+      }),
+    };
+    return study;
+  }
+
+  it.each(['saved editor', 'proposal', 'overlong proposal'])(
+    'reviews and saves linked criteria once while data comparison cannot prepare (%s)',
+    async (source) => {
+      const study = savedDataComparison();
+      if (source === 'saved editor') study.current_step = 2; // Resume after a manual intake save.
+      const before = study.value_card!;
+      const revised = structuredClone(before);
+      const limits = before.non_productivity_caveat + ' Both versions use the same questions, tools and scoring rules.';
+      revised.non_productivity_caveat = limits;
+      if (source === 'proposal') {
+        revised.claims.forEach((claim) => {
+          claim.claim_text += ' Use the month-end snapshot.';
+          claim.ground_truth_ref += ' Use the signed copy.';
+          claim.falsifier_rule += ' Reject missing values too.';
+        });
+      }
+      // The coin occupies two UTF-16 code units. The corrected check is exactly 200 code points.
+      const description =
+        source === 'overlong proposal'
+          ? 'Report currency in the original units. Preserve source precision for each sale and each subtotal. ' +
+            'State the currency code for every amount, including any refunds. Mark each conversion with a symbol 🪙.'
+          : 'Report currency in the original units.';
+      revised.claims[2].claim_text = description;
+      const proposed = structuredClone(revised);
+      if (source === 'overlong proposal') {
+        expect(Array.from(description)).toHaveLength(200);
+        proposed.claims[2].claim_text += '!';
+      }
+      const { writes, patches } = mockCriteriaReview(study, proposed);
+      const dom = installTestDom();
+      const mounted = mountConversation(dom, study);
+      const node = (id: string) => byTestId(dom.container, id);
+      const enabled = (id: string) => {
+        const button = node(id);
+        expect(button, id).toBeDefined();
+        expect(propsOf(button!)?.disabled, id).toBe(false);
+        return button;
+      };
+      const edit = (from: string, value: string) => {
+        const editor = node('studio-inline-editor');
+        expect(editor).toBeDefined();
+        const field = findAll(editor!, (n) => n.tagName === 'TEXTAREA' && propsOf(n)?.value === from)[0];
+        expect(field, from).toBeDefined();
+        act(() => propsOf(field)!.onChange!({ currentTarget: { value } }));
+      };
+      const chat = source === 'saved editor' ? [] : ['/api/cc/assistant/chat'];
+      try {
+        await act(async () => {});
+        expect(node('studio-readiness')?.textContent).toContain('Design only');
+        expect(node('studio-activity')?.textContent).toContain('7 cases · 5 checks');
+        expect(node('studio-activity')?.textContent).not.toContain('Approve design and prepare tests');
+        expect(node('studio-readiness')?.textContent).not.toContain('Save this draft for review');
+        expect(node('studio-activity')?.textContent).not.toContain('Recheck readiness');
+        expect(writes).toEqual([]);
+        if (source === 'saved editor') {
+          await clickBtn(enabled('studio-edit-saved-criteria'));
+          expect(propsOf(node('studio-review-edits')!)?.disabled).toBe(true);
+          edit(before.claims[2].claim_text, '  ' + before.claims[2].claim_text + ' ');
+          expect(propsOf(node('studio-review-edits')!)?.disabled).toBe(true);
+          edit('  ' + before.claims[2].claim_text + ' ', description);
+          edit(before.non_productivity_caveat!, limits);
+          expect(node('studio-accept-proposal')).toBeUndefined();
+          await clickBtn(enabled('studio-review-edits'));
+          expect(node('studio-proposal-summary')?.textContent).toContain(description);
+          await changeVal(node('studio-message'), 'I accepted it');
+          act(() => {
+            propsOf(node('studio-composer')!)!.onSubmit!({
+              preventDefault: vi.fn(),
+            });
+          });
+          expect(node('studio-save-guidance')?.textContent).toContain('Save revised criteria');
+          expect(writes).toEqual([]);
+        } else {
+          if (source === 'proposal') {
+            await clickBtn(node('studio-manual-mode'));
+            await clickBtn(node('studio-step-btn-2'));
+            await changeVal(byId(dom.container, 'step2-summary'), 'A separate manual edit.');
+            await clickBtn(node('studio-chat-mode'));
+          }
+          await changeVal(node('studio-message'), 'Clarify the currency rule and comparison limits.');
+          await act(async () => {
+            propsOf(node('studio-composer')!)!.onSubmit!({
+              preventDefault: vi.fn(),
+            });
+            await Promise.resolve();
+          });
+          if (source === 'overlong proposal') {
+            expect(node('studio-accept-proposal')).toBeUndefined();
+            const messages = findAll(node('study-step-proposal-card')!, (n) =>
+              ['alert', 'status'].includes(n.getAttribute?.('role') ?? '')
+            );
+            expect(messages.map((n) => n.textContent)).toContainEqual(expect.stringMatching(/shorten.*C3.*200/i));
+            expect(writes).toEqual(chat);
+            await clickBtn(enabled('study-proposal-review-btn'));
+            expect(node('studio-inline-editor')?.textContent).toContain('201 / 200');
+            edit(description + '!', description);
+            expect(node('studio-inline-editor')?.textContent).toContain('200 / 200');
+            await clickBtn(enabled('studio-review-edits'));
+          }
+        }
+        expect(node('studio-proposal-summary')?.textContent).toContain(description);
+        expect(node('studio-proposal-summary')?.textContent).toContain(limits);
+        if (source === 'proposal') {
+          expect(node('studio-accept-proposal')).toBeUndefined();
+          const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+          Object.assign(dom.windowTarget, { confirm });
+          await clickBtn(node('studio-undo-manual'));
+          expect(node('studio-accept-proposal')).toBeUndefined();
+          await clickBtn(node('studio-undo-manual'));
+          expect(confirm).toHaveBeenCalledTimes(2);
+          expect(node('studio-accept-proposal')).toBeDefined();
+          await clickBtn(node('studio-manual-mode'));
+          await clickBtn(node('studio-step-btn-2'));
+          expect(propsOf(node('save-step2-btn')!)?.disabled).toBe(true);
+          // Even a direct handler call cannot advance a revision behind the open review.
+          await clickBtn(node('save-step2-btn'));
+          expect(patches).toEqual([]);
+          await clickBtn(node('studio-step-btn-9'));
+          expect(node('step9-launch-panel')).toBeDefined();
+          await clickBtn(node('studio-chat-mode'));
+          expect(node('studio-proposal-summary')?.textContent).toContain(description);
+        }
+        const save = enabled('studio-accept-proposal');
+        expect(save?.textContent).toContain('Save revised criteria');
+        expect(writes).toEqual(chat);
+        await clickBtn(save);
+        expect(writes).toEqual([...chat, '/api/cc/studies/sales-data-comparison/revisions']);
+        expect(patches).toEqual([
+          {
+            current_step: 3,
+            expected_revision: 1,
+            value_card: revised,
+            metrics: study.metrics!.map((metric, i) => ({
+              ...metric,
+              description: revised.claims[i].claim_text,
+            })),
+            purpose_brief: {
+              ...study.purpose_brief,
+              pillars: study.purpose_brief!.pillars.map((pillar, i) => ({
+                ...pillar,
+                description: revised.claims[i].claim_text,
+              })),
+            },
+          },
+        ]);
+        expect(dom.container.textContent).toContain('Saved revision 2');
+        expect(node('study-step-proposal-card')).toBeUndefined();
+        expect(node('studio-activity')?.textContent).toContain(description);
+        expect(node('studio-activity')?.textContent).toContain(limits);
+        await clickBtn(enabled('studio-review-data-plan'));
+        const plan = findAll(
+          node('studio-activity')!,
+          (n) => n.tagName === 'SECTION' && !!n.textContent?.includes('Cases in revision 2')
+        )[0];
+        expect(plan?.getAttribute?.('hidden')).toBeNull();
+        for (const row of study.claims_matrix!.rows) expect(plan.textContent).toContain(row.prompt_goal);
+        await clickBtn(enabled('studio-edit-saved-criteria'));
+        const fields = findAll(node('studio-inline-editor')!, (n) => n.tagName === 'TEXTAREA');
+        expect(fields.map((n) => propsOf(n)?.value)).toContainEqual(description);
+        expect(writes).toEqual([...chat, '/api/cc/studies/sales-data-comparison/revisions']);
+      } finally {
+        mounted.unmount();
+        dom.cleanup();
+      }
+    }
+  );
+
+  it('keeps separate-reader comparisons in review after a manual change of subject', async () => {
+    const study = savedDataComparison();
+    study.subject.subject_kind = 'skill';
+    study.current_step = 2;
+    const { writes } = mockCriteriaReview(study, study.value_card!);
+    const dom = installTestDom();
+    const mounted = mountConversation(dom, study);
+    try {
+      await act(async () => {});
+      expect(byTestId(dom.container, 'studio-readiness')?.textContent).toContain('Design only');
+      expect(byTestId(dom.container, 'studio-review-data-plan')).toBeDefined();
+      expect(byTestId(dom.container, 'studio-edit-saved-criteria')).toBeUndefined();
+      expect(dom.container.textContent).not.toContain('Approve design and prepare tests');
+      expect(writes).toEqual([]);
+    } finally {
+      mounted.unmount();
+      dom.cleanup();
+    }
+  });
 
   it('resumes at tasks when the locked revision already has checks despite its saved cursor', async () => {
     const study = partialWorkflow();

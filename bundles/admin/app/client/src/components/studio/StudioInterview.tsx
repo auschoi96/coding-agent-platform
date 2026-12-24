@@ -27,7 +27,8 @@ import { AssistantMarkdown } from '@/components/AssistantMarkdown';
 import { HarborExamples } from '@/components/HarborExamples';
 import { getNextUnansweredInterviewQuestion, type StudyInterviewQuestion } from '@/lib/study-step-proposal';
 import { interviewQuestion } from '@/lib/interview-question';
-import { studyAttemptTextError } from '../../../../shared/study-types';
+import { canonicalJsonStringify, studyAttemptTextError } from '../../../../shared/study-types';
+import { criteriaRevision } from '@/lib/studio-criteria';
 import { assessStudioReadiness, unavailableStudioInventory } from '../../../../shared/studio-readiness';
 import { studioExampleIds } from '../../../../shared/benchmark-types';
 import { StudyDesignPreview } from './StudyDesignPreview';
@@ -104,6 +105,10 @@ const suggestions = [
 
 type Turn = Pick<AssistantMessage, 'id' | 'role' | 'text'> & { scope?: string; proposed?: boolean };
 type Proposal = StudyIntakeProposal | StudyStepProposal;
+// Only handle a standalone confirmation locally. Questions and requests to
+// change the wording still go to the agent, even if they start with "I accept".
+const CONFIRMATION =
+  /^(?:i )?(?:accept(?:ed)?|approve(?:d)?|save)(?: (?:it|this|the (?:design|changes|proposal|criteria)))?[.!]?$/i;
 
 // Older assistant turns can refer to controls that don't exist in chat.
 // Apply this only to agent prose, never to user input or proposal data.
@@ -225,6 +230,7 @@ export function StudioInterview({
   const [partial, setPartial] = useState('');
   const [working, setWorking] = useState(false);
   const [error, setError] = useState('');
+  const [saveHint, setSaveHint] = useState('');
   const [cost, setCost] = useState('');
   const [proposal, setProposal] = useState<Proposal | null>(null);
   const [setupScope, registerSetup] = useState<string | null>(null);
@@ -365,6 +371,21 @@ export function StudioInterview({
     if (pendingReview || pickingSessions || resuming || signedOut) return;
     const message = raw.trim() || (canDraft ? 'Draft a benchmark from this document.' : '');
     if (!message || request.current || saving.current || busy || !availability.available) return;
+    // A confirmation in conversation must not regenerate or overwrite a pending
+    // review. Leave saves and approvals on their revision-bound controls.
+    if (
+      source === 'message' &&
+      !canDraft &&
+      study?.status === 'draft' &&
+      study.value_card &&
+      (edit?.step === 3 || (!edit && study.purpose_brief?.execution?.kind === 'data')) &&
+      CONFIRMATION.test(message)
+    ) {
+      setInput('');
+      setSaveHint(scope);
+      return;
+    }
+    setSaveHint('');
     // Match the server's limit across the visible summaries and the editable draft.
     if (design && new Set([...selectedExamples, ...studioExampleIds(message)]).size > 100) {
       setError('Choose up to 100 session examples. Remove example IDs from this draft or the attached summaries.');
@@ -411,6 +432,8 @@ export function StudioInterview({
           } else if (
             event.type === 'study_step_proposal' &&
             study &&
+            event.proposal.persisted === false &&
+            event.proposal.step === (discussingSetup ? 7 : step) &&
             event.proposal.studyId === study.study_id &&
             event.proposal.expectedRevision === study.revision_num
           ) {
@@ -537,7 +560,9 @@ export function StudioInterview({
   // when the change needs manual review. Locked operations keep priority.
   const choosingAttachment = pendingReview || pickingSessions;
   const discussing = Boolean(step === 10 && activity);
-  const correctingCriteria = Boolean(edit && study?.status === 'draft' && study.value_card && !study.value_card_digest);
+  const correctingCriteria = Boolean(
+    edit?.step === 3 && study?.status === 'draft' && study.value_card && !study.value_card_digest
+  );
   const showInterview =
     (!activity || correctingCriteria || (!study && savedSuite)) && !signedOut && !choosingAttachment;
   const reviewing = showInterview && Boolean(newProposal || edit);
@@ -570,7 +595,8 @@ export function StudioInterview({
   const foldDetails =
     question && (question.details.length > 200 || question.details === last?.text || question.details.includes('?'));
   const disabled = working || resuming || signedOut || busy || !availability.available;
-  const readyToContinue = !disabled && !choosingAttachment && !canDraft && !input.trim();
+  const readyToSave = !working && !resuming && !signedOut && !busy && !choosingAttachment && !canDraft && !input.trim();
+  const readyToContinue = readyToSave && availability.available;
   const suggestChecks = Boolean(
     prompt && !question && study && step === 4 && study.value_card_digest && !study.metrics?.length
   );
@@ -589,9 +615,52 @@ export function StudioInterview({
     return start && !study ? 'Describe a goal or a task…' : 'Write your reply…';
   }
   const direct = reviewing && !editing && edit && canAccept(edit);
+  const linkedCriteria = Boolean(correctingCriteria && study?.claims_matrix?.rows.length);
+  const canEditSaved = useMemo(
+    () =>
+      Boolean(
+        step === 3 &&
+          study?.value_card &&
+          study.claims_matrix?.rows.length &&
+          criteriaRevision(study, study.value_card).patch
+      ),
+    [step, study]
+  );
+  const { issue, unchanged } = useMemo(() => {
+    if (!correctingCriteria || !study || edit?.step !== 3 || direct) return {};
+    if (canonicalJsonStringify(edit.before) !== canonicalJsonStringify(study.value_card))
+      return {
+        issue:
+          'This proposal was based on different saved criteria. Keep the saved design and request an updated proposal.',
+      };
+    const { patch, problem } = criteriaRevision(study, edit.payload);
+    if (patch && canonicalJsonStringify(patch.value_card) === canonicalJsonStringify(study.value_card))
+      return { unchanged: true, issue: 'No changes to save yet. Edit the wording or return to the saved design.' };
+    return { issue: problem };
+  }, [correctingCriteria, study, edit, direct]);
+  function editSavedCriteria() {
+    if (!canEditSaved || !study?.value_card || busy || working || edit) return;
+    const local: StudyStepProposal = {
+      proposalKind: 'study_step_proposal',
+      step: 3,
+      field: 'value_card',
+      studyId: study.study_id,
+      expectedRevision: study.revision_num,
+      persisted: false,
+      guardrailsChecked: [],
+      before: study.value_card,
+      payload: study.value_card,
+    };
+    setSaveHint('');
+    setError('');
+    setProposal(local);
+    setEditing(local);
+    setPreviousDraft(null);
+  }
   const proposedTasks = edit?.step === 5 ? edit.payload : edit?.proposedTasks;
   const taskPlan = study?.arms_plan ?? firstPlan;
   function discardProposal() {
+    setSaveHint('');
     setProposal(null);
     setEditing(null);
     setPreviousDraft(null);
@@ -610,8 +679,15 @@ export function StudioInterview({
       );
     return (
       <fieldset disabled={working || busy} className="space-y-3" data-testid="studio-inline-editor">
+        {linkedCriteria && (
+          <p>
+            Edit the wording below, then review your changes before saving a new revision. The cases and setup stay the
+            same.
+          </p>
+        )}
         <ProposalEditor
           proposal={current}
+          linkedCriteria={linkedCriteria}
           onChange={(next) => {
             if (!('step' in next) && next.design) {
               // Search results depend on the draft. Published agent settings do not.
@@ -634,6 +710,11 @@ export function StudioInterview({
             setChecked(false);
           }}
         />
+        {issue && (
+          <p role="status" className={unchanged ? 'text-sm text-muted-foreground' : 'text-sm text-destructive'}>
+            {escapeInvisibleChars(issue)}
+          </p>
+        )}
         {inconsistent && (
           <p role="alert">
             The goal or assumptions mention a different attempt count. Update the text or choose the same number of
@@ -644,7 +725,7 @@ export function StudioInterview({
           type="button"
           variant="outline"
           size="sm"
-          disabled={Boolean(inconsistent)}
+          disabled={Boolean(inconsistent || unchanged)}
           data-testid="studio-review-edits"
           onClick={() => setEditing(null)}
         >
@@ -655,6 +736,10 @@ export function StudioInterview({
           variant="ghost"
           size="sm"
           onClick={() => {
+            if (editing && 'step' in editing && editing.step === 3 && editing.payload === editing.before) {
+              discardProposal();
+              return;
+            }
             setProposal(editing);
             setEditing(null);
             setChecked(false);
@@ -804,6 +889,7 @@ export function StudioInterview({
               scope,
               register: registerSetup,
               working,
+              editCriteria: canEditSaved ? editSavedCriteria : undefined,
               plan:
                 edit?.step === 7 && edit.field === 'arms_plan' && edit.persisted === false ? edit.payload : undefined,
               otherEdit: Boolean(edit && (edit.step !== 7 || edit.field !== 'arms_plan' || edit.persisted !== false)),
@@ -1023,19 +1109,67 @@ export function StudioInterview({
                       Locking fixes these criteria for this study. You can still edit them before locking.
                     </p>
                   )}
-                  {correctingCriteria && direct && !!study?.claims_matrix?.rows.length && (
+                  {linkedCriteria && direct && (
                     <p className="text-sm">
                       Saving updates the matching checks and focus areas (
-                      {study.metrics?.map((metric) => escapeInvisibleChars(metric.name)).join(', ')}). The tasks and
-                      setup stay the same. You’ll review the design again before locking it.
+                      {study?.metrics?.map((metric) => escapeInvisibleChars(metric.name)).join(', ')}). The tasks and
+                      setup stay the same. This saves a draft without locking it or starting a run.
                     </p>
                   )}
                   {!direct && !busy && (
                     <p role="status" className="text-sm">
-                      {correctingCriteria && !!study?.claims_matrix?.rows.length
-                        ? 'I can’t safely apply this change to the saved design. Ask for a revision that keeps the same checks, tasks and setup, or reject the proposal and edit the design manually.'
+                      {linkedCriteria
+                        ? 'Your saved design is unchanged. ' +
+                          (issue
+                            ? escapeInvisibleChars(issue)
+                            : 'Check for unsaved edits in Manual setup or return to the saved criteria.')
                         : 'I can’t apply this proposal to the current study. Ask for a revision or dismiss it to return to your saved work.'}
                     </p>
+                  )}
+                  {linkedCriteria && !direct && edit.step === 3 && study?.value_card && (
+                    <div className="flex flex-wrap gap-2">
+                      {edit.payload.planned_attempts !== study.value_card.planned_attempts && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={busy || working}
+                          onClick={() =>
+                            setProposal({
+                              ...edit,
+                              payload: { ...edit.payload, planned_attempts: study.value_card?.planned_attempts },
+                            })
+                          }
+                        >
+                          Keep saved attempt count
+                        </Button>
+                      )}
+                      {study.value_card.non_productivity_caveat && !edit.payload.non_productivity_caveat?.trim() && (
+                        <Button
+                          type="button"
+                          size="sm"
+                          variant="outline"
+                          disabled={busy || working}
+                          onClick={() =>
+                            setProposal({
+                              ...edit,
+                              payload: {
+                                ...edit.payload,
+                                non_productivity_caveat: study.value_card?.non_productivity_caveat,
+                              },
+                            })
+                          }
+                        >
+                          Restore saved limits
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                  {direct && !readyToSave && !busy && !working && input.trim() && (
+                    <p role="status">Send or clear the message below to enable saving.</p>
+                  )}
+                  {direct && canDraft && (
+                    <p role="status">Send or remove the newly attached document before saving these changes.</p>
                   )}
                 </>
               }
@@ -1058,7 +1192,7 @@ export function StudioInterview({
                       type="button"
                       size="sm"
                       data-testid="studio-accept-proposal"
-                      disabled={!readyToContinue}
+                      disabled={correctingCriteria ? !readyToSave : !readyToContinue}
                       onClick={() =>
                         void saveAndContinue(
                           () => onAccept(edit),
@@ -1082,6 +1216,18 @@ export function StudioInterview({
         </div>
       )}
       <div className="border-t border-border space-y-3 px-5 py-4">
+        {saveHint === scope && !signedOut && (
+          <p role="status" className="text-sm" data-testid="studio-save-guidance">
+            Chat does not save or approve changes.{' '}
+            {edit
+              ? editing
+                ? 'Choose Review edits, then save the revised criteria.'
+                : direct
+                  ? 'Choose Save revised criteria to update this draft.'
+                  : 'Resolve the issue in the proposal before saving.'
+              : `This page shows saved revision ${study?.revision_num}. Preparation is unavailable for separate readers.`}
+          </p>
+        )}
         {error && (
           <p role="alert" className="text-sm text-destructive">
             {error}
@@ -1234,6 +1380,7 @@ export function StudioInterview({
             placeholder={placeholder()}
             value={input}
             onChange={(e) => {
+              setSaveHint('');
               if (!e.target.value) setInsertedExample('');
               setInput(e.target.value);
             }}

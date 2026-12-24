@@ -1,4 +1,5 @@
 import { MAX_EVAL_ATTEMPTS } from '../../../../shared/action-types';
+import { MAX_METRIC_DESCRIPTION_CHARS } from '../../../../shared/metric-spec-contract';
 import { codexDefaults } from '../../../../shared/studio-provision';
 import { escapeInvisibleChars } from '@/lib/assistant';
 
@@ -211,8 +212,14 @@ function field(label: string, value: string, change: (value: string) => void) {
   );
 }
 
-function criteria(claims: StudyClaimSpec[], change: (claims: StudyClaimSpec[]) => void, editPass = true) {
+function criteria(
+  claims: StudyClaimSpec[],
+  change: (claims: StudyClaimSpec[]) => void,
+  editPass = true,
+  linked = false
+) {
   return claims.map((claim, i) => {
+    const size = Array.from(claim.claim_text.trim()).length;
     const update = (patch: Partial<StudyClaimSpec>) =>
       change(claims.map((item, index) => (index === i ? { ...item, ...patch } : item)));
     return (
@@ -222,6 +229,11 @@ function criteria(claims: StudyClaimSpec[], change: (claims: StudyClaimSpec[]) =
           field('Pass condition', claim.claim_text, (claim_text) => update({ claim_text }))
         ) : (
           <SummaryLine label="Pass condition" text={claim.claim_text} />
+        )}
+        {editPass && linked && (
+          <p className={size > MAX_METRIC_DESCRIPTION_CHARS ? 'text-destructive' : 'text-xs text-muted-foreground'}>
+            {size} / {MAX_METRIC_DESCRIPTION_CHARS} characters for the linked check
+          </p>
         )}
         {field('Failure case', claim.falsifier_rule, (falsifier_rule) => update({ falsifier_rule }))}
         {field('Independent check', claim.ground_truth_ref, (ground_truth_ref) => update({ ground_truth_ref }))}
@@ -317,9 +329,11 @@ function setup(
 export function ProposalEditor({
   proposal,
   onChange,
+  linkedCriteria = false,
 }: {
   proposal: StudyIntakeProposal | StudyStepProposal;
   onChange: (proposal: StudyIntakeProposal | StudyStepProposal) => void;
+  linkedCriteria?: boolean;
 }) {
   if (!('step' in proposal)) {
     const { design, subject } = proposal;
@@ -389,6 +403,7 @@ export function ProposalEditor({
                 }),
               },
             }),
+          linked,
           linked
         )}
         {cases(design.claims_matrix, (claims_matrix) =>
@@ -432,8 +447,19 @@ export function ProposalEditor({
         onChange({ ...proposal, payload: { ...proposal.payload, summary } })
       );
     case 3:
-      return criteria(proposal.payload.claims, (claims) =>
-        onChange({ ...proposal, payload: { ...proposal.payload, claims } })
+      return (
+        <>
+          {criteria(
+            proposal.payload.claims,
+            (claims) => onChange({ ...proposal, payload: { ...proposal.payload, claims } }),
+            true,
+            linkedCriteria
+          )}
+          {linkedCriteria &&
+            field('Limits', proposal.payload.non_productivity_caveat ?? '', (non_productivity_caveat) =>
+              onChange({ ...proposal, payload: { ...proposal.payload, non_productivity_caveat } })
+            )}
+        </>
       );
     case 4:
       return (
