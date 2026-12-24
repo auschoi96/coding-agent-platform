@@ -29,6 +29,10 @@ class FixtureError(RuntimeError):
     """A fixed reason, never a statement result or a platform error."""
 
 
+class _RejectedCreate(FixtureError):
+    """A terminal failed CREATE response, distinct from a lost reply."""
+
+
 def _require(condition, message):
     if not condition:
         raise FixtureError(message)
@@ -123,6 +127,8 @@ class ReaderFixture:
             on_wait_timeout=sql.ExecuteStatementRequestOnWaitTimeout.CANCEL,
             parameters=[sql.StatementParameterListItem(name="target", value=identifier)],
         )
+        if statement.startswith("CREATE ") and response.status and response.status.state == sql.StatementState.FAILED:
+            raise _RejectedCreate("creation refused")
         _require(response.status and response.status.state == sql.StatementState.SUCCEEDED
                  and not response.status.error and not (response.result and response.result.data_array), "statement failed")
         if statement.startswith("SELECT"):
@@ -204,24 +210,34 @@ class ReaderFixture:
         return {(a.principal, right) for a in result.privilege_assignments or [] if a.principal != self.owner
                 for right in a.privileges or []}
 
+    @contextmanager
+    def _creating(self, state, side, kind):
+        record = state["items"][side]
+        record["creating"] = kind
+        self._save(state)
+        try:
+            yield
+        except (*_REJECTED, _RejectedCreate):
+            # Only a terminal refusal AND independent absence permit removing
+            # a verified parent without first recording a child identity.
+            record["rejected"] = kind
+            self._save(state)
+            raise
+        self._remember(state, side)
+
     def _create(self, state, side):
         name, schema, table = self._names(state, side)
         marker = f"cap-readcheck-{state['marker']}-{side}"
         _require(_optional(self.w.catalogs.get, name) is None, "catalog already exists")
-        record = state["items"][side] = {"grants": {}, "deletions": {}, "creating": "catalog"}
-        self._save(state)
-        self._statement(f"CREATE CATALOG IDENTIFIER(:target) COMMENT '{marker}'", name)
-        self._remember(state, side)
+        state["items"][side] = {"grants": {}, "deletions": {}}
+        with self._creating(state, side, "catalog"):
+            self._statement(f"CREATE CATALOG IDENTIFIER(:target) COMMENT '{marker}'", name)
         self.w.catalogs.update(name, isolation_mode=uc.CatalogIsolationMode.ISOLATED)
         self._isolated(state, side)
-        record["creating"] = "schema"
-        self._save(state)
-        self.w.schemas.create(name="probe", catalog_name=name, comment=marker)
-        self._remember(state, side)
-        record["creating"] = "table"
-        self._save(state)
-        self._statement(f"CREATE TABLE IDENTIFIER(:target) (probe INT) USING DELTA COMMENT '{marker}'", table)
-        self._remember(state, side)
+        with self._creating(state, side, "schema"):
+            self.w.schemas.create(name="probe", catalog_name=name, comment=marker)
+        with self._creating(state, side, "table"):
+            self._statement(f"CREATE TABLE IDENTIFIER(:target) (probe INT) USING DELTA COMMENT '{marker}'", table)
 
     def _verify(self, state, *, granted):
         _require(set(state["items"]) == set(_SIDES) and self._readers() == state["readers"], "incomplete or stale fixture")
@@ -314,8 +330,12 @@ class ReaderFixture:
 
     def _remove(self, state, side):
         record = state["items"][side]
-        if record["creating"]:
-            self._remember(state, side, recovery=True)
+        if kind := record["creating"]:
+            if record.get("rejected") == kind and self._identity(state, side, kind, optional=True) is None:
+                record["creating"] = None
+                self._save(state)
+            else:
+                self._remember(state, side, recovery=True)
         if not self._present(state, side, "catalog"):
             return
         name, schema, table = self._names(state, side)

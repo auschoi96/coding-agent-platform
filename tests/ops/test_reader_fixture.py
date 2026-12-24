@@ -186,6 +186,42 @@ def test_catalog_name_collision_is_never_adopted(w):
     assert not w.writes
 
 
+@pytest.mark.parametrize("stage", ["catalog", "schema", "table", "table_api"])
+def test_rejected_create_cleans_its_parents_and_survives_restart(w, stage):
+    def reject(**kwargs):
+        raise PermissionDenied("simulated refusal")
+
+    def execute(statement, **kwargs):
+        if statement.startswith("CREATE " + stage.split("_")[0].upper() + " "):
+            if stage == "table_api":
+                raise BadRequest("rejected before acceptance")
+            return sql.StatementResponse(status=sql.StatementStatus(state=sql.StatementState.FAILED))
+        return w.execute(statement, **kwargs)
+
+    if stage == "schema":
+        w.schemas.create = reject
+    w.statement_execution.execute_statement = execute
+    with pytest.raises((FixtureError, PermissionDenied, BadRequest)):
+        w.operator().prepare()
+    assert not w.objects and not w.rights
+    w.writes.clear()
+    w.operator().cleanup()
+    assert not w.writes
+
+
+def test_uncertain_create_without_a_reply_cannot_prove_absence(w):
+    def missing(**kwargs):
+        raise DeadlineExceeded("unknown completion")
+
+    w.schemas.create = missing
+    with pytest.raises(FixtureError, match="verify cleanup"):
+        w.operator().prepare()
+    w.writes.clear()
+    with pytest.raises(FixtureError, match="verify cleanup"):
+        w.operator().cleanup()
+    assert not w.writes and w.objects and not w.rights
+
+
 def test_lost_grant_reply_cleans_even_the_unacknowledged_grant(w):
     def lose_reply(*args, **kwargs):
         w.change(*args, **kwargs)
