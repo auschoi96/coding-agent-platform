@@ -628,7 +628,7 @@ def test_inconclusive_cleanup_never_reports_success(env, cleanup, capsys):
 
 
 def test_cleanup_rechecks_expiry_after_inventory(env, cleanup, monkeypatch):
-    monkeypatch.setattr(sandbox_check.time, "time", Mock(side_effect=[125, 125, 200]))
+    monkeypatch.setattr(sandbox_check.time, "time", lambda: 200 if env.api.list_sandboxes.called else 125)
     with pytest.raises(RuntimeError, match="UNAVAILABLE: teardown"):
         known_answer.main(cleanup.args)
     env.api.list_sandboxes.assert_called_once()

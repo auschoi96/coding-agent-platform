@@ -148,3 +148,43 @@ handles permanent deletion. Use the private `handoffs/<run_id>.json` under the s
 Verify the workspace, newly created principal IDs, absence of other assignments and deactivation.
 Preserve all pre-existing readers and the study history. Removing a principal from a workspace alone
 can leave its permissions in place.
+
+## Verify the catalog boundary with empty tables
+
+This optional operator check uses one run of `cap-known-answer` and the `cap-evals` SQL warehouse.
+Job and SQL compute may incur charges. The check makes no model calls, opens no Sandboxes and writes
+no study results. It tests two existing kit identities in separate catalogs. It cannot certify a
+customer's readers, row filters, search results or answers.
+
+Use `sandbox_check=reader-catalogs-v1` for this check. Keep the older `readers-v1` result separate.
+That check places a single empty table under the kit schema. An identity that can traverse the
+schema may be able to confirm a table exists even when SQL denies a read.
+
+1. Obtain approval for three temporary catalogs in the target workspace and the two temporary sets
+   of grants below. Use the signed-in operator, a verified release and the approved workspace, Job,
+   warehouse and service principal IDs. Keep the private recovery journal outside the repository.
+2. Construct `ops.reader_fixture.ReaderFixture` with the operator's workspace client, `workspace_id`
+   as a string, `warehouse_id`, numeric `job_id`, `expected_readers=(eval_application_id, trial_application_id)`
+   from the approved deployment and a new `journal` path. Use `with fixture.scoped() as witness`
+   around the entire run. The operator checks exclusive workspace binding before creating the
+   probe schema and empty managed table in each catalog.
+3. The evaluation runner receives `USE_CATALOG`, `USE_SCHEMA` and `SELECT` only for side A and
+   the trial principal only for side B. The third catalog holds an empty stand-in for the private
+   reference. Neither identity receives any privilege there. No reader receives a write grant.
+4. Start the existing Job once with the check above and all other parameters at their empty defaults
+   (`dry_run=false`). Immediately write the one-use permit as the approver, with overwrite disabled,
+   to `/Volumes/<kit_catalog>/cap_evals/study_config/sandbox-cleanup-<run_id>.json`. Use the witness's
+   `fixture` and ordered `table_ids`, `purpose` set to `reader-catalogs-v1`, string `workspace_id`,
+   `job_id` and `run_id`, and integer UTC Unix seconds `issued_at` and `expires_at` at most 900 seconds
+   apart. Never pass a table name, identity or credential in a Job parameter.
+5. Wait for the original attempt to finish. Require a successful Job and one `CAP_READER_CATALOGS_V1`
+   result with all 18 decisions. For each reader, SQL, catalog discovery and table discovery must
+   work on its side. Require a definite SQL privilege denial and hidden catalog and table metadata
+   for both the other side and the protected reference. A timeout or missing object cannot prove
+   separation. Keep partial observations for diagnosis only.
+6. In a `finally` block, remove only the permit that matches this run and check that it is absent.
+   On scope exit the operator verifies all three table IDs, grants and empty tables again, then
+   revokes the temporary access and removes the owned objects without recursive deletion.
+   If interrupted, use the same operator, parameters and private journal with `fixture.cleanup()`.
+   Investigate any unresolved identity, unexpected grant or remaining object before accepting the
+   result. Never force deletion or retry the Job with the old permit.

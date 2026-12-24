@@ -24,7 +24,7 @@ def _require(condition):
 
 
 def _workspace(a):
-    _require(a.sandbox_check in ("cleanup-v1", "readers-v1") and a.dry_run == "false"
+    _require(a.sandbox_check in ontology_access.MAINTENANCE_CHECKS and a.dry_run == "false"
              and a.suite == a.suite_digest == a.check_id == a.ontology_access == a.diagnose_lookup == ""
              and re.fullmatch(r"/Volumes/[a-zA-Z_0-9]+/cap_evals/harbor_runs", a.volume)
              and Path(a.code_dir).resolve() == Path(__file__).resolve().parents[1])
@@ -50,7 +50,7 @@ def _running(w, a):
     return run.job_id, task.run_id
 
 
-def _permit(w, a):
+def _read_permit(w, a):
     # Bind the permit to the actual initial attempt, not a reusable Job parameter.
     job_id, task_id = _running(w, a)
     job = w.jobs.get(job_id=job_id)
@@ -78,15 +78,24 @@ def _permit(w, a):
     _require(len(raw) <= 1024)
     permit = ontology_lookup._parse(raw)
     start, end = permit["issued_at"], permit["expires_at"]
+    fixture = {}
+    if a.sandbox_check == ontology_access.CATALOG_CHECK:
+        fixture = {"fixture": permit["fixture"], "table_ids": permit["table_ids"]}
     _require(permit == {
         "purpose": a.sandbox_check, "workspace_id": str(w.get_workspace_id()), "job_id": str(job_id),
-        "run_id": a.job_run_id, "issued_at": start, "expires_at": end,
+        "run_id": a.job_run_id, "issued_at": start, "expires_at": end, **fixture,
     } and type(start) is int and type(end) is int and start <= time.time() < end <= start + 900)
-    return end, (job_id, task_id)
+    return permit, (job_id, task_id)
+
+
+def _permit(w, a):
+    _require(a.sandbox_check in ("cleanup-v1", "readers-v1"))
+    permit, attempt = _read_permit(w, a)
+    return permit["expires_at"], attempt
 
 
 def _recheck(w, a, expires_at, attempt):
-    _require(_running(w, a) == attempt and time.time() < expires_at)
+    _require(time.time() < expires_at and _running(w, a) == attempt and time.time() < expires_at)
 
 
 def _counts(api) -> dict[str, int]:
@@ -151,6 +160,10 @@ def _quiet():
 
 def check(a) -> None:
     """Return fixed aggregate counts only. Never expose raw SDK errors, names or command output."""
+    if a.sandbox_check == ontology_access.CATALOG_CHECK:
+        from cap_harbor import reader_catalogs
+
+        return reader_catalogs.check(a)
     if a.sandbox_check == "readers-v1":
         from cap_harbor import reader_smoke
 
