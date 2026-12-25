@@ -515,6 +515,12 @@ def _register(w, args, argv):
         check_inputs()
         require(_operator(w, args, workspace, approval.owner, approval.user_id) == approval.identities)
         require(_study(spark, args, packet, approval.owner) == approval.codex)
+        # Directory creation, identity lookup and SQL can outlast the attempt.
+        # This is the last remote read before the create-only write.
+        parent, task = _attempt(w, args)
+        require((parent.job_id, task.run_id, parent.creator_user_name)
+                == (binding.job_id, binding.task_id, binding.creator))
+        policy.validate_profile(encoded, workspace, args.catalog, args.env, profile["study_id"], now=time.time())
         _fresh(approval.committed_ms)
         try:
             policy.write(w, target, profile)

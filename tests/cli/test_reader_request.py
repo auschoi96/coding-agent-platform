@@ -265,6 +265,36 @@ def test_operator_registers_only_exact_reviewed_profile_and_verifies_the_receipt
     )
 
 
+@pytest.mark.parametrize("format", ["modern", "legacy", "both"])
+def test_completion_accepts_consistent_status_formats(enrollment, format):
+    for item in (enrollment.finished, enrollment.finished["tasks"][0]):
+        item["status"] = {"state": "TERMINATED", "termination_details": {"code": "SUCCESS", "type": "SUCCESS"}}
+        if format == "modern":
+            del item["state"]
+        elif format == "legacy":
+            del item["status"]
+    assert design.access(enrollment.args, enrollment.client)["state"] == "registered"
+    assert enrollment.client.post.call_count == 1
+
+
+@pytest.mark.parametrize("task", [True, False])
+@pytest.mark.parametrize("fault", ["wrong code", "wrong type", "legacy failed", "not terminal"])
+def test_contradictory_success_receipts_are_not_completion(enrollment, task, fault):
+    item = enrollment.finished["tasks"][0] if task else enrollment.finished
+    item["status"] = {"state": "TERMINATED", "termination_details": {"code": "SUCCESS", "type": "SUCCESS"}}
+    if fault == "wrong code":
+        item["status"]["termination_details"]["code"] = "RUN_EXECUTION_ERROR"
+    elif fault == "wrong type":
+        item["status"]["termination_details"]["type"] = "INTERNAL_ERROR"
+    elif fault == "legacy failed":
+        item["state"]["result_state"] = "FAILED"
+    else:
+        item["status"]["state"] = "RUNNING"
+    with pytest.raises(CliError, match="Check registration run"):
+        design.access(enrollment.args, enrollment.client)
+    assert enrollment.client.post.call_count == 1
+
+
 @pytest.mark.parametrize("fault", ["late", "wrong-run", "ttl", "future", "extra", "noncanonical", "cancelled", "missing"])
 def test_no_registration_packet_before_operator_is_ready(enrollment, monkeypatch, fault):
     p = enrollment

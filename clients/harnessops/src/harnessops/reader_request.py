@@ -400,20 +400,32 @@ def _wait_for_operator(ws, job, run, actors, profile):
     return False
 
 
+def _succeeded(item):
+    """Require explicit success and reject disagreements between the two Jobs status formats."""
+    modern, legacy = item.status, item.state
+    details = modern and modern.termination_details
+    if modern and modern.state != jobs.RunLifecycleStateV2State.TERMINATED:
+        return False
+    if legacy and legacy.life_cycle_state not in (None, jobs.RunLifeCycleState.TERMINATED):
+        return False
+    if details and (
+        details.code != jobs.TerminationCodeCode.SUCCESS
+        or details.type not in (None, jobs.TerminationTypeType.SUCCESS)
+    ):
+        return False
+    if legacy and legacy.result_state not in (None, jobs.RunResultState.SUCCESS):
+        return False
+    return bool(details or (legacy and legacy.result_state == jobs.RunResultState.SUCCESS))
+
+
 def _registered(ws, job, run, actors, client, path, revision, digest):
     deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
         current = ws.jobs.get_run(run_id=run, include_history=True)
         if not _original(current, job, run, actors):
             return False
-        if current.state and current.state.result_state:
-            if (
-                current.state.life_cycle_state != jobs.RunLifeCycleState.TERMINATED
-                or current.state.result_state != jobs.RunResultState.SUCCESS
-                or not current.tasks
-                or not current.tasks[0].state
-                or current.tasks[0].state.result_state != jobs.RunResultState.SUCCESS
-            ):
+        if _succeeded(current):
+            if not current.tasks or not _succeeded(current.tasks[0]):
                 return False
             check = client.get(path + "/reader-access")
             return (
@@ -422,7 +434,11 @@ def _registered(ws, job, run, actors, client, path, revision, digest):
                 and check.get("revision") == revision
                 and check.get("pair") == digest
             )
-        if current.end_time or (current.status and current.status.state == jobs.RunLifecycleStateV2State.TERMINATED):
+        if (
+            current.end_time
+            or (current.status and current.status.state == jobs.RunLifecycleStateV2State.TERMINATED)
+            or (current.state and current.state.result_state)
+        ):
             return False
         time.sleep(4)
     return False

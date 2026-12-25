@@ -220,13 +220,13 @@ function fixture(policy: Parameters<typeof installation>[1] = 'enabled') {
   const authenticate = vi.fn<(headers: Headers) => void>();
   const sp = vi.fn<install.ApiCall>().mockRejectedValue(upstream);
   let handler!: (req: Request, res: Response) => Promise<void>;
-  const app = {
-    get: vi.fn(),
-    post: (url: string, fn: typeof handler) => {
+  const app: Partial<Application> = { get: vi.fn() };
+  Object.defineProperty(app, 'post', {
+    value: (url: string, fn: typeof handler) => {
       if (url === route) handler = fn;
     },
-  } as unknown as Application;
-  registerStudyRoutes(app, (req, fn) => context.run(req, fn), env, {
+  });
+  registerStudyRoutes(app as Application, (req, fn) => context.run(req, fn), env, {
     oboRunSql: sql,
     registryApiCall: sp,
     readReaderFile: read,
@@ -238,16 +238,24 @@ function fixture(policy: Parameters<typeof installation>[1] = 'enabled') {
     nowIso: () => new Date(state.time).toISOString(),
   });
   async function post(body: unknown = request(), csrf = '1', json = true, id = studyId) {
-    const req = {
+    const req: Partial<Request> = {
       params: { id },
       body,
-      header: (key: string) => (key.toLowerCase() === 'x-cap-request' ? csrf : undefined),
-      is: (type: string) => json && type === 'application/json',
-    } as unknown as Request;
+      header: ((key: string) => (key.toLowerCase() === 'x-cap-request' ? csrf : undefined)) as Request['header'],
+      is: ((type: string) => (json && type === 'application/json' ? type : false)) as Request['is'],
+    };
     const status = vi.fn().mockReturnThis();
     const response = vi.fn<(value: unknown) => void>();
     const setHeader = vi.fn();
-    await handler(req, { status, json: response, setHeader } as unknown as Response);
+    const res: Partial<Response> = {
+      status,
+      setHeader,
+      json(value) {
+        response(value);
+        return res as Response;
+      },
+    };
+    await handler(req as Request, res as Response);
     expect(setHeader).toHaveBeenCalledWith('Cache-Control', 'private, no-store');
     expect(effects).not.toContain('outside OBO');
     expect(sp).not.toHaveBeenCalled();

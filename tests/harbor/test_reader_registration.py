@@ -725,6 +725,23 @@ def test_no_upload_after_cancellation_retry_or_expiry_while_creating_parent(worl
     assert PROFILE not in world.blobs
 
 
+@pytest.mark.parametrize("stage", ["_operator", "_study"])
+def test_cancellation_during_final_authority_check_never_writes_profile(world, monkeypatch, stage):
+    original = getattr(registration, stage)
+
+    def cancelled(*args, **kwargs):
+        value = original(*args, **kwargs)
+        if world.writes:
+            world.run["status"] = {"state": "TERMINATING"}
+        return value
+
+    monkeypatch.setattr(registration, stage, cancelled)
+    with pytest.raises(policy.ReaderError):
+        world.register()
+    assert world.writes == [PROFILE.rsplit("/", 1)[0]]
+    assert PROFILE not in world.blobs
+
+
 def test_edit_while_profile_is_created_is_detected_without_overwrite_or_cleanup(world):
     upload = world.upload
 
