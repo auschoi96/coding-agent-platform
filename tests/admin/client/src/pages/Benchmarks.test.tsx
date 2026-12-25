@@ -236,6 +236,7 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
           {
             sourceKind: 'session_review',
             sessionId: 'sess-claude-1',
+            sourceRevision: 'a'.repeat(64),
             codingAgent: 'claude-code',
             model: 'm1',
             turns: 5,
@@ -244,6 +245,7 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
           {
             sourceKind: 'session_review',
             sessionId: 'sess-codex-2',
+            sourceRevision: 'b'.repeat(64),
             codingAgent: 'codex',
             model: 'm2',
             turns: 4,
@@ -1483,10 +1485,11 @@ describe('Pick from workspace', () => {
     jsonState.set('sessions', {
       data: {
         sessions: [
-          { sourceKind: 'agent_turns', sessionId: 'Fix.SQL' },
-          { sourceKind: 'session_review', sessionId: 'Fix.SQL' },
-          { sourceKind: 'agent_turns', sessionId: 'Fix/SQL' },
-          { sourceKind: 'agent_turns', sessionId: 'bad session' },
+          { sourceKind: 'agent_turns', sessionId: 'Fix.SQL', turns: 3, sourceRevision: 'a'.repeat(64) },
+          { sourceKind: 'session_review', sessionId: 'Fix.SQL', turns: 4, sourceRevision: 'b'.repeat(64) },
+          { sourceKind: 'agent_turns', sessionId: 'Fix/SQL', turns: 1, sourceRevision: 'c'.repeat(64) },
+          { sourceKind: 'agent_turns', sessionId: 'bad session', sourceRevision: 'c'.repeat(64) },
+          { sourceKind: 'agent_turns', sessionId: 'missing-revision' },
         ],
         notes: [],
       },
@@ -1571,12 +1574,26 @@ describe('Pick from workspace', () => {
       request.mock.calls
         .filter(([, init]) => init?.method === 'POST')
         .map(([, init]) => JSON.parse(init?.body as string) as Record<string, unknown>);
+    const manualReview = async (sessionId: string, sourceRevision = 'e'.repeat(64)) => {
+      request.mockResolvedValueOnce(
+        Response.json({ sessions: [{ sourceKind: 'agent_turns', sessionId, turns: 5, sourceRevision }], notes: [] })
+      );
+      await click('workspace-manual-review');
+      await act(async () => {
+        await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+      });
+      expect(request.mock.calls[0][0]).toMatch(
+        /^\/api\/cc\/benchmarks\/sessions\?sourceKind=agent_turns&sessionKey=[a-f0-9]{64}$/
+      );
+      expect(posts()).toEqual([]);
+    };
     return {
       replaceState,
       props,
       change,
       click,
       review,
+      manualReview,
       posts,
       request,
       onSelect,
@@ -1662,6 +1679,7 @@ describe('Pick from workspace', () => {
   it('reviews selections by source and session, disambiguates IDs, and blocks invalid or duplicate edits before POST', async () => {
     const ui = mountPicker();
     expect(ui.props('workspace-session-3').disabled).toBe(true);
+    expect(ui.props('workspace-session-4').disabled).toBe(true);
     ui.change('workspace-session-0');
     ui.change('workspace-session-1');
     ui.change('workspace-session-0');
@@ -1703,6 +1721,7 @@ describe('Pick from workspace', () => {
     expect(ui.posts()[0]).toMatchObject({
       sourceKind: 'session_review',
       sourceSessionId: 'Fix.SQL',
+      sourceRevision: 'b'.repeat(64),
       exampleId: 'fix-sql-2',
     });
     await act(async () => {
@@ -1717,7 +1736,12 @@ describe('Pick from workspace', () => {
       'ingest',
       '12',
     ]);
-    expect(ui.posts()[1]).toMatchObject({ sourceKind: 'agent_turns', exampleId: 'custom', label: 'bad' });
+    expect(ui.posts()[1]).toMatchObject({
+      sourceKind: 'agent_turns',
+      sourceRevision: 'a'.repeat(64),
+      exampleId: 'custom',
+      label: 'bad',
+    });
     expect(ui.container.textContent).toContain('2 of 3 registered');
     expect(ui.container.textContent).toContain('Retry failed sessions');
     expect(ui.onSelectMany).not.toHaveBeenCalled();
@@ -1834,21 +1858,51 @@ describe('Pick from workspace', () => {
     expect(ui.onSelectMany).toHaveBeenCalledExactlyOnceWith(['fix-sql-2', 'fix-sql-3']);
   });
 
-  it.each(['single', 'manual', 'checked'])('keeps the %s single-session flow', async (source) => {
-    const ui = mountPicker(source === 'single' ? 'single' : 'studio');
+  it.each(['single', 'manual', 'checked', 'wizard'])('keeps the %s single-session flow', async (source) => {
+    const ui = mountPicker(source === 'single' || source === 'wizard' ? source : 'studio');
     if (source === 'manual') {
       ui.change('workspace-session-0');
       ui.change('workspace-manual-id', ' My:manual ');
       expect(ui.props('workspace-session-0').checked).toBe(false);
-      await ui.click('workspace-manual-review');
+      await ui.manualReview('My:manual');
     } else if (source === 'checked') await ui.review(0);
     else await ui.click('workspace-single-0');
-    expect(ui.request).not.toHaveBeenCalled();
+    expect(ui.container.textContent).toContain('revision ' + (source === 'manual' ? 'e' : 'a').repeat(12));
+    expect(ui.posts()).toEqual([]);
     ui.request.mockResolvedValueOnce(started(30)).mockResolvedValueOnce(ended(30, null));
     await ui.click('workspace-intake');
     expect(ui.posts()[0].sourceSessionId).toBe(source === 'manual' ? 'My:manual' : 'Fix.SQL');
-    expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith(source === 'manual' ? 'my-manual' : 'fix-sql-2');
+    expect(ui.posts()[0].sourceRevision).toBe((source === 'manual' ? 'e' : 'a').repeat(64));
+    if (source === 'wizard') expect(ui.onSelect).not.toHaveBeenCalled();
+    else expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith(source === 'manual' ? 'my-manual' : 'fix-sql-2');
     expect(ui.onSelectMany).not.toHaveBeenCalled();
+  });
+
+  it.each(['unbound', 'different'])('blocks an %s manual lookup before intake', async (failure) => {
+    const ui = mountPicker();
+    ui.change('workspace-manual-id', 'Private:One');
+    await ui.manualReview(
+      failure === 'different' ? 'Private:Two' : 'Private:One',
+      failure === 'unbound' ? '' : 'a'.repeat(64)
+    );
+    expect(ui.props('workspace-intake').disabled).toBe(true);
+    expect(ui.container.textContent).toContain('Could not verify this session.');
+    expect(ui.posts()).toHaveLength(0);
+  });
+
+  it('keeps a selected revision through a lost response and never silently upgrades a stale selection', async () => {
+    const ui = mountPicker();
+    await ui.click('workspace-single-0');
+    ui.request.mockRejectedValueOnce(new Error('Lost')).mockResolvedValueOnce(Response.json({}, { status: 409 }));
+    await ui.click('workspace-intake');
+    jsonState.set('sessions', {
+      data: { sessions: [{ sourceKind: 'agent_turns', sessionId: 'Fix.SQL', sourceRevision: 'f'.repeat(64) }] },
+    });
+    await ui.click('workspace-intake');
+    expect(ui.posts()).toHaveLength(2);
+    expect(ui.posts()[0].sourceRevision).toBe('a'.repeat(64));
+    expect(ui.posts()[1]).toEqual(ui.posts()[0]);
+    expect(ui.onSelect).not.toHaveBeenCalled();
   });
 
   it('recovers a lost single submission with its original ID, then retries just a failed run with a fresh ID', async () => {
@@ -1879,7 +1933,7 @@ describe('Pick from workspace', () => {
   it('never attaches another example from a mismatched single receipt or starts a new job to check status', async () => {
     const ui = mountPicker();
     ui.change('workspace-manual-id', 'Private:One');
-    await ui.click('workspace-manual-review');
+    await ui.manualReview('Private:One');
     ui.request
       .mockResolvedValueOnce(Response.json({ run: 33, exampleId: 'other' }))
       .mockResolvedValueOnce(started(34))
@@ -1887,7 +1941,7 @@ describe('Pick from workspace', () => {
       .mockResolvedValueOnce(ended(34, 'other'))
       .mockResolvedValueOnce(ended(34, 'private-one'));
     await ui.click('workspace-intake');
-    expect(ui.request).toHaveBeenCalledTimes(1);
+    expect(ui.request).toHaveBeenCalledTimes(2);
     await ui.click('workspace-intake');
     expect(ui.posts()[1]).toEqual(ui.posts()[0]);
     await ui.click('benchmark-retry-status');

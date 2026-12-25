@@ -1,6 +1,7 @@
 // Keep a submitted broker action across route changes in this app visit. Never
 // retain a confirmation token, replay a POST or attach results to a new lock.
 import {
+  graderBlocker,
   studioLaunchHistory,
   unsettledLaunch,
   type StudioLaunchRecord as LaunchRecord,
@@ -317,7 +318,9 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
                   : (pending?.kind ?? requested) === 'measurement'
                     ? 'Measurement submitted. Checking progress…'
                     : 'Checking consistency across repeated attempts…'
-                : null;
+                : calibration || measurement
+                  ? null
+                  : (graderBlocker(known?.grader) ?? null);
 
   async function verify() {
     const signal = active.current?.signal;
@@ -330,7 +333,12 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
       // observations can lag or disappear without changing a launch receipt.
       if (
         latest.length === records.length &&
-        records.every((r) => latest.some((n) => n.kind === r.kind && n.runId === r.runId && n.status === r.status))
+        records.every((r) =>
+          latest.some(
+            (n) =>
+              n.kind === r.kind && n.runId === r.runId && n.status === r.status && n.grader?.state === r.grader?.state
+          )
+        )
       )
         return true;
     } catch (error) {

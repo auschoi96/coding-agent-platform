@@ -7,6 +7,7 @@ import { defaultStudioEnvironment, matchesStudioEffort, studioEffortError } from
 import {
   calibrationActivity,
   calibrationStatus,
+  graderCheck,
   knownAnswerProgress,
   measurementSetupNames,
   measurementStatus,
@@ -97,6 +98,40 @@ async function verifiedTaskOutput(api: ApiCall, run: VerifiedRun, taskId: string
 }
 
 type ReadOutput = (taskId: string) => Promise<string | undefined>;
+
+// A successful task may have too little evidence to clear calibration. Only
+// expose the bounded aggregate in its final report. A log can never grant an
+// approval, set a score or stand in for the actual calibration receipt.
+export function readGraderCheck(logs: string | undefined, runId: string, suite: string) {
+  if (!logs) return;
+  const line = logs.trimEnd().split('\n').pop();
+  if (!line || !line.startsWith('{') || !line.includes('"calibration_precheck_v1"')) return;
+  try {
+    const data: unknown = JSON.parse(line);
+    const summary = z
+      .object({
+        job_run_id: numericId,
+        suite: z.string(),
+        dry_run: z.literal(false),
+        known_bad: z.int(),
+        fp: z.int(),
+        known_good: z.int(),
+        calibration_precheck_v1: graderCheck,
+      })
+      .safeParse(data);
+    if (!summary.success || summary.data.job_run_id !== runId || summary.data.suite !== suite) return;
+    const result = summary.data.calibration_precheck_v1;
+    if (
+      result.tested !== summary.data.known_bad ||
+      result.falsePasses !== summary.data.fp ||
+      result.references !== summary.data.known_good
+    )
+      return;
+    return result;
+  } catch {
+    return;
+  }
+}
 
 async function readCheckProgress(output: ReadOutput, run: VerifiedRun): Promise<StudioLaunchRecord['progress']> {
   const tasks = checkTasks.safeParse(run.tasks);
@@ -684,6 +719,18 @@ async function statusOf(
       : undefined;
   const latest =
     history.latest.get('measurement') ?? history.latest.get('calibration') ?? history.latest.get('known_answer');
+  let grader: StudioLaunchRecord['grader'];
+  if (kind === 'known_answer' && status === 'succeeded' && latest === action) {
+    const tasks = runTasks.safeParse(run.tasks).data;
+    if (
+      tasks?.length === 1 &&
+      tasks[0].task_key === 'known_answer_check' &&
+      tasks[0].state.life_cycle_state === 'TERMINATED' &&
+      tasks[0].state.result_state === 'SUCCESS'
+    ) {
+      grader = readGraderCheck(await output(tasks[0].run_id), runId, suite);
+    }
+  }
   let access: StudioLaunchRecord['access'];
   const readerFailure =
     history.paired &&
@@ -739,6 +786,7 @@ async function statusOf(
     status,
     runId,
     ...(progress && { progress }),
+    ...(grader && { grader }),
     ...(calibration && { calibration }),
     ...(measurement && { measurement }),
     ...(access && { access }),

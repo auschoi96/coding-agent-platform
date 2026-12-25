@@ -9,7 +9,7 @@ You can stop after reading the results. Query time depends on the warehouse and 
 | What do you need today? | Start here | What you need |
 | --- | --- | --- |
 | How often are requests throttled? | [On-demand usage](#on-demand-usage) | Access to the gateway usage table |
-| How good is my agent at our work? | [Evaluations](#evaluations) | An installed evaluation Job, plus the app for Study Studio |
+| How good is my agent at our work? | [Evaluations](#evaluations) or the [terminal](terminal.md) | An installed evaluation Job, plus the Studio service for guided studies |
 | Which models and settings are available? | [Management](#management) | Access to the installed Command Center |
 
 ## On-demand usage
@@ -45,6 +45,8 @@ The examples use the kit's [request fields](../infra/terraform/workspace/t0/gate
 deploying the views, enabling tracing or changing any clients.
 
 ## Evaluations
+
+For a terminal-only walkthrough, see [Studio and Evals from the terminal](terminal.md). Start with the named profile's setup checks. The web app and the CLI use the same workspace study IDs.
 
 **Use an existing suite without Studio.** In **Jobs & Pipelines**, find `cap-harbor-regression` for the intended
 environment. This is the kit's [Claude Code Job](../bundles/evals/resources/jobs.yml). It relies on the installed
@@ -115,8 +117,9 @@ before committing to a comparison.
 
 Review the proposed outcome, checks, evidence and cases together. Ask for changes, edit the proposal or
 save an editable draft. **Approve design and prepare tests** locks the success criteria and starts
-preparing eligible cases on the default Ubuntu environment. Drafting uses model credits. Keep Studio open
-to advance through the batch. If you leave, an accepted case can finish and you can resume the rest later.
+preparing eligible cases on the default Ubuntu environment. Drafting uses model credits. With the default
+web controls, keep Studio open between cases. When offered, select background preparation to authorize
+the listed cases for a limited time. Reopen the same study to check saved work and review any remaining cases.
 Open **Activity** to check progress. Studio can correct a test mapping or regenerate a rejected draft once.
 A fresh draft uses the locked brief and discards the rejected file contents. Completed cases remain available. If preparation
 stops before saving a draft, choose **Resume preparation** to retry unfinished cases. The new drafting turn

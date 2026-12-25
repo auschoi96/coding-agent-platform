@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
-import { registerStudioLaunchHistory } from '@app/server/studio-launch-history';
+import { readGraderCheck, registerStudioLaunchHistory } from '@app/server/studio-launch-history';
 import {
   computeStudyLockDigest,
   computeValueCardDigest,
@@ -33,6 +33,34 @@ const env = {
   evalAppId: 'runner',
 };
 const user = 'admin@example.com';
+it('exports only a bounded known-answer precheck for the exact Job run and suite', () => {
+  const review = { state: 'eligible', tested: 14, falsePasses: 0, upper: 0.232, references: 7 };
+  const data = {
+    job_run_id: 52,
+    suite: 'suites/demo.yaml',
+    known_bad: 14,
+    known_good: 7,
+    fp: 0,
+    dry_run: false,
+    calibration_precheck_v1: review,
+    cases: [{ error: 'private' }],
+  };
+  const check = (patch: object) =>
+    readGraderCheck('earlier\n' + JSON.stringify({ ...data, ...patch }) + '\n', '52', data.suite);
+  expect(check({})).toEqual(review);
+  for (const patch of [
+    { job_run_id: 53 },
+    { suite: 'other' },
+    { dry_run: true },
+    { fp: 1 },
+    { known_bad: 5 },
+    { calibration_precheck_v1: { ...review, upper: 0.35 } },
+    { calibration_precheck_v1: { ...review, extra: 'private' } },
+    { known_bad: 5, calibration_precheck_v1: { ...review, tested: 5 } },
+  ])
+    expect(check(patch)).toBeUndefined();
+  expect(readGraderCheck(JSON.stringify(data) + '\nextra', '52', data.suite)).toBeUndefined();
+});
 const id = 'study-1';
 const suite = 'envs/prod/suites/example.yaml';
 const card = {

@@ -9,6 +9,7 @@
 // - formatReplayedHistory() wraps every replayed turn in `<untrusted_data source="prior_session_turn">`, bounded to
 //   the last 20 turns and <= 32 KB total.
 
+import { createHash } from 'node:crypto';
 import type {
   AssistantMessage,
   AssistantSessionDetail,
@@ -46,10 +47,23 @@ export interface ListSessionsResult {
 export interface GetSessionResult {
   session: AssistantSessionDetail | null;
   tampered: boolean;
+  snapshot?: SessionSnapshot;
+}
+
+// Only the opaque version crosses the API. The write conditions come from
+// the authenticated SQL read, never from a caller-supplied owner or hash.
+export interface SessionSnapshot {
+  sessionId: string;
+  owner: string;
+  updatedAt: string;
+  expiresAtMs: number;
+  messagesDigest: string;
+  version: string;
 }
 
 export interface SaveSessionInput {
   sessionId: string;
+  previous?: SessionSnapshot;
   title: string;
   createdAt: string;
   messages: AssistantMessage[];
@@ -89,7 +103,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
 }
 
-function parseMessagesJson(raw: AssistantSqlCell | undefined): AssistantMessage[] {
+function parseMessagesJson(raw: AssistantSqlCell | undefined, strict: boolean): AssistantMessage[] {
   if (typeof raw !== 'string' || !raw.trim()) return [];
   let parsed: unknown;
   try {
@@ -98,8 +112,25 @@ function parseMessagesJson(raw: AssistantSqlCell | undefined): AssistantMessage[
     return [];
   }
   if (!Array.isArray(parsed)) return [];
+  if (strict && (parsed.length % 2 !== 0 || Buffer.byteLength(raw, 'utf8') > MAX_MESSAGES_JSON_BYTES)) return [];
   const messages: AssistantMessage[] = [];
+  const ids = new Set<string>();
   for (const item of parsed) {
+    // Studio continuation needs intact pairs. Never replay a partial parse
+    // or fabricate a message ID to satisfy an expected last reply.
+    if (strict) {
+      if (
+        !isPlainObject(item) ||
+        item.role !== (messages.length % 2 === 0 ? 'user' : 'assistant') ||
+        typeof item.text !== 'string' ||
+        (item.role === 'user' && !item.text.trim()) ||
+        typeof item.id !== 'string' ||
+        !SESSION_ID_RE.test(item.id) ||
+        ids.has(item.id)
+      )
+        return [];
+      ids.add(item.id);
+    }
     if (!isPlainObject(item)) continue;
     const role = item.role;
     if (role !== 'user' && role !== 'assistant') continue;
@@ -220,10 +251,13 @@ export async function listSessions(
   return { sessions, droppedTamperedCount };
 }
 
-export async function getSession(deps: SessionStoreDeps, sessionId: string): Promise<GetSessionResult> {
+export async function getSession(
+  deps: SessionStoreDeps,
+  sessionId: string,
+  studioUser?: string
+): Promise<GetSessionResult> {
   assertValidSessionId(sessionId);
   const table = sessionsTableName(deps.catalog);
-  const nowMs = (deps.now ?? (() => Date.now()))();
 
   const [rows, histRows] = await Promise.all([
     deps.runSql(
@@ -232,7 +266,7 @@ export async function getSession(deps: SessionStoreDeps, sessionId: string): Pro
         'CAST(total_output_tokens AS STRING), CAST(_metadata.row_commit_version AS STRING), current_user() ' +
         'FROM IDENTIFIER(:tbl) ' +
         'WHERE session_id = :sid AND owner_user = current_user() AND expires_at > current_timestamp() AND NOT deleted ' +
-        'LIMIT 1',
+        'LIMIT 2',
       { tbl: table, sid: sessionId }
     ),
     deps.runSql(`SELECT CAST(version AS STRING), userName FROM (DESCRIBE HISTORY ${table})`),
@@ -258,25 +292,48 @@ export async function getSession(deps: SessionStoreDeps, sessionId: string): Pro
   ] = row;
   const commitAuthors = buildCommitAuthorMap(histRows);
 
-  if (!isCommitAuthorTrusted(commitVersion, currentUser, commitAuthors)) {
+  const strict = studioUser !== undefined;
+  if (
+    rows.length !== 1 ||
+    sid !== sessionId ||
+    !currentUser ||
+    !isCommitAuthorTrusted(commitVersion, currentUser, commitAuthors) ||
+    (strict && normalizeUser(currentUser) !== normalizeUser(studioUser))
+  ) {
     return { session: null, tampered: true };
   }
 
   const expStr = String(expiresAt ?? '');
   const expMs = Date.parse(expStr);
-  if (!Number.isNaN(expMs) && expMs <= nowMs) {
+  if (!Number.isFinite(expMs) || expMs <= (deps.now ?? Date.now)()) {
     return { session: null, tampered: false };
   }
+  const messages = parseMessagesJson(messagesJson, strict);
+  if (strict && (!messages.length || !createdAt || !updatedAt)) return { session: null, tampered: true };
+  const messagesDigest = createHash('sha256')
+    .update(messagesJson ?? '')
+    .digest('hex');
+  const version = createHash('sha256')
+    .update(JSON.stringify([sid, currentUser, commitVersion, createdAt, updatedAt, messagesDigest]))
+    .digest('hex');
 
   return {
+    snapshot: {
+      sessionId,
+      owner: currentUser,
+      updatedAt: updatedAt ?? '',
+      expiresAtMs: expMs,
+      messagesDigest,
+      version,
+    },
     session: {
-      sessionId: String(sid ?? sessionId),
+      sessionId,
       title: String(title ?? 'New chat'),
       createdAt: String(createdAt ?? ''),
       updatedAt: String(updatedAt ?? ''),
       expiresAt: expStr,
       usage: buildUsageFromRow(inTok, cacheTok, outTok),
-      messages: parseMessagesJson(messagesJson),
+      messages,
     },
     tampered: false,
   };
@@ -303,6 +360,22 @@ export async function saveSession(deps: SessionStoreDeps, input: SaveSessionInpu
   const cacheTok = String(Math.max(0, Math.floor(input.usage.cacheReadTokens)));
   const outTok = String(Math.max(0, Math.floor(input.usage.outputTokens)));
 
+  // A continuation can only update the live row read before the model ran.
+  // No insert on delete, no revival on expiry, and no last-writer-wins merge.
+  const previous = input.previous;
+  if (previous && (previous.sessionId !== input.sessionId || previous.expiresAtMs <= (deps.now ?? Date.now)()))
+    throw new Error('Conversation changed before saving.');
+  const mutation = previous
+    ? 'WHEN MATCHED AND t.owner_user = :expected_owner AND NOT t.deleted AND t.expires_at > current_timestamp() ' +
+      'AND t.created_at = s.created_at AND CAST(t.updated_at AS STRING) = :expected_updated_at ' +
+      'AND sha2(t.messages_json, 256) = :expected_messages_digest THEN UPDATE SET ' +
+      'title = s.title, updated_at = s.updated_at, expires_at = s.expires_at, messages_json = s.messages_json, ' +
+      'total_input_tokens = s.total_input_tokens, total_cache_read_tokens = s.total_cache_read_tokens, ' +
+      'total_output_tokens = s.total_output_tokens'
+    : 'WHEN NOT MATCHED THEN INSERT (session_id, owner_user, title, created_at, updated_at, expires_at, ' +
+      'messages_json, total_input_tokens, total_cache_read_tokens, total_output_tokens, deleted) ' +
+      'VALUES (s.session_id, s.owner_user, s.title, s.created_at, s.updated_at, s.expires_at, ' +
+      's.messages_json, s.total_input_tokens, s.total_cache_read_tokens, s.total_output_tokens, s.deleted)';
   await deps.runSql(
     'MERGE INTO IDENTIFIER(:tbl) AS t ' +
       'USING (SELECT :sid AS session_id, current_user() AS owner_user, :title AS title, ' +
@@ -311,16 +384,15 @@ export async function saveSession(deps: SessionStoreDeps, input: SaveSessionInpu
       'CAST(:in_tok AS BIGINT) AS total_input_tokens, CAST(:cache_tok AS BIGINT) AS total_cache_read_tokens, ' +
       'CAST(:out_tok AS BIGINT) AS total_output_tokens, false AS deleted) AS s ' +
       'ON t.session_id = s.session_id AND t.owner_user = current_user() ' +
-      'WHEN MATCHED THEN UPDATE SET title = s.title, updated_at = s.updated_at, expires_at = s.expires_at, ' +
-      'messages_json = s.messages_json, total_input_tokens = s.total_input_tokens, ' +
-      'total_cache_read_tokens = s.total_cache_read_tokens, total_output_tokens = s.total_output_tokens, deleted = false ' +
-      'WHEN NOT MATCHED THEN INSERT (session_id, owner_user, title, created_at, updated_at, expires_at, ' +
-      'messages_json, total_input_tokens, total_cache_read_tokens, total_output_tokens, deleted) ' +
-      'VALUES (s.session_id, s.owner_user, s.title, s.created_at, s.updated_at, s.expires_at, ' +
-      's.messages_json, s.total_input_tokens, s.total_cache_read_tokens, s.total_output_tokens, s.deleted)',
+      mutation,
     {
       tbl: table,
       sid: input.sessionId,
+      ...(previous && {
+        expected_owner: previous.owner,
+        expected_updated_at: previous.updatedAt,
+        expected_messages_digest: previous.messagesDigest,
+      }),
       title,
       created_at: createdIso,
       messages_json: serialized,

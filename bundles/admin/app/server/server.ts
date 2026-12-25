@@ -36,6 +36,7 @@ import { registerStudioLaunchHistory } from './studio-launch-history';
 import { registerStudioOperations } from './studio-operations';
 import { studioPreparation } from './studio-preparation';
 import { registerStudioSuites } from './studio-suites';
+import { registerTerminal } from './terminal';
 import { MAX_TASK_JSON_BODY, StagedTaskStore, registerTaskStagingRoutes } from './tasks-staging';
 
 const env = kitEnv();
@@ -140,6 +141,12 @@ createApp({
       // read-only grants come from infra/terraform/workspace (admin_app_name); only admins can open the app (CAN_USE).
       app.get('/api/cc/model-services', (_req, res) => send(res, kitServices));
       const warehouse = process.env.DATABRICKS_WAREHOUSE_ID ?? '';
+      registerTerminal(app, asUser, {
+        workspaceId: env.workspaceId,
+        warehouse,
+        buildId: clientBuildId,
+        conversation: process.env.CAP_STUDIO_CONVERSATION !== 'false',
+      });
       const draftConfirmStore = new DraftConfirmStore();
       const stagedSkillStore = new StagedSkillStore();
       const stagedTaskStore = new StagedTaskStore();

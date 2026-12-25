@@ -442,6 +442,26 @@ describe('TrustCheckController', () => {
     }
   });
 
+  it('stops before paid calibration if the successful check scored too few negative controls', async () => {
+    const check = await guidedCheck(
+      [
+        {
+          ...complete,
+          grader: { state: 'insufficient_controls', tested: 5, falsePasses: 0, references: 1, upper: 0.522 },
+        },
+      ],
+      true
+    );
+    try {
+      expect(check.get('study-activity')?.textContent).toContain('at least 13');
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      expect(check.broker).not.toHaveBeenCalled();
+      expect(check.stage).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
   it('recovers live progress without unlocking calibration at the last check or redispatching', async () => {
     const running = { ...complete, status: 'running' as const };
     const check = await guidedCheck([{ ...running, progress: { completed: 17, total: 42 } }], true);

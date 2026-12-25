@@ -1,0 +1,1044 @@
+"""Offline Studio workflows against synthetic responses in the app's wire format."""
+
+import argparse
+import io
+import json
+import sys
+from copy import deepcopy
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pytest
+
+from harnessops import studio
+from harnessops.errors import CliError
+from harnessops.transport import HttpError
+
+STUDIES = "/api/cc/studies"
+CHAT = "/api/cc/assistant/chat"
+SESSION = "/api/cc/assistant/sessions/sess-example"
+USER = "person@example.org"
+ID = "monthly-export"
+GOAL = "How good is my agent at fixing monthly exports?"
+RULE = "Each order appears once."
+
+
+def intake():
+    execution = {"kind": "offline", "verification": "offline", "harness": "codex"}
+    return {
+        "studyId": ID,
+        "persisted": False,
+        "subject": {"example_ids": [], "subject_kind": "workflow", "subject_ref": GOAL},
+        "readiness": {
+            "canPrepare": False,
+            "blockers": ["No verified setup yet."],
+            "nextAction": "Review setup.",
+            "inventory": {"private": "excluded-inventory"},
+            "execution": execution,
+        },
+        "design": {
+            "purpose_brief": {
+                "summary": GOAL,
+                "execution": execution,
+                "citations": [{"source": "Study intake", "ref": "Section 2, page 3."}],
+                "pillars": [{"id": "P1", "title": "unique_rows", "description": RULE}],
+                "out_of_scope": [],
+            },
+            "value_card": {
+                "claims": [
+                    {
+                        "claim_id": "C1",
+                        "claim_text": RULE,
+                        "ground_truth_source": "independent_test_suite",
+                        "ground_truth_ref": "Compare with the order ledger.",
+                        "falsifier_rule": "Duplicate order.",
+                        "sequence_order": 1,
+                        "estimand": "fixed_suite",
+                        "pre_registered_claim": "baseline",
+                    }
+                ],
+                "planned_attempts": 5,
+                "non_productivity_caveat": "These exports only.",
+            },
+            "metrics": [
+                {
+                    "name": "unique_rows",
+                    "description": RULE,
+                    "kind": "gating",
+                    "source": "tests",
+                    "direction": "higher_is_better",
+                    "schema_version": 1,
+                    "template_id": "unique_rows",
+                    "unit": None,
+                    "range": [0, 1],
+                }
+            ],
+            "claims_matrix": {
+                "suite_name": None,
+                "rows": [
+                    {
+                        "task_slug": "split-order",
+                        "claim_id": "C1",
+                        "claims_covered": ["C1"],
+                        "origin": "uploaded",
+                        "work_type": "bug fix",
+                        "prompt_goal": "Reconcile an order with two shipments.",
+                        "required_metrics": ["unique_rows"],
+                        "gating_reward_rule": "unique_rows == 1",
+                        "report_only_metrics": [],
+                    }
+                ],
+            },
+            "environment": {"mode": "default_ubuntu", "allowed_cli_executables": []},
+            "arms_plan": {
+                "baseline_only": True,
+                "job_key": "cap_harbor_codex",
+                "attempts": 5,
+                "n_concurrent": 2,
+                "arms": [],
+            },
+        },
+    }
+
+
+def saved():
+    draft = intake()
+    return {
+        **draft["design"],
+        "subject": {**draft["subject"], "redaction_checked": True},
+        "status": "draft",
+        "study_id": ID,
+        "revision_num": 8,
+        "current_step": 3,
+        "owner_user": USER,
+        "assistant_session_id": "sess-example",
+        "value_card_digest": None,
+        "study_lock_digest": None,
+    }
+
+
+def revised(study):
+    card = deepcopy(study["value_card"])
+    card["claims"][0]["claim_text"] = "Each order ID appears exactly once."
+    return {
+        "proposalKind": "study_step_proposal",
+        "studyId": ID,
+        "expectedRevision": study["revision_num"],
+        "step": 3,
+        "field": "value_card",
+        "persisted": False,
+        "before": deepcopy(study["value_card"]),
+        "payload": card,
+        "guardrailsChecked": ["G1", "G2", "G3", "G4", "G6"],
+    }
+
+
+def pair(n, message, reply):
+    return [
+        {"id": f"user-{n}", "role": "user", "text": message},
+        {"id": f"assistant-{n}", "role": "assistant", "text": reply},
+    ]
+
+
+class Service:
+    user = USER
+    features = ("studio",)
+    workspace_id = "1234"
+    can_edit = True
+    persist = True
+    reply = "I have a proposal for review."
+
+    def __init__(self, *proposals, study=None):
+        self.proposals = iter(proposals)
+        self.study = study
+        self.history = (
+            pair(0, GOAL, "Here is the last saved reply.") if study and study["assistant_session_id"] else []
+        )
+        self.gets, self.streams, self.posts = [], [], []
+
+    def get(self, path, params=None):
+        self.gets.append(path)
+        if path == f"{STUDIES}/{ID}":
+            return {"study": deepcopy(self.study), "canEdit": self.can_edit}
+        if path == f"{STUDIES}/{ID}/experience":
+            return {"study": deepcopy(self.study), "operations": [], "pendingRuns": []}
+        if path == SESSION:
+            return {"sessionId": "sess-example", "messages": deepcopy(self.history)}
+        if path == "/api/cc/benchmarks/suites/exports/versions":
+            return deepcopy(self.suite)
+        raise AssertionError("Unexpected read")
+
+    def stream(self, path, payload):
+        assert path == CHAT
+        self.streams.append(deepcopy(payload))
+        yield {"type": "session", "sessionId": "sess-example", "title": "private-title"}
+        yield {"type": "tool", "event": {"toolName": "private-tool", "ok": True}}
+        yield {"type": "delta", "text": "private-delta"}
+        proposal = next(self.proposals)
+        if proposal is not None:
+            yield {
+                "type": "study_step_proposal" if self.study else "study_intake_proposal",
+                "proposal": proposal,
+            }
+        messages = pair(len(self.streams), payload["message"], self.reply)
+        usage = {"priceStatus": "unknown", "estimatedUsd": None}
+        yield {"type": "done", "sessionId": "sess-example", "message": messages[-1], "usage": usage}
+        if self.persist:  # Must consume through EOF before checking durable storage.
+            self.history += messages
+
+    def post(self, path, payload, *, headers=None):
+        self.posts.append((path, deepcopy(payload)))
+        if path == STUDIES:
+            assert self.study is None
+            design = deepcopy(payload.get("design", {}))
+            if design:
+                design["claims_matrix"]["suite_name"] = f"envs/prod/suites/{ID}.yaml"
+            self.study = {
+                **design,
+                "study_id": payload["study_id"],
+                "status": "draft",
+                "revision_num": 1,
+                "current_step": 3 if design else 1,
+                "owner_user": USER,
+                "subject": payload["subject"],
+                "assistant_session_id": payload["assistant_session_id"],
+            }
+        else:
+            assert (
+                path == f"{STUDIES}/{ID}/revisions"
+                and payload["expected_revision"] == self.study["revision_num"]
+            )
+            self.study.update({k: v for k, v in payload.items() if k != "expected_revision"})
+            self.study["revision_num"] += 1
+        return {"study": deepcopy(self.study)}
+
+
+@pytest.fixture
+def run(monkeypatch):
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    parser.add_argument("--format", default="text")
+    parser.add_argument("--non-interactive", action="store_true")
+    parser.set_defaults(profile="synthetic")
+    studio.register(parser)
+
+    def invoke(client, *argv, lines=()):
+        args = parser.parse_args(argv)
+        monkeypatch.setattr(sys, "stdin", io.StringIO("".join(line + "\n" for line in lines)))
+        assert args.render is studio.render
+        return args.handler(args, client)
+
+    return invoke
+
+
+def test_vague_goal_review_create_and_reopen(run, capsys):
+    proposal = intake()
+    client = Service(proposal)
+    result = run(
+        client, "--study-id", ID, lines=[GOAL, "send", "/case split-order", "yes", "/save", f"create {ID}"]
+    )
+    assert result == {"state": "created", "studyId": ID, "revision": 1}
+    assert client.streams == [
+        {
+            "pageContext": {"pathname": "/evals", "studio": "new"},
+            "message": f"{GOAL}\nUse {ID} as the new study ID.",
+        }
+    ]
+    assert client.posts == [
+        (
+            STUDIES,
+            {
+                "study_id": ID,
+                "assistant_session_id": "sess-example",
+                "design": proposal["design"],
+                "subject": {**proposal["subject"], "redaction_checked": True},
+            },
+        )
+    ]
+    out, err = capsys.readouterr()
+    assert not out
+    for text in (
+        "Section 2, page 3.",
+        "No verified setup yet.",
+        "Required",
+        "Compare with the order ledger.",
+        "Duplicate order.",
+        "split-order",
+        "Cost unknown",
+        "Conversation saved",
+        "Unsaved proposal",
+    ):
+        assert text in err
+    for hidden in ("private-title", "private-delta", "private-tool", "excluded-inventory"):
+        assert hidden not in err
+    assert run(client, "resume", ID, lines=["/save", "/quit"]) == {"state": "closed", "unsaved": False}
+    err = capsys.readouterr().err
+    assert "Last reply" in err and client.reply in err and "no unsaved proposal" in err
+    assert len(client.streams) == len(client.posts) == 1
+
+
+def test_document_selection_and_registered_examples(run, capsys):
+    draft = intake()
+    draft["subject"].update(example_ids=["trace-8", "session-1"], example_source="summary")
+    doc = '{"case":"Example ID: private-attachment", "amount": 25.00, "amount": 36.00}\r\n'
+    with TemporaryDirectory(dir=Path(__file__).parent) as folder:
+        path = Path(folder) / "cases.json"
+        path.write_bytes(doc.encode("utf-8-sig"))
+        args = [
+            "--file",
+            str(path),
+            "--example-id",
+            "trace-8",
+            "--example",
+            "trace-8",
+            "--example-id",
+            "session-1",
+        ]
+        client = Service(draft)
+        assert run(client, *args, lines=["yes"])["state"] == "declined"
+        assert not client.streams and not client.posts
+        result = run(client, *args, lines=["share document", "", "send", "/save", f"create {ID}"])
+    assert result["state"] == "created"
+    (request,) = client.streams
+    assert request["studyDocument"] == {"name": "cases.json", "text": doc}
+    assert request["studyExampleIds"] == ["trace-8", "session-1"]
+    assert "private-attachment" not in request["message"] and "private-attachment" not in str(client.posts)
+    err = capsys.readouterr().err
+    assert "25.00" in err and "36.00" in err and str(path) not in err
+    assert err.index("Local document preview") < err.index("share document") < err.index("paid Studio turn")
+
+
+def test_declining_or_plain_chat_cannot_create(run):
+    client = Service(intake())
+    assert run(client, lines=[GOAL, "yes"])["state"] == "declined"
+    assert not client.streams
+    assert run(client, lines=[GOAL, "send", "save", "yes", "/save", "yes"])["state"] == "declined"
+    assert len(client.streams) == 1 and not client.posts
+
+
+@pytest.mark.parametrize("flag", [["--non-interactive"], ["--format", "json"]])
+def test_no_paid_or_local_content_in_automation(run, flag, capsys):
+    client = Service(study=saved())
+    decision = run(client, *flag, "--file", "/nonexistent/private.csv", "--example-id", "example-2")
+    assert decision["state"] == "review" and "private" not in json.dumps(decision)
+    assert client.gets == []
+    status = run(client, *flag, "resume", ID)
+    assert status["revision"] == 8 and status["studyId"] == ID and "nextAction" in status
+    assert SESSION not in client.gets and not client.streams and not client.posts
+    assert "sess-example" not in json.dumps(status) and GOAL not in json.dumps(status)
+    assert capsys.readouterr() == ("", "")
+
+
+def test_resume_edited_criteria_syncs_the_linked_fields_only(run, capsys):
+    study = saved()
+    proposed = revised(study)
+    client = Service(proposed, study=study)
+    result = run(
+        client,
+        "resume",
+        ID,
+        lines=[
+            "Be precise about order IDs.",
+            "send",
+            "/edit fail C1 A shipment ID replaces an order ID.",
+            "/save",
+            f"save {ID} r8",
+        ],
+    )
+    assert result == {"state": "saved", "studyId": ID, "revision": 9}
+    (request,) = client.streams
+    assert request == {
+        "pageContext": {"pathname": "/evals", "studio": {"studyId": ID, "step": 3, "revision": 8}},
+        "sessionId": "sess-example",
+        "expectedLastMessageId": "assistant-0",
+        "message": "Be precise about order IDs.",
+    }
+    ((path, patch),) = client.posts
+    assert path == f"{STUDIES}/{ID}/revisions"
+    assert set(patch) == {"purpose_brief", "value_card", "metrics", "expected_revision", "current_step"}
+    assert patch["expected_revision"] == 8
+    assert patch["value_card"]["claims"][0]["falsifier_rule"] == "A shipment ID replaces an order ID."
+    assert (
+        patch["metrics"][0]["description"]
+        == patch["purpose_brief"]["pillars"][0]["description"]
+        == (proposed["payload"]["claims"][0]["claim_text"])
+    )
+    output = capsys.readouterr().err
+    assert "value_card.claims[0].claim_text" in output and '"before"' in output and '"after"' in output
+
+
+def test_local_manual_edit_without_model_or_linked_conversation(run):
+    original = {**saved(), "assistant_session_id": None}
+    client = Service(study=original)
+    result = run(
+        client,
+        "resume",
+        ID,
+        lines=[
+            "/edit pass C1 Keep each order exactly once.",
+            "/edit pass C2 Never use this.",
+            "/save",
+            f"save {ID} r8",
+        ],
+    )
+    assert result["revision"] == 9 and not client.streams and SESSION not in client.gets
+    assert client.posts[0][1]["metrics"][0]["description"] == "Keep each order exactly once."
+    assert "assistant_session_id" not in client.posts[0][1]
+
+
+def test_multiturn_design_projects_only_visible_context_and_pins_examples(run):
+    draft = intake()
+    draft["subject"].update(example_ids=["case-3"], example_source="summary")
+    client = Service(draft, None)
+    result = run(
+        client,
+        lines=[
+            "Example ID: case-3",
+            "send",
+            "/edit evidence Revised citation.",
+            "/edit attempts 2",
+            "/edit goal Retain unique orders.",
+            "/edit case split-order Check duplicate shipments.",
+            "/edit pass C1 A row per unique order.",
+            "Why is this a useful baseline?",
+            "send",
+            "/save",
+            f"create {ID}",
+        ],
+    )
+    assert result["state"] == "created"
+    first, second = client.streams
+    assert first["studyExampleIds"] == second["studyExampleIds"] == ["case-3"]
+    assert second["sessionId"] == "sess-example"
+    assert "expectedLastMessageId" not in first
+    assert second["expectedLastMessageId"] == "assistant-1"
+    assert second["studyDraft"] == {
+        "mode": "current",
+        "attempts": 2,
+        "execution": intake()["readiness"]["execution"],
+        "goal": "Retain unique orders.",
+        "checks": [
+            {
+                "name": "unique_rows",
+                "description": "A row per unique order.",
+                "required": True,
+                "verify": "Compare with the order ledger.",
+                "fail": "Duplicate order.",
+            }
+        ],
+        "tasks": [
+            {
+                "slug": "split-order",
+                "work": "bug fix",
+                "checks": ["unique_rows"],
+                "goal": "Check duplicate shipments.",
+            }
+        ],
+    }
+    assert "Revised citation." not in str(second) and "excluded-inventory" not in str(second)
+    design = client.posts[0][1]["design"]
+    assert design["value_card"]["planned_attempts"] == design["arms_plan"]["attempts"] == 2
+    assert design["purpose_brief"]["citations"][0]["ref"] == "Revised citation."
+    assert draft == {**intake(), "subject": draft["subject"]}  # Local edits do not mutate the SSE payload.
+
+
+@pytest.mark.parametrize(
+    "reason", ["wrong_id", "persisted", "examples", "redaction", "proof", "extra", "secret"]
+)
+def test_unrelated_or_unreviewable_intake_never_written(run, reason, capsys):
+    proposal = intake()
+    if reason == "wrong_id":
+        proposal["studyId"] = "different"
+    elif reason == "persisted":
+        proposal["persisted"] = True
+    elif reason == "examples":
+        proposal["subject"]["example_ids"] = ["invented"]
+    elif reason == "redaction":
+        proposal["subject"]["redaction_checked"] = True
+    elif reason == "proof":
+        proposal["design"]["claims_matrix"]["rows"][0]["proof_status"] = {"good": True}
+    elif reason == "extra":
+        proposal["design"]["study_lock_digest"] = "f" * 64
+    else:
+        proposal["design"]["purpose_brief"]["citations"][0]["ref"] = "password=private-marker"
+    client = Service(proposal)
+    with pytest.raises(CliError) as caught:
+        run(client, "--study-id", ID, lines=[GOAL, "send", "/save", f"create {ID}"])
+    assert not client.posts
+    assert "private-marker" not in str(caught.value) + capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"studyId": "other"},
+        {"expectedRevision": 7},
+        {"expectedRevision": True},
+        {"step": 2},
+        {"field": "arms_plan"},
+        {"before": None},
+        {"persisted": 0},
+        {"proposedTasks": {"rows": []}},
+        {"proposalKind": "draft_proposal"},
+    ],
+)
+def test_step_identity_preconditions(run, change):
+    study = saved()
+    client = Service({**revised(study), **change}, study=study)
+    with pytest.raises(CliError, match="proposal"):
+        run(client, "resume", ID, lines=["Revise it.", "send", "/save", f"save {ID} r8"])
+    assert not client.posts
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        "attempts",
+        "claim_id",
+        "sequence_order",
+        "pre_registered_claim",
+        "ground_truth_source",
+        "caveat",
+        "metric",
+        "pillar",
+        "rule",
+        "mapping",
+        "lookup",
+        "proof",
+        "source",
+        "locks",
+        "noop",
+    ],
+)
+def test_incompatible_criteria_do_not_break_existing_links(run, bad):
+    study = saved()
+    proposal = revised(study)
+    row = study["claims_matrix"]["rows"][0]
+    if bad == "attempts":
+        proposal["payload"]["planned_attempts"] = 4
+    elif bad == "caveat":
+        del proposal["payload"]["non_productivity_caveat"]
+    elif bad == "metric":
+        study["metrics"][0]["description"] = "An unrelated condition"
+    elif bad == "pillar":
+        study["purpose_brief"]["pillars"][0]["title"] = "changed"
+    elif bad == "rule":
+        row["gating_reward_rule"] = "unique_rows == 0"
+    elif bad == "mapping":
+        row["claims_covered"] = ["C2"]
+    elif bad == "source":
+        row["origin"] = "from_session"
+    elif bad == "lookup":
+        row["lookup"] = {"source": "Another rule"}
+    elif bad == "proof":
+        row["proof_status"] = {"good": True}
+    elif bad == "locks":
+        study["value_card_digest"] = "a" * 64
+    elif bad == "noop":
+        proposal["payload"] = proposal["before"]
+    else:
+        proposal["payload"]["claims"][0][bad] = "changed"
+    client = Service(proposal, study=study)
+    with pytest.raises(CliError):
+        run(client, "resume", ID, lines=["Change one condition.", "send", "/save", f"save {ID} r8"])
+    assert not client.posts
+
+
+@pytest.mark.parametrize("mode", ["stale", "access", "different_body", "changed_session"])
+def test_recheck_after_action_specific_review(run, mode):
+    study = saved()
+    client = Service(revised(study), study=study)
+    original = client.get
+
+    def change_after_review(path, params=None):
+        # A third history read follows resume and pre-send, then the save checks again.
+        if client.gets.count(SESSION) == 3:
+            if mode == "stale":
+                study["revision_num"] += 1
+            elif mode == "access":
+                client.can_edit = False
+            elif mode == "different_body":
+                study["purpose_brief"]["summary"] = "Something else."
+            else:
+                client.history += pair(6, "Changed", "Revised elsewhere.")
+        return original(path)
+
+    client.get = change_after_review
+    with pytest.raises(CliError, match="changed"):
+        run(client, "resume", ID, lines=["Revise it.", "send", "/save", f"save {ID} r8"])
+    assert len(client.streams) == 1 and not client.posts
+
+
+@pytest.mark.parametrize(
+    "mode", ["conflict", "drop", "different_revision", "different_case", "different_owner"]
+)
+def test_missing_or_mismatched_save_receipt_is_not_retried(run, mode):
+    client = Service(intake())
+    post = client.post
+
+    def interrupted(path, payload):
+        response = post(path, payload)
+        if mode == "conflict":
+            raise HttpError(409)
+        if mode == "drop":
+            raise CliError("Network error")
+        if mode == "different_revision":
+            response["study"]["revision_num"] = 4
+        if mode == "different_owner":
+            response["study"]["owner_user"] = "another@example.org"
+        if mode == "different_case":
+            response["study"]["claims_matrix"]["rows"][0]["prompt_goal"] = "Changed"
+        return response
+
+    client.post = interrupted
+    with pytest.raises(CliError, match="studio resume"):
+        run(client, lines=[GOAL, "send", "/save", f"create {ID}"])
+    assert len(client.posts) == 1
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "truncated",
+        "duplicate_done",
+        "late_error",
+        "no_session",
+        "second_session",
+        "bad_role",
+        "admin",
+        "wrong_context",
+        "multiple",
+        "mismatched_done",
+        "stream_failed",
+        "embedded",
+    ],
+)
+def test_incomplete_or_ambiguous_stream_never_yields_an_action(run, mode, capsys):
+    client = Service(intake())
+    stream = client.stream
+
+    def malformed(path, payload):
+        frames = list(stream(path, payload))
+        if mode == "truncated":
+            frames.pop()
+        elif mode == "duplicate_done":
+            frames.append(frames[-1])
+        elif mode == "late_error":
+            frames.append({"type": "error", "error": "private-marker"})
+        elif mode == "no_session":
+            frames.pop(0)
+        elif mode == "second_session":
+            frames.insert(1, frames[0])
+        elif mode == "bad_role":
+            frames[-1]["message"]["role"] = "user"
+        elif mode == "admin":
+            frames[-2] = {"type": "draft_proposal", "proposal": {"proposalToken": "private-marker"}}
+        elif mode == "wrong_context":
+            frames[-2]["type"] = "study_step_proposal"
+        elif mode == "multiple":
+            frames.insert(-1, frames[-2])
+        elif mode == "mismatched_done":
+            frames[-1]["sessionId"] = "sess-other"
+        elif mode == "embedded":
+            frames[-1]["message"]["studyProposals"] = [intake()]
+        yield from frames
+        if mode == "stream_failed":
+            raise CliError("private-marker")
+
+    client.stream = malformed
+    with pytest.raises(CliError, match="complete") as caught:
+        run(client, lines=[GOAL, "send", "/save", f"create {ID}"])
+    assert len(client.streams) == 1 and not client.posts
+    output = capsys.readouterr().err
+    assert "private-marker" not in output + str(caught.value) and "Conversation saved" not in output
+
+
+@pytest.mark.parametrize(
+    "mode", ["missing", "forbidden", "session", "message", "reply", "id", "prefix", "extra"]
+)
+def test_done_is_not_a_durable_conversation_receipt(run, mode, capsys):
+    study = saved()
+    client = Service(revised(study), study=study)
+    get = client.get
+
+    def unreliable(path, params=None):
+        data = get(path)
+        if path == SESSION and client.streams:
+            if mode == "missing":
+                raise HttpError(404)
+            if mode == "forbidden":
+                raise HttpError(403)
+            if mode == "session":
+                data["sessionId"] = "sess-other"
+            if mode == "message":
+                data["messages"][-2]["text"] = "different"
+            if mode == "reply":
+                data["messages"][-1]["text"] = "different"
+            if mode == "id":
+                data["messages"][-1]["id"] = "different"
+            if mode == "prefix":
+                data["messages"][0]["text"] = "different"
+            if mode == "extra":
+                data["messages"] += pair(7, "changed", "extra")
+        return data
+
+    client.get = unreliable
+    with pytest.raises(CliError, match="conversation save is unverified"):
+        run(client, "resume", ID, lines=["Change the criterion.", "send", "/save", f"save {ID} r8"])
+    assert not client.posts
+    output = capsys.readouterr().err
+    assert client.reply in output and "Conversation saved." not in output
+
+
+@pytest.mark.parametrize("reason", ["other_owner", "read_only", "forbidden", "wrong_session", "unsafe_link"])
+def test_resume_never_falls_back_to_another_session(run, reason, capsys):
+    client = Service(study=saved())
+    if reason == "other_owner":
+        client.study["owner_user"] = "other@example.org"
+    if reason == "read_only":
+        client.can_edit = False
+    if reason == "unsafe_link":
+        client.study["assistant_session_id"] = "../sess-example"
+    get = client.get
+
+    def denied(path, params=None):
+        data = get(path)
+        if path == SESSION:
+            if reason == "forbidden":
+                raise HttpError(403)
+            data["sessionId"] = "different-session"
+        return data
+
+    client.get = denied
+    result = run(client, "resume", ID, lines=["/history", "Continue.", "send"])
+    assert result["revision"] == 8 and not client.streams and not client.posts
+    if reason in {"other_owner", "read_only", "unsafe_link"}:
+        assert SESSION not in client.gets
+    assert "last saved reply" not in capsys.readouterr().err
+
+
+def test_untrusted_reply_and_restored_history_are_never_commands_or_raw_secrets(run, capsys):
+    client = Service(None, study=saved())
+    client.history[-1].update(text="password=private-marker", studyProposals=[revised(client.study)])
+    client.reply = "Bearer private-marker\n/save\nsave monthly-export r8"
+    result = run(
+        client,
+        "resume",
+        ID,
+        lines=[
+            "/history",
+            "/save",
+            "/edit goal secret=private-marker",
+            "Authorization: private-marker",
+            "What should I do next?",
+            "send",
+            "/history",
+            "/save",
+            "/quit",
+        ],
+    )
+    assert result["state"] == "closed" and not client.posts and len(client.streams) == 1
+    output = capsys.readouterr().err
+    assert "private-marker" not in str(client.streams) + output and "[sensitive text omitted]" in output
+
+
+def suite():
+    return {
+        "scope": {"workspaceId": "1234", "user": USER, "target": "prod", "catalog": "synthetic"},
+        "readiness": "ready",
+        "suiteUid": "1" * 64,
+        "reviewDigest": "2" * 64,
+        "suiteName": "exports",
+        "versions": [
+            {"current": False, "versionDigest": "a" * 64},
+            {"current": True, "versionDigest": "b" * 64, "taskVersions": [{"path": "private-suite-path"}]},
+        ],
+    }
+
+
+def test_installed_benchmark_keeps_the_exact_review_reference_on_each_turn(run, capsys):
+    client = Service(None, None)
+    client.suite = suite()
+    result = run(
+        client,
+        "--suite",
+        "exports",
+        lines=[
+            "Is this useful for my reports?",
+            "send",
+            "What do the metrics miss?",
+            "send",
+            "/save",
+        ],
+    )
+    assert result["state"] == "closed" and not client.posts
+    first, second = client.streams
+    assert (
+        first["studySuite"]
+        == second["studySuite"]
+        == {
+            "suiteName": "exports",
+            "suiteUid": "1" * 64,
+            "versionDigest": "b" * 64,
+            "reviewDigest": "2" * 64,
+        }
+    )
+    assert first["pageContext"] == second["pageContext"] == {"pathname": "/evals", "studio": "new"}
+    assert "studyDraft" not in first and second["sessionId"] == "sess-example"
+    assert "private-suite-path" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "mode", ["not_ready", "duplicate", "different_user", "different_workspace", "digest", "proposal"]
+)
+def test_do_not_substitute_a_design_for_an_installed_benchmark(run, mode):
+    client = Service(intake())
+    client.suite = suite()
+    if mode == "not_ready":
+        client.suite["readiness"] = "unproven"
+    if mode == "duplicate":
+        client.suite["versions"][0]["current"] = True
+    if mode == "different_user":
+        client.suite["scope"]["user"] = "other@example.org"
+    if mode == "different_workspace":
+        client.suite["scope"]["workspaceId"] = "222"
+    if mode == "digest":
+        client.suite["reviewDigest"] = "a"
+    with pytest.raises(CliError):
+        run(client, "--suite", "exports", lines=["What can I learn?", "send", "/save", f"create {ID}"])
+    assert len(client.streams) == (1 if mode == "proposal" else 0) and not client.posts
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        ["--study-id", "../other"],
+        ["--suite", "UPPER"],
+        ["--example-id", "other/evil"],
+        ["--study-id", ID, "resume", ID],
+        ["--file", "first.md", "--file", "second.md"],
+        ["--suite", "other", "resume", ID],
+        [item for i in range(101) for item in ("--example-id", f"case-{i}")],
+    ],
+)
+def test_invalid_selection_is_local_only(run, arguments):
+    client = Service()
+    with pytest.raises(CliError) as caught:
+        run(client, *arguments)
+    assert caught.value.code == 2 and not (client.gets or client.posts or client.streams)
+
+
+def test_paste_including_slash_commands_is_just_text(run):
+    proposal = intake()
+    proposal["subject"].update(example_ids=["t-123"], example_source="summary")
+    client = Service(proposal)
+    pasted = ["One report.", "", "Example ID: t-123", "/save", f"create {ID}"]
+    result = run(client, lines=["/paste", *pasted, "/end", "send", "/quit"])
+    assert result == {"state": "closed", "unsaved": True}
+    assert not client.posts
+    (request,) = client.streams
+    assert request["message"] == "\n".join(pasted) and request["studyExampleIds"] == ["t-123"]
+
+
+def test_payload_and_paste_limits_in_utf8(run):
+    client = Service(None)
+    limit = "合" * 2730 + "ab"
+    run(client, lines=[limit + "x", "/paste", limit + "x", "/end", limit, "send", "/quit"])
+    (request,) = client.streams
+    assert request["message"] == limit
+
+
+def test_resume_with_evidence_reads_only_until_a_message_and_can_detach(run):
+    client = Service(None, None, study=saved())
+    with TemporaryDirectory(dir=Path(__file__).parent) as folder:
+        path = Path(folder) / "notes.md"
+        path.write_text("Monthly report.")
+        args = ["--example-id", "t1", "resume", ID, "--file", str(path), "--example-id", "t2"]
+        run(client, *args, lines=["share document", "/quit"])
+        assert not (client.posts or client.streams)
+        run(client, *args, lines=["share document", "Check this.", "send", "/detach", "Why?", "send", "/quit"])
+        with pytest.raises(CliError, match="only once"):
+            run(client, "--file", str(path), *args)
+    first, second = client.streams
+    assert first["studyDocument"] == {"name": "notes.md", "text": "Monthly report."}
+    assert "studyDocument" not in second
+    assert first["studyExampleIds"] == second["studyExampleIds"] == ["t1", "t2"]
+
+
+def test_subject_only_creation_does_not_lock_or_ask_for_another_turn(run):
+    proposal = intake()
+    del proposal["design"], proposal["readiness"]
+    client = Service(proposal)
+    run(client, lines=[GOAL, "send", "/edit goal Fix monthly exports.", "/save", f"create {ID}"])
+    assert len(client.streams) == len(client.posts) == 1
+    payload = client.posts[0][1]
+    assert "design" not in payload and payload["subject"]["subject_ref"] == "Fix monthly exports."
+    run(client, "resume", ID, lines=["/quit"])
+    assert len(client.streams) == len(client.posts) == 1
+
+
+@pytest.mark.parametrize("step", [2, 3, 4, 5])
+def test_first_section_for_an_existing_study_is_a_revision_only(run, step):
+    original = saved()
+    field = {2: "purpose_brief", 3: "value_card", 4: "metrics", 5: "claims_matrix"}
+    original["claims_matrix"]["suite_name"] = f"envs/prod/suites/{ID}.yaml"
+    study = {
+        **original,
+        "current_step": step,
+        "assistant_session_id": None,
+        **{name: None for i, name in field.items() if i >= step},
+    }
+    if step > 3:
+        study.update(status="card_locked", value_card_digest="a" * 64)
+    proposal = {
+        "proposalKind": "study_step_proposal",
+        "studyId": ID,
+        "expectedRevision": 8,
+        "step": step,
+        "field": field[step],
+        "persisted": False,
+        "before": None,
+        "payload": original[field[step]],
+        "guardrailsChecked": ["G1", "G2", "G3", "G4", "G6"],
+    }
+    if step == 4:
+        proposal["proposedTasks"] = original["claims_matrix"]
+    client = Service(proposal, study=study)
+    result = run(client, "resume", ID, lines=["Draft the next part.", "send", "/save", f"save {ID} r8"])
+    assert result["revision"] == 9
+    assert client.streams[0]["pageContext"]["studio"]["step"] == step
+    ((path, patch),) = client.posts
+    assert path == f"{STUDIES}/{ID}/revisions" and patch["assistant_session_id"] == "sess-example"
+    assert patch[field[step]] == proposal["payload"]
+    assert "status" not in patch and "value_card_digest" not in patch
+    if step == 4:
+        assert patch["claims_matrix"] == proposal["proposedTasks"]
+
+
+def test_locked_criteria_remain_locked_for_chat_and_manual_edits(run):
+    study = {**saved(), "status": "card_locked", "value_card_digest": "a" * 64}
+    client = Service(revised(study), study=study)
+    with pytest.raises(CliError, match="locked"):
+        run(
+            client,
+            "resume",
+            ID,
+            lines=[
+                "/edit pass C1 Changed.",
+                "/save",
+                "/step 3",
+                "Change this.",
+                "send",
+                "/save",
+                f"save {ID} r8",
+            ],
+        )
+    assert len(client.streams) == 1 and not client.posts
+
+
+@pytest.mark.parametrize("bad", ["claims", "missing", "side", "rule", "proof", "citation"])
+def test_incomplete_or_unbound_combined_design_is_not_offered_for_saving(run, bad):
+    proposal = intake()
+    design = proposal["design"]
+    row = design["claims_matrix"]["rows"][0]
+    if bad == "claims":
+        row["claims_covered"] = ["C2"]
+    if bad == "missing":
+        row["required_metrics"] = ["other"]
+    if bad == "side":
+        design["metrics"][0]["kind"] = "side"
+    if bad == "rule":
+        row["gating_reward_rule"] = "unique_rows == 0"
+    if bad == "proof":
+        row["proof_status"] = {}
+    if bad == "citation":
+        design["purpose_brief"]["citations"] = []
+    client = Service(proposal)
+    with pytest.raises(CliError):
+        run(client, lines=[GOAL, "send", "/save", f"create {ID}"])
+    assert not client.posts
+
+
+def test_execution_metadata_cannot_smuggle_secrets_into_followup(run, capsys):
+    proposal = intake()
+    proposal["readiness"]["execution"] = {
+        **proposal["readiness"]["execution"],
+        "target": "token=private-marker",
+    }
+    client = Service(proposal)
+    run(client, lines=[GOAL, "send", "How do I revise it?", "/quit"])
+    assert len(client.streams) == 1
+    assert "private-marker" not in capsys.readouterr().err + str(client.streams)
+
+
+@pytest.mark.parametrize("flags", [(), ("--format", "json"), ("--non-interactive",)])
+@pytest.mark.parametrize(
+    "selection", [(), ("--suite", "exports"), ("--example-id", "trace-8"), ("--file", "x.md")]
+)
+def test_disabled_studio_refuses_before_attachment_or_review(run, flags, selection, monkeypatch, capsys):
+    client = Service()
+    client.features = ("read", "results")
+    monkeypatch.setattr(studio, "read_document", lambda *_: pytest.fail("Opened a disabled attachment"))
+    with pytest.raises(CliError, match="disabled"):
+        run(client, *flags, *selection, lines=["share document", GOAL, "send"])
+    assert not (client.gets or client.streams or client.posts)
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("flags", [(), ("--format", "json")])
+def test_disabled_resume_keeps_public_status_only(run, flags, monkeypatch, capsys):
+    client = Service(study=saved())
+    client.features = ()
+    monkeypatch.setattr(studio, "read_document", lambda *_: pytest.fail("Opened a disabled attachment"))
+    status = run(
+        client, *flags, "resume", ID, "--file", "x.md", "--example-id", "trace-8", lines=[GOAL, "send"]
+    )
+    assert status["revision"] == 8 and status["studyId"] == ID
+    assert SESSION not in client.gets and not (client.streams or client.posts)
+    assert "paid Studio turn" not in capsys.readouterr().err
+
+
+def test_disabled_during_review_blocks_the_next_stream(run, monkeypatch):
+    client = Service(None)
+
+    def disable(*_):
+        client.features = ()
+
+    monkeypatch.setattr(studio, "_review_turn", disable)
+    with pytest.raises(CliError, match="disabled"):
+        run(client, lines=[GOAL])
+    assert not (client.streams or client.posts)
+
+
+def test_each_continuation_passes_only_its_verified_last_reply_and_version(run):
+    client = Service(None, None, study=saved())
+    get = client.get
+
+    def versioned(path):
+        data = get(path)
+        if path == SESSION:
+            data["historyVersion"] = str(len(client.streams)) * 64
+        return data
+
+    client.get = versioned
+    run(client, "resume", ID, lines=["Why?", "send", "What else?", "send", "/quit"])
+    for i, payload in enumerate(client.streams):
+        assert payload["expectedLastMessageId"] == f"assistant-{i}"
+        assert payload["expectedHistoryVersion"] == str(i) * 64
+        assert "last saved reply" not in json.dumps(payload)
+    assert len(client.streams) == 2
+
+
+def test_replaced_session_with_same_last_message_refuses_preflight(run):
+    client = Service(study=saved())
+    get = client.get
+
+    def replaced(path):
+        data = get(path)
+        if path == SESSION:
+            data["historyVersion"] = str(client.gets.count(SESSION)) * 64
+        return data
+
+    client.get = replaced
+    with pytest.raises(CliError, match="conversation changed"):
+        run(client, "resume", ID, lines=["Continue.", "send"])
+    assert not (client.streams or client.posts)

@@ -4,6 +4,7 @@ its checkout builds, byte for byte: cap-deploy builds from releases, which have 
 
 import hashlib
 import io
+import json
 import os
 import subprocess
 import sys
@@ -11,6 +12,7 @@ import tarfile
 import zipfile
 
 import pytest
+import yaml
 
 import build_wheel
 from conftest import REPO
@@ -160,6 +162,133 @@ def test_release_exclusions_are_root_scoped_and_kit_tasks_are_opt_in(tmp_path, k
     if not kit_tests:
         with pytest.raises(SystemExit, match="kit-tests"):
             build_wheel.build(rel, tmp_path / "dev", kit_tests=True)
+
+
+APP = "bundles/admin/app/"
+PACKAGE_FILES = ("package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.json")
+
+
+@pytest.mark.parametrize("kit_tests", [False, True])
+def test_studio_only_is_a_separate_release_of_the_same_kit(tmp_path, kit_tests):
+    common = {
+        **BASE, **KIT_FILES,
+        "bundles/admin/resources/app.yml": "app permissions",
+        "bundles/evals/resources/jobs.yml": "governed jobs",
+        "bundles/telemetry/databricks.yml": "telemetry",
+        "infra/terraform/workspace/main.tf": "grants",
+        "ops/cap_kit_ops/deploy.py": "deploy",
+        "clients/harnessops/client/example.py": "cli",
+        APP + "server/server.ts": "auth and routes",
+        APP + "server/build-guard.ts": "guard",
+        APP + "server/assistant/skills/example/SKILL.md": "instructions",
+        APP + "server/assistant/study-task-verifier.json": "{}",
+        APP + "shared/build-guard.ts": "contract",
+        APP + "config/queries/gate_results.obo.sql": "SELECT 1",
+        **{APP + name: (REPO / APP / name).read_text() for name in
+           ("tsconfig.server.json", "tsconfig.shared.json", "tsdown.server.config.ts")},
+    }
+    full = {
+        APP + "client/index.html": "full",
+        APP + "client/src/App.tsx": "react",
+        APP + "client/public/icon.png": "icon",
+        APP + "client/dist/index.html": "stale",
+        APP + "public/index.html": "stale",
+        APP + "tsconfig.client.json": "{}",
+        APP + "shared/appkit-types/analytics.d.ts": "UI types",
+        **{APP + name: (REPO / APP / name).read_text() for name in PACKAGE_FILES},
+    }
+    api = {APP + name: (REPO / APP / "studio-only" / name).read_text() for name in PACKAGE_FILES}
+    profile = {APP + "studio-only/" + name: api[APP + name] for name in PACKAGE_FILES}
+    repo = committed(tmp_path / "repo", files={**common, **full, **profile})
+    (repo / APP / "studio-only/package.json").write_text("uncommitted change")
+    (repo / APP / "server/extra.ts").write_text("untracked")
+    sha, standard, _ = build_wheel.write_release(repo, tmp_path / "full.zip", "HEAD", kit_tests=kit_tests)
+    archive = tmp_path / "studio.zip"
+    cli = [sys.executable, build_wheel.__file__]
+    args = [*cli, "--repo", str(repo), "--write-release", str(archive), "--commit", sha, "--studio-only"]
+    subprocess.run(args + (["--kit-tests"] if kit_tests else []), check=True, capture_output=True)
+    studio = (tmp_path / "studio.manifest.sha256").read_text().split()[0]
+    assert studio != standard
+    _, again, _ = build_wheel.write_release(repo, tmp_path / "again.zip", "HEAD", studio_only=True, kit_tests=kit_tests)
+    assert studio == again and archive.read_bytes() == (tmp_path / "again.zip").read_bytes()
+
+    wheels = []
+    for variant, digest, package in (("full", standard, full), ("studio", studio, api)):
+        folder = tmp_path / variant
+        subprocess.run([*cli, "--verify-release", str(tmp_path / f"{variant}.zip"), "--expect", digest, "--into", str(folder)],
+                       check=True, capture_output=True)
+        assert (folder / "COMMIT").read_text() == sha + "\n"
+        expected = {**common, **package, "COMMIT": sha + "\n"}
+        if not kit_tests:
+            for name in KIT_FILES:
+                del expected[name]
+        assert {p: (folder / p).read_text() for p, _, _ in build_wheel.read_manifest(folder)} == expected
+        wheels.append(build_wheel.build(folder, tmp_path / f"{variant}-wheel", kit_tests).read_bytes())
+    assert wheels[0] == wheels[1]
+    with pytest.raises(SystemExit, match="isn't the release's published"):
+        build_wheel.verify_release(tmp_path / "studio", standard)
+    (tmp_path / "studio" / APP / "package.json").write_text(full[APP + "package.json"])
+    with pytest.raises(SystemExit, match="package.json doesn't match MANIFEST"):
+        build_wheel.verify_release(tmp_path / "studio", studio)
+
+
+def test_missing_client_never_selects_standalone_and_an_old_commit_cannot_build_it(tmp_path):
+    repo = committed(tmp_path / "repo", {**BASE, APP + "package.json": "{}"})
+    archive = tmp_path / "release.zip"
+    with pytest.raises(SystemExit, match="client/index.html required for the full app"):
+        build_wheel.write_release(repo, archive, "HEAD")
+    with pytest.raises(SystemExit, match="requires a commit with the standalone app package"):
+        build_wheel.write_release(repo, archive, "HEAD", studio_only=True)
+    assert not archive.exists()
+
+
+@pytest.mark.parametrize("args", [[], ["--out", "dist"], ["--verify-release", "release.zip", "--expect", "0" * 64]])
+def test_studio_only_is_a_release_writer_option(tmp_path, args):
+    run = subprocess.run([sys.executable, build_wheel.__file__, "--studio-only", *args], cwd=tmp_path, capture_output=True, text=True)
+    assert run.returncode == 2 and "--studio-only goes with --write-release only" in run.stderr
+
+
+def test_studio_package_reuses_the_server_build_and_pinned_dependencies():
+    app = REPO / APP
+    studio = app / "studio-only"
+    full = json.loads((app / "package.json").read_text())
+    api = json.loads((studio / "package.json").read_text())
+    assert api["harnessopsStudioOnly"] is True and "harnessopsStudioOnly" not in full
+    assert api["scripts"] == {"build": full["scripts"]["build:server"], "start": full["scripts"]["start"]}
+    assert "build:client" in full["scripts"]["build"]
+    assert json.loads((studio / "tsconfig.json").read_text())["references"] == [{"path": "./tsconfig.server.json"}]
+    for field in ("name", "main", "type", "packageManager", "overrides"):
+        assert api[field] == full[field]
+    workspace = yaml.safe_load((app / "pnpm-workspace.yaml").read_text())
+    del workspace["allowBuilds"]["@databricks/appkit-ui"]
+    assert yaml.safe_load((studio / "pnpm-workspace.yaml").read_text()) == workspace
+
+    # The standalone lockfile is the reachable subset of the full lockfile, including optional/platform-specific packages.
+    source = yaml.safe_load((app / "pnpm-lock.yaml").read_text())
+    locked = yaml.safe_load((studio / "pnpm-lock.yaml").read_text())
+    for field in ("lockfileVersion", "settings", "overrides"):
+        assert locked[field] == source[field]
+    pending = []
+    for kind in ("dependencies", "devDependencies", "optionalDependencies"):
+        deps = locked["importers"]["."][kind]
+        assert {name: spec["specifier"] for name, spec in deps.items()} == api[kind]
+        for name, spec in deps.items():
+            assert api[kind][name] == full[kind][name] and spec == source["importers"]["."][kind][name]
+            pending.append(f"{name}@{spec['version']}")
+    seen = set()
+    while pending:
+        key = pending.pop()
+        if key in seen:
+            continue
+        seen.add(key)
+        info = source["snapshots"][key]
+        assert locked["snapshots"][key] == info
+        for kind in ("dependencies", "optionalDependencies"):
+            for name, version in info.get(kind, {}).items():
+                pending.append(version if version in source["snapshots"] else f"{name}@{version}")
+    assert set(locked["snapshots"]) == seen
+    assert locked["packages"] == {k: source["packages"][k] for k in {s.partition("(")[0] for s in seen}}
+    assert not any(k.startswith(("react@", "react-dom@", "@databricks/appkit-ui@", "@vitejs/plugin-react@")) for k in locked["packages"])
 
 
 @pytest.mark.parametrize("kit_tests", [False, True])

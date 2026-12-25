@@ -2,6 +2,7 @@
 // - POST /api/cc/draft/adopt            -> one-click Step 5 benchmark adoption
 // - POST /api/cc/draft/promote-baseline -> one-click Evals baseline promotion
 // - GET  /api/cc/draft/runs/:run        -> OBO-gated run watcher scoped strictly to cap-draft-change
+// - GET  /api/cc/draft/changes/:changeId/runs/:run -> read-only Studio installation status
 //
 // Identity & grant boundaries:
 // - Every route gates strictly inside asUser(req, ...) first (SELECT current_user() + readInstallRecord +
@@ -16,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import type { Application, Request, Response } from 'express';
 import { AGENT_NATIVE_OWNERSHIP_SPEC } from '../shared/agent-native-ownership';
 import { MAX_BATCH_IMPORT_TASKS } from '../shared/benchmark-types';
+import { canonicalJsonStringify } from '../shared/study-types';
 import { loadPricesAsUser } from './benchmarks';
 import { isValidChangeId, runParams, runState, stepsOf, type Step } from './change-binding';
 import {
@@ -5505,6 +5507,64 @@ export interface LaunchedDraftRun {
   changeUrl: string;
 }
 
+const STUDIO_BATCH_CHANGE = /^chg-batch-[a-f0-9]{48}$/;
+
+function unmatchedDraft() {
+  return new DraftRefused(
+    'Could not verify one benchmark draft run for this change and signed-in user.',
+    409,
+    'Check the existing draft in Change sets before continuing.'
+  );
+}
+
+// runParams intentionally flattens duplicates for the general watcher. An
+// installation must have a single unambiguous value for each binding.
+function draftParameter(run: Json, name: string) {
+  const entries: unknown[] = Array.isArray(run.job_parameters) ? run.job_parameters : [];
+  const matches = entries.filter(isObj).filter((p) => p.name === name);
+  if (matches.length !== 1 || run.next_page_token) return;
+  const item = matches[0];
+  const value = item.value ?? item.default;
+  if (typeof value !== 'string' || (item.default && item.default !== value)) return;
+  return value;
+}
+
+function matchesInstallation(run: Json, jobId: number, user: string, changeId: string) {
+  return (
+    run.job_id === jobId &&
+    draftParameter(run, 'by') === user &&
+    draftParameter(run, 'action') === 'draft_benchmark_task' &&
+    draftParameter(run, 'change_id') === changeId
+  );
+}
+
+// A signed preview expires and can be replaced while Jobs still has the first
+// request queued. Bind the Jobs key to the actual OBO launch parameters, never
+// the preview nonce, a browser session, or a caller-supplied idempotency key.
+function benchmarkBatchKey(env: KitEnv, jobId: number, params: Record<string, string>) {
+  if (params.action !== 'draft_benchmark_task') return;
+  const edits: unknown = JSON.parse(params.edits_json);
+  if (!isObj(edits) || edits.mode !== 'import_task' || !Array.isArray(edits.tasks) || !edits.tasks.length) return;
+  const tasks: unknown[] = edits.tasks;
+  // Other drafts can intentionally change between attempts. Proven batches
+  // bind every upload to its exact file manifest and proof.
+  if (!tasks.every((item) => isObj(item) && item.proof_id && item.manifest_digest)) return;
+  const items = tasks.map(canonicalJsonStringify);
+  // Studio and the CLI derive the same change from a set of task references.
+  // Preserve ordering for other batch imports where it can affect suite edits.
+  if (STUDIO_BATCH_CHANGE.test(params.change_id)) items.sort();
+  return sha256Hex(
+    canonicalJsonStringify([
+      'cap-draft-change:proven-batch:v1',
+      env.workspaceId,
+      env.target,
+      env.catalog,
+      jobId,
+      { ...params, edits_json: { ...edits, tasks: items } },
+    ])
+  );
+}
+
 export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: DraftLauncherDeps = {}) {
   const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.kitFolder.startsWith('/') && env.warehouse !== '';
   const examplesTable = `${env.catalog}.cap_evals.benchmark_examples`;
@@ -5671,10 +5731,12 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     jobId: number,
     params: Record<string, string>
   ): Promise<{ run: number; url: string | null }> => {
+    const key = benchmarkBatchKey(env, jobId, params);
     const r = (await wrapNotSetUpOn403(() =>
       apiCall('POST', '/api/2.2/jobs/run-now', undefined, {
         job_id: jobId,
         job_parameters: params,
+        ...(key && { idempotency_token: key }),
       })
     )) as Json;
     const run = Number(r.run_id);
@@ -7632,6 +7694,106 @@ export function registerDraftRoutes(
     }
   });
 
+  async function draftReader(req: Request) {
+    const oboUserId = await asUser(req, async () => {
+      const user = await launcher.readCurrentUserObo();
+      await launcher.readRequiredInstallRecordObo();
+      return user;
+    });
+    return { oboUserId, draftJobId: await launcher.findDraftJobId() };
+  }
+
+  // The change may not exist yet if a draft confirmation reply was lost.
+  // Only an exact, unique active run can stand in for its missing receipt.
+  async function activeDraft(jobId: number, user: string, changeId: string) {
+    let found: number | null = null;
+    let token = '';
+    for (let page = 0; page < 4; page++) {
+      const result = await apiCallImpl('GET', '/api/2.2/jobs/runs/list', {
+        job_id: String(jobId),
+        active_only: 'true',
+        expand_tasks: 'true',
+        limit: '25',
+        ...(token && { page_token: token }),
+      });
+      if (!isObj(result) || (result.runs !== undefined && !Array.isArray(result.runs))) throw unmatchedDraft();
+      for (const run of (result.runs ?? []) as unknown[]) {
+        if (!isObj(run) || run.job_id !== jobId) throw unmatchedDraft();
+        const listed = draftParameter(run, 'change_id');
+        if (listed === undefined) throw unmatchedDraft();
+        if (listed !== changeId) continue;
+        if (
+          !matchesInstallation(run, jobId, user, changeId) ||
+          typeof run.run_id !== 'number' ||
+          !Number.isSafeInteger(run.run_id) ||
+          run.run_id <= 0 ||
+          found !== null
+        )
+          throw unmatchedDraft();
+        found = run.run_id;
+      }
+      if (!result.next_page_token && !result.has_more) return found;
+      if (typeof result.next_page_token !== 'string' || !result.next_page_token) throw unmatchedDraft();
+      token = result.next_page_token;
+    }
+    throw unmatchedDraft();
+  }
+
+  // Separate from the browser watcher below. Status reads must never consume
+  // either cleanup queue, including on an older deployment or a mismatched run.
+  app.get('/api/cc/draft/changes/:changeId/runs/:run', (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    return send(res, 200, async () => {
+      const { changeId, run: requested } = req.params;
+      if (
+        !STUDIO_BATCH_CHANGE.test(changeId) ||
+        (requested !== 'active' && (!/^[1-9]\d{0,15}$/.test(requested) || !Number.isSafeInteger(Number(requested))))
+      )
+        throw new DraftRefused('Invalid benchmark draft identity.', 400, 'Reopen the study to check its draft.');
+      const { oboUserId, draftJobId } = await draftReader(req);
+      const id = requested === 'active' ? await activeDraft(draftJobId, oboUserId, changeId) : Number(requested);
+      if (id === null) return { changeId, run: null, state: 'absent' };
+      const run = await apiCallImpl('GET', '/api/2.2/jobs/runs/get', { run_id: String(id) });
+      if (!isObj(run) || run.run_id !== id || !matchesInstallation(run, draftJobId, oboUserId, changeId))
+        throw unmatchedDraft();
+      const [state, result] = runState(run);
+      if (ACTIVE_STATES.includes(state)) return { changeId, run: id, state, result, changeUrl: null };
+
+      const child: unknown = Array.isArray(run.tasks) && run.tasks.length === 1 ? run.tasks[0] : null;
+      if (
+        state !== 'TERMINATED' ||
+        result !== 'SUCCESS' ||
+        !isObj(child) ||
+        child.task_key !== 'draft_change' ||
+        typeof child.run_id !== 'number' ||
+        !Number.isSafeInteger(child.run_id) ||
+        child.run_id <= 0 ||
+        child.run_id === id
+      )
+        throw unmatchedDraft();
+      const output = await apiCallImpl('GET', '/api/2.2/jobs/runs/get-output', { run_id: String(child.run_id) });
+      if (!isObj(output) || output.error || output.logs_truncated || typeof output.logs !== 'string')
+        throw unmatchedDraft();
+      const steps = stepsOf(output.logs);
+      const [draft] = steps;
+      const changeUrl = '/change-sets/' + changeId;
+      if (
+        steps.length !== 1 ||
+        draft.step !== 'draft' ||
+        draft.ok !== true ||
+        draft.action !== 'draft_benchmark_task' ||
+        draft.source !== 'uploaded_task_batch' ||
+        draft.proof_status !== 'proven' ||
+        draft.solvability_checked !== true ||
+        draft.env !== env.target ||
+        draft.id !== changeId ||
+        draft.change_url !== changeUrl
+      )
+        throw unmatchedDraft();
+      return { changeId, run: id, state, result, changeUrl };
+    });
+  });
+
   // ---- Route 3: GET /api/cc/draft/runs/:run ----
   app.get('/api/cc/draft/runs/:run', (req, res) =>
     send(res, 200, async (): Promise<DraftRunStatusResponse> => {
@@ -7644,14 +7806,7 @@ export function registerDraftRoutes(
         );
       }
 
-      // Strict OBO gate FIRST — never falls back to SP.
-      let oboUserId = '';
-      await asUser(req, async () => {
-        oboUserId = await launcher.readCurrentUserObo();
-        await launcher.readRequiredInstallRecordObo();
-      });
-
-      const draftJobId = await launcher.findDraftJobId();
+      const { oboUserId, draftJobId } = await draftReader(req);
       const run = (await databricksRequest('GET', '/api/2.2/jobs/runs/get', { run_id: runId })) as Json;
       if (!isObj(run) || run.job_id !== draftJobId) {
         throw new DraftRefused(

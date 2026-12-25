@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
@@ -181,6 +182,24 @@ interface CalReceiptFixture {
 
 type RouteHandler = (req: Request, res: Response) => unknown;
 
+function installedSuite(tasks = ['tasks/custom/orders']) {
+  const suite = 'envs/dev/suites/orders.yaml';
+  const text = 'tasks:\n' + tasks.map((task) => `  - path: ${task}\n`).join('');
+  const hash = (value: string) => createHash('sha256').update(value).digest('hex');
+  const manifest = `100644 ${hash(text)} evals/harbor/${suite}\n`;
+  return {
+    suite,
+    text,
+    manifest,
+    record: {
+      environment: TEST_ENV.target,
+      status: 'finished',
+      release: 'a'.repeat(64),
+      inputs_digest: hash(manifest),
+    },
+  };
+}
+
 function createStudyHarness(
   opts: {
     getStudy?: () => SealedFixture | null;
@@ -190,6 +209,8 @@ function createStudyHarness(
     putStudioClaim?: ActionRoutesDeps['putStudioClaim'];
     readReaderFile?: ActionRoutesDeps['readReaderFile'];
     readSuiteBytes?: ActionRoutesDeps['readSuiteBytes'];
+    installed?: ReturnType<typeof installedSuite>;
+    onStart?: () => void;
     dailySpend?: number[];
     activeRuns?: boolean[];
     loseResponse?: boolean;
@@ -208,10 +229,15 @@ function createStudyHarness(
   const runNowCalls: Array<Record<string, unknown>> = [];
   const auditInserts: Array<Record<string, string>> = [];
   const studySqlQueries: Array<{ tbl: string; statement: string; params: Record<string, string> }> = [];
+  const installed = opts.installed ?? installedSuite();
 
   const oboRunSql: SqlRunner = vi.fn((statement: string, params: Record<string, string> = {}) => {
     if (/SELECT\s+current_user\(\)/i.test(statement)) return Promise.resolve([[APPROVER]]);
     if (/is_account_group_member/i.test(statement)) return Promise.resolve([['true']]);
+    const root = '/Volumes/test_cat/cap_ops/inputs/dev/' + installed.record.inputs_digest + '/';
+    if (statement.includes(`read_files('${root}INPUTS'`)) return Promise.resolve([[installed.manifest]]);
+    if (statement.includes(`read_files('${root}evals/harbor/${installed.suite}'`))
+      return Promise.resolve([[installed.text]]);
     if (/read_files\(/i.test(statement) && /kill-switch\.json/i.test(statement)) {
       return Promise.resolve([[JSON.stringify({ killed_model_services: [] })]]);
     }
@@ -297,6 +323,7 @@ function createStudyHarness(
     }
     if (/INSERT INTO/i.test(statement)) {
       auditInserts.push(params);
+      if (params.status === 'started') opts.onStart?.();
       return Promise.resolve([]);
     }
     return Promise.resolve([]);
@@ -306,14 +333,6 @@ function createStudyHarness(
     (method: string, apiPath: string, query?: Record<string, string>, body?: unknown) => {
       if (method === 'GET' && opts.registry && apiPath.includes('/software-artifacts/'))
         return opts.registry(method, apiPath, query, body);
-      if (method === 'GET' && apiPath === '/api/2.0/workspace/export') {
-        return Promise.resolve({
-          content: Buffer.from(
-            JSON.stringify({ release: 'a'.repeat(64), status: 'applied', inputs_digest: 'b'.repeat(64) }),
-            'utf8'
-          ).toString('base64'),
-        });
-      }
       if (method === 'GET' && apiPath.startsWith('/api/2.1/unity-catalog/model-services/')) {
         return Promise.resolve({ config: { routing: { destinations: [{ name: 'models/claude-sonnet-5-5' }] } } });
       }
@@ -353,6 +372,12 @@ function createStudyHarness(
     spApiCall,
     oboApiCall: (method, path, query, body) => {
       if (path.includes('/software-artifacts/')) throw new Error('Registry metadata is unavailable OBO');
+      if (
+        method === 'GET' &&
+        path === '/api/2.0/workspace/export' &&
+        query?.path === '/Workspace/kit/.cap-deploy/install.json'
+      )
+        return Promise.resolve({ content: Buffer.from(JSON.stringify(installed.record)).toString('base64') });
       return spApiCall(method, path, query, body);
     },
     oboRunSql,
@@ -888,6 +913,190 @@ describe('Once-only Studio launches', () => {
     });
     return { putStudioClaim, saved };
   }
+
+  describe.each([
+    ['known-answer', check],
+    ['calibration', calibration],
+    ['measurement', measurement],
+  ] as const)('Installed suite for %s', (_phase, action) => {
+    function setup(onStart?: () => void) {
+      const installed = installedSuite(['tasks/custom/first', 'tasks/custom/second']);
+      const sealed = makeSealedStudy({ suite_name: installed.suite });
+      const { putStudioClaim } = storage();
+      const h = createStudyHarness({ getStudy: () => sealed, getCalibration, putStudioClaim, installed, onStart });
+      const review = () => h.callRoute(prepare, { ...action, params: { ...action.params, suite: installed.suite } });
+      return { ...h, review, installed, putStudioClaim };
+    }
+
+    it('signs the same installation and count shown on the card, without adding Job parameters', async () => {
+      const h = setup();
+      const sign = vi.spyOn(h.confirmStore, 'sign');
+      const prep = await h.review();
+      expect(prep.status, String(prep.body.error)).toBe(200);
+      const binding = {
+        installed_release: h.installed.record.release,
+        installed_inputs_digest: h.installed.record.inputs_digest,
+        task_count: 2,
+      };
+      expect(prep.body.card).toMatchObject(binding);
+      expect(sign.mock.calls[0][0].studio_installation).toStrictEqual(binding);
+      if (action.action_name === 'launch_eval_run')
+        expect(prep.body.card).toHaveProperty('cost_basis_note', expect.stringContaining('2 own-work tasks'));
+      const response = await h.callRoute(confirm, { confirm_token: prep.body.confirm_token, studio_once: true });
+      expect(response.status, String(response.body.error)).toBe(200);
+      expect(h.runNowCalls).toHaveLength(1);
+      for (const key of Object.keys(binding)) expect(h.runNowCalls[0].job_parameters).not.toHaveProperty(key);
+    });
+
+    it.each(['count', 'same count', 'task files', 'release', 'suite bytes', 'manifest bytes', 'unfinished install'])(
+      'refuses changed %s before audit or reservation, even if confirm omits studio_once',
+      async (change) => {
+        const h = setup();
+        const prep = await h.review();
+        expect(prep.status).toBe(200);
+        if (change === 'count') Object.assign(h.installed, installedSuite());
+        if (change === 'same count')
+          Object.assign(h.installed, installedSuite(['tasks/custom/first', 'tasks/custom/replacement']));
+        if (change === 'task files') {
+          // Same path, identical YAML and count. Only the installed task content changed.
+          h.installed.manifest += `100644 ${'e'.repeat(64)} evals/harbor/tasks/custom/first/task.toml\n`;
+          h.installed.record.inputs_digest = createHash('sha256').update(h.installed.manifest).digest('hex');
+        }
+        if (change === 'release') h.installed.record.release = 'f'.repeat(64);
+        if (change === 'suite bytes') h.installed.text = h.installed.text.replace('second', 'replacement');
+        if (change === 'manifest bytes') h.installed.manifest += '\n';
+        if (change === 'unfinished install') h.installed.record.status = 'started';
+        const result = await h.callRoute(confirm, { confirm_token: prep.body.confirm_token });
+        expect(result).toMatchObject({ status: 409, body: { code: 'STUDY_PLAN_DRIFT' } });
+        expect(h.auditInserts).toHaveLength(0);
+        expect(h.putStudioClaim).not.toHaveBeenCalled();
+        expect(h.runNowCalls).toHaveLength(0);
+      }
+    );
+
+    it('records a refusal if the installation changes during the final spend checks', async () => {
+      const h = setup(() => {
+        h.installed.record.release = 'e'.repeat(64);
+      });
+      const prep = await h.review();
+      const result = await h.callRoute(confirm, { confirm_token: prep.body.confirm_token, studio_once: true });
+      expect(result).toMatchObject({ status: 409, body: { code: 'STUDY_PLAN_DRIFT' } });
+      expect(h.auditInserts.map((row) => row.status)).toEqual(['started', 'refused']);
+      expect(h.auditInserts[1].error_code).toBe('STUDY_PLAN_DRIFT');
+      expect(h.putStudioClaim).not.toHaveBeenCalled();
+      expect(h.runNowCalls).toHaveLength(0);
+    });
+
+    it('blocks a change during the create-only claim without releasing the reservation', async () => {
+      const h = setup();
+      const prep = await h.review();
+      h.putStudioClaim.mockImplementationOnce(() => {
+        Object.assign(h.installed, installedSuite(['tasks/custom/first', 'tasks/custom/replacement']));
+        return Promise.resolve();
+      });
+      const result = await h.callRoute(confirm, { confirm_token: prep.body.confirm_token, studio_once: true });
+      expect(result).toMatchObject({ status: 409, body: { code: 'STUDY_PLAN_DRIFT' } });
+      expect(h.auditInserts.map((row) => row.status)).toEqual(['started', 'refused']);
+      expect(h.putStudioClaim).toHaveBeenCalledTimes(1);
+      expect(h.runNowCalls).toHaveLength(0);
+    });
+
+    it('rejects client overrides and missing, malformed or inconsistent signed installation fields', async () => {
+      const h = setup();
+      const sign = vi.spyOn(h.confirmStore, 'sign');
+      const prep = await h.review();
+      const signed = sign.mock.calls[0][0];
+      const pin = signed.studio_installation!;
+      for (const key of Object.keys(pin)) {
+        const res = await h.callRoute(confirm, { confirm_token: prep.body.confirm_token, [key]: 'override' });
+        expect(res.status).toBe(400);
+      }
+      for (const changed of [
+        undefined,
+        { ...pin, installed_inputs_digest: 'x' },
+        { ...pin, installed_release: '' },
+        { ...pin, task_count: 0 },
+      ]) {
+        const invalid = h.confirmStore.sign({ ...signed, studio_installation: changed });
+        expect((await h.callRoute(confirm, { confirm_token: invalid.confirmToken })).status).toBe(400);
+      }
+      const drift = h.confirmStore.sign({ ...signed, studio_installation: { ...pin, task_count: 3 } });
+      expect((await h.callRoute(confirm, { confirm_token: drift.confirmToken })).status).toBe(409);
+      expect(h.auditInserts).toHaveLength(0);
+      expect(h.putStudioClaim).not.toHaveBeenCalled();
+      expect(h.runNowCalls).toHaveLength(0);
+    });
+  });
+
+  it.each([
+    { environment: 'other' },
+    { status: 'started' },
+    { admin_code_at: null },
+    { inputs_digest: '' },
+    { release: 'not-an-anchor' },
+  ])('requires a completed installation for guided reviews (%j)', async (patch) => {
+    const installed = installedSuite();
+    Object.assign(installed.record, patch);
+    const h = createStudyHarness({ getStudy, getCalibration, installed });
+    for (const request of [check, calibration, measurement]) {
+      const res = await h.callRoute(prepare, request);
+      expect(res).toMatchObject({ status: 409, body: { code: 'STUDY_PLAN_DRIFT' } });
+      expect(res.body.confirm_token).toBeUndefined();
+    }
+    const manual = await h.callRoute(prepare, { action_name: check.action_name, params: check.params });
+    expect(manual.status).toBe(200);
+    expect(manual.body.card).not.toHaveProperty('installed_inputs_digest');
+    expect(h.runNowCalls).toHaveLength(0);
+  });
+
+  it('refuses a changed install while preparing a card, even for a release suite without a model cost', async () => {
+    const installed = installedSuite();
+    const h = createStudyHarness({ getStudy, installed });
+    const run = vi.mocked(h.oboRunSql).getMockImplementation()!;
+    vi.mocked(h.oboRunSql).mockImplementation((statement, params) => {
+      if (statement.includes('COALESCE(SUM(')) installed.record.inputs_digest = 'e'.repeat(64);
+      return run(statement, params);
+    });
+    const response = await h.callRoute(prepare, check);
+    expect(response.status).toBe(409);
+    expect(response.body.confirm_token).toBeUndefined();
+    expect(h.runNowCalls).toHaveLength(0);
+  });
+
+  it('rechecks shipped suite bytes against the release table, even with the same install record', async () => {
+    let bytes = readFileSync(path.join(REPO_ROOT, 'evals/harbor', DEFAULT_SUITE));
+    const h = createStudyHarness({ getStudy, getCalibration, readSuiteBytes: () => bytes });
+    const prep = await h.callRoute(prepare, measurement);
+    expect(prep.body.card).toMatchObject({ task_count: 1 });
+    bytes = Buffer.concat([bytes, Buffer.from('# changed')]);
+    const response = await h.callRoute(confirm, { confirm_token: prep.body.confirm_token, studio_once: true });
+    expect(response).toMatchObject({ status: 409, body: { code: 'STUDY_PLAN_DRIFT' } });
+    expect(h.auditInserts).toHaveLength(0);
+    expect(h.runNowCalls).toHaveLength(0);
+  });
+
+  it('requires verified suite bytes before issuing a guided card and preserves unknown-cost consent', async () => {
+    const installed = installedSuite();
+    const sealed = makeSealedStudy({ suite_name: installed.suite });
+    const h = createStudyHarness({ getStudy: () => sealed, getCalibration, installed });
+    const run = vi.mocked(h.oboRunSql).getMockImplementation()!;
+    vi.mocked(h.oboRunSql).mockImplementation((statement, params) =>
+      statement.includes('prices.yaml') ? Promise.resolve([]) : run(statement, params)
+    );
+    const request = { ...measurement, params: { ...measurement.params, suite: installed.suite } };
+    installed.text += '  - path: tasks/custom/unreviewed\n';
+    const refused = await h.callRoute(prepare, request);
+    expect(refused.status).toBe(409);
+    expect(refused.body.confirm_token).toBeUndefined();
+    Object.assign(installed, installedSuite());
+    const prep = await h.callRoute(prepare, request);
+    expect(prep.body.card).toMatchObject({ task_count: 1, estimated_cost_usd: null, requires_unknown_cost_ack: true });
+    expect((await h.callRoute(confirm, { confirm_token: prep.body.confirm_token, studio_once: true })).status).toBe(
+      400
+    );
+    expect(h.auditInserts).toHaveLength(0);
+    expect(h.runNowCalls).toHaveLength(0);
+  });
 
   describe('Controlled data comparisons', () => {
     const suite = 'envs/dev/suites/orders.yaml';

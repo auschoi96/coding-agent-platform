@@ -43,6 +43,7 @@ import {
   validateTaskPreviewQuery,
   validateUploadInput,
   verifyPreviewDigest,
+  workspaceSessionReference,
 } from './benchmark-logic';
 import { ActionRefused, verifyApproverObo } from './actions/broker';
 import { stagingUserHashOf } from './skills-staging';
@@ -146,9 +147,27 @@ export interface LoadPricesResult {
 // Include the SQL session's UTC offset so the browser can display the correct age.
 const sessionTimeSql = (expr: string) => `replace(date_format(${expr}, 'yyyy-MM-dd HH:mm:ss.SSSXXX'), ' ', 'T')`;
 
+// Keep the exact JSON projection in sync with Harbor's SESSION_TURN_JSON.
+// Only the digest leaves SQL. Include ordering keys, microseconds and nulls.
+export const SESSION_TURN_JSON =
+  "to_json(named_struct('client_session_id', client_session_id, 'request_id', request_id, " +
+  "'time_us', unix_micros(time), 'coding_agent', coding_agent, 'agent_version', agent_version, " +
+  "'destination_model', destination_model, 'prompt', prompt, 'reply', reply, " +
+  "'tool_calls', tool_calls, 'tool_results', tool_results), map('ignoreNullFields', 'false'))";
+
+// Sort fixed-width per-row digests for deterministic aggregation even on
+// different workers. collect_list deliberately retains duplicate rows.
+const turnsRevision =
+  "sha2(concat('v1|agent_turns|', sha2(current_user(), 256), '|', " +
+  `concat_ws('', sort_array(collect_list(sha2(${SESSION_TURN_JSON}, 256))))), 256)`;
+const reviewRevision = "sha2(concat('v1|session_review|', sha2(current_user(), 256), '|', sha2(inputs, 256)), 256)";
+const reviewOrder =
+  "try_cast(get_json_object(inputs, '$.last_request_at') AS TIMESTAMP) DESC NULLS LAST, " +
+  "try_cast(get_json_object(inputs, '$.queued_at') AS TIMESTAMP) DESC NULLS LAST, sha2(inputs, 256) ASC";
+
 function sessionReviewListSql(filters: string[]): string {
-  // A dataset record is a snapshot of a session. Pick the same one as Harbor's
-  // _load_session_review before filtering, and only return its metadata.
+  // A dataset record is a snapshot of a session. Pick the same one as Harbor
+  // before filtering, and only return its metadata.
   const last = "try_cast(get_json_object(inputs, '$.last_request_at') AS TIMESTAMP)";
   return (
     "SELECT get_json_object(inputs, '$.session_id') AS sid, " +
@@ -157,11 +176,10 @@ function sessionReviewListSql(filters: string[]): string {
     // Count only the turns Harbor can import. A skipped-turn marker stands
     // for omitted history. The request counter can be absent or non-numeric.
     "CAST(array_size(filter(from_json(get_json_object(inputs, '$.transcript'), 'ARRAY<STRUCT<skipped_turns:BIGINT>>'), " +
-    `t -> t IS NOT NULL AND t.skipped_turns IS NULL)) AS STRING), ${sessionTimeSql(last)} ` +
+    `t -> t IS NOT NULL AND t.skipped_turns IS NULL)) AS STRING), ${sessionTimeSql(last)}, ${reviewRevision} ` +
     "FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') IS NOT NULL " +
     "QUALIFY row_number() OVER (PARTITION BY get_json_object(inputs, '$.session_id') " +
-    `ORDER BY ${last} DESC NULLS LAST, ` +
-    "try_cast(get_json_object(inputs, '$.queued_at') AS TIMESTAMP) DESC NULLS LAST, sha2(inputs, 256) ASC) = 1" +
+    `ORDER BY ${reviewOrder}) = 1` +
     (filters.length ? ' AND ' + filters.join(' AND ') : '') +
     ` ORDER BY ${last} DESC NULLS LAST, sid ASC LIMIT 40`
   );
@@ -318,16 +336,16 @@ export async function assertExampleIdAvailable(
   }
 }
 
-// Verifies inside asUser that the signed-in person holds SELECT on the source table and that the named session exists.
-// Returns nothing from the query so no session content is ever exposed on this check.
+// Recheck the caller's access and the exact selection before creating a Job.
 export async function assertCanReadSession(
   runSql: SqlRunner,
-  opts: { sourceKind: 'agent_turns' | 'session_review'; table: string; sessionId: string }
+  opts: { sourceKind: 'agent_turns' | 'session_review'; table: string; sessionId: string; sourceRevision: string }
 ): Promise<void> {
   const statement =
     opts.sourceKind === 'agent_turns'
-      ? 'SELECT 1 FROM IDENTIFIER(:tbl) WHERE client_session_id = :sid LIMIT 1'
-      : "SELECT 1 FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') = :sid LIMIT 1";
+      ? `SELECT ${turnsRevision} FROM IDENTIFIER(:tbl) WHERE client_session_id = :sid GROUP BY client_session_id`
+      : `SELECT ${reviewRevision} FROM IDENTIFIER(:tbl) WHERE get_json_object(inputs, '$.session_id') = :sid ` +
+        `ORDER BY ${reviewOrder} LIMIT 1`;
   let rows: SqlCell[][];
   try {
     rows = await runSql(statement, { tbl: opts.table, sid: opts.sessionId });
@@ -338,10 +356,13 @@ export async function assertCanReadSession(
         403
       );
     }
-    throw e;
+    throw new Refused('Could not verify the reviewed session. Check access and select it again.', 503);
   }
   if (rows.length === 0) {
     throw new Refused(`The selected session was not found in ${opts.table}.`, 404);
+  }
+  if (rows.length !== 1 || rows[0].length !== 1 || rows[0][0] !== opts.sourceRevision) {
+    throw new Refused('The session changed. Select it again and review the current version.', 409);
   }
 }
 
@@ -1186,14 +1207,29 @@ export function registerBenchmarks(
 
   app.get('/api/cc/benchmarks/sessions', (req, res) =>
     send(res, async (): Promise<WorkspaceSessionsResponse> => {
+      res.setHeader('Cache-Control', 'private, no-store');
+      // The manual picker can request an older session without putting its ID in a URL.
+      const { sourceKind, sessionKey } = req.query;
+      if (
+        (sourceKind !== undefined || sessionKey !== undefined) &&
+        ((sourceKind !== 'agent_turns' && sourceKind !== 'session_review') ||
+          typeof sessionKey !== 'string' ||
+          !SHA256_RE.test(sessionKey))
+      )
+        throw new Refused('Invalid session lookup.', 400);
       const sessions: WorkspaceSessionOption[] = [];
       const addSessions = (sourceKind: WorkspaceSessionOption['sourceKind'], rows: SqlCell[][]) => {
-        for (const [sessionId, harness, model, turns, lastTime] of rows) {
+        for (const [sessionId, harness, model, turns, lastTime, sourceRevision] of rows) {
           // Trimming a source ID could point ingest at a different session.
           if (!sessionId || sessionId.trim() !== sessionId || redactSecrets(sessionId) !== sessionId) continue;
+          if (!sourceRevision || !SHA256_RE.test(sourceRevision)) {
+            notes.push('A session could not be verified. Refresh the session list before selecting it.');
+            continue;
+          }
           sessions.push({
             sourceKind,
             sessionId,
+            sourceRevision,
             codingAgent: redactedText(harness),
             model: redactedText(model),
             turns: nullableNum(turns),
@@ -1227,32 +1263,38 @@ export function registerBenchmarks(
       }
 
       await asUser(req, async () => {
-        if (!ruleFilter) {
+        if (!ruleFilter && sourceKind !== 'session_review') {
           try {
             let turnsSql =
               'SELECT client_session_id, max_by(coding_agent, struct(time, request_id)), ' +
               'max_by(destination_model, struct(time, request_id)), CAST(count(*) AS STRING), ' +
-              `${sessionTimeSql('max(time)')} FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL`;
+              `${sessionTimeSql('max(time)')}, ${turnsRevision} FROM IDENTIFIER(:tbl) WHERE client_session_id IS NOT NULL`;
             const turnsParams: Record<string, string> = { tbl: turnsView };
-            if (harnessFilter) {
-              turnsSql += ' AND lower(coding_agent) = lower(:harness)';
-              turnsParams.harness = harnessFilter;
+            if (typeof sessionKey === 'string') {
+              turnsSql += ' AND sha2(client_session_id, 256) = :sessionKey';
+              turnsParams.sessionKey = sessionKey;
             }
-            // A part selects a session. Count and date all its turns, including
-            // turns after the one that used the part.
+            // Filters select whole sessions. Consent must include the same turns as intake.
             turnsSql += ' GROUP BY client_session_id';
+            const having: string[] = [];
             if (parsedPart?.kind === 'skill') {
-              turnsSql += ' HAVING bool_or(exists(tool_calls, c -> c.skill = :partName))';
+              having.push('bool_or(exists(tool_calls, c -> c.skill = :partName))');
               turnsParams.partName = parsedPart.name;
             } else if (parsedPart?.kind === 'mcp') {
-              turnsSql += ' HAVING bool_or(exists(tool_calls, c -> startswith(c.name, :mcpPrefix)))';
+              having.push('bool_or(exists(tool_calls, c -> startswith(c.name, :mcpPrefix)))');
               turnsParams.mcpPrefix = `mcp__${parsedPart.shortName}__`;
             } else if (parsedPart?.kind === 'model') {
-              turnsSql +=
-                ' HAVING bool_or(service_name = :partName OR service_name LIKE :svcSuffix OR destination_model = :partName)';
+              having.push(
+                'bool_or(service_name = :partName OR service_name LIKE :svcSuffix OR destination_model = :partName)'
+              );
               turnsParams.partName = parsedPart.name;
               turnsParams.svcSuffix = `%.${parsedPart.shortName.replace(/([%_\\])/g, '\\$1')}`;
             }
+            if (harnessFilter) {
+              having.push('lower(max_by(coding_agent, struct(time, request_id))) = lower(:harness)');
+              turnsParams.harness = harnessFilter;
+            }
+            if (having.length) turnsSql += ' HAVING ' + having.join(' AND ');
             turnsSql += ' ORDER BY max(time) DESC, client_session_id ASC LIMIT 40';
 
             addSessions('agent_turns', await readBenchmark(turnsSql, turnsParams));
@@ -1265,11 +1307,16 @@ export function registerBenchmarks(
           }
         }
 
+        if (sourceKind === 'agent_turns') return;
         try {
           const reviewParams: Record<string, string> = { tbl: reviewTable };
           let reviewSql = SESSION_REVIEW_LIST_SQL;
-          if (ruleFilter || harnessFilter || parsedPart) {
+          if (ruleFilter || harnessFilter || parsedPart || sessionKey) {
             const filters: string[] = [];
+            if (typeof sessionKey === 'string') {
+              filters.push("sha2(get_json_object(inputs, '$.session_id'), 256) = :sessionKey");
+              reviewParams.sessionKey = sessionKey;
+            }
             if (ruleFilter) {
               filters.push(
                 "array_join(array_sort(filter(coalesce(from_json(get_json_object(inputs, '$.reasons'), 'ARRAY<STRING>'), array()), r -> r IS NOT NULL AND r <> '' AND r <> 'sampled')), '+') = :rule"
@@ -1420,6 +1467,7 @@ export function registerBenchmarks(
           sourceKind: v.sourceKind,
           table: sourceTable,
           sessionId: v.sourceSessionId,
+          sourceRevision: v.sourceRevision,
         });
         return who;
       });
@@ -1429,7 +1477,7 @@ export function registerBenchmarks(
         example_id: v.exampleId,
         source_kind: v.sourceKind,
         label: v.label,
-        source_session_id: v.sourceSessionId,
+        source_session_id: workspaceSessionReference(v),
         work_type: v.workType,
         suite_goal: v.suiteGoal,
         notes: v.notes,

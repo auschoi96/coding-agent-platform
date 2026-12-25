@@ -2,12 +2,22 @@ import { DatabaseSync } from 'node:sqlite';
 import { createHash } from 'node:crypto';
 import { canonicalMetricSpecSha256 } from '@app/shared/metric-lock';
 import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
+import { studyResultsResponseV1 } from '@app/shared/study-results';
 import type { StudyArmsPlan, StudyMetricTemplateSpec } from '@app/shared/study-types';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { SqlRunner } from '@app/server/install-record';
 import { readStudyEvidence } from '@app/server/study-readout';
 
 const locked = { studyId: 'test-study', revision: 7, lockDigest: 'a'.repeat(64), cardDigest: 'b'.repeat(64) };
+const reportStudy = {
+  study_id: locked.studyId,
+  revision_num: locked.revision,
+  status: 'completed' as const,
+  study_lock_digest: locked.lockDigest,
+  value_card_digest: locked.cardDigest,
+  metrics: null,
+  arms_plan: { job_key: 'cap_harbor_codex' as const, attempts: 1, arms: [{ name: 'candidate' }] },
+};
 const suite = 'c'.repeat(64);
 const labels = {
   study_id: locked.studyId,
@@ -655,6 +665,37 @@ describe('Step 10 evidence selection', () => {
         comparisonMetrics: [expected],
       });
     });
+
+    it('keeps the paired denominators and leaves missing metric evidence unknown in the results export', async () => {
+      const study = { ...reportStudy, metrics: [spec] };
+      const report = async () => studyResultsResponseV1(study, await readStudyEvidence(sql, 'test_cat', plan));
+      const ready = await report();
+      expect(ready).toMatchObject({
+        state: 'ready',
+        results: {
+          runs: [
+            { runId: 'run', verdict: 'incomplete', evidence: null },
+            { runId: 'run-candidate', comparisonMetrics: [expected], evidence: { baselineRate: 0.5, delta: 0.25 } },
+          ],
+        },
+      });
+      db.exec("DELETE FROM harbor_gate_metric_results WHERE run_id='run'");
+      const missing = await report();
+      expect(missing.state).toBe('ready');
+      expect(missing.results?.runs[1].comparisonMetrics).toEqual([
+        {
+          name: spec.name,
+          baselineMean: null,
+          candidateMean: null,
+          delta: null,
+          low: null,
+          high: null,
+          tasks: null,
+          baselineTrials: null,
+          candidateTrials: null,
+        },
+      ]);
+    });
     describe('current and modeled data with separate readers', () => {
       const pair = 'e'.repeat(64);
       const runtime = '1'.repeat(64);
@@ -677,6 +718,7 @@ describe('Step 10 evidence selection', () => {
       };
       const server = 'system-ai-genie_one_mcp=https://private.invalid/ai-gateway/mcp-services/' + STUDIO_MCP_SERVER;
       const readPair = (reader = sql) => readStudyEvidence(reader, 'test_cat', { ...plan, armsPlan });
+      const study = { ...reportStudy, arms_plan: armsPlan, metrics: [spec] };
       beforeEach(() => {
         db.exec(`
           UPDATE harbor_gate_results SET run_id='run-modeled-data',
@@ -732,8 +774,19 @@ describe('Step 10 evidence selection', () => {
           comparisonMetrics: [expected],
           observedSetup: { mcpUsage: { knownTrials: 1, usedTrials: 1 } },
         });
+        const report = studyResultsResponseV1(study, result);
+        expect(report.summary).toContain('50.0% with the current data reader and 75.0% with the modeled data reader');
+        expect(report).toMatchObject({
+          state: 'ready',
+          results: {
+            runs: [
+              { dataSetup: 'Current data', evidence: null, observedSetup: { noPriorBaseline: true } },
+              { dataSetup: 'Modeled data', comparisonMetrics: [expected], evidence: { passRate: 0.75, delta: 0.25 } },
+            ],
+          },
+        });
         for (const value of [pair, currentId, modeledId, 'study_reader', 'private.invalid']) {
-          expect(JSON.stringify({ projected, result })).not.toContain(value);
+          expect(JSON.stringify({ projected, result, report })).not.toContain(value);
         }
       });
 
@@ -859,7 +912,11 @@ describe('Step 10 evidence selection', () => {
         db.exec('UPDATE harbor_trial_usage SET ' + change);
         const result = await readPair();
         expect(result).toMatchObject({ state: 'unavailable' });
-        expect(JSON.stringify(result)).not.toMatch(/raw-principal|study_reader|private.invalid|passRate|delta/);
+        const report = studyResultsResponseV1(study, result);
+        expect(report).toMatchObject({ state: 'withheld', results: null });
+        expect(JSON.stringify({ result, report })).not.toMatch(
+          /raw-principal|study_reader|private.invalid|passRate|delta/
+        );
       });
 
       it('checks identity stability across launches of the same revision', async () => {
@@ -879,11 +936,15 @@ describe('Step 10 evidence selection', () => {
         db.exec(
           "UPDATE harbor_trial_usage SET labels=json_set(labels,'$.study_revision','6') WHERE trial_id='currentb'"
         );
-        expect(await readPair()).toEqual({
+        const readout = await readPair();
+        expect(readout).toEqual({
           state: 'partial',
           studyId: locked.studyId,
           runs: [{ runId: 'run-modeled-data', comparison: 'run', verdict: 'incomplete', costUsd: null }],
         });
+        const report = studyResultsResponseV1(study, readout);
+        expect(report).toMatchObject({ state: 'pending', results: null });
+        expect(report.summary).toContain('Both reader results');
       });
 
       it.each(['denied', 'stale', 'truncated', 'extra trial', 'new reader', 'changed scope'])(
@@ -1284,9 +1345,31 @@ describe('Step 10 evidence selection', () => {
     gate({ arm: 'v2', study_pair: value }, 2);
     db.exec("UPDATE harbor_gate_results SET run_id='run-v2' WHERE gated_at=2");
     expect(await get()).toEqual(payload);
+    const study = {
+      ...reportStudy,
+      arms_plan: { ...reportStudy.arms_plan, arms: [{ name: 'v2' }, { name: 'candidate' }], report_pair: reportPair },
+    };
+    const report = async () =>
+      studyResultsResponseV1(study, await readStudyEvidence(sql, 'test_cat', { ...locked, reportPair }));
+    const direct = await report();
+    expect(direct).toMatchObject({ state: 'ready', summary: 'v2 vs. candidate · worse across 3 matched tasks.' });
+    expect(direct.results?.runs.find((r) => r.runId === payload.candidateRun)?.pair).toEqual({
+      referenceRun: 'run-v2',
+      candidateRun: 'run-candidate',
+      verdict: 'worse',
+      tasks: 3,
+      margin: 0.05,
+      delta: -0.15,
+      low: -0.18,
+      high: -0.12,
+      metrics: [],
+    });
     expect(await get({ candidate: 'v2', reference: 'candidate' })).toBeUndefined();
     db.exec("INSERT INTO harbor_integrity VALUES ('ref',3,'hack')");
     expect(await get()).toBeUndefined();
+    const withdrawn = await report();
+    expect(withdrawn.summary).toContain('direct comparison is unavailable');
+    expect(withdrawn.results?.runs.every((r) => !r.pair)).toBe(true);
     db.exec('DELETE FROM harbor_integrity');
     gate({ study_pair: JSON.stringify({ ...payload, id: 'a'.repeat(32) }) }, 3);
     expect(await get()).toBeUndefined();

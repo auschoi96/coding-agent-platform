@@ -1214,6 +1214,39 @@ def run_known_answer_check(
     return report
 
 
+def calibration_precheck(report: dict) -> dict:
+    """Summarize only the known-answer blockers used by the existing trust policy.
+
+    An eligible result still needs independent verification and actual calibration.
+    Keep the full report and every individual result inside the governed volume.
+    """
+    from cap_harbor.study_receipts import compute_overall_trust_status, extract_known_answer_metrics
+
+    metrics = extract_known_answer_metrics(report)
+    reference = metrics["known_answer_reference_pass"]
+    nop = metrics["known_answer_nop_pass"]
+    upper = metrics["known_answer_fp_upper_bound"]
+    failures = int(report.get("fp") or 0)
+    tested = int(report.get("known_bad") or 0)
+    count = int(report.get("known_good") or 0)
+    trust = compute_overall_trust_status(
+        digest_status="match", known_answer_job_run_id=metrics["known_answer_job_run_id"],
+        fp_upper_bound=upper, reference_pass=reference, nop_pass=nop,
+        aa_verdict=None, known_bad_verdict=None,
+    )
+    if not tested or not count or None in (upper, reference, nop) or not report.get("fp_ci"):
+        state = "unverified"
+    elif trust != "fail":
+        state = "eligible"
+    elif reference < 1:
+        state = "reference_failed"
+    elif nop > 0:
+        state = "empty_passed"
+    else:
+        state = "false_passes" if failures else "insufficient_controls"
+    return {"state": state, "tested": tested, "falsePasses": failures, "upper": upper, "references": count}
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Deterministic known-answer check for Harbor suite graders (Row 2).")
     p.add_argument("--code-dir", required=True)
@@ -1306,6 +1339,7 @@ def main(argv: list[str] | None = None) -> None:
         "label": report.get("label", "none"),
         "fp_bound": "upper",
         "known_bad": report.get("known_bad"),
+        "calibration_precheck_v1": calibration_precheck(report) if not dry else None,
         "fp": report.get("fp"),
         "known_good": report.get("known_good"),
         "fn": report.get("fn"),

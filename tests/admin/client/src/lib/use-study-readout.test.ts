@@ -1,6 +1,7 @@
 // @vitest-environment node
 import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { studyResultsResponseV1 } from '@app/shared/study-results';
 import { installTestDom, mountReact } from '../lib/test-dom';
 import {
   COST_UNAVAILABLE_LABEL,
@@ -282,6 +283,27 @@ describe('optional observed setup in the readout and JSON v1', () => {
   const base = { ...current, verdict: 'incomplete', observedSetup: { ...isolated, noPriorBaseline: true as const } };
   const unused = { ...ontology, mcpUsage: { knownTrials: 4, usedTrials: 0, services: [] } };
   const candidate = { ...run, observedSetup: unused };
+
+  it('shares the guided summary and exact Step 10 download with the results API', () => {
+    const readout = {
+      studyId: study.study_id,
+      state: 'partial' as const,
+      runs: [
+        base,
+        { ...candidate, observedSetup: { ...unused, endpoint: 'private URL' }, prompt: 'private text' },
+        { runId: 'job-older', comparison: 'job-older', costUsd: null, verdict: 'broken', evidence: run.evidence },
+      ],
+    };
+    const api = studyResultsResponseV1(study, readout);
+    const state = mapReadoutResponseToLoadState(parseStudyReadoutResponse(readout, study.study_id));
+    if (state.kind !== 'partial') throw new Error('Expected a browser readout.');
+    expect(api.state).toBe('ready');
+    expect(JSON.stringify(api.results)).toBe(JSON.stringify(studyResultsV1(study, state)));
+    expect(api.summary).toBe(measurementSummary(study, state.runs));
+    expect(api.summary).toContain('Unity Ontology was configured but unused');
+    expect(api.results?.runs[2]).toMatchObject({ verdict: 'broken', evidence: null, costUsd: null });
+    expect(JSON.stringify(api)).not.toContain('private');
+  });
 
   it('checks the configured service and tool scope independently of total MCP traffic', () => {
     function interpret(observedSetup: StudyObservedSetup) {

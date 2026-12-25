@@ -9,6 +9,8 @@ on:
     paths:
       - bundles/admin/app/**
       - tests/admin/**
+      - clients/harnessops/**
+      - tests/cli/**
       - bundles/evals/resources/jobs.yml
       - tests/harbor/fixtures/**
       - tests/ops/fixtures/**
@@ -22,6 +24,22 @@ env:
   DO_NOT_TRACK: "1"
 
 jobs:
+  terminal:
+    runs-on: ubuntu-24.04
+    env:
+      DATABRICKS_CLI_DISABLE_TELEMETRY: "1"
+      HARBOR_TELEMETRY: "0"
+      PIP_DISABLE_PIP_VERSION_CHECK: "1"
+      OTEL_SDK_DISABLED: "true"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build and test the terminal package with synthetic services
+        run: |
+          python3 -m venv .venv
+          .venv/bin/pip install './clients/harnessops[mcp]' pytest==8.4.2 ruff==0.15.0
+          .venv/bin/harnessops --version
+          .venv/bin/ruff check clients/harnessops/src tests/cli
+          .venv/bin/python -m pytest -q tests/cli
   check:
     runs-on: ubuntu-latest
     defaults:

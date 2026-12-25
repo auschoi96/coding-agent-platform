@@ -15,9 +15,15 @@ import type { Application, Request, Response } from 'express';
 import type { SkillOverlayFilePreview } from '../shared/assistant-types';
 import { defaultStudioEnvironment, hasStudioArmPins, studioArmPinError } from '../shared/studio-arm-pins';
 import { assertRegistryImage } from './assistant/studio-registry';
+import { launchPreview } from './terminal-launch';
+import { installedStudyTasks } from '../shared/installed-study';
+import { reviewStudyQuality } from '../shared/study-quality';
+import { listBenchmarkSuitesAndTasks } from './tasks-staging';
 import { lookupPlanError, lookupSpec } from './assistant/study-lookup';
 import { verifyInstalledLookups } from './assistant/studio-discovery';
 import { parseStudioExecution, studioSetupError } from '../shared/studio-readiness';
+import { studyResultsResponseV1 } from '../shared/study-results';
+import { READOUT_UNAVAILABLE } from '../shared/study-results-readout';
 import {
   BYO_BUNDLE_SLUG_RE,
   BYO_CLAUDE_DROPIN_NAME_RE,
@@ -123,6 +129,7 @@ export class StudyRefused extends Error {
 export type ReadDenylistObo = (req: Request, volumePath: string) => Promise<string[]>;
 
 export interface StudyRoutesDeps {
+  installedSuites?: typeof listBenchmarkSuitesAndTasks;
   /** App SP metadata reader. Never fall back to caller OBO for Artifact Registry. */
   registryApiCall?: ApiCall;
   oboRunSql?: SqlRunner;
@@ -1289,7 +1296,7 @@ export async function readVerifiedStudyResults(
     return {
       state: 'unavailable',
       studyId,
-      reason: 'A verified value card and sealed study plan are required.',
+      reason: READOUT_UNAVAILABLE.lock,
     } satisfies StudyReadoutResponse;
   }
   return await readStudyEvidence(oboRunSql, catalog, {
@@ -1565,28 +1572,52 @@ export function registerStudyRoutes(
     })
   );
 
-  app.get('/api/cc/studies/:id/readout', (req, res) =>
-    send(res, 200, async () => {
+  // Both representations use the same caller, visible revision and evidence
+  // reads. Never look up a second revision while preparing the export.
+  function studyReport(req: Request, res: Response, format: 'readout' | 'results') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    return send(res, 200, async () => {
       requireReadyCatalog();
       const studyId = validateStudyId(req.params.id);
       const oboRunSql = oboSqlFor(req);
+      let latest: StudySpecRevision | null = null;
       try {
         const { isApprover } = await verifyStudyAccess(oboRunSql, env, 'allow-locked-view');
-        const latest = await fetchLatestRevision(oboRunSql, studyId, isApprover);
+        latest = await fetchLatestRevision(oboRunSql, studyId, isApprover);
         if (!latest) {
           throw new StudyRefused(`Study '${studyId}' was not found.`, 404, 'Check the study ID or create a new study.');
         }
-        return await readVerifiedStudyResults(oboRunSql, env.catalog, studyId, latest);
+        if (
+          format === 'results' &&
+          (latest.study_id !== studyId || !Number.isSafeInteger(latest.revision_num) || latest.revision_num < 1)
+        )
+          throw new StudyRefused('Unable to verify the study revision.', 502, 'Reload the study and retry.');
+        const readout = await readVerifiedStudyResults(oboRunSql, env.catalog, studyId, latest);
+        return format === 'results' ? studyResultsResponseV1(latest, readout) : readout;
       } catch (error) {
-        if (error instanceof StudyRefused || (error instanceof ActionRefused && error.status < 500)) throw error;
-        return {
+        if (error instanceof StudyRefused) throw error;
+        const failure = {
           state: 'query_failed',
           studyId,
           reason: 'Unable to verify study evidence. Check read access and retry.',
         } satisfies StudyReadoutResponse;
+        if (format === 'readout') {
+          if (error instanceof ActionRefused && error.status < 500) throw error;
+          return failure;
+        }
+        // A results response must identify a visible revision. Do not invent
+        // a revision or disclose the warehouse error when access checks fail.
+        const denied = classifyDatabricksError(error) === 'permission_denied';
+        if (error instanceof ActionRefused || !latest || denied) {
+          const status = error instanceof ActionRefused ? error.status : denied ? 403 : 502;
+          throw new StudyRefused(failure.reason, status, 'Check your sign-in and study access before retrying.');
+        }
+        return studyResultsResponseV1(latest, failure);
       }
-    })
-  );
+    });
+  }
+  app.get('/api/cc/studies/:id/readout', (req, res) => studyReport(req, res, 'readout'));
+  app.get('/api/cc/studies/:id/results', (req, res) => studyReport(req, res, 'results'));
 
   // Get single study latest revision + calibration receipts (drafts hidden from non-approvers).
   app.get('/api/cc/studies/:id', (req, res) =>
@@ -1617,9 +1648,45 @@ export function registerStudyRoutes(
         }
         throw err;
       });
+      const calibrations = calRows.map(rowToCalibrationReceipt);
+      // Inspect the exact installed files on demand. A draft's task names
+      // and the journal cannot certify proof or scoring-rule compatibility.
+      let benchmark;
+      if (req.query?.benchmark === '1') {
+        if (!isApprover) throw new StudyRefused('Only approvers may review benchmark installation.', 403);
+        const prefix = `envs/${env.target}/suites/`;
+        const suite = latest.claims_matrix?.suite_name ?? '';
+        const name = suite.slice(prefix.length, -5);
+        if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name) || suite !== prefix + name + '.yaml') {
+          benchmark = { state: 'manual', installed: [] };
+        } else {
+          const check = await asUser(req, async () =>
+            installedStudyTasks(
+              latest,
+              await (deps.installedSuites ?? listBenchmarkSuitesAndTasks)({
+                studySuite: name,
+                catalog: env.catalog,
+                target: env.target,
+                kitFolder: env.kitFolder,
+                readInputBytes: readVolumeStreamBounded,
+                apiCall: databricksRequest,
+                runSql: rawSqlRunner,
+              })
+            )
+          );
+          benchmark = { state: check.state, installed: 'installed' in check ? [...check.installed] : [] };
+        }
+      }
+      const intent = req.query?.launch;
+      if (intent !== undefined && !isApprover) throw new StudyRefused('Only approvers may review a launch.', 403);
       return {
         study: latest,
-        calibrations: calRows.map(rowToCalibrationReceipt),
+        calibrations,
+        ...(req.query?.quality === '1' && { quality: reviewStudyQuality(latest) }),
+        ...(benchmark && { benchmark }),
+        ...(intent !== undefined && {
+          launch: launchPreview(latest, calibrations, env.catalog, intent, req.query.workers),
+        }),
         canEdit: isApprover,
       };
     })

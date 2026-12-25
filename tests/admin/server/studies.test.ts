@@ -7,6 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { Application, Request, Response } from 'express';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { resolveStudyReadout, studyResultsV1 } from '@app/shared/study-results';
 import {
   buildCanonicalByoStudyArmsPlan,
   canonicalJsonStringify,
@@ -43,6 +44,7 @@ import {
   validateClaimsMatrix,
   computeValueCardDigest,
   registerStudyRoutes,
+  rowToStudyRevision,
   validateAndPrepareByoStudyConfigStage,
 } from '@app/server/studies';
 import { compileMetricTemplatesToTaskArtifacts, type MetricTemplateSpec } from '@app/server/metric-template';
@@ -90,7 +92,7 @@ function createFakeApp() {
     method: string,
     reqPath: string,
     opts: { headers?: Record<string, string>; body?: unknown } = {}
-  ): Promise<{ status: number; body: unknown }> {
+  ): Promise<{ status: number; body: unknown; cacheControl?: string }> {
     const route = routes.find((r) => r.method === method && r.pattern.test(reqPath));
     if (!route) throw new Error(`Route not found: ${method} ${reqPath}`);
     const match = route.pattern.exec(reqPath);
@@ -119,13 +121,17 @@ function createFakeApp() {
       statusCode = code;
       return res;
     };
-    resPartial.setHeader = () => res;
+    let cacheControl: string | undefined;
+    resPartial.setHeader = (name, value) => {
+      if (name.toLowerCase() === 'cache-control') cacheControl = String(value);
+      return res;
+    };
     resPartial.json = (payload: unknown) => {
       body = payload;
       return res;
     };
     await route.handler(reqPartial as Request, res);
-    return { status: statusCode, body };
+    return { status: statusCode, body, cacheControl };
   }
 
   return { app, dispatch };
@@ -816,6 +822,8 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       registerStudyRoutes(app, (_req, fn) => fn(), BASE_ENV, { oboRunSql: sql });
       expect((await dispatch('GET', '/api/cc/studies/study-test')).status).toBe(status);
       expect(sql).toHaveBeenCalledTimes(2);
+      expect((await dispatch('GET', '/api/cc/studies/study-test/results')).status).toBe(status);
+      expect(sql).toHaveBeenCalledTimes(4);
       expect(sql.mock.calls.some(([, params]) => params?.table)).toBe(false);
     }
   );
@@ -868,16 +876,19 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     registerStudyRoutes(app, (_req, fn) => fn(), BASE_ENV, { oboRunSql: sql });
     expect((await dispatch('GET', '/api/cc/studies/study-test')).status).toBe(status);
     expect(sql).toHaveBeenCalledTimes(3);
+    expect((await dispatch('GET', '/api/cc/studies/study-test/results')).status).toBe(status);
+    expect(sql).toHaveBeenCalledTimes(6);
   });
 
-  it('loads Step 10 strictly as the caller and distinguishes unreadable, unsealed and empty evidence', async () => {
+  function step10Snapshot(arms_plan = makeValidArms()) {
     const value_card = makeValidCard();
+    if (arms_plan.baseline_only) value_card.claims[0].pre_registered_claim = 'baseline';
     const plan = {
       value_card_digest: computeValueCardDigest(value_card),
       metrics: makeValidMetrics(),
       claims_matrix: makeValidMatrix(),
       environment: makeValidEnv(),
-      arms_plan: makeValidArms(),
+      arms_plan,
     };
     const snapshot: Record<string, string> = {
       study_id: 'study-test',
@@ -891,6 +902,96 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       arms_plan_json: JSON.stringify(plan.arms_plan),
       study_lock_digest: computeStudyLockDigest(plan),
     };
+    return snapshot;
+  }
+
+  it('serves exactly the Step 10 first measurement and rechecks the caller and integrity on every read', async () => {
+    const { app, dispatch } = createFakeApp();
+    const snapshot = step10Snapshot({ ...makeValidArms(), baseline_only: true, arms: [] });
+    const row = STUDY_SPECS_EXPLICIT_COLUMNS.map((col) => snapshot[col] ?? '');
+    const study = rowToStudyRevision(row);
+    const gate = Array<string>(30).fill('');
+    Object.assign(gate, {
+      0: 'job-42',
+      1: 'job-42',
+      2: 'no_baseline',
+      3: 'incomplete',
+      4: 'false',
+      7: 'current',
+      8: '0',
+      9: '1',
+      10: '-1',
+      11: '-1',
+      12: '0',
+      13: JSON.stringify([{ name: 'private-task', checksum: 'private-hash', metrics: ['metric.schema_gates'] }]),
+      14: '1',
+      15: 'e'.repeat(64),
+      16: 'e'.repeat(64),
+      26: 'no_baseline',
+      27: '2026-12-24',
+      28: '0',
+      29: '2026-12-25',
+    });
+    const caller = new AsyncLocalStorage<string>();
+    const calls: string[] = [];
+    const sql: SqlRunner = (statement, params = {}) => {
+      const actor = caller.getStore();
+      if (!actor || !/^(SELECT|WITH)\b/.test(statement.trim())) throw new Error('Expected an OBO read.');
+      calls.push(actor);
+      if (statement === 'SELECT current_user()') return Promise.resolve([[actor + '@example.invalid']]);
+      if (statement.includes('is_account_group_member')) return Promise.resolve([['false']]);
+      if (params.table === 'test_cat.' + STUDY_SPECS_LOCKED_VIEW) return Promise.resolve([row]);
+      if (params.receipts) return Promise.resolve([['f'.repeat(64), 'pass', '2026-12-24']]);
+      if (params.metrics) return Promise.resolve([]); // Optional metric unobserved. Keep the independent zero.
+      if (actor === 'denied') throw new Error('PERMISSION_DENIED private warehouse details');
+      if (params.gates && params.revision === '5' && params.lock_digest === study.study_lock_digest)
+        return Promise.resolve([gate]);
+      throw new Error('Unexpected SQL');
+    };
+    registerStudyRoutes(app, (req, fn) => caller.run(req.header('actor')!, fn), BASE_ENV, { oboRunSql: sql });
+    const get = (route: string, actor = 'viewer') =>
+      dispatch('GET', '/api/cc/studies/study-test/' + route, { headers: { actor } });
+    const readout = await get('readout');
+    const browser = studyResultsV1(study, resolveStudyReadout(readout.body, study));
+    expect(browser?.runs).toEqual([
+      {
+        runId: 'job-42',
+        currentRunId: 'job-42',
+        verdict: 'no_baseline',
+        costUsd: null,
+        originalReference: true,
+        referenceAfterExclusion: false,
+        evidence: { observedTasks: 1, passRate: 0, baselineRate: null, delta: null, low: null, high: null },
+        referenceMetrics: [{ name: 'schema_gates', mean: null, observed: null, eligible: null }],
+        comparisonMetrics: null,
+        pair: null,
+      },
+    ]);
+    calls.length = 0;
+    const ready = await get('results');
+    expect(ready.status).toBe(200);
+    expect(ready.body).toEqual({
+      version: 1,
+      studyId: 'study-test',
+      revision: 5,
+      state: 'ready',
+      summary:
+        'Your current setup averaged a 0.0% pass rate across 1 observed task. This is the original reference. The accepted baseline is separate.',
+      results: browser,
+    });
+    expect(JSON.stringify(ready.body)).not.toMatch(/private|digest|@example/i);
+    expect(calls).toEqual(Array<string>(6).fill('viewer'));
+    const denied = await get('results', 'denied');
+    expect(denied.status).toBe(403);
+    expect(JSON.stringify(denied.body)).not.toMatch(/private|job-42|passRate/);
+    gate[28] = '1'; // A later integrity finding withdraws the score.
+    const withheld = await get('results');
+    expect(withheld.body).toMatchObject({ state: 'withheld', results: null });
+    expect(JSON.stringify(withheld.body)).not.toMatch(/job-42|%|passRate/);
+  });
+
+  it('loads Step 10 strictly as the caller and distinguishes unreadable, unsealed and empty evidence', async () => {
+    const snapshot = step10Snapshot();
     const { app, dispatch } = createFakeApp();
     let inside = false;
     let failure = '';
@@ -925,13 +1026,21 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       }
     );
     const read = async () => (await dispatch('GET', '/api/cc/studies/study-test/readout')).body;
+    const results = () => dispatch('GET', '/api/cc/studies/study-test/results');
+    const empty = { version: 1, studyId: 'study-test', revision: 5, results: null };
     expect(await read()).toEqual({ state: 'confirmed_empty', studyId: 'study-test' });
     expect(calls).toHaveLength(5);
+    const pending = await results();
+    expect(pending.body).toMatchObject({ ...empty, state: 'pending' });
+    expect(pending.body).toHaveProperty('summary', expect.stringContaining('No measurement results'));
+    expect(pending.cacheControl).toBe('private, no-store');
+    expect(calls.slice(5)).toEqual(calls.slice(0, 5));
     runs = [['run-a', 'run', 'no_detectable_change', 'inconclusive', 'false', '', '']];
     expect(await read()).toMatchObject({
       state: 'partial',
       runs: [{ runId: 'run-a', verdict: 'inconclusive', costUsd: null }],
     });
+    expect((await results()).body).toMatchObject({ ...empty, state: 'withheld' });
     for (failure of [
       'current_user',
       'is_account_group_member',
@@ -942,14 +1051,25 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       const result = await read();
       expect(result).toMatchObject({ state: 'query_failed' });
       expect(JSON.stringify(result)).not.toContain('private warehouse details');
+      const response = await results();
+      expect(JSON.stringify(response)).not.toContain('private warehouse details');
+      if (failure === 'study_calibration' || failure === 'harbor_gate_results') {
+        expect(response.body).toMatchObject({ ...empty, state: 'unavailable' });
+      } else {
+        expect(response.status).toBeGreaterThanOrEqual(500);
+        expect(response.body).not.toHaveProperty('revision');
+      }
     }
     failure = '';
     runs = [['malformed']];
     expect(await read()).toMatchObject({ state: 'query_failed' });
+    expect((await results()).body).toMatchObject({ ...empty, state: 'unavailable' });
     snapshot.metrics_json = '[]';
     calls.length = 0;
     expect(await read()).toMatchObject({ state: 'unavailable' });
     expect(calls).toHaveLength(3);
+    expect((await results()).body).toMatchObject({ ...empty, state: 'unavailable' });
+    expect(calls).toHaveLength(6);
   });
 
   it('pins Phase 0 table/view/volume names and explicit 20-column schema (zero updated_at)', () => {
@@ -1211,6 +1331,11 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     const readout = await dispatch('GET', '/api/cc/studies/sdk-value-study/readout');
     expect(readout.status).toBe(200);
     expect(readout.body).toMatchObject({ state: 'unavailable', studyId: 'sdk-value-study' });
+    expect((await dispatch('GET', '/api/cc/studies/sdk-value-study/results')).body).toMatchObject({
+      state: 'unavailable',
+      revision: 1,
+      results: null,
+    });
 
     // Non-approver eval_readers MUST NOT see draft studies (reads study_specs_locked_v1)
     isApprover = false;
@@ -1221,6 +1346,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     const viewerGetDraft = await dispatch('GET', '/api/cc/studies/sdk-value-study');
     expect(viewerGetDraft.status).toBe(404);
     expect((await dispatch('GET', '/api/cc/studies/sdk-value-study/readout')).status).toBe(404);
+    expect((await dispatch('GET', '/api/cc/studies/sdk-value-study/results')).status).toBe(404);
 
     // Switch back to approver
     isApprover = true;

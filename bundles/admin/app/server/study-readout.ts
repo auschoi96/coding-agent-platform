@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
-import { EXPLICIT_COMPONENTS, MAX_EVAL_ATTEMPTS, MAX_EVAL_CONCURRENT } from '../shared/action-types';
+import { EXPLICIT_COMPONENTS } from '../shared/action-types';
 import { canonicalMetricSpecSha256 } from '../shared/metric-lock';
+import { READOUT_UNAVAILABLE, isGenieService, validReaderPlan } from '../shared/study-results-readout';
 import {
   READER_ARM,
   READER_PIN,
@@ -9,7 +10,6 @@ import {
   STUDIO_MCP_TOOLS,
   STUDIO_RUNTIME_IMAGE_RE,
   STUDIO_SDK_PACKAGE_RE,
-  studioArmPinError,
 } from '../shared/studio-arm-pins';
 import {
   STUDY_CALIBRATION_TABLE,
@@ -392,9 +392,7 @@ function observedSetup(gate: string[], rows: string[][], readerPlan?: StudyArmsP
         absent ||
         image ||
         mcpServers?.length !== 1 ||
-        ![STUDIO_MCP_SERVER, STUDIO_MCP_SERVER.split('.').join('-'), STUDIO_MCP_SERVER.split('.').join('_')].includes(
-          mcpServers[0]
-        )
+        !isGenieService(mcpServers[0])
       )
         return;
       setup.ontologyReadOnly = true;
@@ -961,8 +959,7 @@ export async function readStudyEvidence(
   const unverifiedReaders = {
     state: 'unavailable',
     studyId,
-    reason:
-      'Studio could not verify the data readers and shared tool settings against this study revision. Check both setups before comparing results.',
+    reason: READOUT_UNAVAILABLE.readers,
   } as const;
   const readerPlan =
     armsPlan && ('reader_pair' in armsPlan || armsPlan.arms.some((a) => 'reader_pair' in a)) ? armsPlan : undefined;
@@ -970,14 +967,7 @@ export async function readStudyEvidence(
     readerPlan &&
     (baselineOnly ||
       reportPair ||
-      studioArmPinError(readerPlan, catalog) ||
-      !Number.isSafeInteger(readerPlan.attempts) ||
-      readerPlan.attempts < 1 ||
-      readerPlan.attempts > MAX_EVAL_ATTEMPTS ||
-      !readerPlan.n_concurrent ||
-      !Number.isSafeInteger(readerPlan.n_concurrent) ||
-      readerPlan.n_concurrent < 1 ||
-      readerPlan.n_concurrent > MAX_EVAL_CONCURRENT ||
+      !validReaderPlan(readerPlan, catalog) ||
       !Number.isSafeInteger(revision) ||
       revision < 1 ||
       !READER_PIN.test(lockDigest) ||
@@ -1003,7 +993,7 @@ export async function readStudyEvidence(
     return {
       state: 'unavailable',
       studyId,
-      reason: 'Step 8 needs a current, unambiguous passing or warning calibration receipt.',
+      reason: READOUT_UNAVAILABLE.calibration,
     };
   }
   const scope = {
@@ -1020,7 +1010,7 @@ export async function readStudyEvidence(
     return {
       state: 'unavailable',
       studyId,
-      reason: 'More than 200 runs matched. A complete cost summary is unavailable.',
+      reason: READOUT_UNAVAILABLE.limit,
     };
   }
   if (!rows.length) return { state: 'confirmed_empty', studyId };

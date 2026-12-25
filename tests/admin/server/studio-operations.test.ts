@@ -1,13 +1,18 @@
 import { expect, it, vi } from 'vitest';
+import { digest } from '@app/server/studio-journal';
 import type { StudioExperienceResponse, StudioOperationEventsResponse } from '@app/shared/studio-operations';
 import {
+  background,
+  env,
   fixture,
   finish,
+  id,
   latch,
   user,
   secret,
   ref,
   prepare,
+  prepareBatch,
   proofId,
   resumePreparation,
 } from './studio-operation-fixture';
@@ -62,6 +67,129 @@ it('requires a checkpoint header for new preparations and continuations, but all
   expect(files.size).toBe(first.version);
   expect(calls).toEqual([first.operationId]);
   expect((await dispatch(submit, next)).body.operation.status).toBe('ready');
+});
+
+it('requires an exact, bounded, separately consented asynchronous batch from the signed-in owner', async () => {
+  const { dispatch, state, files, calls, directories } = fixture();
+  const { study } = (await dispatch<StudioExperienceResponse>('experience')).body;
+  const request = prepareBatch(study, state.slugs, state.now);
+  const { command } = request;
+  const { batch } = command;
+  const post = (body: unknown) => dispatch(submit, body, background);
+  for (const body of [
+    { ...request, checkpoint: undefined },
+    ...[
+      { taskSlugs: undefined },
+      { taskSlugs: ['one', 'one'] },
+      { taskSlugs: ['one'] },
+      { taskSlugs: Array.from({ length: 33 }, (_, i) => 'case-' + i) },
+      { refreshTaskNames: true },
+      { replaceUnconfirmed: true },
+      { replaceUnobservable: ref('one') },
+      { reuse: [ref('one')] },
+      ...[
+        { maxDrafts: 3 },
+        { maxDrafts: 0 },
+        { maxRepairs: -1 },
+        { maxRepairs: 3 },
+        { maxRepairs: 0.5 },
+        { continueAfterDisconnect: undefined },
+        { continueAfterDisconnect: false },
+        { acceptUnknownCost: false },
+        { expiresAt: undefined },
+        { expiresAt: 'tomorrow' },
+        { criteriaDigest: undefined },
+        { resumeVersion: 2 },
+        { retryTaskSlugs: ['one'] },
+        { actor: user },
+      ].map((change) => ({ batch: { ...batch, ...change } })),
+    ].map((change) => ({ ...request, command: { ...command, ...change } })),
+    { ...request, command: { ...prove.command, batch } },
+    { ...request, resumeFrom: 'a'.repeat(64) },
+  ])
+    expect((await post(body)).code).toBe(400);
+  for (const change of [
+    { criteriaDigest: '0'.repeat(64) },
+    { expiresAt: new Date(state.now).toISOString() },
+    { expiresAt: new Date(state.now + 3_600_001).toISOString() },
+  ])
+    expect((await post(prepareBatch(study, state.slugs, state.now, undefined, change))).code).toBe(409);
+  expect((await post({ ...request, revision: study.revision_num - 1 })).code).toBe(409);
+  expect((await post(prepareBatch(study, ['one', 'other'], state.now))).code).toBe(409);
+  for (const options of [{ checkpoint: true }, { background: true }, { ...background, csrf: '0' }])
+    expect((await dispatch(submit, request, options)).code).toBe(400);
+  expect((await dispatch(submit, request, { ...background, delegated: false })).code).toBe(401);
+  expect((await dispatch(submit, request, { ...background, forwardedUser: '' })).code).toBe(401);
+  expect((await dispatch(submit, request, { ...background, forwardedUser: 'other@example.invalid' })).code).toBe(403);
+  state.byo = true;
+  expect((await post(request)).code).toBe(409);
+  state.byo = false;
+  state.allowed = false;
+  expect((await post(request)).code).toBe(403);
+  expect(directories.size).toBe(0);
+  expect(files.size).toBe(0);
+  expect(calls).toEqual([]);
+});
+
+it('recovers an unacknowledged batch claim only after expiry and a fresh review of the current version', async () => {
+  const { register, dispatch, state, files, calls } = fixture();
+  const { study } = (await dispatch<StudioExperienceResponse>('experience')).body;
+  const expiresAt = new Date(state.now + 1000).toISOString();
+  const request = prepareBatch(study, state.slugs, state.now, undefined, { expiresAt });
+  state.lose = 1;
+  const lost = await dispatch(submit, request, background);
+  expect(lost).toMatchObject({
+    code: 200,
+    body: { replayed: true, operation: { status: 'running', leaseExpiresAt: expiresAt, batch: { draftIntents: 0 } } },
+  });
+  const original = lost.body.operation;
+  const post = (body: unknown) => register()(submit, body, background);
+  expect((await post(prepareBatch(study, state.slugs, state.now, original))).code).toBe(409);
+  state.now += 1000;
+  const expired = await post(request);
+  expect(expired.body).toMatchObject({
+    replayed: true,
+    operation: { operationId: original.operationId, status: 'reconcile', remainingTaskSlugs: state.slugs },
+  });
+  expect((await post(prepareBatch(study, state.slugs, state.now))).code).toBe(409);
+  expect((await post(prepareBatch(study, state.slugs, state.now, original, { resumeVersion: 2 }))).code).toBe(409);
+  expect(files.size).toBe(1);
+  expect(calls).toEqual([]);
+  const fresh = await post(prepareBatch(study, state.slugs, state.now, original));
+  expect(fresh.code).toBe(202);
+  await vi.waitFor(() => expect(files.size).toBe(9));
+  expect(calls).toEqual([fresh.body.operation.operationId]);
+});
+
+it('reserves the entire approved selection and repair budget before a claim can exhaust the event limit', async () => {
+  const { dispatch, state, files, calls, seedOperation } = fixture();
+  state.slugs = Array.from({ length: 32 }, (_, i) => 'case-' + i);
+  const history = state.slugs.flatMap((taskSlug) => [
+    { phase: 'preparing' as const, taskSlug },
+    { phase: 'failed' as const, taskSlug, category: 'generation' as const },
+  ]);
+  const first = await seedOperation(history, 'failed');
+  const second = await seedOperation(history, 'failed', { resumeFrom: first.operationId });
+  const third = await seedOperation(history, 'failed', { resumeFrom: second.operationId });
+  expect(files.size).toBe(198);
+  const { study } = (await dispatch<StudioExperienceResponse>('experience')).body;
+  const request = prepareBatch(study, state.slugs.slice(0, 14), state.now, third, { maxRepairs: 14 });
+  expect((await dispatch(submit, request, background)).code).toBe(409);
+  expect(files.size).toBe(198);
+  expect(calls).toEqual([]);
+});
+
+it('keeps batch history within the bounded prior-revision lookup', async () => {
+  const { dispatch, state, files, calls, directories } = fixture();
+  state.revision = 257;
+  const { study } = (await dispatch<StudioExperienceResponse>('experience')).body;
+  const owner = digest([env.workspaceId, env.target, env.catalog, user]);
+  const parent = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_studio_operations/${owner}/${digest(id)}`;
+  for (let i = 1; i < state.revision; i++) directories.add(parent + '/' + i);
+  expect((await dispatch(submit, prepareBatch(study, state.slugs, state.now), background)).code).toBe(409);
+  expect(directories.size).toBe(256);
+  expect(files.size).toBe(0);
+  expect(calls).toEqual([]);
 });
 
 it('survives disconnect and restart, returns ordered progress, and never writes on a read', async () => {

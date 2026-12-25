@@ -1,0 +1,496 @@
+"""Interactive, proposal-only Studio chat and reviewed draft saves."""
+
+import argparse
+import json
+import re
+import sys
+from dataclasses import dataclass
+
+from . import read
+from .errors import CliError, safe_text
+from .intake import MAX_CHAT_MESSAGE_BYTES, check_text, read_document
+from .review import checked_study, interactive, render_decision, review, study_id
+from .studio_chat import DISABLED, Conversation, load_conversation, send_turn, studio_enabled, suite_reference
+from .studio_design import FIELDS, Draft, accept_proposal, manual_edit, visible_design
+from .studio_save import STUDIES, recheck_study, save_draft
+from .transport import Client
+
+_HELP = """Type a goal, correction or question. Each paid turn needs a separate review.
+  /paste                 Enter a multiline message ending with /end on its own line
+  /show                  Review the current design and evidence
+  /case NAME             Inspect one case and its required checks
+  /history               Read the verified conversation
+  /edit goal TEXT        Change the goal locally
+  /edit pass C1 TEXT     Revise a pass condition and its linked descriptions
+  /edit fail C1 TEXT     Describe a mistake the check must catch
+  /edit check C1 TEXT    Set the independent check
+  /edit case NAME TEXT   Revise an unproved case
+  /edit limits TEXT      Explain what the results will cover
+  /edit evidence TEXT    Change the citation in a new design
+  /edit attempts N       Set 1 to 5 attempts for a new design
+  /step N                Discuss goal (2), criteria (3), checks (4), cases (5) or setup (6–7)
+  /detach                Remove the local document from future turns
+  /undo or /discard      Restore the previous proposal or clear unsaved changes
+  /save                  Review and save the displayed draft
+  /quit                  Leave without saving a proposal"""
+_PAID = "Send one paid Studio turn. Cost unknown. The conversation may be saved in the workspace."
+
+
+class _Single(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest, None) is not None:
+            raise CliError(f"Specify {option_string} only once.", code=2)
+        setattr(namespace, self.dest, values)
+
+
+def _id(value: str) -> str:
+    check_text(study_id(value))
+    return value
+
+
+def _attachments(parser, prefix=""):
+    parser.add_argument(
+        "--file",
+        dest=prefix + "file",
+        action=_Single,
+        metavar="PATH",
+        help="Preview a PDF or UTF-8 MD, TXT, CSV or JSON file",
+    )
+    parser.add_argument(
+        "--example-id",
+        "--example",
+        type=_id,
+        action="append",
+        dest=prefix + "example_id",
+        default=[],
+        metavar="ID",
+        help="Attach a registered session or trace example by ID (repeatable, summaries only)",
+    )
+
+
+def register(studio_parser):
+    studio_parser.epilog = "Start with a goal in ordinary language. Use /help inside Studio for local controls."
+    target = studio_parser.add_mutually_exclusive_group()
+    target.add_argument("--study-id", type=_id, action=_Single, help="Request this ID for a new study")
+    target.add_argument(
+        "--suite", type=_id, action=_Single, help="Discuss a current installed benchmark by name"
+    )
+    _attachments(studio_parser)
+    studio_parser.set_defaults(handler=studio, render=render, resume_id=None)
+    commands = studio_parser.add_subparsers(dest="studio_command")
+    resume = commands.add_parser("resume", help="Open the saved study without starting any work")
+    resume.add_argument("resume_id", type=_id, metavar="ID")
+    _attachments(resume, "resume_")
+    return commands
+
+
+def _say(message: str) -> None:
+    print(message, file=sys.stderr, flush=True)
+
+
+def _text(value) -> str:
+    if not isinstance(value, str) or not value.strip():
+        return "unspecified"
+    try:
+        check_text(value)
+    except CliError:
+        return "[sensitive text omitted]"
+    return safe_text(value)
+
+
+def _display_message(label: str, text: str) -> None:
+    # Check the whole message before splitting it. Quoted text cannot supply
+    # a terminal control sequence or an unmarked instruction to the operator.
+    if _text(text) == "[sensitive text omitted]":
+        _say(f"{label} │ [sensitive text omitted]")
+    else:
+        for line in text.splitlines():
+            _say(f"{label} │ {safe_text(line)}")
+
+
+def _case(row: dict) -> None:
+    _say(f"  {_text(row.get('task_slug'))} · {_text(row.get('prompt_goal'))}")
+    _say(f"    Pass rule · {_text(row.get('gating_reward_rule'))}")
+    if row.get("report_only_metrics"):
+        _say("    Report only · " + ", ".join(_text(v) for v in row["report_only_metrics"]))
+    if row.get("lookup"):
+        _say(f"    Source · {_text(row['lookup'].get('source'))}")
+
+
+def _show(study, draft, case=None) -> None:
+    view = draft.preview(study) if draft else study
+    if not view:
+        _say("No design yet. Describe one task you care about.")
+        return
+    rows = (view.get("claims_matrix") or {}).get("rows") or []
+    if case is not None:
+        for row in rows:
+            if row.get("task_slug") == case:
+                _case(row)
+                return
+        _say("Choose a case name from /show.")
+        return
+    if draft:
+        _say(f"Unsaved proposal · {_text(draft.study_id)}")
+    else:
+        _say(f"Saved design · {study['study_id']} · revision {study['revision_num']}")
+    brief = view.get("purpose_brief") or {}
+    card = view.get("value_card") or {}
+    metrics = view.get("metrics") or []
+    _say("Goal · " + _text(brief.get("summary") or view["subject"].get("subject_ref")))
+    for ref in brief.get("citations", []):
+        _say(f"  Evidence · {_text(ref.get('source'))} · {_text(ref.get('ref'))}")
+    if (view.get("arms_plan") or {}).get("baseline_only") is True:
+        _say("Current setup only. A first measurement cannot establish a gain.")
+    for metric in metrics:
+        role = "Required" if metric.get("kind") == "gating" else "Report only"
+        _say(f"  {role} · {_text(metric.get('name'))} · {_text(metric.get('description'))}")
+    for claim in card.get("claims", []):
+        _say(f"  {_text(claim.get('claim_id'))} · Pass · {_text(claim.get('claim_text'))}")
+        _say(f"    Check · {_text(claim.get('ground_truth_ref'))}")
+        _say(f"    Fail · {_text(claim.get('falsifier_rule'))}")
+    if card.get("non_productivity_caveat"):
+        _say("Limits · " + _text(card["non_productivity_caveat"]))
+    attempts = card.get("planned_attempts")
+    if rows:
+        _say(
+            f"{len(rows)} cases"
+            + (f" · {attempts} attempts per case per setup" if type(attempts) is int else "")
+        )
+        for row in rows:
+            _case(row)
+    if draft:
+        for blocker in draft.readiness.get("blockers", []):
+            _say("Before running · " + _text(blocker))
+        if draft.readiness.get("nextAction"):
+            _say("Studio guidance · " + _text(draft.readiness["nextAction"]))
+        _say("Use /edit to revise, /save to review an editable draft or /discard to start over.")
+
+
+def _resume_step(study: dict) -> int:
+    if study["status"] == "draft":
+        if study.get("value_card") or study.get("purpose_brief"):
+            return 3
+        return 2 if study["subject"].get("redaction_checked") else 1
+    if study["status"] == "card_locked":
+        if not study.get("metrics"):
+            return 4
+        return 7 if (study.get("claims_matrix") or {}).get("rows") else 5
+    return 10 if study["status"] == "completed" else max(8, study["current_step"])
+
+
+def _select_examples(existing, message=""):
+    ids = list(existing)
+    for line in message.splitlines():
+        if line.strip().startswith("Example ID: "):
+            ids.append(_id(line.strip().removeprefix("Example ID: ")))
+    unique = list(dict.fromkeys(ids))
+    if len(unique) > 100:
+        raise CliError("Choose up to 100 registered example IDs.", code=2)
+    return unique
+
+
+def _attach(args, document):
+    _say("Local document preview · quoted lines include any original tabs and line endings")
+    for line in document["text"].splitlines(keepends=True):
+        _say("  │ " + json.dumps(line, ensure_ascii=False))
+    return review(
+        args,
+        "Confirm you can share the filename and extracted text on each design turn until /detach or exit. "
+        "The original file stays local. Workspace traces and saved replies may include excerpts.",
+        {"filename": document["name"], "utf8Bytes": len(document["text"].encode())},
+        "share document",
+    )
+
+
+def _paste() -> str:
+    _say("Paste a goal or question. Type /end on a separate line to review it.")
+    lines = []
+    size = 0
+    while True:
+        line = input()
+        if line == "/end":
+            break
+        size += len(line.encode()) + bool(lines)
+        if size <= MAX_CHAT_MESSAGE_BYTES:
+            lines.append(line)
+    if size > MAX_CHAT_MESSAGE_BYTES:
+        _say("The pasted message exceeded 8 KiB. Try a shorter excerpt or attach a document.")
+        return ""
+    return "\n".join(lines).strip()
+
+
+def _review_turn(args, payload):
+    info = {
+        "studio": payload["pageContext"]["studio"],
+        "message": payload["message"],
+        "useSavedConversation": "sessionId" in payload,
+        "includeVisibleDraft": "studyDraft" in payload,
+    }
+    if "studySuite" in payload:
+        suite = payload["studySuite"]
+        info["installedBenchmark"] = {"name": suite["suiteName"], "version": suite["versionDigest"]}
+    if "studyDocument" in payload:
+        info["reviewedDocument"] = payload["studyDocument"]["name"]
+    if "studyExampleIds" in payload:
+        info["exampleSummariesOnly"] = payload["studyExampleIds"]
+    return review(args, _PAID, info, "send")
+
+
+@dataclass(repr=False)
+class _Interview:
+    """Ephemeral UI state. Reopening a study only restores service-owned records."""
+
+    args: argparse.Namespace
+    client: Client
+    examples: list[str]
+    study: dict | None = None
+    step: int = 1
+    conversation: Conversation | None = None
+    document: dict | None = None
+    suite: dict | None = None
+    draft: Draft | None = None
+    previous: Draft | None = None
+
+    def resume(self) -> dict | None:
+        target = self.args.resume_id
+        summary = read.status(argparse.Namespace(study_id=target), self.client)
+        if not studio_enabled(self.client):
+            if interactive(self.args):
+                _say(DISABLED)
+            return summary
+        if not interactive(self.args) or not summary["canEdit"] or summary["status"] == "archived":
+            return summary
+        detail = self.client.get(f"{STUDIES}/{target}")
+        study = checked_study(detail, target, summary["revision"])
+        if study["status"] != summary["status"] or study.get("current_step") != summary["currentStep"]:
+            raise CliError("The study changed while opening it. Resume the latest revision.")
+        if study.get("assistant_session_id"):
+            if not isinstance(study.get("owner_user"), str) or study["owner_user"].lower() != self.client.user:
+                _say("This profile cannot resume the private conversation. Showing status only.")
+                return summary
+            try:
+                self.conversation = load_conversation(self.client, study["assistant_session_id"])
+            except CliError:
+                _say("Could not verify the saved conversation. Check your access before continuing.")
+                return summary
+        self.study = study
+        self.step = _resume_step(study)
+        _say(read.render_status(summary))
+        _show(study, None)
+        if self.conversation:
+            _say("Conversation resumed. Previous replies are history only. Unsaved proposals are unavailable.")
+            _display_message("Last reply", self.conversation.messages[-1].text)
+        return None
+
+    def payload(self, message: str) -> dict:
+        context = "new"
+        if self.study:
+            context = {
+                "studyId": self.study["study_id"],
+                "revision": self.study["revision_num"],
+                "step": self.step,
+            }
+        elif self.args.study_id and not self.conversation:
+            message += f"\nUse {self.args.study_id} as the new study ID."
+        if len(message.encode()) > MAX_CHAT_MESSAGE_BYTES:
+            raise CliError("Shorten this message to 8 KiB of UTF-8 including any requested study ID.")
+        check_text(message)
+        payload = {"message": message, "pageContext": {"pathname": "/evals", "studio": context}}
+        if self.conversation:
+            payload["sessionId"] = self.conversation.session_id
+        if self.suite:
+            payload["studySuite"] = self.suite
+        selected = _select_examples(self.examples, message)
+        if self.step > 7 and selected:
+            raise CliError("Use examples during design, before the run lock.")
+        if self.document:
+            payload["studyDocument"] = self.document
+        if selected:
+            payload["studyExampleIds"] = selected
+        if self.draft and "design" in self.draft.changes:
+            payload["studyDraft"] = visible_design(self.draft)
+        return payload
+
+    def stage(self, updated: Draft) -> None:
+        self.previous, self.draft = self.draft, updated
+        _show(self.study, updated)
+        if self.previous:
+            _say("Use /undo to restore the previous proposal.")
+
+    def ask(self, message: str) -> dict | None:
+        try:
+            payload = self.payload(message)
+        except CliError as error:
+            _say(str(error))
+            return None
+        if self.draft and self.study:
+            _say("Studio will see the saved revision. Pending edits stay local.")
+        decision = _review_turn(self.args, payload)
+        if decision:
+            return decision
+        if self.conversation:
+            self.conversation.recheck(self.client)
+        if self.study:
+            recheck_study(self.client, self.study)
+        _say("Waiting for Studio…")
+        turn = send_turn(self.client, payload, self.conversation)
+        _display_message("Studio", turn.reply.text)
+        _say(turn.cost)
+        if not turn.conversation:
+            raise CliError(
+                "Reply received, but its conversation save is unverified. No design was saved. "
+                "Check saved history before requesting another paid turn."
+            )
+        self.conversation = turn.conversation
+        self.examples = payload.get("studyExampleIds", [])
+        _say("Conversation saved.")
+        if turn.proposal is not None:
+            self.stage(accept_proposal(turn.proposal, self.study, self.step, self.examples, self.args.study_id))
+        elif self.draft:
+            _say("The previous proposal remains unsaved and unchanged.")
+        return None
+
+    def command(self, message: str) -> dict | None:
+        if message == "/save":
+            if self.draft:
+                return save_draft(self.args, self.client, self.study, self.draft, self.conversation)
+            _say("There is no unsaved proposal. Describe an edit or use /help.")
+        elif message == "/history":
+            if not self.conversation:
+                _say("No verified messages yet.")
+            else:
+                for item in self.conversation.messages:
+                    _display_message("You" if item.role == "user" else "Studio", item.text)
+        elif message == "/help":
+            _say(_HELP)
+        elif message == "/detach":
+            self.document = None
+            _say("Future turns omit the document. Earlier replies may still contain quotes.")
+        elif message == "/show" or message.startswith("/case "):
+            _show(self.study, self.draft, message[6:].strip() if message.startswith("/case ") else None)
+        elif message == "/discard":
+            self.draft = self.previous = None
+            _say("Unsaved changes cleared. Saved work is unchanged.")
+        elif message == "/undo":
+            if self.previous:
+                self.draft, self.previous = self.previous, None
+                _show(self.study, self.draft)
+            else:
+                _say("No previous proposal. Use /discard to clear unsaved changes.")
+        elif message.startswith("/step "):
+            number = message[6:].strip()
+            if not self.study or self.draft or self.step > 7 or number not in {str(i) for i in FIELDS}:
+                _say("Choose a step from 2 to 7 in an open design after saving or discarding any proposal.")
+            else:
+                self.step = int(number)
+                _say("Discussing " + FIELDS[self.step].replace("_", " ") + ".")
+        elif message.startswith("/edit "):
+            try:
+                self.stage(manual_edit(self.study, self.draft, message[6:].strip()))
+            except CliError as error:
+                _say(str(error))
+        else:
+            _say("Use /help for available commands.")
+        return None
+
+    def chat(self) -> dict:
+        _say(
+            "Studio · /help for local controls · /quit to leave. Keep credentials and private answers out of chat."
+        )
+        if not self.study:
+            _say(
+                "What outcome should this benchmark measure?"
+                if self.suite
+                else "What work should your agent do well?"
+            )
+        default = ""
+        if self.document or self.examples:
+            if self.suite:
+                default = "Explain how the selected benchmark covers this work."
+            elif self.study:
+                default = "Use the attached evidence to review this study."
+            else:
+                default = "Draft a benchmark from the attached evidence."
+            _say("Press Enter to review this request or type your own · " + default)
+        while True:
+            print("You > ", file=sys.stderr, end="", flush=True)
+            try:
+                message = input().strip() or default
+                default = ""
+                pasted = message == "/paste"
+                if pasted:
+                    message = _paste()
+            except EOFError:
+                message, pasted = "/quit", False
+            if not message:
+                continue
+            if not pasted and message in ("/quit", "/exit"):
+                return {"state": "closed", "unsaved": self.draft is not None}
+            if not pasted and message.startswith("/"):
+                result = self.command(message)
+            elif self.draft and re.fullmatch(
+                r"(?:yes|save|create|approve|accept)(?: it| this)?[.!]?", message, re.I
+            ):
+                _say("Use /save to review the proposal. Chat cannot save or approve changes.")
+                continue
+            else:
+                result = self.ask(message)
+            if result:
+                return result
+
+
+def studio(args, client) -> dict:
+    filename = args.file
+    examples = args.example_id
+    if args.resume_id:
+        if args.study_id or args.suite:
+            raise CliError("Use resume ID on its own to return to an existing study.", code=2)
+        if args.resume_file is not None:
+            if filename is not None:
+                raise CliError("Specify --file only once.", code=2)
+            filename = args.resume_file
+        examples = examples + args.resume_example_id
+    session = _Interview(args, client, _select_examples(examples))
+    if args.resume_id:
+        status = session.resume()
+        if status:
+            return status
+        if session.step > 7 and (examples or filename is not None):
+            raise CliError("Attachments are available during design only.", code=2)
+    elif not studio_enabled(client):
+        raise CliError(DISABLED)
+    elif not interactive(args):
+        return review(
+            args,
+            _PAID,
+            {
+                "studyId": args.study_id,
+                "suite": args.suite,
+                "documentRequested": filename is not None,
+                "exampleCount": len(session.examples),
+                "estimatedUsd": None,
+            },
+            "send",
+        )
+    elif args.suite:
+        session.suite = suite_reference(client, args.suite)
+        _say(f"Installed benchmark · {args.suite} · version {session.suite['versionDigest']}")
+        _say("Discuss this version and its metrics. The benchmark stays unchanged.")
+    if filename is not None:
+        session.document = read_document(filename)
+        decision = _attach(args, session.document)
+        if decision:
+            return decision
+    return session.chat()
+
+
+def render(result: dict) -> str:
+    if "currentStep" in result:
+        return read.render_status(result)
+    if result["state"] in ("created", "saved"):
+        name = result["studyId"]
+        return f"Saved {name} · revision {result['revision']}. Continue with studio resume {name}."
+    if result["state"] == "closed":
+        return "Closed without saving the pending proposal." if result["unsaved"] else "Studio closed."
+    return render_decision(result)

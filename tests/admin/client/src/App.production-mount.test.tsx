@@ -1533,6 +1533,20 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     const clientCorpus = walk(clientDir)
       .map((f) => fs.readFileSync(f, 'utf8'))
       .join('\n');
+    // These APIs have production callers in the independently packaged CLI.
+    // Check the specific calls so a removed caller still breaks route parity.
+    const terminalRoot = path.resolve(appRoot, '../../../clients/harnessops/src/harnessops');
+    const terminalRoutes = new Map([
+      ['GET /api/cc/cli/version', { file: 'transport.py', call: 'self._json("/api/cc/cli/version"' }],
+      [
+        'GET /api/cc/studies/:id/results',
+        { file: 'read.py', call: 'client.get(f"{_STUDIES}/{_study_id(study_id)}/results"' },
+      ],
+      [
+        'GET /api/cc/draft/changes/:changeId/runs/:run',
+        { file: 'install.py', call: 'client.get(f"{_API}/draft/changes/{change_id}/runs/{selected}"' },
+      ],
+    ]);
 
     const registeredRoutes: Array<{ key: string; fileLine: string }> = [];
     for (const file of walk(serverDir)) {
@@ -1562,6 +1576,11 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
 
     const isRouteCalledInClient = (routeKey: string): boolean => {
       if (hasDynamicChangeSetAction && dynamicChangeSetActionRoutes.has(routeKey)) return true;
+      const terminal = terminalRoutes.get(routeKey);
+      if (terminal) {
+        const source = fs.readFileSync(path.join(terminalRoot, terminal.file), 'utf8');
+        return source.replace(/\s/g, '').includes(terminal.call);
+      }
       const routePath = routeKey.split(' ')[1];
       const pattern = routePath
         .split('/')
@@ -1595,6 +1614,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
       expect(entry.owner.trim().length).toBeGreaterThan(0);
     }
 
+    for (const route of terminalRoutes.keys()) expect(registeredKeys.has(route)).toBe(true);
     expect(unexpectedUnwired).toEqual([]);
 
     // Audit Row 12 sanity check: Assistant read tools (`createStudyAssistantTools`) are wired in server/assistant/tools.ts

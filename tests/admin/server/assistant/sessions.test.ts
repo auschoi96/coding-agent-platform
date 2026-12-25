@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { createHash } from 'node:crypto';
 import type { AssistantMessage } from '@app/shared/assistant-types';
 import {
   REPLAY_MAX_BYTES,
@@ -165,6 +166,102 @@ describe('sessions: OBO SQL persistence & tamper-resistant Delta commit verifica
     expect(res.session?.messages).toEqual(messages);
   });
 
+  const owner = 'alice@example.com';
+  const createdAt = '2026-11-30T08:00:00.000Z';
+  const updatedAt = '2026-11-30T08:00:05.000Z';
+  const pair: AssistantMessage[] = [
+    { id: 'u1', role: 'user', text: 'Review the draft.', createdAt },
+    { id: 'a1', role: 'assistant', text: 'Which cases?', createdAt: updatedAt },
+  ];
+
+  it.each([
+    'malformed JSON',
+    'null',
+    '[]',
+    JSON.stringify([pair[0]]),
+    JSON.stringify([...pair, ...pair]),
+    JSON.stringify([pair[1], pair[0]]),
+    JSON.stringify([pair[0], null, pair[1]]),
+    JSON.stringify([pair[0], { ...pair[1], id: '' }]),
+    JSON.stringify([pair[0], { ...pair[1], text: null }]),
+  ])('refuses incomplete Studio history (%#)', async (raw) => {
+    const runSql: AssistantSqlRunner = (sql) =>
+      Promise.resolve(
+        sql.includes('DESCRIBE HISTORY')
+          ? [['1', owner]]
+          : [['sess-1', 'Reports', createdAt, updatedAt, futureIso, raw, '1', '2', '3', '1', owner]]
+      );
+    const result = await getSession({ catalog: 'prod_cat', runSql, now: () => nowMs }, 'sess-1', owner);
+    expect(result.session).toBeNull();
+    expect(result.snapshot).toBeUndefined();
+  });
+
+  it('rejects ambiguous rows and unparseable expiry before replay', async () => {
+    const row = ['sess-1', 'Reports', createdAt, updatedAt, futureIso, JSON.stringify(pair), '1', '2', '3', '1', owner];
+    const expired = [...row];
+    expired[4] = 'unknown';
+    for (const rows of [[row, row], [expired]]) {
+      const runSql: AssistantSqlRunner = (sql) =>
+        Promise.resolve(sql.includes('DESCRIBE HISTORY') ? [['1', owner]] : rows);
+      const result = await getSession({ catalog: 'prod_cat', runSql, now: () => nowMs }, 'sess-1', owner);
+      expect(result.session).toBeNull();
+      expect(result.snapshot).toBeUndefined();
+    }
+  });
+
+  it('conditions competing updates on the exact live row, with no insert path after deletion', async () => {
+    // Use the original SQL bytes, including formatting that parsing and stringifying would change.
+    const raw = JSON.stringify(pair, null, 2);
+    const runSql = vi.fn<AssistantSqlRunner>((sql) => {
+      if (sql.includes('DESCRIBE HISTORY')) return Promise.resolve([['1', owner]]);
+      if (sql.startsWith('SELECT'))
+        return Promise.resolve([
+          ['sess-1', 'Reports', createdAt, updatedAt, futureIso, raw, '1', '2', '3', '1', owner],
+        ]);
+      return Promise.resolve([]);
+    });
+    const deps = { catalog: 'prod_cat', runSql, now: () => nowMs };
+    const { session, snapshot } = await getSession(deps, 'sess-1', owner);
+    expect(session?.messages).toEqual(pair);
+    expect(snapshot?.version).toMatch(/^[0-9a-f]{64}$/);
+    expect(runSql.mock.calls[0][0]).toContain(
+      'WHERE session_id = :sid AND owner_user = current_user() AND expires_at > current_timestamp() AND NOT deleted LIMIT 2'
+    );
+    const save = (id: string) =>
+      saveSession(deps, {
+        ...session!,
+        previous: snapshot,
+        messages: [...pair, { ...pair[0], id: 'u2' }, { ...pair[1], id }],
+      });
+    await Promise.all([save('reply-one'), save('reply-two')]);
+    const merges = runSql.mock.calls.filter(([statement]) => statement.startsWith('MERGE INTO'));
+    expect(merges).toHaveLength(2);
+    for (const [sql, params] of merges) {
+      expect(sql).toContain('t.session_id = s.session_id AND t.owner_user = current_user()');
+      expect(sql).toContain(
+        'WHEN MATCHED AND t.owner_user = :expected_owner AND NOT t.deleted AND t.expires_at > current_timestamp()'
+      );
+      expect(sql).toContain('t.created_at = s.created_at AND CAST(t.updated_at AS STRING) = :expected_updated_at');
+      expect(sql).toContain('sha2(t.messages_json, 256) = :expected_messages_digest THEN UPDATE SET');
+      expect(sql).not.toMatch(/WHEN NOT MATCHED|INSERT|deleted = false/);
+      expect(params).toMatchObject({
+        sid: 'sess-1',
+        expected_owner: owner,
+        created_at: createdAt,
+        expected_updated_at: updatedAt,
+        expected_messages_digest: createHash('sha256').update(raw).digest('hex'),
+      });
+    }
+    expect(merges[0][1]?.messages_json).not.toBe(merges[1][1]?.messages_json);
+    await expect(saveSession(deps, { ...session!, previous: snapshot, sessionId: 'different' })).rejects.toThrow(
+      /changed/
+    );
+    await expect(
+      saveSession({ ...deps, now: () => Date.parse(futureIso) }, { ...session!, previous: snapshot })
+    ).rejects.toThrow(/changed/);
+    expect(runSql).toHaveBeenCalledTimes(4);
+  });
+
   it('saveSession and deleteSession bind owner_user = current_user() and reject bad IDs/catalogs', async () => {
     const executed: Array<{ sql: string; params?: Record<string, string> }> = [];
     const runSql: AssistantSqlRunner = vi.fn(
@@ -194,6 +291,8 @@ describe('sessions: OBO SQL persistence & tamper-resistant Delta commit verifica
     expect(executed[0].sql).toContain('MERGE INTO IDENTIFIER(:tbl)');
     expect(executed[0].sql).toContain('current_user() AS owner_user');
     expect(executed[0].sql).toContain('INTERVAL 90 DAYS');
+    expect(executed[0].sql).toContain('WHEN NOT MATCHED THEN INSERT');
+    expect(executed[0].sql).not.toContain('UPDATE SET');
     expect(executed[0].params?.title).toBe('Title with control');
 
     await deleteSession({ catalog: 'prod_cat', runSql }, 'sess-save-1');

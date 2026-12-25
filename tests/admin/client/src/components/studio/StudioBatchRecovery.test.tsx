@@ -105,7 +105,23 @@ const saved = running.map((op, i): StudioOperation => {
     ...(rest.length && { remainingTaskSlugs: rest }),
   };
 });
+const approval = (count: number) => ({
+  criteriaDigest: study.value_card_digest!,
+  maxDrafts: count,
+  maxRepairs: count,
+  expiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+  acceptUnknownCost: true as const,
+  continueAfterDisconnect: true as const,
+});
+function batchOperation(names = slugs): StudioOperation {
+  return {
+    ...running[0],
+    batch: { ...approval(names.length), taskSlugs: names, draftIntents: 0, repairIntents: 0 },
+    remainingTaskSlugs: names,
+  };
+}
 const reviewUrls = saved.map((op, i) => operationsUrl + '/' + op.operationId + '/tasks/' + slugs[i]);
+const batchReviewUrls = slugs.map((slug) => operationsUrl + '/' + running[0].operationId + '/tasks/' + slug);
 
 let dom: ReturnType<typeof installTestDom>;
 let app: ReturnType<typeof mountReact>;
@@ -142,7 +158,7 @@ beforeEach(() => {
       if (path === '/api/cc/benchmarks/suites?studySuite=totals')
         return Promise.resolve(Response.json({ suites: [], customTasks: [], installInputsDigest: 'd'.repeat(64) }));
       if (path === api + '/experience') return read();
-      const i = reviewUrls.indexOf(path);
+      const i = (activity.operations[0]?.batch ? batchReviewUrls : reviewUrls).indexOf(path);
       if (i >= 0) {
         reviewed.push(path);
         return Promise.resolve(
@@ -217,6 +233,28 @@ async function click(label: string, twice = false) {
   });
 }
 
+const optIn = 'guided-draft-background';
+const retry = 'guided-draft-retry';
+function checkbox(id = optIn) {
+  const input = find(id)!;
+  expect(input?.tagName, dom.container.textContent).toBe('INPUT');
+  expect(input.closest('label')?.textContent).toBeTruthy();
+  const key = Object.keys(input).find((k) => k.startsWith('__reactProps$'))!;
+  const props = Object.getOwnPropertyDescriptor(input, key)!.value as {
+    type: string;
+    checked: boolean;
+    disabled: boolean;
+    onChange: (event: { target: { checked: boolean } }) => void;
+  };
+  expect(props.type).toBe('checkbox');
+  return props;
+}
+function toggle(id = optIn) {
+  const input = checkbox(id);
+  expect(input.disabled).toBe(false);
+  act(() => input.onChange({ target: { checked: !input.checked } }));
+}
+
 async function advance(ms = pollMs) {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms);
@@ -269,6 +307,190 @@ async function hide(hidden: boolean) {
     await Promise.resolve();
   });
 }
+
+it('opts in only on a reviewed click and observes one server batch after closing and reopening the tab', async () => {
+  const op = batchOperation();
+  accept.mockImplementationOnce(() => {
+    publish(op);
+    return Promise.resolve(Response.json({ operation: op, replayed: false }, { status: 202 }));
+  });
+  await open();
+  expect(checkbox().checked).toBe(false);
+  expect(dom.container.textContent).toContain('Keep this tab open');
+  expect(find(optIn)?.closest('label')?.textContent).toContain('in the background if I close this tab or terminal');
+  toggle();
+  expect(checkbox().checked).toBe(true);
+  expect(dom.container.textContent).toContain('Revision 7 · 14 cases');
+  expect(dom.container.textContent).toContain('one draft and one repair per case');
+  expect(dom.container.textContent).toContain('Total cost is unknown');
+  expect(dom.container.textContent).toContain('30 minutes');
+  expect(dom.container.textContent).toContain('sign in and approve the remaining work again');
+  expect(posts).toEqual([]);
+  await click('Prepare in background', true);
+  expect(posts).toHaveLength(1);
+  expect(posts[0].body).toEqual({
+    revision: study.revision_num,
+    checkpoint: 1,
+    command: { kind: 'prepare', taskSlugs: slugs, batch: approval(14) },
+  });
+  expect(posts[0].headers.get('Prefer')).toBe('respond-async');
+  expect(posts[0].headers.get('X-CAP-Checkpoint')).toBe('1');
+  expect(posts[0].headers.get('X-CAP-Request')).toBe('1');
+  expect(dom.container.textContent).toContain('You can close this tab or terminal');
+  expect(dom.container.textContent).toContain('Approval expires');
+  expect(find(optIn)).toBeUndefined();
+  await hide(true);
+  const reads = read.mock.calls.length;
+  await advance(60_000);
+  expect(read).toHaveBeenCalledTimes(reads);
+  app.unmount();
+  publish({
+    ...op,
+    version: 16,
+    tasks: refs.slice(0, 5),
+    remainingTaskSlugs: slugs.slice(5),
+    latestEvent: { ...op.latestEvent, version: 16, phase: 'ready', ...refs[4] },
+  });
+  await hide(false);
+  await open();
+  expectProgress(5);
+  expect(dom.container.textContent).toContain('Saved case-05');
+  expect(dom.container.textContent).not.toContain('Keep this tab open');
+  expect(dom.container.textContent).toContain('Reopen this study to check progress');
+  await expectIdle(1);
+  publish({
+    ...op,
+    status: 'ready',
+    leaseExpiresAt: null,
+    version: 44,
+    tasks: refs,
+    remainingTaskSlugs: [],
+    batch: { ...op.batch!, draftIntents: 14 },
+    latestEvent: { ...op.latestEvent, version: 44, phase: 'ready' },
+  });
+  await advance();
+  expect(reviewed).toEqual(batchReviewUrls);
+  expect(find('suite-prepare')?.textContent).toBe('Verify tests');
+  expect(find(optIn)).toBeUndefined();
+  await expectIdle(1);
+});
+
+it.each([false, true])(
+  'reviews a fresh, scoped resume with separate possible-charge consent (%s)',
+  async (includeRetry) => {
+    const prior: StudioOperation = {
+      ...batchOperation(slugs.slice(0, 12)),
+      version: 17,
+      status: 'reconcile',
+      leaseExpiresAt: null,
+      tasks: refs.slice(0, 5),
+      remainingTaskSlugs: slugs.slice(5, 12),
+      failures: [{ taskSlug: slugs[5], category: 'draft_interrupted' }],
+    };
+    publish(prior);
+    activity.unstartedDrafts = slugs.slice(6, 12);
+    await open();
+    await expectIdle(0);
+    expect(checkbox().checked).toBe(false);
+    expect(find(retry)).toBeUndefined();
+    toggle();
+    expect(checkbox(retry).checked).toBe(false);
+    expect(find(retry)?.closest('label')?.textContent).toContain('case-06');
+    if (includeRetry) toggle(retry);
+    const taskSlugs = slugs.slice(includeRetry ? 5 : 6, 12);
+    expect(dom.container.textContent).toContain(taskSlugs.length + ' cases');
+    for (const name of slugs) {
+      const selected = name + ' · Calculate the total for ' + name + ' · Selected';
+      expect(dom.container.textContent.includes(selected), name).toBe(taskSlugs.includes(name));
+    }
+    expect(posts).toEqual([]);
+    accept.mockResolvedValueOnce(Response.json({}, { status: 409 }));
+    await click('Resume in background', true);
+    expect(posts).toHaveLength(1);
+    expect(posts[0].body).toEqual({
+      checkpoint: 1,
+      revision: study.revision_num,
+      resumeFrom: prior.operationId,
+      command: {
+        kind: 'prepare',
+        taskSlugs,
+        batch: {
+          ...approval(taskSlugs.length),
+          resumeVersion: 17,
+          ...(includeRetry && { retryTaskSlugs: [slugs[5]] }),
+        },
+      },
+    });
+    expect(dom.container.textContent).toContain('I couldn’t confirm background preparation');
+    await expectIdle(1);
+    app.unmount();
+    publish(prior);
+    await open();
+    expect(checkbox().checked).toBe(false);
+    expect(find(retry)).toBeUndefined();
+    expect(find('guided-draft-all')?.textContent).toBe('Resume preparation');
+    await expectIdle(1);
+  }
+);
+
+it('requires a fresh retry decision when only a possibly charged case remains', async () => {
+  const last = slugs[13];
+  const prior: StudioOperation = {
+    ...batchOperation(),
+    status: 'reconcile',
+    version: 41,
+    leaseExpiresAt: null,
+    tasks: refs.slice(0, 13),
+    remainingTaskSlugs: [last],
+    failures: [{ taskSlug: last, category: 'draft_interrupted' }],
+  };
+  publish(prior);
+  activity.unstartedDrafts = [];
+  await open();
+  toggle();
+  expect(find('guided-draft-all')!.getAttribute('disabled')).not.toBeNull();
+  expect(dom.container.textContent).toContain('Only interrupted drafts remain');
+  await expectIdle(0);
+  toggle(retry);
+  expect(dom.container.textContent).toContain('Revision 7 · 1 case');
+  await click('Resume in background');
+  expect(posts).toHaveLength(1);
+  expect(posts[0].body.command).toEqual({
+    kind: 'prepare',
+    taskSlugs: [last],
+    batch: { ...approval(1), resumeVersion: prior.version, retryTaskSlugs: [last] },
+  });
+});
+
+it.each(['uncheck', 'pagehide'])('keeps the browser checkpoint protocol after %s', async (reason) => {
+  await open();
+  toggle();
+  if (reason === 'uncheck') toggle();
+  else
+    act(() => {
+      dom.windowTarget.dispatchEvent(new Event('pagehide'));
+    });
+  expect(checkbox().checked).toBe(false);
+  expect(posts).toEqual([]);
+  await click('Prepare tests');
+  expectPost(0);
+});
+
+it.each(['request', 'receipt', 'poll'])(
+  'never turns a background %s into an automatic browser continuation',
+  async (source) => {
+    const op = batchOperation();
+    if (source === 'receipt') accept.mockResolvedValueOnce(Response.json({ operation: op, replayed: false }));
+    await open();
+    if (source === 'request') toggle();
+    await click(source === 'request' ? 'Prepare in background' : 'Prepare tests');
+    publish(source === 'poll' ? { ...saved[0], batch: op.batch } : saved[0]);
+    await advance();
+    expectProgress(1, 'Preparation paused');
+    expect(checkbox().checked).toBe(false);
+    await expectIdle(1);
+  }
+);
 
 it('keeps only the approved batch moving at a lower cadence while hidden', async () => {
   await prepare();

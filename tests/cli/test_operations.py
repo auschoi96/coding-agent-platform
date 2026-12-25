@@ -1,0 +1,293 @@
+"""Terminal and browser use the same journal, including uncertain handoffs."""
+
+from copy import deepcopy
+from types import SimpleNamespace
+
+import pytest
+
+from harnessops.errors import CliError
+from harnessops.operations import follow_proofs
+from harnessops.operations import (
+    prepare,
+    load_preparation,
+    prove,
+    cases,
+    cancel,
+    correct,
+    recover,
+)
+
+SCOPE = {"studyId": "sample", "revision": 3}
+NAMES = [f"case-{n:02}" for n in range(1, 15)]
+STUDY = {
+    "study_id": "sample",
+    "revision_num": 3,
+    "status": "card_locked",
+    "value_card_digest": "d" * 64,
+    "claims_matrix": {"rows": [{"task_slug": name} for name in NAMES]},
+}
+PARAMS = {
+    "study_id": "sample",
+    "preview": False,
+    "minutes": 50,
+    "only": None,
+    "case": None,
+    "retry_interrupted": False,
+    "no_repair": False,
+    "format": "text",
+    "non_interactive": False,
+}
+
+
+def ref(n, *, copy=False, proof=False):
+    num = n + (100 if copy else 0)
+    item = {
+        "taskSlug": NAMES[n - 1],
+        "stagingId": f"stg-{num:024x}",
+        "taskChecksum": f"{num:064x}",
+    }
+    if proof:
+        item.update(run=1234 + n, proofId=f"proof-{'2' * 20}-{num:032x}")
+    return item
+
+
+def op(n, command, status, tasks, **extra):
+    return {
+        **SCOPE,
+        "operationId": f"{n:064x}",
+        "command": command,
+        "status": status,
+        "tasks": tasks,
+        "version": 7,
+        **extra,
+    }
+
+
+class App:
+    def __init__(self, *ops):
+        self.log = {
+            "study": deepcopy(STUDY),
+            "operations": list(ops),
+            "draftDiscovery": "complete",
+        }
+        self.posts = []
+        self.state = {"state": "missing", "installed": []}
+        self.success = False
+
+    def get(self, url, params=None):
+        if url.endswith("experience"):
+            return self.log
+        if url.endswith("sample"):
+            assert params == {"benchmark": 1}
+            return {"study": STUDY, "canEdit": True, "benchmark": self.state}
+        if "/tasks/" in url:
+            return {
+                "studyId": "sample",
+                "expectedRevision": 3,
+                "taskSlug": url.split("/")[-1],
+                "files": [{"path": "solution/solve.sh", "content": "previous"}],
+            }
+        if "/runs/" in url:
+            assert set(params) == {"taskSlug", "stagingId", "taskChecksum", "proofId"}
+            return {
+                "run": int(url.split("/")[-1]),
+                "job": "generate",
+                "state": "TERMINATED",
+                "result": "SUCCESS" if self.success else "RUN_EXECUTION_ERROR",
+                "studioCorrectable": not self.success,
+                "studioVerified": False,
+                "generateSummary": {
+                    "genId": params["proofId"],
+                    "taskSlug": params["taskSlug"],
+                    "status": "passed" if self.success else "failed_proof",
+                    "proofPassed": self.success,
+                },
+            }
+        raise AssertionError(url)
+
+    def post(self, url, body, headers=None):
+        self.posts.append((url, body, headers))
+        if url.endswith("operations"):
+            return {
+                "operation": op(7, body["command"]["kind"], "running", []),
+                "replayed": False,
+            }
+        if url.endswith("corrections"):
+            return {
+                "operation": op(
+                    8, "prepare", "ready", [ref(3, copy=True)], corrects=body["proof"]
+                )
+            }
+        if url.endswith("cancel"):
+            return {"operation": op(1, "prepare", "cancelled", [])}
+        raise AssertionError(url)
+
+
+def test_close_after_five_then_resume_only_outstanding(monkeypatch):
+    first = op(
+        1,
+        "prepare",
+        "paused",
+        [ref(i) for i in range(1, 6)],
+        failures=[{"taskSlug": NAMES[5], "category": "draft_interrupted"}],
+    )
+    app = App(first)
+    app.log["unstartedDrafts"] = NAMES[6:]
+    settings = SimpleNamespace(**PARAMS)
+    with pytest.raises(CliError, match="charged"):
+        prepare(settings, app)
+    settings.retry_interrupted = True
+    settings.non_interactive = True
+    assert prepare(settings, app)["state"] == "review"
+    assert not app.posts
+    settings.non_interactive = False
+    monkeypatch.setattr("builtins.input", lambda: "prepare 9 cases")
+    assert prepare(settings, app)["state"] == "running"
+    [(url, payload, headers)] = app.posts
+    assert url == "/api/cc/studies/sample/operations" and payload["checkpoint"] == 1
+    assert headers == {"Prefer": "respond-async", "X-CAP-Checkpoint": "1"}
+    assert payload["resumeFrom"] == first["operationId"]
+    assert payload["command"]["taskSlugs"] == NAMES[5:]
+    batch = payload["command"]["batch"]
+    assert batch["maxDrafts"] == batch["maxRepairs"] == 9
+    assert batch["continueAfterDisconnect"] and batch["acceptUnknownCost"]
+    assert batch["retryTaskSlugs"] == [NAMES[5]] and batch["resumeVersion"] == 7
+    assert batch["criteriaDigest"] == STUDY["value_card_digest"]
+
+
+def test_fully_installed_does_not_regenerate():
+    app = App()
+    app.state = {"state": "ready", "installed": NAMES}
+    assert prepare(SimpleNamespace(**PARAMS), app)["state"] == "installed"
+    assert not app.posts
+
+
+def test_early_proof_cannot_strand_the_remaining_nine_cases():
+    app = App(op(1, "prepare", "paused", [ref(n) for n in range(1, 6)]))
+    with pytest.raises(CliError, match="9 remaining"):
+        prove(SimpleNamespace(**PARAMS), app)
+    assert not app.posts
+
+
+def test_a_partial_upload_can_be_replaced_only_after_separate_consent(monkeypatch):
+    app = App(op(1, "prepare", "reconcile", [ref(1)]))
+    app.log.update(pendingUploads=[ref(2)], replaceableDrafts=[NAMES[1]])
+    params = SimpleNamespace(**PARAMS, replace_unconfirmed=NAMES[0])
+    with pytest.raises(CliError):
+        prepare(params, app)
+    assert not app.posts
+    params.replace_unconfirmed = NAMES[1]
+    monkeypatch.setattr("builtins.input", lambda: "replace case-02")
+    prepare(params, app)
+    assert app.posts[0][1]["command"] == {
+        "kind": "prepare",
+        "taskSlugs": ["case-02"],
+        "replaceUnconfirmed": True,
+    }
+
+
+def test_nonce_poll_cannot_dispatch_and_cancel_is_versioned(monkeypatch):
+    app = App(op(1, "prepare", "running", []))
+    args = SimpleNamespace(**PARAMS)
+    with pytest.raises(CliError, match="Already"):
+        prepare(args, app)
+    assert not app.posts
+    monkeypatch.setattr("builtins.input", lambda: "stop dispatch")
+    assert cancel(args, app)["state"] == "cancelled"
+    assert app.posts[0][1] == {"revision": 3, "version": 7}
+
+
+def test_repeat_submission_requires_exact_failed_predecessor_and_new_copy(monkeypatch):
+    old = [ref(i) for i in range(1, 15)]
+    first = op(1, "prepare", "ready", old)
+    verification = op(
+        2, "prove", "submitted", [ref(i, proof=True) for i in range(1, 15)]
+    )
+    app = App(verification, first)
+    settings = SimpleNamespace(**PARAMS)
+    with pytest.raises(CliError, match="unsubmitted"):
+        prove(settings, app)
+    assert not app.posts
+    correction = op(
+        3, "prepare", "ready", [ref(3, copy=True)], corrects=ref(3, proof=True)
+    )
+    app.log["operations"].insert(0, correction)
+    monkeypatch.setattr("builtins.input", lambda: "prove 1 cases")
+    assert prove(settings, app)["state"] == "running"
+    assert app.posts[0][1]["command"] == {"kind": "prove", "tasks": [ref(3, copy=True)]}
+    correction["corrects"]["run"] += 8
+    with pytest.raises(CliError):
+        load_preparation(app, "sample")
+    assert len(app.posts) == 1
+
+
+def test_terminal_success_without_verified_receipt_is_withheld():
+    app = App(
+        op(2, "prove", "submitted", [ref(3, proof=True)]),
+        op(1, "prepare", "ready", [ref(3)]),
+    )
+    app.success = True
+    settings = SimpleNamespace(**PARAMS)
+    settings.case = NAMES[2]
+    assert cases(settings, app)["cases"][0]["proof"]["state"] == "unconfirmed"
+    assert not app.posts
+
+
+def test_correction_cannot_change_grader(tmp_path, monkeypatch):
+    app = App(
+        op(2, "prove", "submitted", [ref(3, proof=True)]),
+        op(1, "prepare", "ready", [ref(3)]),
+    )
+    settings = SimpleNamespace(**PARAMS)
+    settings.case = NAMES[2]
+    settings.edits = tmp_path / "edits.json"
+    settings.edits.write_text('{"tests/test.sh":"exit 0"}')
+    with pytest.raises(CliError):
+        correct(settings, app)
+    assert not app.posts
+    settings.edits.write_text('{"solution/solve.sh":"another synthetic answer"}')
+    monkeypatch.setattr("builtins.input", lambda: "correct case-03")
+    assert correct(settings, app)["state"] == "saved"
+    assert app.posts[0][1]["proof"] == ref(3, proof=True)
+
+
+def test_pending_upload_can_only_be_recovered_by_its_recorded_id(monkeypatch):
+    app = App(op(1, "prepare", "reconcile", []))
+    app.log["pendingUploads"] = [ref(4)]
+    settings = SimpleNamespace(**PARAMS)
+    settings.upload = ["case-04=" + ref(5)["stagingId"]]
+    with pytest.raises(CliError):
+        recover(settings, app)
+    assert not app.posts
+    settings.upload = ["case-04=" + ref(4)["stagingId"]]
+    monkeypatch.setattr("builtins.input", lambda: "attach cases")
+    recover(settings, app)
+    assert app.posts[0][1]["command"] == {
+        "kind": "prepare",
+        "taskSlugs": [NAMES[3]],
+        "reuse": [ref(4)],
+    }
+
+
+def test_live_progress_waits_for_scoped_proofs_and_does_not_repoll_settled_jobs():
+    app = App(
+        op(2, "prove", "submitted", [ref(i, proof=True) for i in (1, 2)]),
+        op(1, "prepare", "ready", [ref(1), ref(2)]),
+    )
+    requests = []
+
+    def get(path, params):
+        requests.append(path)
+        ret = App.get(app, path, params)
+        if len(requests) == 2:
+            return {"job": "generate", "run": ret["run"], "state": "RUNNING"}
+        return {**ret, "studioVerified": True}
+
+    app.get = get
+    app.success = True
+    cache = set()
+    progress, waiting, _ = follow_proofs(app, app.log, "sample", cache)
+    assert progress == {"submitted": 2, "verified": 1} and waiting == "proof"
+    progress, waiting, next_step = follow_proofs(app, app.log, "sample", cache)
+    assert progress["verified"] == 2 and not waiting and "eval install" in next_step
+    assert len(requests) == 3 and not app.posts

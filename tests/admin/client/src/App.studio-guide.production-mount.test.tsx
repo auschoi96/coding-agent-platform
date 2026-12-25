@@ -3055,7 +3055,15 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     async (sourceKind) => {
       const sessionId = 'Private/Source.5';
       const { app, node, field, server, send, writes } = await freshConversation([
-        { sourceKind, sessionId, codingAgent: 'codex', model: 'trace-model', turns: 9, lastTime: null },
+        {
+          sourceKind,
+          sessionId,
+          sourceRevision: 'd'.repeat(64),
+          codingAgent: 'codex',
+          model: 'trace-model',
+          turns: 9,
+          lastTime: null,
+        },
       ]);
       if (sourceKind === 'session_review')
         server.sessionNotes.push(
@@ -3087,7 +3095,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
           {
             method: 'POST',
             url: '/api/cc/benchmarks/ingest',
-            body: { sourceKind, sourceSessionId: sessionId, exampleId: 'weekly-check' },
+            body: { sourceKind, sourceSessionId: sessionId, sourceRevision: 'd'.repeat(64), exampleId: 'weekly-check' },
           },
         ]);
         expect(writes()[0].body?.intakeRequestId).toEqual(expect.any(String));
@@ -3275,7 +3283,10 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         }
         pending[0].resolve(jsonResponse({ examples: [{ exampleId: 'private-old', label: 'bad' }], runs: [] }));
         pending[1].resolve(
-          jsonResponse({ sessions: [{ sourceKind: 'agent_turns', sessionId: 'private-row' }], notes: [] })
+          jsonResponse({
+            sessions: [{ sourceKind: 'agent_turns', sessionId: 'private-row', sourceRevision: 'c'.repeat(64) }],
+            notes: [],
+          })
         );
         await flush();
         expect(app.container.textContent).not.toMatch(/private-old|private-row/);
@@ -3322,8 +3333,8 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
   it.each(['close', 'account'] as const)('stops a pending workspace queue on %s before a late success', async (end) => {
     const metadata = { codingAgent: null, model: null, turns: 3, lastTime: null };
     const { app, node, field, change, writes } = await freshConversation([
-      { ...metadata, sourceKind: 'agent_turns', sessionId: 'private-one' },
-      { ...metadata, sourceKind: 'session_review', sessionId: 'private-two' },
+      { ...metadata, sourceKind: 'agent_turns', sessionId: 'private-one', sourceRevision: 'a'.repeat(64) },
+      { ...metadata, sourceKind: 'session_review', sessionId: 'private-two', sourceRevision: 'b'.repeat(64) },
     ]);
     const originalFetch = globalThis.fetch;
     let resolve!: (result: Response) => void;
@@ -3417,8 +3428,8 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     async (mode) => {
       const metadata = { codingAgent: null, model: null, turns: 3, lastTime: null };
       const server = installGuideMockServer(await loadRealStudyServerValidators(), [
-        { ...metadata, sourceKind: 'agent_turns', sessionId: 'Session/A' },
-        { ...metadata, sourceKind: 'session_review', sessionId: 'Session/B' },
+        { ...metadata, sourceKind: 'agent_turns', sessionId: 'Session/A', sourceRevision: 'a'.repeat(64) },
+        { ...metadata, sourceKind: 'session_review', sessionId: 'Session/B', sourceRevision: 'b'.repeat(64) },
       ]);
       server.studies.length = 0;
       const app = await mountRealApp(dom);
@@ -3449,12 +3460,22 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
           {
             method: 'POST',
             url: '/api/cc/benchmarks/ingest',
-            body: { sourceKind: 'agent_turns', sourceSessionId: 'Session/A', exampleId: 'session-a' },
+            body: {
+              sourceKind: 'agent_turns',
+              sourceSessionId: 'Session/A',
+              sourceRevision: 'a'.repeat(64),
+              exampleId: 'session-a',
+            },
           },
           {
             method: 'POST',
             url: '/api/cc/benchmarks/ingest',
-            body: { sourceKind: 'session_review', sourceSessionId: 'Session/B', exampleId: 'session-b' },
+            body: {
+              sourceKind: 'session_review',
+              sourceSessionId: 'Session/B',
+              sourceRevision: 'b'.repeat(64),
+              exampleId: 'session-b',
+            },
           },
         ]);
         expect(server.calls).toEqual(

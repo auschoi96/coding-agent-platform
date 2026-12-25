@@ -15,7 +15,18 @@ import type {
   StudioTaskReference,
 } from '@app/shared/studio-operations';
 import type { StudyTaskFilesProposal } from '@app/shared/assistant-types';
-import { env, fixture, id, latch, prepare, proofId, resumePreparation, user } from './studio-operation-fixture';
+import {
+  background,
+  env,
+  fixture,
+  id,
+  latch,
+  prepare,
+  prepareBatch,
+  proofId,
+  resumePreparation,
+  user,
+} from './studio-operation-fixture';
 
 const submit = 'operations';
 const review = 'operations/:op/tasks/:taskSlug';
@@ -137,6 +148,7 @@ async function setup(slugs = ['one', 'two']) {
   }
   return {
     ...f,
+    study,
     dispatch,
     prepareCases,
     resumeOnlyUntouched,
@@ -535,6 +547,231 @@ it('waits for a locally refused slot, but never retries an upstream rate error o
 });
 
 const invalidDraft = () => Object.assign(new Error(hidden), { repairableDraft: true });
+
+it('shares one approved repair across the selection and completes independent cases without extra turns', async () => {
+  const names = ['case-a', 'case-b', 'case-c'];
+  const f = await setup(names);
+  f.draftStudioTask
+    .mockRejectedValueOnce(invalidDraft())
+    .mockResolvedValueOnce(f.draft(names[0]))
+    .mockRejectedValueOnce(invalidDraft());
+  const op = await f.runBatch(prepareBatch(f.study, names, f.state.now, undefined, { maxRepairs: 1 }));
+  expect(op).toMatchObject({
+    status: 'failed',
+    batch: { draftIntents: 3, repairIntents: 1, maxRepairs: 1 },
+    remainingTaskSlugs: ['case-b'],
+    failures: [{ taskSlug: 'case-b', category: 'draft_invalid' }],
+  });
+  expect(op.tasks.map((task) => task.taskSlug)).toEqual(['case-a', 'case-c']);
+  expect(f.draftStudioTask.mock.calls.map((call) => [call[3], call[5]])).toEqual([
+    ['case-a', false],
+    ['case-a', true],
+    ['case-b', false],
+    ['case-c', false],
+  ]);
+  f.draftStudioTask.mockRejectedValueOnce(invalidDraft());
+  const retry = await f.runBatch(prepareBatch(f.study, ['case-b'], f.state.now, op));
+  expect(retry).toMatchObject({ status: 'failed', batch: { draftIntents: 1, repairIntents: 0 } });
+  expect(f.draftStudioTask).toHaveBeenCalledTimes(5);
+  expect(f.proveForStudio).not.toHaveBeenCalled();
+});
+
+it('requires a separate retry decision for the exact case after an ambiguous batch charge', async () => {
+  const f = await setup();
+  f.draftStudioTask.mockRejectedValueOnce(new Error(hidden));
+  const request = prepareBatch(f.study, f.state.slugs, f.state.now);
+  const op = await f.runBatch(request);
+  expect(op).toMatchObject({
+    status: 'reconcile',
+    batch: { draftIntents: 1, repairIntents: 0 },
+    failures: [{ taskSlug: 'one', category: 'draft_interrupted' }],
+    remainingTaskSlugs: ['one', 'two'],
+  });
+  const post = (body: ReturnType<typeof prepareBatch>) => f.boot()(submit, body, background);
+  expect((await post(request)).body).toEqual({ replayed: true, operation: op });
+  for (const retryTaskSlugs of [undefined, ['two'], ['one', 'two']]) {
+    const fresh = prepareBatch(f.study, f.state.slugs, f.state.now, op, { retryTaskSlugs });
+    expect((await post(fresh)).code).toBe(409);
+  }
+  expect(f.draftStudioTask).toHaveBeenCalledTimes(1);
+  expect(f.staged.size).toBe(0);
+  const sibling = await f.runBatch(prepareBatch(f.study, ['two'], f.state.now, op));
+  expect(sibling.status).toBe('ready');
+  expect((await post(prepareBatch(f.study, ['one'], f.state.now, sibling))).code).toBe(409);
+  const reviewed = prepareBatch(f.study, ['one'], f.state.now, sibling, { retryTaskSlugs: ['one'] });
+  expect((await f.runBatch(reviewed)).status).toBe('ready');
+  expect((await post(reviewed)).body.replayed).toBe(true);
+  expect(f.draftStudioTask.mock.calls.map((call) => call[3])).toEqual(['one', 'two', 'one']);
+  for (const bytes of f.files.values()) expect(bytes.toString()).not.toContain(hidden);
+});
+
+it('does not reset a spent repair on fresh batch authorization', async () => {
+  const f = await setup();
+  f.draftStudioTask.mockRejectedValueOnce(invalidDraft()).mockRejectedValueOnce(new TypeError(hidden));
+  const op = await f.runBatch(prepareBatch(f.study, f.state.slugs, f.state.now, undefined, { maxRepairs: 1 }));
+  expect(op).toMatchObject({
+    status: 'reconcile',
+    batch: { draftIntents: 1, repairIntents: 1 },
+    failures: [{ taskSlug: 'one', category: 'uncertain' }],
+  });
+  for (const retryTaskSlugs of [undefined, ['one']]) {
+    const fresh = prepareBatch(f.study, ['one'], f.state.now, op, { retryTaskSlugs, maxRepairs: 1 });
+    expect((await f.boot()(submit, fresh, background)).code).toBe(409);
+  }
+  expect((await f.runBatch(prepareBatch(f.study, ['two'], f.state.now, op))).status).toBe('ready');
+  expect(f.draftStudioTask.mock.calls.map((call) => call[3])).toEqual(['one', 'one', 'two']);
+});
+
+it('preserves an explicit retry decision if the worker stops after logging an uncertain turn', async () => {
+  const f = await setup();
+  const put = f.deps.putVolumeFile!;
+  f.deps.putVolumeFile = async (...args) => {
+    await put(...args);
+    if (f.files.size === 3) f.state.now += 16 * 60_000;
+  };
+  f.draftStudioTask.mockRejectedValueOnce(new TypeError(hidden));
+  const op = await f.runBatch(prepareBatch(f.study, f.state.slugs, f.state.now));
+  expect(op).toMatchObject({
+    status: 'reconcile',
+    version: 3,
+    failures: [{ taskSlug: 'one', category: 'draft_interrupted' }],
+  });
+  const retry = prepareBatch(f.study, f.state.slugs, f.state.now, op, { retryTaskSlugs: ['one'] });
+  expect((await f.runBatch(retry)).status).toBe('ready');
+  expect(f.draftStudioTask.mock.calls.map((call) => call[3])).toEqual(['one', 'one', 'two']);
+});
+
+it.each([
+  { status: 429, retryAfterSec: 1 },
+  { status: 429, beforeStudioTurn: true, retryAfterSec: 66 },
+])('stops the entire batch at a rate limit without an authorized local wait %j', async (refusal) => {
+  const f = await setup();
+  f.draftStudioTask.mockRejectedValueOnce(Object.assign(invalidDraft(), refusal));
+  const op = await f.runBatch(prepareBatch(f.study, f.state.slugs, f.state.now, undefined, { maxRepairs: 2 }));
+  expect(op).toMatchObject({
+    status: 'failed',
+    failures: [{ taskSlug: 'one', category: 'rate_limit' }],
+    batch: { draftIntents: 1, repairIntents: 0 },
+  });
+  expect(f.draftStudioTask).toHaveBeenCalledTimes(1);
+  expect(f.staged.size).toBe(0);
+});
+
+it('checks for a remote cancellation before leaving a local limiter wait', async () => {
+  const f = await setup();
+  const waiting = latch();
+  f.draftStudioTask.mockImplementationOnce(() => {
+    waiting.release();
+    return Promise.reject(Object.assign(new Error(hidden), { status: 429, beforeStudioTurn: true, retryAfterSec: 1 }));
+  });
+  const request = prepareBatch(f.study, f.state.slugs, f.state.now);
+  const accepted = await f.dispatch(submit, request, background);
+  expect(accepted.code).toBe(202);
+  await waiting.wait;
+  const other = f.boot();
+  const [running] = (await other<StudioExperienceResponse>('experience')).body.operations;
+  const stopped = await other(
+    'operations/:op/cancel',
+    { revision: running.revision, version: running.version },
+    { op: running.operationId }
+  );
+  expect(stopped.body.operation.status).toBe('cancelled');
+  await Promise.allSettled([f.execute.mock.results[0].value]);
+  expect(f.draftStudioTask).toHaveBeenCalledTimes(1);
+  expect(f.staged.size).toBe(0);
+});
+
+it('stops on a same-version journal rewrite while a batch draft is in flight', async () => {
+  const f = await setup();
+  f.draftStudioTask.mockImplementationOnce(() => {
+    const [path, bytes] = [...f.files.entries()][1];
+    const snapshot = JSON.parse(bytes.toString()) as { records: { log: { at: string }[] }[] };
+    snapshot.records[0].log[0].at = new Date(f.state.now - 1).toISOString();
+    f.files.set(path, Buffer.from(JSON.stringify(snapshot)));
+    return Promise.resolve(f.draft('one'));
+  });
+  const op = await f.runBatch(prepareBatch(f.study, f.state.slugs, f.state.now));
+  expect(op).toMatchObject({ status: 'reconcile', tasks: [], remainingTaskSlugs: f.state.slugs });
+  expect(f.draftStudioTask).toHaveBeenCalledTimes(1);
+  expect(f.staged.size).toBe(0);
+});
+
+it('stops on approval expiry during drafting even while the worker lease would otherwise be valid', async () => {
+  const f = await setup();
+  const expiresAt = new Date(f.state.now + 60_000).toISOString();
+  f.draftStudioTask.mockImplementationOnce(() => {
+    f.state.now += 60_000;
+    return Promise.resolve(f.draft('one'));
+  });
+  const request = prepareBatch(f.study, f.state.slugs, f.state.now, undefined, { expiresAt });
+  const op = await f.runBatch(request);
+  expect(op).toMatchObject({
+    status: 'reconcile',
+    leaseExpiresAt: null,
+    latestEvent: { phase: 'preparing' },
+    failures: [{ taskSlug: 'one', category: 'draft_interrupted' }],
+  });
+  expect((await f.boot()(submit, request, background)).body.replayed).toBe(true);
+  expect(f.staged.size).toBe(0);
+  expect(f.draftStudioTask).toHaveBeenCalledTimes(1);
+});
+
+it.each([2, 30])('aborts an in-flight turn at the earlier of its lease or %i minute approval', async (minutes) => {
+  const f = await setup();
+  const started = latch();
+  const expiresAt = new Date(f.state.now + minutes * 60_000).toISOString();
+  const limit = Math.min(minutes, 15) * 60_000;
+  f.draftStudioTask.mockImplementationOnce((_req, _id, _revision, _slug, signal) => {
+    started.release();
+    return new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+    });
+  });
+  vi.useFakeTimers();
+  try {
+    const request = prepareBatch(f.study, f.state.slugs, f.state.now, undefined, { expiresAt });
+    expect((await f.dispatch(submit, request, background)).code).toBe(202);
+    await started.wait;
+    const signal = f.draftStudioTask.mock.calls[0][4];
+    await vi.advanceTimersByTimeAsync(limit - 1);
+    expect(signal.aborted).toBe(false);
+    f.state.now += limit;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(signal.aborted).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
+    const [op] = (await f.boot()<StudioExperienceResponse>('experience')).body.operations;
+    expect(op).toMatchObject({ status: 'reconcile', remainingTaskSlugs: ['one', 'two'] });
+    expect(f.staged.size).toBe(0);
+    expect(f.draftStudioTask).toHaveBeenCalledTimes(1);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it.each([
+  { allowed: false },
+  { user: 'other@example.invalid' },
+  { goal: 'Return the total before refunds.' },
+  { revision: 5 },
+  { ambiguous: true },
+])('rechecks authorization and exact study after recording model intent %j', async (change) => {
+  const f = await setup();
+  const put = f.deps.putVolumeFile!;
+  const saved = { ...f.state };
+  f.deps.putVolumeFile = async (...args) => {
+    await put(...args);
+    if (f.files.size === 2) Object.assign(f.state, change);
+  };
+  const request = prepareBatch(f.study, f.state.slugs, f.state.now);
+  const accepted = await f.boot()(submit, request, background);
+  expect(accepted.code).toBe(202);
+  await vi.waitFor(() => expect(f.files.size).toBe(3));
+  Object.assign(f.state, saved);
+  const [op] = (await f.boot()<StudioExperienceResponse>('experience')).body.operations;
+  expect(op).toMatchObject({ status: 'reconcile', remainingTaskSlugs: ['one', 'two'] });
+  expect(f.draftStudioTask).not.toHaveBeenCalled();
+  expect(f.staged.size).toBe(0);
+});
 
 it('recovers an old lost checkpoint after the untouched subset finished, without overwriting any files', async () => {
   const { seedOperation, stage, prepareCases, boot, draftStudioTask, staged, proveForStudio } = await setup([

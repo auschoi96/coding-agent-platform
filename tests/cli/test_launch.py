@@ -1,0 +1,267 @@
+from copy import deepcopy
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from harnessops.launch import launch
+from harnessops.errors import CliError
+
+
+class Broker:
+    user = "customer@example.invalid"
+
+    def __init__(self, kind="measurement", cost=None):
+        self.root = "/api/cc/studies/sample"
+        self.posts = []
+        self.history = []
+        self.lost = False
+        self.kind = kind
+        self.identity = ident = {
+            "study_id": "sample",
+            "study_revision": 4,
+            "value_card_digest": "a" * 64,
+            "study_lock_digest": "b" * 64,
+        }
+        self.study = {
+            **ident,
+            "revision_num": 4,
+            "status": "study_locked",
+            "claims_matrix": {"suite_name": "suites/sample.yaml", "rows": []},
+            "arms_plan": {"attempts": 5, "job_key": "cap_harbor_codex"},
+        }
+        known = kind == "known_answer"
+        job = "cap_known_answer" if known else "cap_harbor_codex"
+        binding = {**ident, "study_run_kind": "calibration" if known else kind}
+        arms = []
+        if kind == "measurement":
+            binding["study_suite_digest"] = "c" * 64
+            arms = [{"name": "with-lookup", "mcp_servers": "genie"}]
+        elif kind == "calibration":
+            arms = [{"name": "aa-null"}, {"name": "known-bad"}]
+        action = "launch_known_answer" if known else "launch_eval_run"
+        params = {**ident, "job_key": job, "suite": "suites/sample.yaml"}
+        if not known:
+            params.update(
+                binding, arms=arms, n_concurrent=4, attempts=5, reasoning_effort="high"
+            )
+        self.preview = {
+            "kind": kind,
+            "cases": 14,
+            "request": {"action_name": action, "studio_once": True, "params": params},
+        }
+        self.card = {
+            "action_name": action,
+            "job_key": job,
+            "suite": params["suite"],
+            "studio_once": True,
+            "arms": deepcopy(arms),
+            "attempts": params.get("attempts", 1),
+            "n_concurrent": params.get("n_concurrent", 1),
+            "clicked_by": self.user,
+            "task_count":14,
+            "installed_inputs_digest":"d"*64,
+            "installed_release":"e"*64,
+            "estimated_cost_usd": cost,
+            "requires_unknown_cost_ack": cost is None,
+            "cost_basis_note": "Basis",
+            "daily_cap_usd": 300,
+            "max_launch_usd": 100,
+            "daily_spent_usd": 0,
+            "spend_counting_note": "Reservations",
+            "unknown_cost_warning": "Price unknown",
+            "expires_at": "soon",
+            "audit_notice": "Recorded",
+            "study_binding": binding,
+            "calibration_mode": kind == "calibration",
+            "params_summary": "dry_run=false" if known else "effort=high",
+            "has_invisible_unicode": False,
+        }
+
+    def get(self, path, params=None):
+        if path == self.root:
+            assert params["launch"] == self.kind
+            return {"canEdit": True, "study": self.study, "launch": self.preview}
+        assert path == self.root + "/launch-history"
+        return {
+            "studyId": "sample",
+            "revision": 4,
+            "studyLockDigest": "b" * 64,
+            "valueCardDigest": "a" * 64,
+            "launches": self.history,
+        }
+
+    def post(self, path, payload):
+        self.posts.append((path, payload))
+        if path == "/api/cc/actions/prepare":
+            assert payload == self.preview["request"]
+            return {"card": self.card, "confirm_token": "private-value"}
+        assert path == "/api/cc/actions/confirm"
+        if self.lost:
+            raise CliError("connection closed")
+        return {
+            "action_name": self.card["action_name"],
+            "job_key": self.card["job_key"],
+            "run_id": "123",
+        }
+
+
+def args(kind="measurement", unattended=False):
+    return SimpleNamespace(
+        study_id="sample", kind=kind, format="text", non_interactive=unattended
+    )
+
+
+def test_review_and_unknown_cost_are_distinct(monkeypatch, capsys):
+    broker = Broker()
+    replies = iter(["launch measurement", "accept unknown cost"])
+    monkeypatch.setattr("builtins.input", lambda: next(replies))
+    assert launch(args(), broker)["runId"] == "123"
+    assert len(broker.posts) == 2
+    assert broker.posts[-1][1] == {
+        "studio_once": True,
+        "confirm_token": "private-value",
+        "acknowledge_unknown_cost": True,
+    }
+    text = capsys.readouterr().err
+    assert "private-value" not in text and "140" in text and "Price unknown" in text
+
+
+def test_noninteractive_does_not_approve_or_disclose_credentials():
+    broker = Broker()
+    result = launch(args(unattended=True), broker)
+    assert result["state"] == "review" and result["review"]["estimateUsd"] is None
+    assert "private-value" not in json.dumps(result)
+    assert len(broker.posts) == 1
+
+
+def test_deterministic_check_and_calibration_are_separate(monkeypatch):
+    monkeypatch.setattr("builtins.input", lambda: "launch known answer")
+    assert (
+        launch(args("known_answer"), Broker("known_answer", 0))["kind"]
+        == "known_answer"
+    )
+    consistency = Broker("calibration", 4.51)
+    with pytest.raises(CliError, match="known-answer"):
+        launch(args("calibration"), consistency)
+    assert not consistency.posts
+    consistency.history = [
+        {
+            "kind": "known_answer",
+            "status": "succeeded",
+            "runId": "789",
+            "grader": {
+                "state": "eligible",
+                "upper": 0.123,
+                "tested": 28,
+                "references": 14,
+            },
+        }
+    ]
+    monkeypatch.setattr("builtins.input", lambda: "launch calibration")
+    launch(args("calibration"), consistency)
+    assert len(consistency.posts) == 2
+    assert "acknowledge_unknown_cost" not in consistency.posts[-1][1]
+
+
+def test_succeeded_does_not_override_an_insufficient_or_missing_grader_report():
+    for check in [
+        None,
+        {"state": "insufficient_controls", "tested": 5},
+        {"state": "eligible", "tested": 14, "upper": 0.23, "references": 13},
+    ]:
+        app = Broker("calibration")
+        app.history = [
+            {
+                "kind": "known_answer",
+                "runId": "789",
+                "status": "succeeded",
+                "grader": check,
+            }
+        ]
+        with pytest.raises(CliError):
+            launch(args("calibration"), app)
+        assert not app.posts
+
+
+def test_newer_consistency_run_cannot_use_a_previous_passing_receipt(monkeypatch):
+    app = Broker(cost=1)
+    app.history = [{"kind": "calibration", "status": "succeeded", "runId": "233"}]
+    app.preview["calibrationRun"] = "job-232"
+    with pytest.raises(CliError, match="matching receipt"):
+        launch(args(), app)
+    assert not app.posts
+    app.preview["calibrationRun"] = "job-233"
+
+    def another_round():
+        app.history[0]["runId"] = "234"
+        return "launch measurement"
+
+    monkeypatch.setattr("builtins.input", another_round)
+    with pytest.raises(CliError, match="matching receipt"):
+        launch(args(), app)
+    assert len(app.posts) == 1
+
+
+def test_lost_submission_is_observed_without_reposting(monkeypatch):
+    app = Broker(cost=1)
+    original = app.post
+
+    def dropped(path, payload):
+        reply = original(path, payload)
+        if path.endswith("/confirm"):
+            app.history = [{"kind": "measurement", "status": "running", "runId": "123"}]
+            raise CliError("connection dropped")
+        return reply
+
+    app.post = dropped
+    monkeypatch.setattr("builtins.input", lambda: "launch measurement")
+    receipt = launch(args(), app)
+    assert receipt["state"] == "observed" and receipt["runId"] == "123"
+    assert len(app.posts) == 2
+
+
+@pytest.mark.parametrize(
+    "tamper",
+    [
+        {"params_summary": "effort=low"},
+        {"n_concurrent": 1},
+        {"studio_once": False},
+        {"task_count":15},
+        {"installed_inputs_digest":None},
+        {"study_binding": {}},
+        {"clicked_by": "someone@example.invalid"},
+        {"requires_unknown_cost_ack": False},
+        {"arms": []},
+        {"has_invisible_unicode": True},
+    ],
+)
+def test_drift_cannot_reach_confirm(tamper):
+    broker = Broker()
+    broker.card.update(tamper)
+    with pytest.raises(CliError):
+        launch(args(), broker)
+    assert len(broker.posts) == 1
+
+
+def test_uncertain_post_and_racing_confirm_do_not_relaunch(monkeypatch):
+    broker = Broker(cost=2)
+    broker.lost = True
+    monkeypatch.setattr("builtins.input", lambda: "launch measurement")
+    with pytest.raises(CliError, match="uncertain"):
+        launch(args(), broker)
+    assert len(broker.posts) == 2
+    broker.history = [{"kind": "measurement", "status": "pending", "runId": None}]
+    with pytest.raises(CliError, match="submission"):
+        launch(args(), broker)
+    assert len(broker.posts) == 2
+    broker = Broker(cost=3)
+
+    def other_client():
+        broker.history = [{"kind": "measurement", "status": "running", "runId": "4242"}]
+        return "launch measurement"
+
+    monkeypatch.setattr("builtins.input", other_client)
+    with pytest.raises(CliError, match="submission"):
+        launch(args(), broker)
+    assert len(broker.posts) == 1

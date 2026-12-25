@@ -31,10 +31,30 @@ export function editableCaseFile(path: string) {
   return path.startsWith('environment/base/') || path === 'solution/solve.sh' || path === 'solution/weak.sh';
 }
 
+/** One explicit asynchronous selection on a locked revision. Never inferred from Prefer or a saved operation. */
+export interface StudioPreparationBatch {
+  /** The reviewed study's value_card_digest. */
+  criteriaDigest: string;
+  /** One draft per selected case, up to MAX_BATCH_IMPORT_TASKS. */
+  maxDrafts: number;
+  /** Shared across the entire selection, with at most one repair per case. */
+  maxRepairs: number;
+  /** UTC, no more than one hour after approval. */
+  expiresAt: string;
+  acceptUnknownCost: true;
+  continueAfterDisconnect: true;
+  /** Required with resumeFrom. Read the current version before reviewing outstanding work. */
+  resumeVersion?: number;
+  /** Separate retry decision for selected draft_interrupted cases that may already have incurred a charge. */
+  retryTaskSlugs?: string[];
+}
+
 export type StudioOperationCommand =
   | {
       kind: 'prepare';
       taskSlugs?: string[];
+      /** Requires explicit taskSlugs and checkpoint 1. Omit to pause between browser requests. */
+      batch?: StudioPreparationBatch;
       refreshTaskNames?: true;
       reuse?: StudioTaskReference[];
       replaceUnconfirmed?: true;
@@ -121,7 +141,9 @@ export interface StudioOperation {
   /** Fixed categories only. Never include model output or upstream errors. */
   failures?: Array<{ taskSlug: string; category: StudioFailureCategory }>;
   pendingRuns: number[];
-  /** Untouched portion of this exact request after a successful checkpoint. */
+  /** Counts reflect durable dispatch intentions. A lost response can leave actual charges unknown. */
+  batch?: StudioPreparationBatch & { taskSlugs: string[]; draftIntents: number; repairIntents: number };
+  /** Untouched cases at a browser checkpoint, or every unsaved case of a batch, including failures. */
   remainingTaskSlugs?: string[];
   replacedDraft?: string;
   replacingUnobservable?: string;

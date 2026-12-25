@@ -101,6 +101,43 @@ export type OntologyCheck = z.infer<typeof ontologyCheck>;
 export const knownAnswerProgress = z
   .object({ completed: z.int().nonnegative(), total: z.int().min(1).max(1200) })
   .refine((p) => p.completed <= p.total);
+export const graderCheck = z
+  .strictObject({
+    state: z.enum([
+      'eligible',
+      'reference_failed',
+      'empty_passed',
+      'insufficient_controls',
+      'false_passes',
+      'unverified',
+    ]),
+    tested: z.int().min(0).max(1000),
+    falsePasses: z.int().min(0).max(1000),
+    upper: z.number().min(0).max(1).nullable(),
+    references: z.int().min(0).max(200),
+  })
+  .refine(
+    (d) =>
+      d.falsePasses <= d.tested &&
+      (d.state !== 'eligible' || (d.references > 0 && d.tested >= 13 && d.upper !== null && d.upper <= 0.25))
+  );
+export type GraderCheck = z.infer<typeof graderCheck>;
+
+export function graderBlocker(check?: GraderCheck): string | undefined {
+  if (!check || check.state === 'eligible') return;
+  switch (check.state) {
+    case 'reference_failed':
+      return 'A reference answer failed. Review the tests before spending on consistency.';
+    case 'empty_passed':
+      return 'An empty answer passed. Review the required checks before continuing.';
+    case 'insufficient_controls':
+      return `Only ${check.tested} negative controls were scored. Even with zero false passes, at least 13 are needed for the 95% upper bound to reach 25% or less. Add distinct cases or check excluded controls in a new revision.`;
+    case 'false_passes':
+      return 'Too many flawed submissions passed for a trusted measurement. Review missed mistakes and prove a corrected version.';
+    case 'unverified':
+      return 'The grader check could not be verified. Check its completion and coverage before starting consistency.';
+  }
+}
 const record = z
   .object({
     kind: z.enum(['known_answer', 'calibration', 'measurement']),
@@ -108,6 +145,7 @@ const record = z
     runId: jobId.nullable(),
     reservation: digest.optional(),
     progress: knownAnswerProgress.optional(),
+    grader: graderCheck.optional(),
     calibration: calibrationStatus.optional(),
     measurement: measurementStatus.optional(),
     access: ontologyCheck.optional(),
@@ -127,6 +165,7 @@ const record = z
         (r.access.scope === 'domain' || !['domain_not_visible', 'ambiguous_domain'].includes(r.access.state)))
   )
   .refine((r) => !r.progress || (r.kind === 'known_answer' && r.status === 'running'))
+  .refine((r) => !r.grader || (r.kind === 'known_answer' && r.status === 'succeeded'))
   .refine((r) => r.runId !== null || ['unknown', 'pending', 'partial'].includes(r.status));
 
 // A succeeded run finished execution. Scores and permission to measure come from

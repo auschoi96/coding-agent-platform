@@ -1,4 +1,4 @@
-import { sessionKey, type WorkspacePick } from '@/lib/workspace-intake';
+import { sessionKey, snapshotLabel, type WorkspacePick } from '@/lib/workspace-intake';
 
 const statusLabels = {
   ready: 'Ready',
@@ -39,7 +39,7 @@ export function WorkspaceIntakeReview({
           <li key={sessionKey(pick)} data-testid={`workspace-row-${i}`} className="space-y-2 p-3 text-xs">
             <div className="flex flex-wrap items-baseline justify-between gap-2">
               <span className="break-all">
-                {i + 1}. {pick.sourceKind} · <code>{pick.sessionId}</code>
+                {i + 1}. {pick.sourceKind} · <code>{pick.sessionId}</code> · {snapshotLabel(pick)}
               </span>
               <span className="font-medium">
                 {busy && pick.status === 'ready' ? 'Waiting' : statusLabels[pick.status]}

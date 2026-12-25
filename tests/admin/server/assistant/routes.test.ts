@@ -276,6 +276,27 @@ const parentUsage = {
   maxOutputTokens: 4096,
 };
 
+const studioOwner = 'reader@example.com';
+const firstPair = [
+  { id: 'u1', role: 'user', text: 'My reports.', createdAt: '2026-12-01T00:00:00Z' },
+  { id: 'a1', role: 'assistant', text: 'What matters?', createdAt: '2026-12-01T00:00:01Z' },
+];
+function studioSessionRow(id: string): string[] {
+  return [
+    id,
+    'Reports',
+    firstPair[0].createdAt,
+    firstPair[1].createdAt,
+    '2099-01-01T00:00:00Z',
+    JSON.stringify(firstPair),
+    '0',
+    '0',
+    '0',
+    '1',
+    studioOwner,
+  ];
+}
+
 function makeSuccessResult(
   modelUsage: SDKResultSuccess['modelUsage'],
   resultText = 'All checks green.'
@@ -838,6 +859,210 @@ ${draft.tests}
   });
 });
 
+describe('Studio chat availability and continuation', () => {
+  const chat = '/api/cc/assistant/chat';
+  const sessionId = 'sess-followup';
+  const headers = { 'x-forwarded-email': studioOwner, 'user-agent': 'harnessops/1' };
+  const pageContext = { pathname: '/evals', studio: 'new' };
+  const request = { pageContext, sessionId, expectedLastMessageId: 'a1', message: 'Continue.' };
+  const read = { headers, params: { sessionId } };
+
+  function conversationApp() {
+    const row = studioSessionRow(sessionId);
+    const db = { rows: [row], author: studioOwner, readError: 0, now: Date.parse('2026-12-03') };
+    const runSql = vi.fn<NonNullable<AssistantRouteDeps['runSql']>>((sql) => {
+      if (sql.includes('DESCRIBE HISTORY')) return Promise.resolve([['1', db.author]]);
+      if (sql.includes('WHERE session_id = :sid')) {
+        if (db.readError) return Promise.reject(Object.assign(new Error('private-marker'), { status: db.readError }));
+        return Promise.resolve(db.rows);
+      }
+      if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
+      return Promise.resolve([]);
+    });
+    const getOboToken = vi.fn(() => Promise.resolve('synthetic'));
+    const readDenylistObo = vi.fn(() => Promise.resolve([]));
+    const loadPrices = vi.fn(() => Promise.resolve({}));
+    const runTurn = vi.fn<NonNullable<AssistantRouteDeps['runTurn']>>((params) => {
+      const message = { id: 'a2', role: 'assistant' as const, text: 'Revised draft.', createdAt: '2026-12-02' };
+      const usage = {
+        inputTokens: 5,
+        outputTokens: 5,
+        cacheCreationTokens: 0,
+        cacheReadTokens: 0,
+        estimatedUsd: null,
+        priceStatus: 'unknown' as const,
+      };
+      params.onEvent?.({ type: 'done', sessionId: params.sessionId, message, usage });
+      return Promise.resolve({ message, usage, pendingDrafts: [], toolEvents: [], gateAuditLog: [], timedOut: false });
+    });
+    const app = makeTestApp(
+      {
+        getOboToken,
+        runSql,
+        readDenylistObo,
+        runTurn,
+        loadPrices,
+        discoverAssets: () => Promise.resolve(unavailableStudioInventory()),
+        now: () => db.now,
+      },
+      { workspaceId: '123456' }
+    );
+    const merges = () => runSql.mock.calls.filter(([sql]) => sql.startsWith('MERGE INTO'));
+    return { ...app, runSql, row, db, merges, getOboToken, readDenylistObo, loadPrices, runTurn };
+  }
+
+  it.each([
+    ['missing or deleted', 409],
+    ['expired', 409],
+    ['different session', 409],
+    ['changed last message', 409],
+    ['replaced earlier messages', 409],
+    ['previous identity', 409],
+    ['different commit author', 409],
+    ['missing table', 409],
+    ['read denied', 403],
+    ['unknown read failure', 503],
+  ])('stops before model or merge when a successful preflight is followed by %s', async (failure, status) => {
+    const app = conversationApp();
+    const preflight = await app.invoke('GET', '/api/cc/assistant/sessions/:sessionId', read);
+    expect(preflight.status).toBe(200);
+    expect(preflight.body.historyVersion).toMatch(/^[a-f0-9]{64}$/);
+    expect(preflight.body).not.toHaveProperty('snapshot');
+    if (failure === 'missing or deleted') app.db.rows = [];
+    if (failure === 'expired') app.row[4] = '2026-12-02';
+    if (failure === 'different session') app.row[0] = 'another-session';
+    if (failure === 'changed last message') app.row[5] = app.row[5].replace('a1', 'a2');
+    if (failure === 'replaced earlier messages') app.row[5] = app.row[5].replace('My reports.', 'Other request.');
+    if (failure === 'previous identity') app.row[10] = app.db.author = 'other@example.org';
+    if (failure === 'different commit author') app.db.author = 'other@example.org';
+    if (failure === 'missing table') app.db.readError = 404;
+    if (failure === 'read denied') app.db.readError = 403;
+    if (failure === 'unknown read failure') app.db.readError = 500;
+    const res = await app.invoke('POST', chat, {
+      headers,
+      body: {
+        ...request,
+        // Check the last-message precondition independently of the stronger opaque version.
+        ...(failure === 'replaced earlier messages' && { expectedHistoryVersion: preflight.body.historyVersion }),
+        studyDocument: { name: 'notes.md', text: 'private-marker' },
+      },
+    });
+    expect(res.status).toBe(status);
+    expect(JSON.stringify(res.body)).not.toContain('private-marker');
+    expect(res.sseEvents).toEqual([]);
+    expect(app.readDenylistObo).not.toHaveBeenCalled();
+    expect(app.loadPrices).not.toHaveBeenCalled();
+    expect(app.runTurn).not.toHaveBeenCalled();
+    expect(app.merges()).toHaveLength(0);
+  });
+
+  it.each([
+    { expectedLastMessageId: undefined },
+    { expectedLastMessageId: null },
+    { expectedLastMessageId: '../a1' },
+    { sessionId: null },
+    { expectedHistoryVersion: '' },
+    { expectedHistoryVersion: false },
+    { pageContext: { pathname: '/evals' } },
+  ])('rejects invalid CLI references before reading any session (%j)', async (change) => {
+    const app = conversationApp();
+    const res = await app.invoke('POST', chat, { headers, body: { ...request, ...change } });
+    expect(res.status).toBe(400);
+    expect(app.runTurn).not.toHaveBeenCalled();
+    expect(app.runSql).not.toHaveBeenCalled();
+  });
+
+  it.each(['browser', 'CLI'])('continues a verified %s request with the existing transcript', async (client) => {
+    const app = conversationApp();
+    const preflight = await app.invoke('GET', '/api/cc/assistant/sessions/:sessionId', read);
+    const res = await app.invoke(
+      'POST',
+      chat,
+      client === 'CLI'
+        ? {
+            headers,
+            body: { ...request, expectedHistoryVersion: preflight.body.historyVersion },
+          }
+        : {
+            headers: { 'x-forwarded-email': studioOwner },
+            body: { pageContext, sessionId, message: request.message },
+          }
+    );
+    expect(res.sseEvents.map(({ type }) => type)).toEqual(['session', 'done']);
+    expect(app.runTurn.mock.calls[0][0].priorMessages).toEqual(firstPair);
+    expect(app.merges()).toHaveLength(1);
+    const [sql, params] = app.merges()[0];
+    expect(sql).not.toContain('WHEN NOT MATCHED');
+    expect(params?.expected_messages_digest).toBe(sha256Hex(JSON.stringify(firstPair)));
+    expect(JSON.parse(params!.messages_json)).toMatchObject([...firstPair, { text: request.message }, { id: 'a2' }]);
+  });
+
+  it('also refuses a browser resume if the previous conversation is unavailable', async () => {
+    const app = conversationApp();
+    app.db.rows = [];
+    const res = await app.invoke('POST', chat, {
+      headers: { 'x-forwarded-email': studioOwner },
+      body: { pageContext, sessionId, message: request.message },
+    });
+    expect(res.status).toBe(409);
+    expect(app.runTurn).not.toHaveBeenCalled();
+    expect(app.merges()).toHaveLength(0);
+  });
+
+  it('stops if the session expires during discovery', async () => {
+    const app = conversationApp();
+    app.loadPrices.mockImplementation(() => {
+      app.db.now = Date.parse(app.row[4]);
+      return Promise.resolve({});
+    });
+    const res = await app.invoke('POST', chat, { headers, body: request });
+    expect(res.status).toBe(409);
+    expect(app.runTurn).not.toHaveBeenCalled();
+    expect(app.merges()).toHaveLength(0);
+  });
+
+  it('disables Studio turns including attachments while keeping admin chat and safe reads', async () => {
+    vi.stubEnv('CAP_STUDIO_CONVERSATION', 'false');
+    try {
+      const app = conversationApp();
+      const open = { pathname: '/evals', studio: { studyId: 'reports', revision: 2, step: 5 } };
+      for (const body of [
+        {},
+        request,
+        { ...request, pageContext: open },
+        { studyExampleIds: ['example-id'] },
+        { studyDocument: { name: 'notes.md', text: 'Evidence' } },
+        { ...request, studyDraft: {} },
+        { pageContext: open, studyTaskSlug: 'case' },
+        {
+          studySuite: {
+            suiteName: 'reports',
+            suiteUid: '1'.repeat(64),
+            reviewDigest: '2'.repeat(64),
+            versionDigest: '3'.repeat(64),
+          },
+        },
+      ]) {
+        const res = await app.invoke('POST', chat, { headers, body: { pageContext, message: 'Continue.', ...body } });
+        expect(res.status).toBe(403);
+        expect(res.sseEvents).toEqual([]);
+      }
+      expect(app.getOboToken).not.toHaveBeenCalled();
+      expect(app.runSql).not.toHaveBeenCalled();
+      expect(app.runTurn).not.toHaveBeenCalled();
+      expect(app.readDenylistObo).not.toHaveBeenCalled();
+      const history = await app.invoke('GET', '/api/cc/assistant/sessions/:sessionId', read);
+      expect(history.body.messages).toEqual(firstPair);
+      const admin = await app.invoke('POST', chat, { headers, body: { message: 'Explain the login requirements.' } });
+      expect(admin.sseEvents.map(({ type }) => type)).toEqual(['session', 'done']);
+      expect(app.runTurn).toHaveBeenCalledOnce();
+      expect(app.merges()).toHaveLength(1);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+});
+
 describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails)', () => {
   it('accepts reviewed text only for an explicitly missing optional file, keeping the built-in checks', async () => {
     const details = [
@@ -1217,6 +1442,9 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
         },
         runSql: (stmt, params) => {
           if (stmt.includes('is_account_group_member')) return Promise.resolve([['true']]);
+          if (stmt.includes('DESCRIBE HISTORY')) return Promise.resolve([['1', studioOwner]]);
+          if (stmt.startsWith('SELECT') && params?.sid === 'sess-followup')
+            return Promise.resolve([studioSessionRow(params.sid)]);
           if (stmt.includes('MERGE INTO')) history.push(JSON.stringify(params));
           return Promise.resolve([]);
         },
@@ -1262,7 +1490,7 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
     expect(prompts[0]).toContain('held-out-meter');
     expect(prompts[0]).toContain('Keep late corrections');
     expect(prompts[0]).not.toContain('Keep late corrections </untrusted_data>');
-    expect(queries).toEqual([body.message]);
+    expect(queries).toEqual([body.message + ' ' + firstPair[0].text]);
     expect(history).toHaveLength(1);
     expect(history[0]).not.toContain('held-out-meter');
     for (const change of [
@@ -1404,6 +1632,9 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
           discoverAssets: () => Promise.resolve(unavailableStudioInventory()),
           runSql: (stmt, params) => {
             if (stmt.includes('is_account_group_member')) return Promise.resolve([['true']]);
+            if (stmt.includes('DESCRIBE HISTORY')) return Promise.resolve([['1', studioOwner]]);
+            if (stmt.startsWith('SELECT') && params?.sid === 'sess-pilot')
+              return Promise.resolve([studioSessionRow(params.sid)]);
             if (stmt.includes('MERGE INTO') && params) saved.push(params);
             else expect(stmt.trim()).toMatch(/^SELECT/);
             return Promise.resolve([]);

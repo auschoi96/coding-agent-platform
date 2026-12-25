@@ -8,8 +8,12 @@ import {
   exampleIdIssue,
   ingestSession,
   IntakeRejected,
+  manualSessionSnapshot,
   sessionKey,
+  snapshotFields,
+  snapshotLabel,
   validSession,
+  validSessionId,
   type WorkspacePick,
 } from '@/lib/workspace-intake';
 import { WorkspaceIntakeReview } from '@/components/WorkspaceIntakeReview';
@@ -646,6 +650,7 @@ export function BenchmarksPage({
   useLayoutEffect(() => () => intakeController.current?.abort(), []);
   const [manualSource, setManualSource] = useState<WorkspaceSessionOption['sourceKind']>();
   const [manualSessionId, setManualSessionId] = useState('');
+  const [manualSnapshot, setManualSnapshot] = useState<WorkspaceSessionOption>();
 
   const [exampleId, setExampleId] = useState(() => initialPlan.exampleId ?? `ex-${Date.now().toString(36)}`);
   const [label, setLabel] = useState<BenchmarkLabel>('good');
@@ -784,7 +789,41 @@ export function BenchmarksPage({
   const manualSessionKind = manualSource ?? (tracesDenied && !reviewDenied ? 'session_review' : 'agent_turns');
   const manualSessionValid =
     !(manualSessionKind === 'agent_turns' ? tracesDenied : reviewDenied) &&
-    validSession({ sourceKind: manualSessionKind, sessionId: manualSessionId });
+    validSessionId({ sourceKind: manualSessionKind, sessionId: manualSessionId });
+  const reviewedSession =
+    selectedSession ??
+    (manualSessionValid &&
+    manualSnapshot?.sessionId === manualSessionId.trim() &&
+    manualSnapshot.sourceKind === manualSessionKind
+      ? manualSnapshot
+      : undefined);
+  useEffect(() => {
+    if (step !== 2 || sourceMode !== 'workspace' || selectedSession || !manualSessionValid) return;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), PICKER_READ_TIMEOUT_MS);
+    let live = true;
+    void manualSessionSnapshot(
+      { sourceKind: manualSessionKind, sessionId: manualSessionId.trim() },
+      controller.signal
+    ).then(
+      (snapshot) => {
+        clearTimeout(timeout);
+        if (live && !controller.signal.aborted) setManualSnapshot(snapshot);
+      },
+      (error) => {
+        clearTimeout(timeout);
+        if (!live) return;
+        if (error instanceof IntakeRejected && error.status === 401)
+          window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+        setIntakeError('Could not verify this session. Check access and choose the source again.');
+      }
+    );
+    return () => {
+      live = false;
+      clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [step, sourceMode, selectedSession, manualSessionValid, manualSessionKind, manualSessionId]);
   const installBaseRelease = examplesRes.data?.installBaseRelease ?? null;
   const installInputsDigest = examplesRes.data?.installInputsDigest ?? null;
 
@@ -978,8 +1017,7 @@ export function BenchmarksPage({
     const next = allowMany ? picks.filter((pick) => sessionKey(pick) !== key) : [];
     if (!allowMany || next.length === picks.length) {
       next.push({
-        sourceKind: session.sourceKind,
-        sessionId: session.sessionId.trim(),
+        ...snapshotFields(session),
         exampleId: availableExampleId(slugify(session.sessionId), [...existingIds, ...next.map((p) => p.exampleId)]),
         label,
         status: 'ready',
@@ -1048,11 +1086,14 @@ export function BenchmarksPage({
             break;
           }
           if (e instanceof IntakeRejected && pick.status !== 'unconfirmed') {
-            const error = !selectExample
-              ? e.message
-              : e.status === 403 || e.status === 404
-                ? 'Session unavailable. Choose a session you can read or upload an export.'
-                : 'Couldn’t register this session. Check the example ID and work type, then retry.';
+            const error =
+              e.status === 409
+                ? 'The session or example changed. Select the source again and review its current version.'
+                : !selectExample
+                  ? e.message
+                  : e.status === 403 || e.status === 404
+                    ? 'Session unavailable. Choose a session you can read or upload an export.'
+                    : 'Couldn’t register this session. Check the example ID and work type, then retry.';
             next[index] = { ...pick, status: 'failed', error };
             continue;
           }
@@ -1094,13 +1135,12 @@ export function BenchmarksPage({
     setIntakeResult(null);
     // Single and manually entered Studio sessions need the same request identity
     // as batches. Only retry a lost submission with its original parameters.
-    if (batch || (selectExample && sourceMode === 'workspace')) {
+    if (sourceMode === 'workspace' && reviewedSession && (batch || selectExample)) {
       const rows: WorkspacePick[] = batch
         ? picks
         : [
             {
-              sourceKind: selectedSession?.sourceKind ?? manualSessionKind,
-              sessionId: selectedSession?.sessionId ?? manualSessionId.trim(),
+              ...reviewedSession,
               exampleId: exampleId.trim(),
               label,
               status: 'ready',
@@ -1150,9 +1190,9 @@ export function BenchmarksPage({
         )
           throw new Error(body?.error ?? `HTTP ${r.status}`);
         setIntakeRun(body.run);
-      } else {
+      } else if (reviewedSession) {
         const run = await ingestSession(
-          selectedSession ?? { sourceKind: manualSessionKind, sessionId: manualSessionId },
+          reviewedSession,
           {
             exampleId: exampleId.trim(),
             label,
@@ -1463,7 +1503,7 @@ export function BenchmarksPage({
     sourceMode === 'upload'
       ? Boolean(exportData) && !fileError && (!selectExample || uploadReviewed)
       : sourceMode === 'workspace'
-        ? Boolean(selectedSession || manualSessionValid)
+        ? Boolean(reviewedSession && validSession(reviewedSession) && picks.every(validSession))
         : false;
 
   const intakeButtonText = () => {
@@ -2162,7 +2202,7 @@ export function BenchmarksPage({
                                   {escapeInvisibleChars(s.sessionId)}
                                   {!valid && (
                                     <span id={`invalid-session-${index}`} className="block text-destructive">
-                                      Invalid session ID
+                                      Session ID or revision unavailable
                                     </span>
                                   )}
                                 </TableCell>
@@ -2252,7 +2292,7 @@ export function BenchmarksPage({
                         }}
                       />
                       {manualSessionId.trim() &&
-                        !validSession({ sourceKind: manualSessionKind, sessionId: manualSessionId }) && (
+                        !validSessionId({ sourceKind: manualSessionKind, sessionId: manualSessionId }) && (
                           <span role="alert" className="text-destructive">
                             Use 1–160 letters, numbers or . _ : / -
                           </span>
@@ -2263,6 +2303,8 @@ export function BenchmarksPage({
                       disabled={!manualSessionValid}
                       onClick={() => {
                         setManualSource(manualSessionKind);
+                        setManualSnapshot(undefined);
+                        setIntakeError(null);
                         setStep(2);
                       }}
                     >
@@ -2384,7 +2426,13 @@ export function BenchmarksPage({
                   ) : (
                     <strong className="text-foreground">
                       {selectedSession?.sourceKind ?? manualSessionKind} ·{' '}
-                      <code>{selectedSession?.sessionId ?? (manualSessionId || 'none')}</code>
+                      <code>{reviewedSession?.sessionId ?? (manualSessionId || 'none')}</code>
+                      {' · '}
+                      {reviewedSession
+                        ? snapshotLabel(reviewedSession)
+                        : intakeError
+                          ? 'Unavailable'
+                          : 'Checking session…'}
                     </strong>
                   )}{' '}
                   · Recorded uploader (OBO): <strong className="text-foreground">{kit.user ?? 'signed-in user'}</strong>

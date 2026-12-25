@@ -42,6 +42,8 @@ export interface BenchmarkExample {
 export interface WorkspaceSessionOption {
   sourceKind: WorkspaceSourceKind;
   sessionId: string;
+  /** Caller-bound digest of the exact workspace snapshot, never its text. */
+  sourceRevision: string;
   codingAgent: string | null;
   model: string | null;
   turns: number | null;

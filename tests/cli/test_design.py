@@ -1,0 +1,208 @@
+"""A terminal can start with a goal or copy an installed setup without altering the reference."""
+
+import json
+from types import SimpleNamespace
+import pytest
+
+from harnessops.design import access, lock, reuse, seal, design, design_file
+from harnessops.errors import CliError
+
+PLAN = {
+    "job_key": "cap_harbor_codex",
+    "attempts": 5,
+    "n_concurrent": 4,
+    "reasoning_effort": "high",
+    "arms": [{"name": "with-tools", "mcp_servers": "demo.readonly.tool"}],
+}
+
+
+class Workspace:
+    user = "person@example.org"
+
+    def __init__(self):
+        self.study = {
+            "study_id": "original",
+            "revision_num": 4,
+            "status": "study_locked",
+            "owner_user": self.user,
+            "value_card": {"claims": [{"claim_id": "A"}]},
+            "claims_matrix": {
+                "suite_name": "envs/prod/suites/original.yaml",
+                "rows": [{"task_slug": f"example{i}"} for i in range(14)],
+            },
+            "subject": {"subject_kind": "workflow", "redaction_checked": True},
+            "arms_plan": PLAN,
+        }
+        self.posts = []
+        self.ready = True
+        self.quality = {"notes": ["Inspect the close date."]}
+
+    def get(self, path, params=None):
+        if path.endswith("/readiness"):
+            return {
+                "studyId": self.study["study_id"],
+                "revision": self.study["revision_num"],
+                "readiness": {
+                    "blockers": [],
+                    "nextAction": "Check the suite.",
+                    "suggestedPlan": PLAN,
+                },
+            }
+        if path.endswith("/reader-access"):
+            return {
+                "studyId": "original",
+                "revision": 4,
+                "state": "available",
+                "readers": [{}, {}],
+                "pair": "a" * 64,
+                "plan": self.study["arms_plan"],
+                "expiresAt": 2000000000000,
+            }
+        assert path == "/api/cc/studies/" + self.study["study_id"]
+        detail = {"study": self.study, "canEdit": True}
+        if params and params.get("quality"):
+            detail["quality"] = self.quality
+        if params and params.get("benchmark"):
+            detail["benchmark"] = (
+                {
+                    "state": "ready",
+                    "installed": [
+                        r["task_slug"] for r in self.study["claims_matrix"]["rows"]
+                    ],
+                }
+                if self.ready
+                else {"state": "missing", "installed": []}
+            )
+        return detail
+
+    def post(self, path, body):
+        self.posts.append((path, body))
+        if path.endswith("/studies"):
+            assert body == {
+                "study_id": "pilot-copy",
+                "reuse_from": {"study_id": "original", "revision_num": 4},
+            }
+            self.study = {
+                **self.study,
+                "study_id": "pilot-copy",
+                "revision_num": 1,
+                "status": "draft",
+                "subject": {**self.study["subject"], "redaction_checked": False},
+            }
+        elif path.endswith("/reader-access"):
+            assert body == {"revision": 4, "pair": "a" * 64, "approve": True}
+            return {"revision": 4, "pair": "a" * 64, "state": "approved"}
+        else:
+            assert body["expected_revision"] == self.study["revision_num"]
+            status = {
+                "revisions": "draft",
+                "lock-card": "card_locked",
+                "lock-study": "study_locked",
+            }[path.split("/")[-1]]
+            self.study = {
+                **self.study,
+                "revision_num": self.study["revision_num"] + 1,
+                "status": status,
+            }
+            if "subject" in body:
+                self.study["subject"] = body["subject"]
+        return {"study": self.study}
+
+
+def settings(**overrides):
+    return SimpleNamespace(
+        **(
+            {
+                "study_id": "original",
+                "new_id": "pilot-copy",
+                "format": "text",
+                "non_interactive": False,
+                "preview": False,
+                "setup": None,
+            }
+            | overrides
+        )
+    )
+
+
+def test_fresh_copy_preserves_the_verifiable_design_and_never_dispatches(monkeypatch):
+    client = Workspace()
+    source = json.dumps(client.study)
+    args = settings()
+    replies = iter(
+        ["create pilot-copy", "reviewed source", "lock criteria", "seal plan"]
+    )
+    monkeypatch.setattr("builtins.input", lambda: next(replies))
+    assert design(args, client)["quality"] == client.quality
+    assert not client.posts
+    assert reuse(args, client)["state"] == "draft"
+    args.study_id = "pilot-copy"
+    assert lock(args, client)["revision"] == 3
+    assert seal(args, client)["state"] == "study_locked"
+    assert client.posts[-1][1]["arms_plan"] == PLAN
+    assert [p.split("/")[-1] for p, _ in client.posts] == [
+        "studies",
+        "revisions",
+        "lock-card",
+        "lock-study",
+    ]
+    assert all("original/" not in p for p, _ in client.posts)
+    assert json.loads(source)["arms_plan"] == client.study["arms_plan"]
+
+
+def test_review_does_not_confirm_access_or_publish(monkeypatch):
+    client = Workspace()
+    client.study["arms_plan"] = {
+        **PLAN,
+        "arms": [{"name": "paired", "reader_pair": "a" * 64}],
+    }
+    with pytest.raises(CliError, match="register fresh"):
+        reuse(settings(), client)
+    assert (
+        access(settings(approve=True, non_interactive=True), client)["state"]
+        == "review"
+    )
+    assert not client.posts
+    monkeypatch.setattr("builtins.input", lambda: "approve access")
+    assert access(settings(approve=True), client)["state"] == "approved"
+    assert len(client.posts) == 1
+
+
+def test_new_study_missing_suite_stays_editable():
+    client = Workspace()
+    client.study.update(status="card_locked", arms_plan=None)
+    client.ready = False
+    with pytest.raises(CliError, match="install"):
+        seal(settings(), client)
+    client.ready = True
+    assert seal(settings(non_interactive=True), client)["review"]["setup"] == PLAN
+    assert not client.posts
+
+
+def test_review_exact_ontology_domain_for_reused_setup():
+    client = Workspace()
+    client.study.update(
+        status="card_locked",
+        arms_plan={
+            **PLAN,
+            "arms": [
+                {
+                    "name": "lookup",
+                    "mcp_tools": "ontology_get_asset_info,ontology_list_domains,ontology_search",
+                }
+            ],
+        },
+    )
+    result = seal(settings(domain="Shipping", non_interactive=True), client)
+    assert result["review"]["setup"]["ontology_domain"] == "Shipping"
+    assert not client.posts
+
+
+def test_local_design_json_must_be_unambiguous(tmp_path):
+    config = tmp_path / "plan.json"
+    config.write_text('{"model": "small", "model":"large"}')
+    with pytest.raises(CliError):
+        design_file(config)
+    config.write_text('{"v": NaN}')
+    with pytest.raises(CliError):
+        design_file(config)

@@ -236,8 +236,16 @@ function parseStudyBinding(raw: unknown): StudyLaunchBinding | null {
   };
 }
 
+/** The installed suite at guided review time. Separate from study and calibration digests sent to Jobs. */
+export interface StudioInstallation {
+  installed_release: string;
+  installed_inputs_digest: string;
+  task_count: number;
+}
+
 export interface SignActionConfirmInput {
   studio_once?: true;
+  studio_installation?: StudioInstallation;
   studio_suite_key?: string;
   clicked_by: string;
   action_name: AppActionName;
@@ -300,9 +308,31 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
   if (typeof raw.expires_at !== 'string' || Number.isNaN(Date.parse(raw.expires_at))) return null;
 
   const parsedStudyBinding = raw.study_binding !== undefined ? parseStudyBinding(raw.study_binding) : undefined;
-  if (raw.studio_once !== undefined && (raw.studio_once !== true || !parsedStudyBinding)) return null;
   if (raw.study_binding !== undefined && parsedStudyBinding === null) {
     return null;
+  }
+  let installation: StudioInstallation | undefined;
+  if (raw.studio_once !== undefined || raw.studio_installation !== undefined) {
+    const pin = raw.studio_installation;
+    if (
+      raw.studio_once !== true ||
+      !parsedStudyBinding ||
+      !isPlainObject(pin) ||
+      Object.keys(pin).length !== 3 ||
+      typeof pin.installed_release !== 'string' ||
+      !SHA256_HEX_RE.test(pin.installed_release) ||
+      typeof pin.installed_inputs_digest !== 'string' ||
+      !SHA256_HEX_RE.test(pin.installed_inputs_digest) ||
+      typeof pin.task_count !== 'number' ||
+      !Number.isSafeInteger(pin.task_count) ||
+      pin.task_count < 1
+    )
+      return null;
+    installation = {
+      installed_release: pin.installed_release,
+      installed_inputs_digest: pin.installed_inputs_digest,
+      task_count: pin.task_count,
+    };
   }
 
   if (raw.action_name === 'launch_known_answer') {
@@ -340,7 +370,7 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
       params_summary: raw.params_summary,
       estimated_cost_usd: raw.estimated_cost_usd,
       ...(parsedStudyBinding ? { study_binding: parsedStudyBinding } : {}),
-      ...(raw.studio_once ? { studio_once: true } : {}),
+      ...(installation ? { studio_once: true, studio_installation: installation } : {}),
       validated_known_answer_params: {
         job_key: ka.job_key as KnownAnswerJobKey,
         suite: ka.suite,
@@ -525,7 +555,7 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
     ...(gatewayBinding ? { gateway_binding: gatewayBinding } : {}),
     ...(typeof raw.studio_suite_key === 'string' ? { studio_suite_key: raw.studio_suite_key } : {}),
     ...(parsedStudyBinding ? { study_binding: parsedStudyBinding } : {}),
-    ...(raw.studio_once ? { studio_once: true } : {}),
+    ...(installation ? { studio_once: true, studio_installation: installation } : {}),
     validated_params: {
       job_key: vp.job_key as EvalJobKey,
       suite: vp.suite,
@@ -596,6 +626,7 @@ export class ActionConfirmStore {
       ...(input.child_metadata !== undefined ? { child_metadata: input.child_metadata } : {}),
       ...(input.study_binding !== undefined ? { study_binding: input.study_binding } : {}),
       ...(input.studio_once ? { studio_once: true } : {}),
+      ...(input.studio_installation ? { studio_installation: input.studio_installation } : {}),
       ...(input.studio_suite_key !== undefined ? { studio_suite_key: input.studio_suite_key } : {}),
       ...(input.gateway_binding !== undefined ? { gateway_binding: input.gateway_binding } : {}),
       ...(input.validated_params !== undefined ? { validated_params: input.validated_params } : {}),

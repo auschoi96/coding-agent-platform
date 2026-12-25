@@ -122,6 +122,7 @@ import {
   listSessions,
   saveSession,
   type AssistantSqlRunner,
+  type SessionSnapshot,
   type SessionStoreDeps,
 } from './sessions';
 import {
@@ -158,6 +159,8 @@ export interface ConfirmDraftResponse {
 }
 
 export interface ValidatedChatRequest {
+  expectedLastMessageId?: string;
+  expectedHistoryVersion?: string;
   studySuite?: StudioSuiteReference;
   studyExampleIds?: string[];
   studyDraft?: unknown;
@@ -336,6 +339,20 @@ export function validateChatRequest(
 
   let studyDocument: ValidatedChatRequest['studyDocument'];
   const context = pageCtx.value?.studio;
+  const { expectedLastMessageId, expectedHistoryVersion } = raw;
+  if (
+    (expectedLastMessageId !== undefined &&
+      (!context ||
+        !sessionId ||
+        typeof expectedLastMessageId !== 'string' ||
+        !SESSION_ID_RE.test(expectedLastMessageId))) ||
+    (expectedHistoryVersion !== undefined &&
+      (!expectedLastMessageId ||
+        typeof expectedHistoryVersion !== 'string' ||
+        !/^[0-9a-f]{64}$/.test(expectedHistoryVersion)))
+  ) {
+    return { ok: false, error: 'Invalid conversation reference. Reopen the study before continuing.' };
+  }
   let studySuite: StudioSuiteReference | undefined;
   if (raw.studySuite !== undefined) {
     const ref = suiteReference.safeParse(raw.studySuite);
@@ -382,6 +399,8 @@ export function validateChatRequest(
     value: {
       sessionId,
       message,
+      ...(expectedLastMessageId !== undefined && { expectedLastMessageId }),
+      ...(expectedHistoryVersion !== undefined && { expectedHistoryVersion }),
       ...(studyDocument ? { studyDocument } : {}),
       ...(studySuite && { studySuite }),
       ...(studyExampleIds.length ? { studyExampleIds } : {}),
@@ -907,7 +926,7 @@ export function registerAssistantRoutes(
         });
         return;
       }
-      res.json(result.session);
+      res.json({ ...result.session, historyVersion: result.snapshot?.version });
     } catch (e) {
       const kind = classifyDatabricksError(e);
       if (kind === 'not_found') {
@@ -1056,6 +1075,18 @@ export function registerAssistantRoutes(
       res.status(400).json({ error: validated.error });
       return;
     }
+    const { sessionId: requestedSessionId, expectedLastMessageId, expectedHistoryVersion } = validated.value;
+    const studio = validated.value.pageContext?.studio;
+    if (studio && process.env.CAP_STUDIO_CONVERSATION === 'false') {
+      res.status(403).json({ error: 'Study Studio conversation is disabled. You can still view saved studies.' });
+      return;
+    }
+    // Browsers have no last-message field. CLI requests must carry the ID
+    // verified on the client. Both always reload the owner's live history.
+    if (studio && requestedSessionId && !expectedLastMessageId && req.header('user-agent')?.startsWith('harnessops/')) {
+      res.status(400).json({ error: 'Reopen the study with a client that verifies the last reply.' });
+      return;
+    }
 
     const userId = extractCallerUserId(req);
     if (!userId) {
@@ -1099,8 +1130,8 @@ export function registerAssistantRoutes(
     let sseStarted = false;
 
     try {
-      const requestedSessionId = validated.value.sessionId;
       let priorMessages: AssistantMessage[] = [];
+      let previous: SessionSnapshot | undefined;
       let priorUsage: AssistantUsageTotals | null = null;
       let sessionCreatedAt = new Date(now()).toISOString();
       let sessionTitle = makeSessionTitle(validated.value.message);
@@ -1108,8 +1139,22 @@ export function registerAssistantRoutes(
 
       if (requestedSessionId) {
         try {
-          const loaded = await asUser(req, () => getSession(makeSessionStoreDeps(), requestedSessionId));
+          const loaded = await asUser(req, () =>
+            getSession(makeSessionStoreDeps(), requestedSessionId, studio ? userId : undefined)
+          );
+          if (
+            studio &&
+            (!loaded.session ||
+              !loaded.snapshot ||
+              (expectedLastMessageId &&
+                loaded.session.messages[loaded.session.messages.length - 1]?.id !== expectedLastMessageId) ||
+              (expectedHistoryVersion && loaded.snapshot.version !== expectedHistoryVersion))
+          ) {
+            res.status(409).json({ error: 'The saved conversation is missing or changed. Reopen the study.' });
+            return;
+          }
           if (loaded.session) {
+            previous = loaded.snapshot;
             priorMessages = loaded.session.messages;
             priorUsage = loaded.session.usage;
             sessionCreatedAt = loaded.session.createdAt || sessionCreatedAt;
@@ -1117,6 +1162,12 @@ export function registerAssistantRoutes(
           }
         } catch (e) {
           const kind = classifyDatabricksError(e);
+          if (studio) {
+            res.status(kind === 'permission_denied' ? 403 : kind === 'not_found' ? 409 : 503).json({
+              error: 'Studio could not verify the saved conversation. Check your access and reopen the study.',
+            });
+            return;
+          }
           if (kind === 'not_found') {
             sessionsTableAvailable = false;
           } else if (kind === 'permission_denied') {
@@ -1139,7 +1190,6 @@ export function registerAssistantRoutes(
       // Review is a UI step. Validate every attachment independently on the server.
       // Saved user messages omit the attachment, but saved replies can include excerpts.
       let userPrompt = validated.value.message;
-      const studio = validated.value.pageContext?.studio;
       const exampleIds = validated.value.studyExampleIds ?? [];
       const selectedSuite = validated.value.studySuite;
       const attached = Boolean(validated.value.studyDocument || exampleIds.length || selectedSuite);
@@ -1274,6 +1324,14 @@ export function registerAssistantRoutes(
       }
       abortController.signal.throwIfAborted();
       const prices = await loadPrices(oboRunSql, oboApiCall);
+      // Discovery, attachment checks and case retrieval can outlast the
+      // previous session. Check the original expiry before dispatch.
+      const expired = () => studio && previous && previous.expiresAtMs <= now();
+      const expiredMessage = 'The saved conversation expired. Reopen the study.';
+      if (expired()) {
+        res.status(409).json({ error: expiredMessage });
+        return;
+      }
 
       // A source-dependent design carries the frozen references and counterexamples
       // as well as the public questions. Keep the same 24,576-token turn ceiling.
@@ -1395,6 +1453,10 @@ export function registerAssistantRoutes(
           : '';
       if (caseEvidence) userPrompt += '\n\n' + caseEvidence;
       abortController.signal.throwIfAborted();
+      if (expired()) {
+        writeSseEvent(res, { type: 'error', status: 409, error: expiredMessage });
+        return;
+      }
       const mcpServer = selectedSuite ? undefined : createServer(toolDeps);
 
       const pinnedModel = `${env.catalog}.cap_gateway.cap_assistant`;
@@ -1503,6 +1565,7 @@ export function registerAssistantRoutes(
           await asUser(req, () =>
             saveSession(makeSessionStoreDeps(), {
               sessionId,
+              previous,
               title: sessionTitle,
               createdAt: sessionCreatedAt,
               messages: updatedMessages,

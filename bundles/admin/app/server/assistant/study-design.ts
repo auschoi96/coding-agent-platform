@@ -14,6 +14,7 @@ import {
 import { validateMetricTemplates } from '../metric-template';
 import { lookupPlanError, lookupSpec } from './study-lookup';
 import { codexDefaults } from '../../shared/studio-provision';
+import { checkDesignIssue } from '../../shared/study-quality';
 import type { StudioInventory } from '../../shared/studio-readiness';
 import {
   assertStudyAttemptText,
@@ -108,6 +109,10 @@ export function compileStudyDesign(
     }))
   );
   if (!metrics.ok) throw new Error(metrics.errors.join(' '));
+  for (const [i, check] of checks.entries()) {
+    const issue = checkDesignIssue(check.description, check.verify, check.fail);
+    if (issue) throw new Error(`Invalid study design at checks[${i}]. ${issue}`);
+  }
 
   const purpose = validatePurposeBrief({
     summary: subject.subject_ref,

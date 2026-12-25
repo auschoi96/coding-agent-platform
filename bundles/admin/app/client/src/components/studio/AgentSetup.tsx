@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useId, useRef, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { useJson, useKit, AUTH_FAILURE_EVENT } from '@/lib/kit';
 import { createVisibilityAwareScheduler } from '@/lib/poll-visibility';
@@ -11,10 +11,12 @@ import { ChatSetup, setupSuiteUrl, unchangedSetup } from '@/lib/studio-setup';
 import { interviewQuestion } from '@/lib/interview-question';
 import { studioText } from '@/lib/studio-language';
 import {
+  backgroundPreparationMinutes,
   cancelOperation,
   matchesStudy,
   nextApprovedCases,
   reviewTask,
+  startBackgroundPreparation,
   startOperation,
   studioApi,
   taskReceipts,
@@ -417,6 +419,8 @@ function Preparation({
   const [notice, setNotice] = useState('');
   const [expired, setExpired] = useState(false);
   const [accepted, setAccepted] = useState<AcceptedOperation | null>(null);
+  const [background, setBackground] = useState<{ scope: string; retry: boolean }>();
+  const limitsId = useId();
   const interrupted = useRef(false);
   const [startFresh, setStartFresh] = useState(false);
   useEffect(() => {
@@ -450,6 +454,7 @@ function Preparation({
   useEffect(() => {
     function stop() {
       interrupted.current = true;
+      setBackground(undefined);
       setAccepted((op) => (op?.selection ? { ...op, selection: undefined } : op));
     }
     if (interruptedRead) stop();
@@ -598,6 +603,31 @@ function Preparation({
     (refreshNames
       ? !!resume && !repeatFailures.size && [...failures.values()].every(canResumeStudioDraft)
       : remaining.length > 0);
+  // A terminal can have selected only part of the study. A fresh batch
+  // may cover outstanding work from that request, never an uncertain upload.
+  const outstanding = remaining.filter(
+    (name) =>
+      !data.pendingUploads?.some((upload) => upload.taskSlug === name) &&
+      (!resume ||
+        failures.has(name) ||
+        data.unstartedDrafts?.includes(name) ||
+        previous?.remainingTaskSlugs?.includes(name))
+  );
+  const retries = outstanding.filter((name) => failures.get(name) === 'draft_interrupted');
+  const batchScope = JSON.stringify([
+    study.study_id,
+    study.revision_num,
+    study.value_card_digest,
+    previous?.operationId,
+    previous?.version,
+    outstanding,
+    retries,
+  ]);
+  const offerBatch =
+    !proofRequested && study.status === 'card_locked' && !!study.value_card_digest && outstanding.length > 0;
+  const inBackground = offerBatch && !refreshNames && background?.scope === batchScope;
+  const batchCases =
+    inBackground && !background.retry ? outstanding.filter((name) => !retries.includes(name)) : outstanding;
   const canRetry = (name: string) =>
     Boolean(
       !refreshNames &&
@@ -612,6 +642,7 @@ function Preparation({
     if (guard.current || disabled) return;
     guard.current = true;
     interrupted.current = false;
+    setBackground(undefined);
     setNotice('');
     setPosting(true);
     setAccepted(null);
@@ -625,6 +656,15 @@ function Preparation({
       setPosting(false);
       setRefreshPending(true);
     }
+  }
+  function prepare() {
+    if (!inBackground) return command();
+    if (working || loading || !canResume || !batchCases.length) return;
+    return submit(
+      () =>
+        startBackgroundPreparation(study, batchCases, resume ? previous : undefined, background.retry ? retries : []),
+      'I couldn’t confirm background preparation. Check Activity before trying again.'
+    );
   }
   function command(cancel?: StudioOperation, retry?: string, selected?: string[], reuse?: StudioTaskReference[]) {
     const recoverUpload = previous && reuse?.length === 1 && data?.pendingUploads?.includes(reuse[0]);
@@ -761,7 +801,10 @@ function Preparation({
             size="sm"
             data-testid="back-to-saved-tests"
             disabled={disabled || loading}
-            onClick={() => setStartFresh(false)}
+            onClick={() => {
+              setBackground(undefined);
+              setStartFresh(false);
+            }}
           >
             Back to saved tests
           </Button>
@@ -774,7 +817,16 @@ function Preparation({
             : running.latestEvent.phase === 'ready'
               ? 'Saved'
               : 'Drafting'}{' '}
-          <strong>{running.latestEvent.taskSlug}</strong>. Keep this tab open to continue between cases.
+          <strong>{running.latestEvent.taskSlug}</strong>.
+          {!running.batch && ' Keep this tab open to continue between cases.'}
+        </p>
+      )}
+      {running?.command === 'prepare' && running.batch && (
+        <p>
+          Drafting in the background. You can close this tab or terminal. Approval expires{' '}
+          <time dateTime={running.batch.expiresAt}>{new Date(running.batch.expiresAt).toLocaleString()}</time>. Reopen
+          this study to check progress. If access expires or Studio restarts, sign in and approve the remaining work
+          again.
         </p>
       )}
       {unconfirmed && !previous && !working && !notice && (
@@ -853,11 +905,62 @@ function Preparation({
         </p>
       )}
       {!working && !refreshNames && canResume && remaining.length > 0 && (
-        <p>
-          I’ll prepare and save {remaining.length} {remaining.length === 1 ? 'test' : 'tests'} in your workspace.
-          Drafting uses model credits. Keep this tab open to continue between cases. You can review each case before
-          verification.
-        </p>
+        <div className="space-y-2">
+          {!inBackground && (
+            <p>
+              I’ll prepare and save {remaining.length} {remaining.length === 1 ? 'test' : 'tests'} in your workspace.
+              Drafting uses model credits. Keep this tab open to continue between cases. You can review each case before
+              verification.
+            </p>
+          )}
+          {offerBatch && (
+            <label className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                className="mt-1 shrink-0"
+                data-testid="guided-draft-background"
+                aria-describedby={inBackground ? limitsId : undefined}
+                disabled={disabled || loading}
+                checked={inBackground}
+                onChange={(event) =>
+                  setBackground(event.target.checked ? { scope: batchScope, retry: false } : undefined)
+                }
+              />
+              Keep drafting in the background if I close this tab or terminal
+            </label>
+          )}
+          {inBackground && (
+            <>
+              {retries.length > 0 && (
+                <label className="flex items-start gap-2">
+                  <input
+                    type="checkbox"
+                    className="mt-1 shrink-0"
+                    data-testid="guided-draft-retry"
+                    disabled={disabled || loading}
+                    checked={background.retry}
+                    onChange={(event) => setBackground({ scope: batchScope, retry: event.target.checked })}
+                  />
+                  <span className="min-w-0 break-words">
+                    Retry {retries.join(', ')}. Earlier attempts may already have used model credits.
+                  </span>
+                </label>
+              )}
+              <p id={limitsId} role="status">
+                {batchCases.length ? (
+                  <>
+                    Revision {study.revision_num} · {batchCases.length} {batchCases.length === 1 ? 'case' : 'cases'} ·
+                    up to one draft and one repair per case. Model credits apply. Total cost is unknown. Approval lasts
+                    up to {backgroundPreparationMinutes} minutes. If access expires or Studio restarts, sign in and
+                    approve the remaining work again.
+                  </>
+                ) : (
+                  'Only interrupted drafts remain. Confirm the retry to continue.'
+                )}
+              </p>
+            </>
+          )}
+        </div>
       )}
       {running ? (
         <Button variant="outline" size="sm" disabled={disabled || loading} onClick={() => void command(running)}>
@@ -866,14 +969,22 @@ function Preparation({
       ) : (
         !working &&
         canResume && (
-          <Button data-testid="guided-draft-all" disabled={disabled || loading} onClick={() => void command()}>
+          <Button
+            data-testid="guided-draft-all"
+            disabled={disabled || loading || (inBackground && !batchCases.length)}
+            onClick={() => void prepare()}
+          >
             {refreshNames
               ? 'Update test names'
-              : repeatFailures.size
-                ? 'Continue with other cases'
-                : resume
-                  ? 'Resume preparation'
-                  : 'Prepare tests'}
+              : inBackground
+                ? resume
+                  ? 'Resume in background'
+                  : 'Prepare in background'
+                : repeatFailures.size
+                  ? 'Continue with other cases'
+                  : resume
+                    ? 'Resume preparation'
+                    : 'Prepare tests'}
           </Button>
         )
       )}
@@ -881,15 +992,18 @@ function Preparation({
         <summary className="cursor-pointer">View cases</summary>
         <ul className="mt-2 space-y-1">
           {study.claims_matrix?.rows.map((r) => (
-            <li key={r.task_slug}>
+            <li key={r.task_slug} className="break-words">
+              {inBackground && <strong>{r.task_slug} · </strong>}
               {r.prompt_goal} ·{' '}
-              {prepared.has(r.task_slug)
-                ? 'Saved'
-                : failures.has(r.task_slug)
-                  ? 'Needs review'
-                  : pending.includes(r.task_slug)
-                    ? 'Pending'
-                    : 'Installed'}
+              {inBackground && batchCases.includes(r.task_slug)
+                ? 'Selected'
+                : prepared.has(r.task_slug)
+                  ? 'Saved'
+                  : failures.has(r.task_slug)
+                    ? 'Needs review'
+                    : pending.includes(r.task_slug)
+                      ? 'Pending'
+                      : 'Installed'}
             </li>
           ))}
         </ul>

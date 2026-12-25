@@ -213,3 +213,28 @@ def test_job_stdout_is_exact_ascii_progress_then_json_even_if_every_score_errors
     assert summary["job_run_id"] == PARENT and summary["check_id"] == "job-99"
     assert summary["errors"] == len(summary["cases"]) == 6
     assert summary["known_good"] == summary["known_bad"] == 0
+    assert summary["calibration_precheck_v1"]["state"] == "unverified"
+
+
+@pytest.mark.parametrize("count,expected", [(5, "insufficient_controls"), (12, "insufficient_controls"),
+                                            (13, "eligible"), (14, "eligible")])
+def test_before_paid_calibration_use_scored_negative_controls_only(count, expected):
+    results = [{"kind": "reference", "expected": "pass", "reward": 1.0}]
+    results += [{"kind": "nop" if i % 2 == 0 else "weak", "expected": "fail", "reward": 0.0}
+                for i in range(count)]
+    results += [{"kind": "stub_function", "expected": "fail", "error": True, "reward": None}]
+
+    def inspect():
+        report = ka.summarize_known_answer(results, [{"kind": "delete_change"}], suite_digest="a" * 64)
+        return ka.calibration_precheck({**report, "job_run_id": PARENT})
+
+    check = inspect()
+    assert check["state"] == expected
+    assert check["tested"] == count and check["falsePasses"] == 0
+    assert check["upper"] == pytest.approx(1 - 0.025 ** (1 / count))
+    results[0]["reward"] = 0.0
+    assert inspect()["state"] == "reference_failed"
+    results[0]["reward"] = results[1]["reward"] = 1.0
+    assert inspect()["state"] == "empty_passed"
+    results[1]["reward"], results[2]["reward"] = 0.0, 1.0
+    assert inspect()["state"] == "false_passes"

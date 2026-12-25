@@ -45,6 +45,12 @@ const input = {
   tasks: [task],
 };
 
+it('requires the generated negative example to differ from the check and rejects placeholder evidence', () => {
+  for (const change of [{ verify: 'TBD' }, { fail: totals.description }, { fail: totals.verify.toUpperCase() }]) {
+    expect(() => compileStudyDesign({ ...input, checks: [{ ...totals, ...change }] }, subject)).toThrow(/checks\[0\]/);
+  }
+});
+
 describe('compileStudyDesign', () => {
   it('compiles the exact guide example into a Claude Code first measurement', () => {
     const example: unknown = JSON.parse(
