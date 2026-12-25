@@ -139,19 +139,20 @@ export type ReadDenylistObo = (req: Request, volumePath: string) => Promise<stri
 
 export class StudioDestinationConflict extends StudyRefused {
   constructor() {
-    super('The benchmark or a task name is already in use. Choose a new destination before drafting.', 409);
+    super('The benchmark or a task name is already in use. Choose a new destination before continuing.', 409);
   }
 }
 
-/** Call under the signed-in user's authorization for a new batch claim
+/** Call under the signed-in user's authorization for a new preparation or proof
  * or a direct single-task request. One full inventory covers all names. */
-export async function checkStudioDraftDestination(
+export async function checkStudioDestination(
   study: StudySpecRevision,
   selected: string[],
   env: KitEnv,
   runSql: SqlRunner,
   suites = listBenchmarkSuitesAndTasks,
-  apiCall: ApiCall = databricksRequest
+  apiCall: ApiCall = databricksRequest,
+  legacy = false
 ) {
   const suite = study.claims_matrix?.suite_name;
   const prefix = 'envs/' + env.target + '/suites/';
@@ -169,8 +170,9 @@ export async function checkStudioDraftDestination(
   });
   const check = installedStudyTasks(study, listing);
   if ((check.state !== 'missing' && check.state !== 'partial') || selected.some((slug) => check.installed.has(slug)))
-    throw new StudyRefused('Review the installed cases and their proof receipts before drafting.', 409);
-  if (studioDestinationConflict(study, listing)) throw new StudioDestinationConflict();
+    throw new StudyRefused('Review the installed cases and their proof receipts before continuing.', 409);
+  const repo = legacy ? legacyStudioTaskRepo(createHash('sha256').update(study.study_id).digest('hex')) : undefined;
+  if (studioDestinationConflict(study, listing, repo)) throw new StudioDestinationConflict();
 }
 
 export interface StudyRoutesDeps {
@@ -1927,7 +1929,7 @@ export function registerStudyRoutes(
             (check.state === 'partial' || check.state === 'missing') &&
             studioDestinationConflict(latest, listing);
           benchmark = {
-            state: conflict ? 'different' : check.state,
+            state: conflict ? 'destination_conflict' : check.state,
             installed: 'installed' in check ? [...check.installed] : [],
             inputsDigest: listing.installInputsDigest,
             release: listing.installRelease,

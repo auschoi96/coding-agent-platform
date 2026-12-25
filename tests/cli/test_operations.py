@@ -177,6 +177,28 @@ def test_fully_installed_does_not_regenerate():
     assert not app.posts
 
 
+@pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize(
+    "state,installed,message",
+    [
+        ("destination_conflict", [], "already in use"),
+        ("different", [], "scoring rules differ"),
+        ("ready", NAMES, "overlap"),
+        ("partial", [NAMES[-1]], "overlap"),
+    ],
+)
+def test_proof_rechecks_the_destination_before_review(resume, state, installed, message):
+    saved = op(1, "prepare", "ready", [ref(i) for i in range(1, 15)])
+    app = App(saved)
+    if resume:
+        app.log["operations"].insert(0, op(2, "prove", "cancelled", [ref(1, proof=True)]))
+        app.log["resumableProofs"] = [ref(i) for i in range(2, 15)]
+    app.state = {"state": state, "installed": installed}
+    with pytest.raises(CliError, match=message):
+        prove(parse("prove", "sample", "--preview"), app)
+    assert not app.posts
+
+
 @pytest.mark.parametrize("only", [None, [NAMES[0]]])
 def test_early_proof_cannot_strand_the_remaining_nine_cases(only):
     app = App(op(1, "prepare", "paused", [ref(n) for n in range(1, 6)]))

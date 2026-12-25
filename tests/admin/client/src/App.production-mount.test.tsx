@@ -1565,6 +1565,10 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     const terminalRoutes = new Map([
       ['GET /api/cc/cli/version', { file: 'transport.py', call: 'self._json("/api/cc/cli/version"' }],
       [
+        'GET /api/cc/benchmarks/adoption-proof/:run',
+        { file: 'install.py', call: 'client.get(f"{_BENCH}/adoption-proof/{run}",params=dict(task))' },
+      ],
+      [
         'GET /api/cc/studies/:id/results',
         { file: 'read.py', call: 'client.get(f"{_STUDIES}/{_study_id(study_id)}/results"' },
       ],

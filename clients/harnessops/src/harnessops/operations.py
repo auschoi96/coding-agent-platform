@@ -521,14 +521,19 @@ def prove(args, client):
     study, prepared, submitted = _receipts(snapshot, args.study_id)
     _idle(snapshot)
     _require(not snapshot.get("refreshTaskNames"))
-    if set(prepared) != set(_names(study)):
-        pinned, installed = benchmark(client, args.study_id)
-        _require(_approval(pinned) == _approval(study))
-        missing = set(_names(study)) - installed - set(prepared)
-        if missing:
-            raise CliError(
-                f"Finish preparing {len(missing)} remaining cases before submitting any proof. Use eval prepare."
-            )
+    # Preparation can predate a conflicting installation. Review the current
+    # destination even when all cases already have staging receipts.
+    pinned, installed = benchmark(client, args.study_id)
+    _require(_approval(pinned) == _approval(study))
+    if installed.intersection(prepared):
+        raise CliError(
+            f"Saved cases overlap the installed benchmark. Check eval install {args.study_id} --step status before verifying."
+        )
+    missing = set(_names(study)) - installed - set(prepared)
+    if missing:
+        raise CliError(
+            f"Finish preparing {len(missing)} remaining cases before submitting any proof. Use eval prepare."
+        )
     tasks, resume, deferred, waiting = _proof_selection(
         snapshot, prepared, submitted, args
     )

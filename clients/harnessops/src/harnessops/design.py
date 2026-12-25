@@ -230,6 +230,10 @@ def _reviewed_benchmark(client, sid):
         advice = {
             "manual": "Review the suite format, existing checks and environment with the benchmark owner.",
             "different": "The installed cases or scoring rules differ. Choose a new suite version.",
+            "destination_conflict": (
+                "The benchmark or a task name is already in use. "
+                "Choose a new destination or ask the benchmark owner to resolve the conflict."
+            ),
             "unproven": "The installed benchmark needs valid proof before continuing.",
         }
         raise CliError(

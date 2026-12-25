@@ -27,7 +27,7 @@ import { mapWithConcurrency } from './changes';
 import { PLAIN_CATALOG_RE, runSqlStatement, type AsUser, type SqlRunner } from './install-record';
 import type { KitEnv } from './kit';
 import {
-  checkStudioDraftDestination,
+  checkStudioDestination,
   computeValueCardDigest,
   StudioDestinationConflict,
   StudyRefused,
@@ -691,20 +691,24 @@ export function registerStudioOperations(
       const checkNames = async () => {
         if (command.kind === 'prepare' && req.header('X-CAP-Checkpoint') !== '1')
           throw new JournalError(409, 'Reload Studio to use the current preparation protocol.');
-        // A review may be stale by the time a paid request reaches us.
-        // Recheck the selected suite on a new claim. Replays return their
-        // original receipt without reading the installation or dispatching.
-        if (command.kind === 'prepare') {
-          const selected = command.reuse?.map((task) => task.taskSlug) ?? slugsOf(command);
+        // A destination may have changed while drafting or while a proof was
+        // paused. Check every saved package, even for a single-case retry.
+        // claim() handles exact replays before invoking this callback.
+        const checkDestination = async (selected: string[], legacyRepo = false) => {
+          const planned = [...previousTasks.map((task) => task.taskSlug), ...selected];
           try {
-            await asUser(req, () => checkStudioDraftDestination(study, selected, env, sql, deps.installedSuites));
+            await asUser(req, () =>
+              checkStudioDestination(study, planned, env, sql, deps.installedSuites, undefined, legacyRepo)
+            );
           } catch (error) {
             if (error instanceof StudioDestinationConflict) throw error;
             if (error instanceof StudyRefused) throw new JournalError(error.status, error.message);
             throw error;
           }
           await checkCurrent();
-        }
+        };
+        if (command.kind === 'prepare')
+          await checkDestination(command.reuse?.map((task) => task.taskSlug) ?? slugsOf(command));
         if (command.kind === 'prepare' && command.reuse) {
           const preview = deps.preview;
           if (!preview || !checkpoint) throw conflict();
@@ -767,7 +771,10 @@ export function registerStudioOperations(
             throw new JournalError(409, 'Could not rule out prior verification. Review this upload’s run history.');
           await checkCurrent();
         }
-        if (command.kind === 'prove') await reconcileDispatches(context, true);
+        if (command.kind === 'prove') {
+          await checkDestination(slugsOf(command), !!resumingLegacy);
+          await reconcileDispatches(context, true);
+        }
         if (batch) await checkCurrent();
       };
       // A save may have won since authorize(). Serialize the final revision

@@ -27,7 +27,7 @@ import { ActionRefused, verifyApproverObo, resolveCurrentUserObo } from '../acti
 import { putVolumeFileAsUser } from '../benchmarks';
 import {
   StudyRefused,
-  checkStudioDraftDestination,
+  checkStudioDestination,
   StudioDestinationConflict,
   createDefaultReadDenylistObo,
   executeStageByoStudyConfigObo,
@@ -1204,7 +1204,7 @@ export function registerAssistantRoutes(
           // Direct task proposals do not pass through the batch claim.
           const study = taskDraft.study;
           await asUser(req, () =>
-            checkStudioDraftDestination(study, [slug], env, runSqlImpl, deps.installedSuites, apiCallImpl)
+            checkStudioDestination(study, [slug], env, runSqlImpl, deps.installedSuites, apiCallImpl)
           );
         } catch (e) {
           const status = e instanceof ActionRefused || e instanceof StudyRefused ? e.status : 400;

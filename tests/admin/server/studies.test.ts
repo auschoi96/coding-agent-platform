@@ -580,6 +580,56 @@ describe('Study saves and revision-bound packages', () => {
     }
   );
 
+  it.each(['reserved', 'installed', 'resumed'])(
+    'rechecks a %s destination before claiming a proof',
+    async (scenario) => {
+      const f = await revisionFixture({ name: 'smoke' });
+      const options = { id: 'smoke' };
+      const proof = { revision: 4, command: { kind: 'prove', tasks: [ref('one')] } };
+      expect((await f.operate('operations', prepare, options)).body.operation.status).toBe('ready');
+      let resumeFrom: string | undefined;
+      if (scenario === 'resumed') {
+        f.execute.mockImplementationOnce(async ({ emit }) => {
+          await emit({ phase: 'proving', taskSlug: 'one' });
+          await emit({ phase: 'failed', taskSlug: 'one' });
+          return { status: 'failed' };
+        });
+        const stopped = (await f.operate('operations', proof, options)).body.operation;
+        expect(stopped.status).toBe('failed');
+        resumeFrom = stopped.operationId;
+      }
+      const saved = new Map(f.files);
+      const before = f.execute.mock.calls.length;
+      f.install('studio-smoke');
+      const suite = f.listing.suites[0];
+      suite.suiteName = 'smoke';
+      if (scenario === 'installed') {
+        suite.suitePath = 'envs/prod/suites/smoke.yaml';
+      } else {
+        suite.suitePath = 'suites/smoke.yaml';
+        suite.isEditable = false;
+        suite.group = 'shipped';
+        suite.tasks = [];
+        f.listing.customTasks = [];
+      }
+      const dispatch = f.register();
+      const result = await dispatch('operations', { ...proof, resumeFrom }, options);
+      expect(result.code).toBe(409);
+      if (scenario !== 'installed') expect(result.body).toHaveProperty('code', 'STUDIO_DESTINATION_CONFLICT');
+      expect(f.installedSuites).toHaveBeenLastCalledWith(expect.objectContaining({ studioInventory: 'smoke' }));
+      expect(f.files).toEqual(saved);
+      expect(f.execute).toHaveBeenCalledTimes(before);
+      expect((await dispatch('operations', prepare, options)).body.replayed).toBe(true);
+      f.listing.customTasks = [];
+      f.listing.suites = [];
+      const accepted = await dispatch('operations', { ...proof, resumeFrom }, options);
+      expect(accepted.body.operation.status).toBe('submitted');
+      f.install('studio-smoke');
+      expect((await dispatch('operations', { ...proof, resumeFrom }, options)).body.replayed).toBe(true);
+      expect(f.execute).toHaveBeenCalledTimes(before + 1);
+    }
+  );
+
   it.each(['current', 'legacy'])('binds the lost final %s submission to its exact installed receipt', async (kind) => {
     const f = await revisionFixture();
     vi.spyOn(studioDiscovery, 'assertCurrentInstallation').mockResolvedValue(undefined);
