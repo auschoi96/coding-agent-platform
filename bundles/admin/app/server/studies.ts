@@ -16,7 +16,12 @@ import type { SkillOverlayFilePreview } from '../shared/assistant-types';
 import { defaultStudioEnvironment, hasStudioArmPins, studioArmPinError } from '../shared/studio-arm-pins';
 import { assertRegistryImage } from './assistant/studio-registry';
 import { launchPreview } from './terminal-launch';
-import { changesReusedWork, installedStudyTasks, reusedSuite } from '../shared/installed-study';
+import {
+  changesReusedWork,
+  installedStudyTasks,
+  reusedSuite,
+  studioDestinationConflict,
+} from '../shared/installed-study';
 import { reviewStudyQuality } from '../shared/study-quality';
 import { listBenchmarkSuitesAndTasks, taskStagingDirectory } from './tasks-staging';
 import { stagingUserHashOf } from './skills-staging';
@@ -131,6 +136,42 @@ export class StudyRefused extends Error {
 }
 
 export type ReadDenylistObo = (req: Request, volumePath: string) => Promise<string[]>;
+
+export class StudioDestinationConflict extends StudyRefused {
+  constructor() {
+    super('The benchmark or a task name is already in use. Choose a new destination before drafting.', 409);
+  }
+}
+
+/** Call under the signed-in user's authorization for a new batch claim
+ * or a direct single-task request. One full inventory covers all names. */
+export async function checkStudioDraftDestination(
+  study: StudySpecRevision,
+  selected: string[],
+  env: KitEnv,
+  runSql: SqlRunner,
+  suites = listBenchmarkSuitesAndTasks,
+  apiCall: ApiCall = databricksRequest
+) {
+  const suite = study.claims_matrix?.suite_name;
+  const prefix = 'envs/' + env.target + '/suites/';
+  const name = suite?.slice(prefix.length, -5);
+  if (!name || !STUDY_ID_RE.test(name) || suite !== prefix + name + '.yaml')
+    throw new StudyRefused('Save a benchmark destination before preparing cases.', 409);
+  const listing = await suites({
+    studioInventory: name,
+    catalog: env.catalog,
+    target: env.target,
+    kitFolder: env.kitFolder,
+    readInputBytes: readVolumeStreamBounded,
+    apiCall,
+    runSql,
+  });
+  const check = installedStudyTasks(study, listing);
+  if ((check.state !== 'missing' && check.state !== 'partial') || selected.some((slug) => check.installed.has(slug)))
+    throw new StudyRefused('Review the installed cases and their proof receipts before drafting.', 409);
+  if (studioDestinationConflict(study, listing)) throw new StudioDestinationConflict();
+}
 
 export interface StudyRoutesDeps {
   installedSuites?: typeof listBenchmarkSuitesAndTasks;
@@ -1868,9 +1909,10 @@ export function registerStudyRoutes(
         if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name) || suite !== prefix + name + '.yaml') {
           benchmark = { state: 'manual', installed: [] };
         } else {
+          const preparing = latest.status === 'card_locked';
           const listing = await asUser(req, () =>
             (deps.installedSuites ?? listBenchmarkSuitesAndTasks)({
-              studySuite: name,
+              ...(preparing ? { studioInventory: name } : { studySuite: name }),
               catalog: env.catalog,
               target: env.target,
               kitFolder: env.kitFolder,
@@ -1880,8 +1922,12 @@ export function registerStudyRoutes(
             })
           );
           const check = installedStudyTasks(latest, listing);
+          const conflict =
+            preparing &&
+            (check.state === 'partial' || check.state === 'missing') &&
+            studioDestinationConflict(latest, listing);
           benchmark = {
-            state: check.state,
+            state: conflict ? 'different' : check.state,
             installed: 'installed' in check ? [...check.installed] : [],
             inputsDigest: listing.installInputsDigest,
             release: listing.installRelease,

@@ -98,7 +98,7 @@ import { SuiteLibrary, SelectedSuite } from './SuiteLibrary';
 import type { ReviewedSuite } from '../../../../shared/studio-suites';
 import { StudioActivity } from './StudioActivity';
 import { studioText } from '@/lib/studio-language';
-import { prepareMissingTests, type AcceptedOperation } from '@/lib/studio-operations';
+import { prepareMissingTests, StudioDestinationConflictError, type AcceptedOperation } from '@/lib/studio-operations';
 import { StudioInterview } from './StudioInterview';
 import { CriteriaSummary } from './StudioProposalSummary';
 import { useStudyProposalHandoff } from '@/lib/study-proposal-handoff';
@@ -425,7 +425,7 @@ function StudioContent({
     key: string;
     starting?: boolean;
     operation?: AcceptedOperation;
-    unconfirmed?: boolean;
+    issue?: 'unconfirmed' | 'destinationConflict';
   }>();
   const handoff = useStudyProposalHandoff();
   const [handledStart, setHandledStart] = useState('');
@@ -779,8 +779,12 @@ function StudioContent({
       .then((operation) => {
         if (!signal.aborted) setPreparation(operation ? { key, operation } : undefined);
       })
-      .catch(() => {
-        if (!signal.aborted) setPreparation({ key, unconfirmed: true });
+      .catch((error: unknown) => {
+        if (!signal.aborted)
+          setPreparation({
+            key,
+            issue: error instanceof StudioDestinationConflictError ? 'destinationConflict' : 'unconfirmed',
+          });
       });
   }
 
@@ -1491,7 +1495,8 @@ function StudioContent({
                 starting={pending?.starting}
                 initialPreparation={pending?.operation}
                 onReceivedPreparation={() => setPreparation(undefined)}
-                unconfirmed={pending?.unconfirmed}
+                destinationConflict={pending?.issue === 'destinationConflict'}
+                unconfirmed={pending?.issue === 'unconfirmed'}
                 disabled={!visibleChat || busy || hasUnsavedEdits || !!proposalReview.conflict}
                 onSeal={(plan, digest) => void handleSealStudy(plan, digest)}
               />

@@ -153,3 +153,65 @@ export function installedStudyTasks(
   const suiteDigest = reviewedTaskDigest(matrix, data);
   return suiteDigest ? { state: 'ready', installed, suiteDigest } : { state: 'unavailable' };
 }
+
+/** Check every remaining destination before drafting even one case. Only a
+ * full inventory can rule out conflicts with shipped suites and unrelated tasks. */
+export function studioDestinationConflict(
+  study: StudySpecRevision,
+  data: BenchmarkSuitesResponse,
+  repo?: string
+): boolean {
+  const matrix = study.claims_matrix;
+  const path = matrix?.suite_name;
+  const name = path && ownSuite.exec(path)?.[1];
+  if (
+    !Array.isArray(matrix?.rows) ||
+    !name ||
+    data?.studioInventory !== name ||
+    typeof data.activeEvalSuite !== 'string' ||
+    typeof study.study_id !== 'string' ||
+    !STUDY_ID_RE.test(study.study_id)
+  )
+    return true;
+  const active = data.activeEvalSuite.trim().split('/').pop();
+  if (!active || active === name || active === name + '.yaml') return true;
+  if (
+    !Array.isArray(data.suites) ||
+    data.suites.some((s) => typeof s?.suitePath !== 'string' || !s.suiteName || !Array.isArray(s.tasks)) ||
+    !Array.isArray(data.customTasks) ||
+    data.customTasks.some((t) => !t?.taskRepo || !t.taskSlug || !t.taskRelPath)
+  )
+    return true;
+
+  const check = installedStudyTasks(study, data);
+  if (check.state !== 'missing' && check.state !== 'partial') return true;
+  const destination = repo ?? studioTaskRepo(study.study_id, sha256Utf8Hex(study.study_id));
+  if (!destination) return true;
+  const names = new Set<string>();
+  const paths = new Set<string>();
+  for (const { task_slug } of matrix.rows) {
+    if (check.installed.has(task_slug)) continue;
+    const taskName = destination + '/' + task_slug;
+    names.add(taskName);
+    paths.add('tasks/' + taskName);
+  }
+
+  for (const suite of data.suites) {
+    // installedStudyTasks already rejects duplicate entries at the exact path.
+    if (suite.suiteName === name || suite.suitePath.endsWith('/' + name + '.yaml')) {
+      if (
+        suite.suitePath !== path ||
+        suite.suiteName !== name ||
+        suite.group !== 'targeted' ||
+        suite.isActiveDefault !== false
+      )
+        return true;
+    }
+    if (suite.tasks.some((member) => paths.has(member))) return true;
+  }
+  // A slug alone is not an identity. Another repo can legitimately reuse it.
+  return data.customTasks.some(
+    (task) =>
+      names.has(task.taskRepo + '/' + task.taskSlug) || names.has(task.taskName ?? '') || paths.has(task.taskRelPath)
+  );
+}

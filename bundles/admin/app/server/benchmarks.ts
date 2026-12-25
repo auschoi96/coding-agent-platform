@@ -45,10 +45,11 @@ import {
   verifyPreviewDigest,
   workspaceSessionReference,
 } from './benchmark-logic';
-import { ActionRefused, verifyApproverObo } from './actions/broker';
+import { ActionRefused, resolveCurrentUserObo, verifyApproverObo } from './actions/broker';
 import { stagingUserHashOf } from './skills-staging';
 import type { StagedTaskStore } from './tasks-staging';
 import {
+  adoptionProofQuery,
   ProofNotStarted,
   stagedDispatch,
   studioDispatch,
@@ -1991,6 +1992,92 @@ export function registerBenchmarks(
     })
   );
 
+  // A successful draft consumes staging. The recent-runs window can then
+  // move past a saved proof. Verify its original Job without requiring the
+  // deleted directory, returning only the identity needed to cross-check
+  // the draft's independently verified proof file. Never authorize edits,
+  // resubmissions or a fresh draft using this historical lookup.
+  app.get('/api/cc/benchmarks/adoption-proof/:run', (req, res) =>
+    send(res, async () => {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const raw = String(req.params.run);
+      const runId = Number(raw);
+      const selection = adoptionProofQuery.safeParse(req.query);
+      if (!selection.success || !/^[1-9][0-9]{0,15}$/.test(raw) || !Number.isSafeInteger(runId))
+        throw new Refused('Invalid proof identity.', 400);
+      const expected = selection.data;
+      const caller = await asUser(req, async () => {
+        await assertCanAccessBenchmarks(readBenchmark, examplesTable);
+        await assertBenchmarkApproverObo();
+        return resolveCurrentUserObo((statement, params) => runSqlStatement(env.warehouse, statement, params));
+      }).catch(() => {
+        throw new Refused('Sign in as the benchmark approver who staged these tests.', 403);
+      });
+      const mismatch = () => new Refused('Could not verify the original proof for these files.', 409);
+      try {
+        if (!env.evalAppId) throw mismatch();
+        const jobId = await findJobId(GENERATE_JOB_NAME);
+        const job = await call('GET', '/api/2.2/jobs/get', { job_id: String(jobId) });
+        if (!isObj(job) || job.job_id !== jobId || job.run_as_user_name !== env.evalAppId) throw mismatch();
+        const run = await call('GET', '/api/2.2/jobs/runs/get', { run_id: raw });
+        if (
+          !isObj(run) ||
+          run.job_id !== jobId ||
+          run.run_id !== runId ||
+          run.next_page_token ||
+          !Array.isArray(run.job_parameters) ||
+          !Array.isArray(run.tasks) ||
+          run.tasks.length !== 1
+        )
+          throw mismatch();
+        const [state, result] = runState(run);
+        const child: unknown = run.tasks[0];
+        if (
+          state !== 'TERMINATED' ||
+          result !== 'SUCCESS' ||
+          !isObj(child) ||
+          child.task_key !== 'generate_and_prove' ||
+          typeof child.run_id !== 'number' ||
+          child.run_id === runId ||
+          !Number.isSafeInteger(child.run_id) ||
+          child.run_id < 1
+        )
+          throw mismatch();
+        const [childState, childResult] = runState(child);
+        if (childState !== state || childResult !== result) throw mismatch();
+        const params = runParams(run);
+        for (const name of ['mode', 'task_dir', 'task_slug', 'proof_id']) {
+          const entries = run.job_parameters.filter((p) => isObj(p) && p.name === name);
+          const entry: unknown = entries[0];
+          if (entries.length !== 1 || !isObj(entry) || (entry.default && entry.default !== params[name]))
+            throw mismatch();
+        }
+        const { taskStagingDirectory } = await import('./tasks-staging');
+        const dir = taskStagingDirectory(env.catalog, stagingUserHashOf(caller), expected.stagingId);
+        const proofId = params.proof_id;
+        if (
+          params.mode !== 'prove_uploaded' ||
+          params.task_dir !== dir ||
+          params.task_slug !== expected.taskSlug ||
+          !studioProofQuery.safeParse({ ...expected, proofId }).success ||
+          studioProofId(proofId.split('-')[1], dir, expected) !== proofId
+        )
+          throw mismatch();
+        const proof = uploadedProofOutput(
+          await readTaskOutput(child.run_id),
+          proofId,
+          expected.taskSlug,
+          state,
+          result
+        );
+        if (proof.proofIssue || proof.summary?.proofPassed !== true) throw mismatch();
+        return { ...expected, run: runId, proofId, proofPassed: true, state, result };
+      } catch {
+        throw mismatch();
+      }
+    })
+  );
+
   // Recent `mode=prove_uploaded` runs for the signed-in caller's staged tasks (plus installed @kit tasks).
   // Caller-verified via OBO first, then reads cap-benchmark-generate runs via SP; NEVER exposes another user's staged tasks.
   app.get('/api/cc/benchmarks/proof-runs', (req, res) =>
@@ -2025,6 +2112,7 @@ export function registerBenchmarks(
       }> = [];
 
       let pageToken: string | null = null;
+      let truncated = false;
       for (let page = 0; page < PROOF_RUNS_MAX_PAGES && matched.length < PROOF_RUNS_MAX_MATCHED; page++) {
         const listQuery: Record<string, string> = {
           job_id: String(genId),
@@ -2072,6 +2160,7 @@ export function registerBenchmarks(
         }
 
         const nextToken = typeof listed?.next_page_token === 'string' ? listed.next_page_token.trim() : '';
+        truncated = !!nextToken || listed?.has_more === true || matched.length === PROOF_RUNS_MAX_MATCHED;
         if (!nextToken) break;
         pageToken = nextToken;
       }
@@ -2115,7 +2204,7 @@ export function registerBenchmarks(
       }
 
       runs.sort((a, b) => (b.startedAt ?? 0) - (a.startedAt ?? 0));
-      return { runs };
+      return { runs, ...(truncated && { truncated: true }) };
     })
   );
 

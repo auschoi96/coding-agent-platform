@@ -4,7 +4,7 @@ import { createVisibilityAwareScheduler } from './poll-visibility';
 import type { StudyTaskFilesProposal } from '../../../shared/assistant-types';
 import type { BenchmarkSuitesResponse } from '../../../shared/benchmark-types';
 import { sameStudioProof, sameStudioTask } from '../../../shared/studio-operations';
-import { installedStudyTasks } from '../../../shared/installed-study';
+import { installedStudyTasks, studioDestinationConflict } from '../../../shared/installed-study';
 export { installedStudyTasks };
 import { studyTaskDraftMetrics, type StudySpecRevision } from '../../../shared/study-types';
 import type {
@@ -28,6 +28,7 @@ export class IncompatibleTestError extends Error {
   }
 }
 export class CorrectionInputError extends Error {}
+export class StudioDestinationConflictError extends Error {}
 
 async function request<T>(
   url: string,
@@ -60,6 +61,10 @@ async function request<T>(
     throw new CorrectionInputError(
       'The copy was not saved. Check the example files for unsupported edits or sensitive data.'
     );
+  if (body && response.status === 409 && url.endsWith('/operations')) {
+    const detail = (await response.json().catch(() => null)) as { code?: unknown } | null;
+    if (detail?.code === 'STUDIO_DESTINATION_CONFLICT') throw new StudioDestinationConflictError();
+  }
   if (!response.ok)
     throw new Error(response.status === 409 ? 'This study or its activity changed. Refresh to continue.' : uncertain);
   const result = (await response.json()) as T;
@@ -637,6 +642,7 @@ export async function prepareMissingTests(study: StudySpecRevision, signal?: Abo
   const check = installedStudyTasks(study, data);
   if (check.state === 'unavailable') throw new Error(uncertain);
   if (check.state !== 'partial' && check.state !== 'missing') return;
+  if (studioDestinationConflict(study, data)) throw new StudioDestinationConflictError();
   const existing = check.installed;
   const remaining = rows.filter((r) => !existing.has(r.task_slug));
   if (

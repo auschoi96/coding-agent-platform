@@ -266,6 +266,8 @@ export interface UploadedProofRunSummary {
 
 export interface UploadedProofRunsResponse {
   runs: UploadedProofRunSummary[];
+  /** The bounded recent history cannot rule out an older submission. */
+  truncated?: true;
   problem?: string | null;
 }
 

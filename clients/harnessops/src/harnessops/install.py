@@ -42,6 +42,12 @@ def register(subparsers):
         help="Review and status are read-only. Each other step requires separate interactive review.",
     )
     parser.add_argument("--draft-run", type=_run_argument, help="Check a submitted draft run with status or plan")
+    parser.add_argument(
+        "--proof-run",
+        action="append",
+        metavar="CASE=RUN_ID",
+        help="After drafting, verify a missing proof receipt by its parent Job run ID. Repeat for other missing cases.",
+    )
     parser.set_defaults(handler=install, render=render_install)
 
 
@@ -71,10 +77,27 @@ def render_install(result):
     return "\n".join([*lines, result["next"]])
 
 
-def _run_argument(value):
+def _run_argument(value, kind="draft"):
     if not re.fullmatch(r"[1-9][0-9]{0,15}", value) or not _run(int(value)):
-        raise CliError("Expected a positive numeric draft run ID.", code=2)
+        raise CliError(f"Expected a positive numeric {kind} run ID.", code=2)
     return int(value)
+
+
+def _proof_runs(values):
+    runs = {}
+    for value in values or ():
+        slug, sep, number = value.partition("=")
+        if not sep or not _matches(_SLUG, slug):
+            raise CliError("Use --proof-run CASE=RUN_ID with the case ID and the parent proof Job run ID.", code=2)
+        run = _run_argument(number, "proof")
+        if slug in runs or run in runs.values() or len(runs) >= _MAX_CASES:
+            raise CliError(f"Use --proof-run once per case with distinct runs for up to {_MAX_CASES} cases.", code=2)
+        runs[slug] = run
+    return runs
+
+
+def _proof_flags(proof_runs):
+    return "".join(f" --proof-run {slug}={run}" for slug, run in sorted(proof_runs.items()))
 
 
 def _run(n):
@@ -383,28 +406,49 @@ def _clean_points(points):
     )
 
 
-def _recover_submissions(client, rows, prepared, submitted):
+def _recover_submissions(client, rows, prepared, submitted, proof_runs):
     # The adopted proof file names the proof, but contains no Job run ID.
     # Verify every journal attribution, including apparently complete ones,
     # against the caller's Job history once staging has been consumed.
     history = client.get(f"{_BENCH}/proof-runs")
-    _require(not history.get("problem"), _PROOFS)
+    truncated = history.get("truncated", False)
+    _require(not history.get("problem") and type(truncated) is bool, _PROOFS)
     runs = _records(history.get("runs"), _PROOFS)
     recovered = {}
     for slug, task in prepared.items():
         saved = submitted.get(slug)
+        run = saved["run"] if saved else proof_runs.get(slug)
         hits = [
             r
             for r in runs
             if r.get("stagingId") == task["stagingId"]
-            or (saved is not None and (r.get("run") == saved["run"] or r.get("proofId") == saved["proofId"]))
+            or (run is not None and r.get("run") == run)
+            or (saved is not None and r.get("proofId") == saved["proofId"])
         ]
-        _require(hits, "A proof is missing from recent Job history. Check its receipt before continuing.")
-        _require(len(hits) == 1, _PROOFS)
-        hit = hits[0]
+        if hits:
+            _require(len(hits) == 1, _PROOFS)
+            hit = hits[0]
+            _require("taskChecksum" not in hit or hit["taskChecksum"] == task["taskChecksum"], _PROOFS)
+        else:
+            # Only a bounded listing can omit a valid run. Never use a hint
+            # to replace a failed, conflicting or inaccessible history entry.
+            _require(truncated, "A proof is missing from Job history. Check its receipt before continuing.")
+            if run is None:
+                raise CliError(
+                    f"The proof run for {slug} is missing from the journal and recent history. "
+                    f"Use --proof-run {slug}=RUN_ID with the original parent Job run ID. Do not resubmit the proof."
+                )
+            hit = client.get(f"{_BENCH}/adoption-proof/{run}", params=dict(task))
+            _require(
+                isinstance(hit, dict)
+                and hit.keys() == task.keys() | {"run", "proofId", "proofPassed", "state", "result"}
+                and hit["taskChecksum"] == task["taskChecksum"],
+                _PROOFS,
+            )
         _require(
             hit.get("stagingId") == task["stagingId"]
             and hit.get("taskSlug") == slug
+            and (run is None or hit.get("run") == run)
             and hit.get("state") == "TERMINATED"
             and hit.get("result") == "SUCCESS"
             and hit.get("proofPassed") is True
@@ -413,6 +457,12 @@ def _recover_submissions(client, rows, prepared, submitted):
         )
         recovered[slug] = {**task, "run": hit["run"], "proofId": hit["proofId"]}
         _require(saved is None or recovered[slug] == saved, _PROOFS)
+        if saved is None:
+            # Recovery can reveal an ID we did not have during the first match.
+            _require(
+                all(r is hit or (r.get("run") != hit["run"] and r.get("proofId") != hit["proofId"]) for r in runs),
+                _PROOFS,
+            )
     _validate_refs(rows, prepared, recovered)
     return recovered
 
@@ -821,7 +871,7 @@ class _Snapshot:
     approvals: tuple
 
 
-def _snapshot(client, name, draft_run, expected=None):
+def _snapshot(client, name, draft_run, proof_runs, expected=None):
     context = client.get(f"{_API}/context")
     actor = context.get("user")
     target = context.get("target")
@@ -857,6 +907,10 @@ def _snapshot(client, name, draft_run, expected=None):
     specs = _records(study["metrics"], _SUITE)
     metrics = {s: _scoring(row, specs) for s, row in rows.items()}
     _validate_refs(rows, prepared, submitted)
+    missing_runs = prepared.keys() - submitted.keys()
+    saved_runs = {proof["run"] for proof in submitted.values()}
+    if not proof_runs.keys() <= missing_runs or not saved_runs.isdisjoint(proof_runs.values()):
+        raise CliError("Use --proof-run only for saved cases with missing run IDs. Each run must be unique.", code=2)
     key = _change_id(study, prepared)
     if expected is not None:
         _require(
@@ -882,12 +936,16 @@ def _snapshot(client, name, draft_run, expected=None):
         "installInputsDigest": data["installInputsDigest"],
     }
     detail = _change(client, key) if prepared else None
+    if proof_runs and detail is None:
+        raise CliError("Use --proof-run only after the draft appears in Change sets.", code=2)
     if draft_run is not None or (prepared and detail is None):
         _require(prepared, _SCOPE)
         draft = _draft_status(client, key, draft_run)
         if draft is not None:
             card["draftRun"] = draft["run"]
             if draft["state"] in _ACTIVE:
+                if proof_runs:
+                    raise CliError("Wait for the draft to finish before using --proof-run.", code=2)
                 card["activeRuns"] = [draft["run"]]
                 return _Snapshot("running", None, card, "", ())
             _require(detail is not None, "The draft has not appeared in Change sets yet. Check status again.")
@@ -896,7 +954,7 @@ def _snapshot(client, name, draft_run, expected=None):
         applied = _check_change(detail, card, repos, prepared)
         if "installRelease" in data:
             _require(data["installRelease"] == card["baseRelease"])
-        submitted = _recover_submissions(client, rows, prepared, submitted)
+        submitted = _recover_submissions(client, rows, prepared, submitted, proof_runs)
         outcomes = {s: "proven" for s in prepared}
     else:
         card["taskRepo"], outcomes = _staged(client, repos, prepared, submitted)
@@ -1105,7 +1163,7 @@ def _preview(card, proposal):
     }
 
 
-def _submit(client, step, snapshot, draft_token):
+def _submit(client, step, snapshot, draft_token, proof_runs):
     card = snapshot.card
     key = card["changeId"]
     body = {}
@@ -1122,7 +1180,8 @@ def _submit(client, step, snapshot, draft_token):
             body["sha256"] = card["envelopeSha"]
         else:
             _require(_timestamp(card["approval"]["expiresAt"]) > time.time(), _PLAN)
-    command = f"eval install {card['studyId']} --step status"
+    flags = _proof_flags(proof_runs)
+    command = f"eval install {card['studyId']} --step status{flags}"
     notice = f"Could not verify {step} for {key}. No retry was sent. Check {command} before continuing."
     result = {
         "studyId": card["studyId"],
@@ -1147,7 +1206,7 @@ def _submit(client, step, snapshot, draft_token):
             notice,
         )
         try:
-            after = _snapshot(client, card["studyId"], None, card)
+            after = _snapshot(client, card["studyId"], None, proof_runs, expected=card)
         except Exception:
             raise CliError(notice) from None
         _require(
@@ -1163,7 +1222,7 @@ def _submit(client, step, snapshot, draft_token):
             "state": "approved",
             "planRun": card["planRun"],
             "envelopeSha": card["envelopeSha"],
-            "next": "Approval recorded. Review the approved plan separately with --step apply.",
+            "next": f"Approval recorded. Review the approved plan separately with --step apply{flags}.",
         }
     run = receipt.get("runId" if step == "draft" else "run")
     _require(_run(run) and run != card.get("planRun"), notice)
@@ -1180,10 +1239,13 @@ def install(args, client):
     """One explicit step. A status read can never continue a previous request."""
     name = study_id(args.study_id)
     step, draft_run = args.step, args.draft_run
+    proof_runs = _proof_runs(args.proof_run)
+    if proof_runs and step == "draft":
+        raise CliError("Use --proof-run only after drafting, with review, status, plan, approve or apply.", code=2)
     if draft_run is not None and step not in ("status", "plan"):
         raise CliError("Use --draft-run only with --step status or --step plan.", code=2)
     try:
-        before = _snapshot(client, name, draft_run)
+        before = _snapshot(client, name, draft_run, proof_runs)
         if step in ("review", "status"):
             guidance = {
                 "running": "Check status again when the active run ends.",
@@ -1196,7 +1258,9 @@ def install(args, client):
                 **before.card,
                 "state": before.state,
                 "nextStep": before.action,
-                "next": guidance.get(before.state, f"Review the next action with --step {before.action}."),
+                "next": guidance.get(
+                    before.state, f"Review the next action with --step {before.action}{_proof_flags(proof_runs)}."
+                ),
             }
         if step != before.action:
             raise CliError(f"Cannot {step} in this state. Check eval install {name} --step status.")
@@ -1226,13 +1290,13 @@ def install(args, client):
         decision = review(args, f"Review benchmark installation · {step}", details, phrase)
         if decision is not None:
             return decision
-        fresh = _snapshot(client, name, draft_run, card)
+        fresh = _snapshot(client, name, draft_run, proof_runs, expected=card)
         _require(fresh == before)
         if step == "draft":
             _require(
                 draft_token and _timestamp(details["expiresAt"]) > time.time(),
                 "The draft preview expired. Review it again.",
             )
-        return _submit(client, step, fresh, draft_token)
+        return _submit(client, step, fresh, draft_token, proof_runs)
     except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         raise CliError("Unable to verify the installation response. Reload this study.") from None

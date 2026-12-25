@@ -428,6 +428,34 @@ it('keeps successful tasks across a partial draft failure and resumes only the m
   for (const bytes of files.values()) expect(bytes.toString()).not.toContain(hidden);
 });
 
+it.each(['z--last', 'z-last-'])('recovers %s on the locked revision after 13 cases were saved', async (taskSlug) => {
+  const saved = Array.from({ length: 13 }, (_, i) => 'case-' + String(i + 1).padStart(2, '0'));
+  const f = await setup([...saved, taskSlug]);
+  // An older compiler rejected the final proposal before staging it.
+  const history: StudioOperationProgress[] = [];
+  for (const slug of saved) {
+    history.push({ phase: 'preparing', taskSlug: slug }, { phase: 'ready', ...f.stage(slug) });
+  }
+  history.push({ phase: 'preparing', taskSlug }, { phase: 'failed', taskSlug, category: 'validation' });
+  const prior = await f.seedOperation(history, 'failed');
+  expect(prior.failures).toEqual([{ taskSlug, category: 'draft_invalid' }]);
+  const original = new Map(f.staged);
+
+  const resumed = await f.runBatch(prepareBatch(f.study, [taskSlug], f.state.now, prior));
+  expect(resumed).toMatchObject({ status: 'ready', revision: prior.revision, tasks: [{ taskSlug }] });
+  expect(f.draftStudioTask.mock.calls.map((args) => args[3])).toEqual([taskSlug]);
+  for (const [path, bytes] of original) expect(f.staged.get(path)).toEqual(bytes);
+  const read = f.boot();
+  const { operations } = (await read<StudioExperienceResponse>('experience')).body;
+  expect(operations.flatMap((op) => op.tasks)).toEqual([...resumed.tasks, ...prior.tasks]);
+  const { body } = await read<StudyTaskFilesProposal>(review, undefined, { op: resumed.operationId, taskSlug });
+  expect(body.files.find((file) => file.path === 'task.toml')?.content).toContain(
+    `name = "${currentRepo}/${taskSlug}"`
+  );
+  expect(body).toEqual(f.draft(taskSlug));
+  expect(f.proveForStudio).not.toHaveBeenCalled();
+});
+
 it('allows explicit proof retry when authorization expires after proving is recorded but before dispatch', async () => {
   const { dispatch, boot, state, files, proveForStudio } = await setup(['one']);
   const request = prove((await dispatch(submit, prepare)).body.operation.tasks);

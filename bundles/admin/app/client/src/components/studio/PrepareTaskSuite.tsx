@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { installedStudyTasks, studioDestinationConflict } from '../../../../shared/installed-study';
 import { legacyStudioTaskRepo, studioTaskRepo } from '../../../../shared/studio-task-repo';
 import { Button } from '@databricks/appkit-ui/react';
 import { DraftRunWatch } from '@/components/DraftRunWatch';
@@ -7,7 +8,6 @@ import { AUTH_FAILURE_EVENT, useKit } from '@/lib/kit';
 import {
   backgroundPollMs,
   CorrectionInputError,
-  installedStudyTasks,
   proveBatch,
   readStudioInventory,
   saveCaseCorrection,
@@ -93,31 +93,17 @@ function checkSuite(
   data: BenchmarkSuitesResponse,
   study: StudySpecRevision,
   drafts: Props['drafts'],
-  suite: string,
   repo: string,
   prepared: Props['prepared']
 ) {
-  const matrix = study.claims_matrix!;
-  const rows = matrix.rows;
+  const rows = study.claims_matrix!.rows;
   const check = installedStudyTasks(study, data);
   if (check.state === 'unavailable' || !data.activeEvalSuite)
     throw new Error('Could not verify the installed tasks and default suite. Check again before staging.');
   if (check.state === 'unproven')
     throw new Error('Some installed cases are missing verification. Check the task editor before continuing.');
   if (check.state !== 'missing' && check.state !== 'partial') throw new Error(conflict);
-  const matches = data.suites.filter((s) => s.suitePath === matrix.suite_name || s.suiteName === suite);
-  const existing = matches[0];
-  if (
-    data.activeEvalSuite === matrix.suite_name ||
-    data.activeEvalSuite.endsWith('/' + suite + '.yaml') ||
-    matches.length > 1 ||
-    (existing &&
-      (existing.suitePath !== matrix.suite_name ||
-        existing.suiteName !== suite ||
-        existing.group !== 'targeted' ||
-        existing.isActiveDefault !== false))
-  )
-    throw new Error(conflict);
+  if (studioDestinationConflict(study, data, repo)) throw new Error(conflict);
   // A saved batch covers the entire remainder. Do not silently drop an
   // installed case that disappeared and cannot be drafted from this plan.
   if (prepared && check.installed.size + drafts.length !== rows.length) throw new Error(conflict);
@@ -128,18 +114,7 @@ function checkSuite(
       !r.proof_status &&
       studyTaskDraftMetrics(r, study.metrics)
   );
-  // Other suites may already contain the same slug, including legacy study/<slug>.
-  const names = new Set(drafts.map((d) => repo + '/' + d.taskSlug));
-  if (
-    missing.length !== drafts.length ||
-    missing.some((r) => !drafts.some((d) => d.taskSlug === r.task_slug)) ||
-    data.customTasks.some(
-      (t) =>
-        names.has(t.taskRepo + '/' + t.taskSlug) ||
-        names.has(t.taskName ?? '') ||
-        drafts.some((d) => t.taskRelPath === 'tasks/' + repo + '/' + d.taskSlug)
-    )
-  )
+  if (missing.length !== drafts.length || missing.some((r) => !drafts.some((d) => d.taskSlug === r.task_slug)))
     throw new Error(conflict);
 }
 
@@ -696,7 +671,7 @@ function Suite({
     }
     async function installed(repo: string) {
       const data = await readStudioInventory(suiteName, (url) => request(signal, url));
-      checkSuite(data, study, drafts, suiteName, repo, prepared);
+      checkSuite(data, study, drafts, repo, prepared);
       return data.installInputsDigest;
     }
     setError('');

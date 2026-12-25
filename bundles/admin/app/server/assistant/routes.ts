@@ -27,6 +27,8 @@ import { ActionRefused, verifyApproverObo, resolveCurrentUserObo } from '../acti
 import { putVolumeFileAsUser } from '../benchmarks';
 import {
   StudyRefused,
+  checkStudioDraftDestination,
+  StudioDestinationConflict,
   createDefaultReadDenylistObo,
   executeStageByoStudyConfigObo,
   validateAndPrepareByoStudyConfigStage,
@@ -172,6 +174,7 @@ export interface ValidatedChatRequest {
 }
 
 export interface AssistantRouteDeps {
+  installedSuites?: typeof import('../tasks-staging').listBenchmarkSuitesAndTasks;
   readReviewedSuite?: typeof readReviewedSuite;
   discoverAssets?: typeof discoverStudioAssets;
   createBroker?: (options?: { maxTokens: number }) => LoopbackBroker;
@@ -1198,11 +1201,18 @@ export function registerAssistantRoutes(
       if (slug && studio && studio !== 'new') {
         try {
           ({ taskDraft, userPrompt } = await taskInput(req, oboRunSql, studio.studyId, studio.revision, slug));
+          // Direct task proposals do not pass through the batch claim.
+          const study = taskDraft.study;
+          await asUser(req, () =>
+            checkStudioDraftDestination(study, [slug], env, runSqlImpl, deps.installedSuites, apiCallImpl)
+          );
         } catch (e) {
           const status = e instanceof ActionRefused || e instanceof StudyRefused ? e.status : 400;
           res.status(status).json({
             error:
-              'Could not load a locked test-backed task for drafting. Check the saved plan and your workspace access.',
+              e instanceof StudioDestinationConflict
+                ? e.message
+                : 'Could not load a locked test-backed task for drafting. Check the saved plan and your workspace access.',
           });
           return;
         }

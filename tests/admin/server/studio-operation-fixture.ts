@@ -121,6 +121,7 @@ export function fixture(defaultCheckpoint = false) {
     badDigest: false,
     byo: false,
     unresolvedRule: false,
+    suite: 'envs/prod/suites/' + id + '.yaml',
   };
   const files = new Map<string, Buffer>();
   const directories = new Set<string>();
@@ -140,6 +141,19 @@ export function fixture(defaultCheckpoint = false) {
   const findStudioProof = vi.fn<NonNullable<StudioOperationsDeps['findStudioProof']>>().mockResolvedValue(null);
   const deps: StudioOperationsDeps = {
     findStudioProof,
+    installedSuites: ({ studioInventory }) => {
+      access();
+      return Promise.resolve({
+        studioInventory,
+        activeEvalSuite: 'suites/calibrated.yaml',
+        installInputsDigest: 'c'.repeat(64),
+        installRelease: 'd'.repeat(64),
+        suites: [],
+        customTasks: [],
+        problem: null,
+        proofQueryError: null,
+      });
+    },
     now: () => state.now,
     execute: (arg) => {
       if (context.getStore()) throw new Error('execute must control its own OBO context');
@@ -197,7 +211,7 @@ export function fixture(defaultCheckpoint = false) {
         '',
         '',
         JSON.stringify(metrics),
-        JSON.stringify(claims_matrix),
+        JSON.stringify({ ...claims_matrix, suite_name: state.suite || null }),
         JSON.stringify(environment),
         '',
         '',

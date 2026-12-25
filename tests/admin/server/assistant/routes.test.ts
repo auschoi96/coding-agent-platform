@@ -366,6 +366,7 @@ describe('Study Studio task files via chat and background preparation', () => {
     noProposal,
     lookup = false,
     reportCount = false,
+    conflict = false,
   }: {
     member?: boolean;
     goal?: string;
@@ -378,6 +379,7 @@ describe('Study Studio task files via chat and background preparation', () => {
     noProposal?: 'turn_limit' | 'completed';
     lookup?: boolean;
     reportCount?: boolean;
+    conflict?: boolean;
   } = {}) {
     const subject = { subject_ref: 'Repair weekly reports.', example_ids: [] };
     const count = {
@@ -444,6 +446,18 @@ describe('Study Studio task files via chat and background preparation', () => {
     const app = makeTestApp(
       {
         getOboToken: () => Promise.resolve(signedIn ? 'synthetic' : ''),
+        installedSuites: ({ studioInventory }) => {
+          if (app.getCurrentAsUserEmail() !== caller || studioInventory !== 'reports') return unexpected();
+          return Promise.resolve({
+            studioInventory,
+            activeEvalSuite: conflict ? 'suites/reports.yaml' : 'suites/calibrated.yaml',
+            installInputsDigest: 'a'.repeat(64),
+            suites: [],
+            customTasks: [],
+            problem: null,
+            proofQueryError: null,
+          });
+        },
         rateLimiter,
         destinationModel: 'system.ai.databricks-gpt-6-3-astra',
         loadPrices: () => Promise.resolve({}),
@@ -533,6 +547,15 @@ describe('Study Studio task files via chat and background preparation', () => {
     } = {}) => app.draftStudioTask(req, studio.studyId, revision, task, signal, repair);
     return { send, prepare, reads, runTurn, taskTurns, toolResult, unexpected, rateLimiter, caller };
   }
+
+  it('checks destination collisions before a standalone browser draft spends a model turn', async () => {
+    const { send, runTurn, unexpected } = taskApp({ conflict: true });
+    const res = await send();
+    expect(res.status).toBe(409);
+    expect(res.body).toHaveProperty('error', expect.stringContaining('already in use'));
+    expect(runTurn).not.toHaveBeenCalled();
+    expect(unexpected).not.toHaveBeenCalled();
+  });
 
   it('drafts the identical validated files from the locked plan without chat history, uploads or writes', async () => {
     const { prepare, send, reads, runTurn, unexpected, caller } = taskApp();

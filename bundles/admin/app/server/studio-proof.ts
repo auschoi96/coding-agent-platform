@@ -12,6 +12,7 @@ const staged = z.object({
 });
 export const studioProofInput = staged.extend({ operationId: z.string().trim().min(1).max(256) });
 export const studioProofQuery = staged.extend({ proofId: z.string().regex(/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/) });
+export const adoptionProofQuery = staged.strict();
 export type StudioProofInput = z.infer<typeof studioProofInput>;
 export type StudioProofReceipt = { run: number; proofId: string; taskSlug: string };
 export type CheckFailedStudioProof = (req: Request, receipt: StudioProofReference) => Promise<boolean>;

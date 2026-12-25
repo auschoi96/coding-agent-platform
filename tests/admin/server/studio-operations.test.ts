@@ -45,6 +45,14 @@ it.each(['Test a clean install.', 'Connect to a live workspace.'])(
   }
 );
 
+it('does not claim or charge for a study with no saved benchmark destination', async () => {
+  const { dispatch, state, files, calls } = fixture(true);
+  state.suite = '';
+  expect((await dispatch(submit, prepare)).code).toBe(409);
+  expect(files.size).toBe(0);
+  expect(calls).toEqual([]);
+});
+
 it('blocks a noncanonical legacy rule before a paid claim, even when another case is eligible', async () => {
   const { dispatch, state, files, calls } = fixture(true);
   state.unresolvedRule = true;

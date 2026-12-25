@@ -3,7 +3,6 @@ import type { Application, Request, Response } from 'express';
 import { z } from 'zod';
 import type { StudyTaskFilesProposal } from '../shared/assistant-types';
 import { editableCaseFile, sameStudioProof, sameStudioTask } from '../shared/studio-operations';
-import { installedStudyTasks } from '../shared/installed-study';
 import { offlineBlocker } from '../shared/studio-readiness';
 import type {
   StudioDraftPreview,
@@ -25,9 +24,15 @@ import { ObservationDraftError, taskPlanContext, TaskHookError, unobservableDraf
 import { readProposalSnapshot } from './assistant/study-tools';
 import { makeDefaultOboVolumeReader, Refused, type TaskVolumeReader } from './benchmarks';
 import { mapWithConcurrency } from './changes';
-import { databricksRequest, PLAIN_CATALOG_RE, runSqlStatement, type AsUser, type SqlRunner } from './install-record';
+import { PLAIN_CATALOG_RE, runSqlStatement, type AsUser, type SqlRunner } from './install-record';
 import type { KitEnv } from './kit';
-import { computeValueCardDigest, withStudyWriteLock } from './studies';
+import {
+  checkStudioDraftDestination,
+  computeValueCardDigest,
+  StudioDestinationConflict,
+  StudyRefused,
+  withStudyWriteLock,
+} from './studies';
 import {
   digest,
   eventsOf,
@@ -38,8 +43,11 @@ import {
   StudioJournal,
 } from './studio-journal';
 import { isLegacyStudioTask } from './studio-preparation';
-import { listBenchmarkSuitesAndTasks, makeDefaultTaskVolumePutter, MAX_STAGED_TASKS_PER_USER } from './tasks-staging';
-import { readVolumeStreamBounded } from './volume-stream';
+import {
+  type listBenchmarkSuitesAndTasks,
+  makeDefaultTaskVolumePutter,
+  MAX_STAGED_TASKS_PER_USER,
+} from './tasks-staging';
 import { STAGING_ID_RE, SHA256_RE } from './input-edits';
 
 interface AuthorizedStudy {
@@ -310,6 +318,10 @@ export function registerStudioOperations(
       if (res.destroyed) return;
       if (error instanceof ObservationDraftError) {
         res.status(422).json({ error: error.message, reason: 'unobservable' });
+        return;
+      }
+      if (error instanceof StudioDestinationConflict) {
+        res.status(409).json({ error: error.message, code: 'STUDIO_DESTINATION_CONFLICT' });
         return;
       }
       const status =
@@ -679,6 +691,20 @@ export function registerStudioOperations(
       const checkNames = async () => {
         if (command.kind === 'prepare' && req.header('X-CAP-Checkpoint') !== '1')
           throw new JournalError(409, 'Reload Studio to use the current preparation protocol.');
+        // A review may be stale by the time a paid request reaches us.
+        // Recheck the selected suite on a new claim. Replays return their
+        // original receipt without reading the installation or dispatching.
+        if (command.kind === 'prepare') {
+          const selected = command.reuse?.map((task) => task.taskSlug) ?? slugsOf(command);
+          try {
+            await asUser(req, () => checkStudioDraftDestination(study, selected, env, sql, deps.installedSuites));
+          } catch (error) {
+            if (error instanceof StudioDestinationConflict) throw error;
+            if (error instanceof StudyRefused) throw new JournalError(error.status, error.message);
+            throw error;
+          }
+          await checkCurrent();
+        }
         if (command.kind === 'prepare' && command.reuse) {
           const preview = deps.preview;
           if (!preview || !checkpoint) throw conflict();
@@ -701,33 +727,6 @@ export function registerStudioOperations(
           });
           await checkCurrent();
           return;
-        }
-        // A review may be stale by the time a paid request reaches us.
-        // Recheck the selected suite on a new claim. Replays return their
-        // original receipt without reading the installation or dispatching.
-        const suite = study.claims_matrix?.suite_name;
-        if (command.kind === 'prepare' && !command.refreshTaskNames && suite) {
-          const prefix = 'envs/' + env.target + '/suites/';
-          const name = suite.slice(prefix.length, -5);
-          if (!STUDY_ID_RE.test(name) || suite !== prefix + name + '.yaml') throw stale();
-          const listing = await asUser(req, () =>
-            (deps.installedSuites ?? listBenchmarkSuitesAndTasks)({
-              studySuite: name,
-              catalog: env.catalog,
-              target: env.target,
-              kitFolder: env.kitFolder,
-              readInputBytes: readVolumeStreamBounded,
-              apiCall: databricksRequest,
-              runSql: sql,
-            })
-          );
-          const check = installedStudyTasks(study, listing);
-          if (
-            (check.state !== 'missing' && check.state !== 'partial') ||
-            slugsOf(command).some((slug) => check.installed.has(slug))
-          )
-            throw new JournalError(409, 'Review the installed cases and their proof receipts before drafting.');
-          await checkCurrent();
         }
         // A stale tab must not consume the proof slot for a newer receipt.
         if (command.kind === 'prove') {

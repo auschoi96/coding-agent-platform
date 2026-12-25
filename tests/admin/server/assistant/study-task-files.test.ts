@@ -205,7 +205,7 @@ describe('compileStudyTaskFiles', () => {
   });
 
   it('isolates the same slug by saved study, even when staging would normalize the IDs alike', () => {
-    const taskSlug = 's'.repeat(64);
+    const taskSlug = 's--' + 's'.repeat(60) + '-';
     const compile = (study_id: string, revision_num: number) => {
       const proposal = compileStudyTaskFiles(
         { ...withTask({ task_slug: taskSlug }), study_id, revision_num },
@@ -460,7 +460,7 @@ describe('compileStudyTaskFiles', () => {
   });
 
   it('keeps size, identity, duplicate paths, control characters and sensitive data out of layout feedback', () => {
-    const changed = 'refund--summary';
+    const changed = 'refund/summary';
     const bad = { ...draft, starterFiles: [unsupported] };
     expectHardRefusal(() => compileStudyTaskFiles(withTask({ task_slug: changed }), changed, bad));
     expectHardRefusal(() => compileStudyTaskFiles(study, slug, { ...bad, instruction: 'host.internal' }));
@@ -546,8 +546,14 @@ describe('compileStudyTaskFiles', () => {
     expect(() => taskPlanContext({ ...study, metrics }, slug)).toThrow(/test-backed/);
   });
 
-  it('refuses a slug that staging would silently rename', () => {
-    const changed = 'refund--summary';
-    expect(() => compileStudyTaskFiles(withTask({ task_slug: changed }), changed, draft)).toThrow(/identity/);
+  it('keeps distinct case IDs when reusing files that manual upload would give the same slug', () => {
+    const rows = ['refund--summary', 'refund-summary'].map((task_slug) => ({
+      ...design.claims_matrix.rows[0],
+      task_slug,
+    }));
+    const plan = { ...study, claims_matrix: { rows } };
+    const proposal = compileStudyTaskFiles(plan, 'refund--summary', draft);
+    validateReusableDraft(plan, proposal, []);
+    expect(() => validateReusableDraft(plan, { ...proposal, taskSlug: 'refund-summary' }, [])).toThrow(/verified/);
   });
 });

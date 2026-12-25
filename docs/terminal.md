@@ -76,7 +76,11 @@ If a verification batch stopped before submitting every case, verify the correct
 
 If you have already prepared or proved cases, complete their installation on that revision before saving a different setup. This keeps the proof receipts attached to the files you reviewed. Use `eval cases STUDY_ID` to find unfinished work.
 
+Choose a unique benchmark destination. Studio checks the installed default, shipped suite names and every remaining case name before charging for a draft. For example, `smoke` and `calibrated` belong to the kit. When a name conflicts, choose a fresh study ID or revise the destination before preparing cases.
+
 For a new benchmark, use `eval install STUDY_ID` to review the verified packages. Run one `--step` at a time. The order is `draft`, `plan`, `approve`, `apply`. Check `--step status` between steps. Use the returned `--draft-run` number when needed. The dedicated install commands accept only the studied benchmark. They cannot approve arbitrary workspace changes. A batch supports up to 25 cases within the Job argument size limit. Long labels or additional metadata may require a smaller batch. The file preview shows content for up to 50 files. The CLI checks every manifest entry, including its hash, and the governed Jobs check the actual files.
+
+If an installation was interrupted after drafting, check its status first. Studio can look up a saved proof by its original Job run ID after it leaves recent history. If the response was lost and Studio asks for an ID, find the original parent run under **Jobs & Pipelines → cap-benchmark-generate → Runs**. For example, use `eval install inventory-pilot --step status --proof-run ordinary-close=123456789` with the real case and run ID. Repeat the option for each missing receipt and carry it into the next installation step. Studio checks the original caller, package and proof. Supplying a run ID cannot approve an installation or start another proof.
 
 ## Confirm and measure
 

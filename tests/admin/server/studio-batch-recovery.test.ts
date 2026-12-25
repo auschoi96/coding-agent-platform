@@ -1653,7 +1653,10 @@ async function savedObservation(names = [slugs[0]]) {
       row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('value_card_json')] = JSON.stringify(design.value_card);
       row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('value_card_digest')] = computeValueCardDigest(design.value_card);
       row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('metrics_json')] = JSON.stringify(design.metrics);
-      row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('claims_matrix_json')] = JSON.stringify(design.claims_matrix);
+      row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('claims_matrix_json')] = JSON.stringify({
+        ...design.claims_matrix,
+        suite_name: f.state.suite,
+      });
     }
     return rows;
   };

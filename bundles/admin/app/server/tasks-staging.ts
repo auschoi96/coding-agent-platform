@@ -702,7 +702,7 @@ export function extractTaskZipEntries(zipBytes: Buffer): Array<{ path: string; b
 
 const utf8StrictDecoder = new TextDecoder('utf-8', { fatal: true });
 
-export function parseTaskNameFromToml(tomlText: string): string | null {
+function rawTaskNameFromToml(tomlText: string): string | null {
   const lines = tomlText.split(/\r?\n/);
   let inTask = false;
   for (const rawLine of lines) {
@@ -714,10 +714,14 @@ export function parseTaskNameFromToml(tomlText: string): string | null {
     }
     if (inTask) {
       const m = /^name\s*=\s*"([^"]+)"\s*(#.*)?$/.exec(line) ?? /^name\s*=\s*'([^']+)'\s*(#.*)?$/.exec(line);
-      if (m) return m[1].trim() || null;
+      if (m) return m[1];
     }
   }
   return null;
+}
+
+export function parseTaskNameFromToml(tomlText: string): string | null {
+  return rawTaskNameFromToml(tomlText)?.trim() || null;
 }
 
 // A cache hit only checks folder existence. Bind the editor decision to the
@@ -730,7 +734,11 @@ async function isStudioGenerated(rec: StagedTaskRecord, reader: TaskVolumeReader
   }
   const toml = utf8StrictDecoder.decode(bytes);
   const name = parseTaskNameFromToml(toml);
-  if (!name?.includes('/') || !isStudioTaskRepo(name.split('/')[0])) return false;
+  return !!name?.includes('/') && hasStudioSource(name.split('/', 1)[0], toml);
+}
+
+function hasStudioSource(repo: string, toml: string): boolean {
+  if (!isStudioTaskRepo(repo)) return false;
   // Both compiler generations emit this marker in [metadata]. A user-uploaded
   // task may share the repository name without belonging to Studio.
   let metadata = false;
@@ -870,46 +878,38 @@ export function normalizeUploadedTaskFiles(
     filesManifest[f.relPath] = f.sha256;
   }
 
-  const tomlEntry = normalized.find((f) => f.relPath === 'task.toml');
-  const taskName = tomlEntry ? parseTaskNameFromToml(tomlEntry.bytes.toString('utf8')) : null;
-
-  let suggestedRepo = 'custom';
-  let suggestedSlug = rootPrefix ? slugifySafeId(rootPrefix.slice(0, -1), 'custom-task') : 'custom-task';
-  if (taskName && taskName.includes('/')) {
-    const [rawRepo, rawSlug] = taskName.split('/', 2);
-    suggestedRepo = slugifySafeId(rawRepo, 'custom');
-    suggestedSlug = slugifySafeId(rawSlug, suggestedSlug);
-  } else if (taskName) {
-    suggestedSlug = slugifySafeId(taskName, suggestedSlug);
-  }
+  const toml = normalized.find((f) => f.relPath === 'task.toml')?.bytes.toString('utf8') ?? '';
+  const fallbackSlug = rootPrefix ? slugifySafeId(rootPrefix.slice(0, -1), 'custom-task') : 'custom-task';
 
   return {
     files: normalized,
     filesManifest,
     totalBytes,
-    taskName,
-    suggestedRepo,
-    suggestedSlug,
+    ...deriveTaskIds(toml, fallbackSlug),
     taskChecksum: computeHarborTaskChecksum(filesManifest),
     hasMetricsJson: seen.has('tests/metrics.json'),
     usesFromSessionTemplate: seen.has('tests/verify.sh') || seen.has('tests/run_tests.py'),
   };
 }
 
-function deriveSuggestedIdsFromTaskName(
-  taskName: string | null,
-  fallbackSlug = 'custom-task'
-): { suggestedRepo: string; suggestedSlug: string } {
+function deriveTaskIds(toml: string, fallbackSlug: string) {
+  const rawName = rawTaskNameFromToml(toml);
+  const taskName = rawName?.trim() || null;
   let suggestedRepo = 'custom';
   let suggestedSlug = fallbackSlug;
-  if (taskName && taskName.includes('/')) {
+  if (taskName?.includes('/')) {
     const [rawRepo, rawSlug] = taskName.split('/', 2);
+    // Repeated and trailing hyphens are significant in a saved Studio case ID.
+    // Only preserve an exact repo/slug, before any trimming or path truncation.
+    if (rawName === `${rawRepo}/${rawSlug}` && TASK_SAFE_ID_RE.test(rawSlug) && hasStudioSource(rawRepo, toml)) {
+      return { taskName, suggestedRepo: rawRepo, suggestedSlug: rawSlug };
+    }
     suggestedRepo = slugifySafeId(rawRepo, 'custom');
     suggestedSlug = slugifySafeId(rawSlug, suggestedSlug);
   } else if (taskName) {
     suggestedSlug = slugifySafeId(taskName, suggestedSlug);
   }
-  return { suggestedRepo, suggestedSlug };
+  return { taskName, suggestedRepo, suggestedSlug };
 }
 
 function confineEntryToPrefix(entry: VolumeDirectoryEntry, expectedPrefix: string): string {
@@ -1214,13 +1214,12 @@ export async function listStagedTasksFromVolume(opts: {
           const tomlBuf = await readMetadata();
           if (!tomlBuf) return null;
           const tomlText = utf8StrictDecoder.decode(tomlBuf);
-          const taskName = parseTaskNameFromToml(tomlText);
+          const { taskName, suggestedRepo, suggestedSlug } = deriveTaskIds(tomlText, folder.stagingId);
           if (
             opts.onIncomplete &&
             (!taskName || tomlBuf.byteLength > MAX_TASK_FILE_BYTES || hasDisallowedControlChar(tomlText))
           )
             incomplete = true;
-          const { suggestedRepo, suggestedSlug } = deriveSuggestedIdsFromTaskName(taskName, folder.stagingId);
           return {
             stagingId: folder.stagingId,
             suggestedRepo,

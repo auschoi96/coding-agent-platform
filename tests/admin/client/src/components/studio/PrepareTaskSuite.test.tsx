@@ -7,7 +7,7 @@ import { AgentSetup } from '@/components/studio/AgentSetup';
 import { taskReadiness } from '@/components/studio/GuidedSetup';
 import { sha256Utf8Hex } from '@app/shared/metric-lock';
 import { ChatSetup } from '@/lib/studio-setup';
-import { prepareMissingTests, proveBatch } from '@/lib/studio-operations';
+import { prepareMissingTests, proveBatch, StudioDestinationConflictError } from '@/lib/studio-operations';
 import { sanitizeArmsPlanForServer } from '@/lib/studies';
 import { buildCalibrationPrepareRequest } from '@/lib/trust-check-actions';
 import { buildStep9MeasurementRequest, resolveStep9LaunchContext } from '@/lib/study-launch-actions';
@@ -802,6 +802,83 @@ it.each(['partial', 'unavailable', undefined])(
   }
 );
 
+it.each([false, true])(
+  'explains a blocked resume without retrying or losing saved cases (background %s)',
+  async (background) => {
+    const { previous, snapshot, open } = pausedCases();
+    respond = (path, value) => {
+      if (path === experience) return snapshot(previous);
+      if (path === operations)
+        return Response.json({ code: 'STUDIO_DESTINATION_CONFLICT', error: 'private server detail' }, { status: 409 });
+      return value;
+    };
+    await open();
+    if (background) {
+      const enable = (id: string) => {
+        const control = controlProps<{ onChange: (event: { target: { checked: boolean } }) => void }>(id);
+        act(() => control.onChange({ target: { checked: true } }));
+      };
+      enable('guided-draft-background');
+      expect(button('guided-draft-all').disabled).toBe(true);
+      enable('guided-draft-retry');
+    }
+    await click('guided-draft-all', true);
+    expect(posts[0].body).toMatchObject({ resumeFrom: previous.operationId, command: { kind: 'prepare' } });
+    if (background) expect(posts[0].body.command).toMatchObject({ batch: { retryTaskSlugs: ['case-6'] } });
+    else expect(posts[0].body.command).not.toHaveProperty('batch');
+    expect(find('guided-draft-summary')?.textContent).toContain('5 of 12 cases saved');
+    expect(dom.container.textContent).toContain('A suite or task name is already in use');
+    expect(dom.container.textContent).toContain('This request used no model credits');
+    expect(dom.container.textContent).toContain('Start a new study with a different name');
+    expect(dom.container.textContent).not.toMatch(/private server detail|STUDIO_DESTINATION_CONFLICT|couldn’t confirm/);
+    await advance(60_000);
+    expect(writes()).toEqual([operations]);
+    expect(find('suite-prepare')).toBeUndefined();
+  }
+);
+
+it.each<[number, string | null]>([
+  [409, 'STUDIO_DESTINATION_CONFLICT_OTHER'],
+  [409, null],
+  [500, 'STUDIO_DESTINATION_CONFLICT'],
+])('keeps the usual uncertainty message for a different refusal (%i, %s)', async (status, code) => {
+  const { previous, snapshot, open } = pausedCases();
+  respond = (path, value) => {
+    if (path === experience) return snapshot(previous);
+    if (path === operations) return Response.json({ code, error: 'private server detail' }, { status });
+    return value;
+  };
+  await open();
+  await click('guided-draft-all');
+  expect(dom.container.textContent).toContain('I couldn’t confirm the request. Check the latest activity');
+  expect(dom.container.textContent).not.toMatch(/private server detail|already in use|used no model credits/);
+  expect(writes()).toEqual([operations]);
+});
+
+it('shows a conflict from design approval without treating it as a new authorization', async () => {
+  const received = vi.fn();
+  respond = (path, value) => (path === experience ? { study, operations: [], draftDiscovery: 'complete' } : value);
+  await act(async () => {
+    app.rerender(
+      <MemoryRouter>
+        <AgentSetup
+          study={study}
+          disabled={false}
+          onSeal={vi.fn()}
+          destinationConflict
+          onReceivedPreparation={received}
+        />
+      </MemoryRouter>
+    );
+    await Promise.resolve();
+  });
+  expect(received).toHaveBeenCalledOnce();
+  expect(dom.container.textContent).toContain('A suite or task name is already in use');
+  expect(dom.container.textContent).not.toContain('couldn’t confirm that preparation started');
+  expect(find('guided-draft-all')?.textContent).toBe('Prepare tests');
+  expect(writes()).toEqual([]);
+});
+
 it('checks an unconfirmed upload with its exact reference and does not redraft it', async () => {
   const { previous, snapshot, open } = pausedCases(6);
   const old = { ...previous, failures: [{ taskSlug: 'case-6', category: 'staging' as const }] };
@@ -1449,8 +1526,49 @@ it.each([true, false])('withholds paid preparation for an unresolved saved rule 
   expect(row.gating_reward_rule).toBe('all required checks pass');
 });
 
-it('requests only the missing case after verifying a proven partial suite', async () => {
+it('stops before drafting when the shipped smoke suite owns the name of a missing custom suite', async () => {
+  const smoke = structuredClone(study);
+  smoke.study_id = 'smoke';
+  smoke.claims_matrix!.suite_name = 'envs/prod/suites/smoke.yaml';
+  const listing: BenchmarkSuitesResponse = {
+    ...partialSuite(),
+    studioInventory: 'smoke',
+    suites: [
+      {
+        suiteName: 'smoke',
+        suitePath: 'suites/smoke.yaml',
+        group: 'shipped',
+        isActiveDefault: false,
+        isEditable: false,
+        tasks: [],
+        unprovenTasks: [],
+      },
+    ],
+    customTasks: [],
+  };
+  const fetch = vi.fn((path: string) => {
+    if (path.endsWith('/experience'))
+      return Promise.resolve(Response.json({ study: smoke, operations: [], draftDiscovery: 'complete' }));
+    if (path.endsWith('/operations'))
+      return Promise.resolve(Response.json({ operation: { ...saved, studyId: smoke.study_id }, replayed: false }));
+    return Promise.resolve(Response.json(listing));
+  });
+  vi.stubGlobal('fetch', fetch);
+  expect(taskReadiness(smoke, listing)).toBe('missing');
+  await expect(prepareMissingTests(smoke)).rejects.toBeInstanceOf(StudioDestinationConflictError);
+  expect(fetch.mock.calls.map(([path]) => path)).toEqual([api + 'suites?studioInventory=smoke']);
+});
+
+it('requests only the missing case when a different repo uses its slug outside the proven partial suite', async () => {
   const listing = partialSuite();
+  listing.customTasks.push({
+    ...listing.customTasks[0],
+    taskRepo: 'other',
+    taskSlug: 'south',
+    taskName: 'other/south',
+    taskRelPath: 'tasks/other/south',
+    suites: ['envs/prod/suites/other.yaml'],
+  });
   respond = (path, v) => {
     if (path === inventoryUrl) return listing;
     if (path === experience) return { study, operations: [], draftDiscovery: 'complete' };
@@ -1489,13 +1607,64 @@ it.each(['suite name', 'default suite', 'repository and slug', 'task name', 'tas
         suites: ['envs/prod/suites/other.yaml'],
       });
     expect(taskReadiness(study, listing)).toBe('partial');
+    respond = (path, value) => {
+      if (path === inventoryUrl) return listing;
+      if (path === experience) return { study, operations: [], draftDiscovery: 'complete' };
+      if (path === operations) return { operation: { ...saved, tasks: prepared.slice(1) }, replayed: false };
+      return value;
+    };
+    await expect(prepareMissingTests(study)).rejects.toBeInstanceOf(StudioDestinationConflictError);
+    expect(calls).toEqual([inventoryUrl]);
     app.rerender(view(drafts.slice(1)));
-    respond = (path, value) => (path === inventoryUrl ? listing : value);
     await click();
     expect(dom.container.textContent).toContain('conflict with this plan');
     expect(writes()).toEqual([]);
   }
 );
+
+it('checks the last destination before paying to draft the first case of a missing suite', async () => {
+  respond = (path, value) => {
+    if (path === inventoryUrl)
+      return {
+        ...value,
+        customTasks: [
+          {
+            taskRepo: 'other',
+            taskSlug: 'existing',
+            taskName: repo + '/south',
+            taskRelPath: 'tasks/other/existing',
+            suites: ['envs/prod/suites/other.yaml'],
+          },
+        ],
+      };
+    if (path === experience) return { study, operations: [], draftDiscovery: 'complete' };
+    if (path === operations) return { operation: saved, replayed: false };
+    return value;
+  };
+  await expect(prepareMissingTests(study)).rejects.toBeInstanceOf(StudioDestinationConflictError);
+  expect(calls).toEqual([inventoryUrl]);
+  expect(writes()).toEqual([]);
+});
+
+it('checks the legacy destination when the reviewed files still use the original repository', async () => {
+  const legacy = 'study-' + sha256Utf8Hex(study.study_id).slice(0, 32);
+  const draft = structuredClone(drafts[1]);
+  draft.files.find((f) => f.path === 'task.toml')!.content = 'name = "' + legacy + '/south"';
+  const listing = partialSuite();
+  listing.customTasks.push({
+    ...listing.customTasks[0],
+    taskRepo: legacy,
+    taskSlug: 'south',
+    taskName: legacy + '/south',
+    taskRelPath: 'tasks/' + legacy + '/south',
+    suites: ['envs/prod/suites/other.yaml'],
+  });
+  respond = (path, value) => (path === inventoryUrl ? listing : value);
+  app.rerender(view([draft]));
+  await click();
+  expect(dom.container.textContent).toContain('conflict with this plan');
+  expect(writes()).toEqual([]);
+});
 
 it.each<[string, string[]]>([
   ['lost member', []],
@@ -1591,7 +1760,11 @@ it.each([
             },
           ],
         };
-      if (mode === 'conflict') return { ...v, customTasks: [{ taskRepo: repo, taskSlug: 'north' }] };
+      if (mode === 'conflict')
+        return {
+          ...v,
+          customTasks: [{ taskRepo: repo, taskSlug: 'north', taskName: null, taskRelPath: 'tasks/' + repo + '/north' }],
+        };
       if (mode === 'unavailable') return { ...v, proofQueryError: 'unknown' };
     }
     return v;

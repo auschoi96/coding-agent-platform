@@ -20,6 +20,7 @@ import {
   startBackgroundPreparation,
   startOperation,
   studioApi,
+  StudioDestinationConflictError,
   taskReceipts,
   suiteChangeId,
   type AcceptedOperation,
@@ -52,6 +53,7 @@ interface Props {
   onSeal: (plan: StudyArmsPlan, suiteDigest: string) => void;
   starting?: boolean;
   initialPreparation?: AcceptedOperation;
+  destinationConflict?: boolean;
   onReceivedPreparation?: () => void;
   unconfirmed?: boolean;
 }
@@ -391,6 +393,9 @@ function SetupLock({
   );
 }
 
+const destinationConflictAdvice =
+  'A suite or task name is already in use. This request used no model credits. Start a new study with a different name or ask a workspace administrator to resolve the conflict before resuming.';
+
 const failureAdvice: Record<StudioFailureCategory, string> = {
   draft_invalid:
     'The generated files did not pass validation. Nothing was uploaded for this case. Resume to draft it again from the saved brief.',
@@ -415,6 +420,7 @@ function Preparation({
   onReviewCases,
   starting,
   initialPreparation,
+  destinationConflict,
   onReceivedPreparation,
   unconfirmed,
   onApplied,
@@ -436,10 +442,13 @@ function Preparation({
   const interrupted = useRef(false);
   const [startFresh, setStartFresh] = useState(false);
   useEffect(() => {
-    if (!initialPreparation || !matchesStudy(study, initialPreparation)) return;
-    setAccepted(interrupted.current ? { ...initialPreparation, selection: undefined } : initialPreparation);
+    if (destinationConflict) setNotice(destinationConflictAdvice);
+    else {
+      if (!initialPreparation || !matchesStudy(study, initialPreparation)) return;
+      setAccepted(interrupted.current ? { ...initialPreparation, selection: undefined } : initialPreparation);
+    }
     onReceivedPreparation?.();
-  }, [study, initialPreparation, onReceivedPreparation]);
+  }, [study, initialPreparation, destinationConflict, onReceivedPreparation]);
   let receipts;
   try {
     if (data) receipts = taskReceipts(study, data);
@@ -661,8 +670,8 @@ function Preparation({
     try {
       const operation = await request();
       setAccepted(operation && interrupted.current ? { ...operation, selection: undefined } : operation);
-    } catch {
-      setNotice(failure);
+    } catch (error) {
+      setNotice(error instanceof StudioDestinationConflictError ? destinationConflictAdvice : failure);
     } finally {
       guard.current = false;
       setPosting(false);

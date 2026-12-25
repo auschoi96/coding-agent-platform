@@ -350,8 +350,9 @@ describe('Study saves and revision-bound packages', () => {
     expect(writes).toHaveLength(2);
   });
 
-  async function revisionFixture(options: { fork?: boolean; onInsert?: () => Promise<void> } = {}) {
+  async function revisionFixture(options: { fork?: boolean; onInsert?: () => Promise<void>; name?: string } = {}) {
     const f = fixture(true);
+    const id = options.name ?? journalId;
     f.state.slugs = ['one'];
     const writes: Record<string, string>[] = [];
     const sql = f.deps.oboRunSql!;
@@ -368,19 +369,22 @@ describe('Study saves and revision-bound packages', () => {
       const rows = await sql(statement, params);
       if (statement.includes('WHERE study_id = :study_id')) {
         const col = STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('claims_matrix_json');
-        for (const row of rows)
+        for (const row of rows) {
+          row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('study_id')] = id;
           row[col] = JSON.stringify({
             ...JSON.parse(row[col]),
-            suite_name: path,
+            suite_name: 'envs/prod/suites/' + id + '.yaml',
             ...(options.fork && { reused_suite: 'envs/prod/suites/original.yaml' }),
           });
+        }
       }
       return rows;
     };
     const operate = f.register();
-    const { study } = (await operate<StudioExperienceResponse>('experience')).body;
+    const { study } = (await operate<StudioExperienceResponse>('experience', undefined, { id })).body;
     const listing: BenchmarkSuitesResponse = {
-      activeEvalSuite: '',
+      activeEvalSuite: 'suites/calibrated.yaml',
+      studioInventory: id,
       installInputsDigest: 'c'.repeat(64),
       installRelease: 'a'.repeat(64),
       problem: null,
@@ -537,7 +541,7 @@ describe('Study saves and revision-bound packages', () => {
     f.install();
     f.listing.customTasks[0].proofStatus = 'not_proven';
     expect((await f.operate('operations', prepare)).code).toBe(409);
-    expect(f.installedSuites).toHaveBeenCalledWith(expect.objectContaining({ studySuite: journalId }));
+    expect(f.installedSuites).toHaveBeenCalledWith(expect.objectContaining({ studioInventory: journalId }));
     expect(f.files.size).toBe(0);
     expect(f.execute).not.toHaveBeenCalled();
     f.listing.customTasks = [];
@@ -548,6 +552,33 @@ describe('Study saves and revision-bound packages', () => {
     expect(f.execute).toHaveBeenCalledOnce();
     expect(f.installedSuites).toHaveBeenCalledTimes(2);
   });
+
+  it.each(['shipped', 'default', 'other suite', 'missing scope'])(
+    'rejects a %s collision before any claim or paid turn',
+    async (conflict) => {
+      const id = 'smoke';
+      const f = await revisionFixture({ name: id });
+      if (conflict === 'shipped') {
+        f.listing.suites.push({
+          suiteName: id,
+          suitePath: 'suites/smoke.yaml',
+          tasks: [],
+          group: 'shipped',
+          isEditable: false,
+          isActiveDefault: false,
+          unprovenTasks: [],
+        });
+      } else if (conflict === 'other suite') {
+        f.install('studio-smoke');
+      } else if (conflict === 'default') f.listing.activeEvalSuite = 'suites/smoke.yaml';
+      else delete f.listing.studioInventory;
+      const response = await f.operate('operations', prepare, { id });
+      expect(response.code).toBe(409);
+      expect(f.installedSuites).toHaveBeenCalledWith(expect.objectContaining({ studioInventory: id }));
+      expect(f.files.size).toBe(0);
+      expect(f.execute).not.toHaveBeenCalled();
+    }
+  );
 
   it.each(['current', 'legacy'])('binds the lost final %s submission to its exact installed receipt', async (kind) => {
     const f = await revisionFixture();

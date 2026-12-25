@@ -25,6 +25,7 @@ RELEASE, OLD, NEW = "b" * 64, "c" * 64, "d" * 64
 BASE = f"/api/cc/change-sets/{CHANGE}"
 RUNS = f"/api/cc/draft/changes/{CHANGE}/runs"
 BENCH = "/api/cc/benchmarks"
+ADOPTION = f"{BENCH}/adoption-proof"
 PREVIEW = "/api/cc/draft/quick-preview"
 CONFIRM = "/api/cc/draft/quick-confirm"
 NOW = 1_800_000_000
@@ -180,6 +181,11 @@ class Service:
             }
             for r in self.submitted.values()
         ]
+        self.truncated = False
+        self.adoption_proofs = {
+            r["run"]: {**r, "proofPassed": True, "state": "TERMINATED", "result": "SUCCESS"}
+            for r in self.submitted.values()
+        }
         self.active_draft = None
         self.detail = None
         self.preview = {
@@ -349,7 +355,14 @@ class Service:
         if path == f"{BENCH}/staged":
             return {"tasks": self.staged}
         if path == f"{BENCH}/proof-runs":
-            return {"runs": self.history}
+            return {"runs": self.history, **({"truncated": self.truncated} if self.truncated is not False else {})}
+        if path.startswith(ADOPTION + "/"):
+            assert set(params) == {"stagingId", "taskSlug", "taskChecksum"}
+            assert all(isinstance(value, str) for value in params.values())
+            run = int(path.rsplit("/", 1)[1])
+            if run not in self.adoption_proofs:
+                raise Missing("No verified proof for this caller and package")
+            return self.adoption_proofs[run]
         if path.startswith(f"{BENCH}/staged-task/"):
             return self.staged_files[path.split("/")[-2]]
         if path.startswith(f"{BENCH}/runs/"):
@@ -880,6 +893,255 @@ def test_recovery_after_staging_cleanup_checks_the_exact_receipt(install_cli):
     assert not service.posts
 
 
+def test_aged_out_saved_proof_is_verified_by_parent_run_after_cleanup(install_cli):
+    service, invoke = install_cli
+    service.drafted()
+    service.truncated = True
+    service.history.pop(0)
+    expected = (ADOPTION + "/1", service.prepared["north"])
+    status = invoke("status")
+    assert status["nextStep"] == "plan"
+    assert status["tasks"][0]["run"] == 1
+    assert [read for read in service.reads if read[0].startswith(ADOPTION)] == [expected]
+    assert not service.posts and not service.prompts
+    assert invoke("plan", "--draft-run", "10")["run"] == 11
+    assert service.reads.count(expected) == 3
+    assert service.posts == [(BASE + "/plan", {}, {"X-CC-Action": "plan"})]
+
+
+def test_dropped_proof_receipt_can_be_verified_through_apply_without_resubmitting(install_cli):
+    service, invoke = install_cli
+    service.drafted()
+    service.truncated = True
+    service.history.clear()
+    del service.submitted["north"]
+    with pytest.raises(CliError, match="--proof-run north=RUN_ID"):
+        invoke("status")
+    hint = ("--proof-run", "north=1")
+    review = invoke(None, *hint)
+    assert review["state"] == "drafted" and review["nextStep"] == "plan"
+    assert review["tasks"][0]["proofId"] == service.adoption_proofs[1]["proofId"]
+    assert "--proof-run north=1" in review["next"]
+    assert not service.posts and not service.prompts
+    assert invoke("plan", *hint, non_interactive=True)["state"] == "review"
+    assert not service.posts
+    plan = invoke("plan", "--draft-run", "10", *hint)
+    assert plan["run"] == 11 and "--step status --proof-run north=1" in plan["next"]
+    approval = invoke("approve", *hint)
+    assert approval["state"] == "approved" and "--step apply --proof-run north=1" in approval["next"]
+    apply = invoke("apply", *hint)
+    assert apply["run"] == 12 and "--step status --proof-run north=1" in apply["next"]
+    assert invoke("status", *hint)["state"] == "applied"
+    assert [path for path, _, _ in service.posts] == [BASE + "/" + step for step in ("plan", "approve", "apply")]
+    assert all("proof" not in json.dumps(body).lower() for _, body, _ in service.posts)
+    assert "north" not in service.submitted
+
+
+def test_explicit_proof_runs_are_repeatable_for_distinct_missing_cases(install_cli):
+    service, invoke = install_cli
+    service.drafted()
+    service.truncated = True
+    service.history.clear()
+    service.submitted.clear()
+    result = invoke("review", "--proof-run", "south=2", "--proof-run", "north=1")
+    assert [(t["taskSlug"], t["run"]) for t in result["tasks"]] == [("north", 1), ("south", 2)]
+    assert not service.posts and not service.prompts
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        ("north",),
+        ("north=0",),
+        ("north=01",),
+        ("north=-1",),
+        ("north=1.0",),
+        ("north=9007199254740992",),
+        ("../north=1",),
+        ("north=1=2",),
+        ("north=1", "north=2"),
+        ("north=1", "south=1"),
+    ],
+)
+def test_malformed_or_ambiguous_proof_hints_are_rejected_locally(install_cli, values):
+    service, invoke = install_cli
+    flags = [arg for value in values for arg in ("--proof-run", value)]
+    with pytest.raises(CliError):
+        invoke("status", *flags)
+    assert not service.reads and not service.prompts and not service.posts
+
+
+@pytest.mark.parametrize("hint", ["other=1", "south=2", "south=9", "north=2"])
+def test_hint_cannot_override_or_reuse_a_journal_run(install_cli, hint):
+    service, invoke = install_cli
+    service.drafted()
+    del service.submitted["north"]
+    with pytest.raises(CliError, match="--proof-run"):
+        invoke("plan", "--proof-run", hint)
+    assert not service.prompts and not service.posts
+
+
+@pytest.mark.parametrize("step", ["draft", "review", "status"])
+def test_hint_cannot_replace_a_missing_proof_before_drafting(install_cli, step):
+    service, invoke = install_cli
+    del service.submitted["north"]
+    with pytest.raises(CliError, match="--proof-run"):
+        invoke(step, "--proof-run", "north=1")
+    assert not any(path.startswith(ADOPTION) for path, _ in service.reads)
+    assert not service.prompts and not service.posts
+
+
+def test_hint_is_refused_while_an_explicit_draft_run_is_still_active(install_cli):
+    service, invoke = install_cli
+    service.drafted()
+    service.draft_run.update(state="RUNNING", result=None, changeUrl=None)
+    del service.submitted["north"]
+    with pytest.raises(CliError, match="--proof-run"):
+        invoke("status", "--draft-run", "10", "--proof-run", "north=1")
+    assert not service.prompts and not service.posts
+
+
+@pytest.mark.parametrize("truncated", [False, None, 1, "true"])
+def test_only_explicitly_truncated_history_permits_a_missing_run_lookup(install_cli, truncated):
+    service, invoke = install_cli
+    service.approved()
+    service.truncated = truncated
+    service.history.pop(0)
+    del service.submitted["north"]
+    with pytest.raises(CliError):
+        invoke("apply", "--proof-run", "north=1")
+    assert not any(path.startswith(ADOPTION) for path, _ in service.reads)
+    assert not service.prompts and not service.posts
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        lambda rows: rows[0].update(run=9),
+        lambda rows: rows[0].update(taskSlug="other"),
+        lambda rows: rows[0].update(taskChecksum=OLD),
+        lambda rows: rows[0].update(stagingId="stg-" + "4" * 24),
+        lambda rows: rows[0].update(proofPassed=False),
+        lambda rows: rows[0].update(proofIssue="passed_summary_only"),
+        lambda rows: rows[0].update(result="FAILED"),
+        lambda rows: rows.append({**rows[0], "run": 9}),
+    ],
+)
+def test_hint_never_displaces_conflicting_or_failed_recent_evidence(install_cli, change):
+    service, invoke = install_cli
+    service.planned()
+    service.truncated = True
+    del service.submitted["north"]
+    change(service.history)
+    with pytest.raises(CliError):
+        invoke("approve", "--proof-run", "north=1")
+    assert not any(path.startswith(ADOPTION) for path, _ in service.reads)
+    assert not service.prompts and not service.posts
+
+
+@pytest.mark.parametrize("hinted", [False, True])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda proof: proof.update(run=True),
+        lambda proof: proof.update(run=99),
+        lambda proof: proof.update(proofId="proof-" + "c" * 20 + "-" + "9" * 32),
+        lambda proof: proof.update(stagingId="stg-" + "7" * 24),
+        lambda proof: proof.update(taskSlug="south"),
+        lambda proof: proof.update(taskChecksum=NEW),
+        lambda proof: proof.pop("taskChecksum"),
+        lambda proof: proof.update(proofPassed=1),
+        lambda proof: proof.update(proofPassed=False),
+        lambda proof: proof.update(result="FAILED"),
+        lambda proof: proof.update(state="RUNNING"),
+        lambda proof: proof.update(proofIssue=None),
+    ],
+)
+def test_exact_proof_requires_the_requested_run_package_and_verified_manifest(install_cli, hinted, mutation):
+    service, invoke = install_cli
+    service.approved()
+    service.truncated = True
+    service.history.pop(0)
+    if hinted:
+        del service.submitted["north"]
+    mutation(service.adoption_proofs[1])
+    with pytest.raises(CliError):
+        invoke("apply", *(("--proof-run", "north=1") if hinted else ()))
+    assert (ADOPTION + "/1", service.prepared["north"]) in service.reads
+    assert not service.prompts and not service.posts
+
+
+def test_recovered_proof_id_cannot_also_name_an_unrelated_recent_run(install_cli):
+    service, invoke = install_cli
+    service.drafted()
+    service.truncated = True
+    del service.submitted["north"]
+    service.history[0].update(run=900, stagingId="stg-" + "7" * 24)
+    with pytest.raises(CliError):
+        invoke("plan", "--proof-run", "north=1")
+    assert not service.prompts and not service.posts
+
+
+@pytest.mark.parametrize("hinted", [False, True])
+def test_unavailable_exact_run_never_falls_back(install_cli, hinted):
+    service, invoke = install_cli
+    service.drafted()
+    service.truncated = True
+    service.history.pop(0)
+    if hinted:
+        del service.submitted["north"]
+    else:
+        service.submitted["north"]["run"] = 9911
+    with pytest.raises(Missing):
+        invoke("plan", *(("--proof-run", "north=9911") if hinted else ()))
+    assert [path for path, _ in service.reads if path.startswith(ADOPTION)] == [ADOPTION + "/9911"]
+    assert not service.prompts and not service.posts
+
+
+def test_exact_proof_access_denial_cannot_be_replaced_by_a_different_run(install_cli):
+    service, invoke = install_cli
+    service.planned()
+    service.truncated = True
+    service.history.pop(0)
+    del service.submitted["north"]
+    read = service.get
+
+    def outside_caller(path, params=None):
+        if path == ADOPTION + "/1":
+            assert params == service.prepared["north"]
+            raise CliError("Access denied to another caller's run")
+        return read(path, params)
+
+    service.get = outside_caller
+    with pytest.raises(CliError, match="Access denied"):
+        invoke("approve", "--proof-run", "north=1")
+    assert not service.prompts and not service.posts
+
+
+@pytest.mark.parametrize("after_send", [False, True])
+def test_recovered_proof_is_reverified_at_approval_and_readback(install_cli, after_send):
+    service, invoke = install_cli
+    service.planned()
+    service.truncated = True
+    service.history.pop(0)
+    del service.submitted["north"]
+
+    def alter_receipt():
+        service.adoption_proofs[1]["taskChecksum"] = NEW
+
+    def alter_after_send(path, receipt):
+        alter_receipt()
+        return receipt
+
+    if after_send:
+        service.on_send = alter_after_send
+    else:
+        service.on_review = alter_receipt
+    with pytest.raises(CliError, match="No retry" if after_send else "proof receipts"):
+        invoke("approve", "--proof-run", "north=1")
+    assert [path for path, _, _ in service.posts] == ([BASE + "/approve"] if after_send else [])
+
+
 def test_applied_status_binds_a_recovered_proof_to_the_reviewed_package(install_cli):
     service, invoke = install_cli
     service.applied()
@@ -1205,9 +1467,9 @@ def _manifest_digest(files):
     return digest(json.dumps(payload, separators=(",", ":")))
 
 
-def _studio_batch(service, monkeypatch, count=502):
-    """Model the sorted kit output for 25 cases, including the 50-file display cap."""
-    slugs = [f"check-region-{i:02d}" for i in range(1, 26)]
+def _studio_batch(service, monkeypatch, count=502, cases=25):
+    """Model the sorted kit output, including the 50-file display cap."""
+    slugs = [f"check-region-{i:02d}" for i in range(1, cases + 1)]
     fixed = (
         "environment/Dockerfile",
         "instruction.md",
@@ -1311,7 +1573,8 @@ def _studio_batch(service, monkeypatch, count=502):
     monkeypatch.setitem(globals(), "CHANGE", key)
     monkeypatch.setitem(globals(), "BASE", f"/api/cc/change-sets/{key}")
     service.preview.update(changeId=key)
-    service.preview["params"].update(changeId=key, taskSlug=slugs[0], batchTaskCount=25)
+    service.adoption_proofs = {run["run"]: dict(run) for run in service.history}
+    service.preview["params"].update(changeId=key, taskSlug=slugs[0], batchTaskCount=len(slugs))
     draft = service.drafted
 
     def complete_detail():
@@ -1319,6 +1582,20 @@ def _studio_batch(service, monkeypatch, count=502):
         service.detail["change"]["manifestDigest"] = _manifest_digest(service.files)
 
     monkeypatch.setattr(service, "drafted", complete_detail)
+
+
+def test_resume_fourteen_case_plan_after_unrelated_jobs_displace_every_proof(install_cli, monkeypatch):
+    service, invoke = install_cli
+    _studio_batch(service, monkeypatch, count=184, cases=14)
+    service.drafted()
+    # Four full pages of unrelated generation Jobs leave no visible proof runs.
+    service.history.clear()
+    service.truncated = True
+    assert invoke("plan")["run"] == 11
+    for task in service.submitted.values():
+        expected = (f"{ADOPTION}/{task['run']}", service.prepared[task["taskSlug"]])
+        assert service.reads.count(expected) == 2
+    assert service.posts == [(BASE + "/plan", {}, {"X-CC-Action": "plan"})]
 
 
 @pytest.mark.parametrize("count", [499, 500, 501, 502, 627])

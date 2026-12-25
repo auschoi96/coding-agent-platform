@@ -1985,6 +1985,35 @@ describe('Volume-backed staged task rehydration, listing, caps, and batch cleanu
       return tree;
     }
 
+    const studioSource = '[metadata]\nsource_kind = "study-plan"';
+    it.each([
+      ['studio-demo/z--last-', studioSource, 'z--last-'],
+      ['studyref-123456789/z--last-', studioSource, 'z--last-'],
+      ['study-' + 'a'.repeat(32) + '/z--last-', studioSource, 'z--last-'],
+      ['custom/z--last-', '', 'z-last'],
+      ['custom/z--last-', studioSource, 'z-last'],
+      ['studio-demo/z--last-', '[metadata]\nsource_kind = "manual"', 'z-last'],
+      ['studio-demo/z--last-', '[other]\nsource_kind = "study-plan"', 'z-last'],
+      ['studio--demo/z--last-', studioSource, 'z-last'],
+      ['studio-demo/Z--last-', studioSource, 'z-last'],
+      ['studio-demo/z--last- ', studioSource, 'z-last'],
+      ['studio-demo/z--last-/extra', studioSource, 'z-last'],
+    ])('normalizes %s with %j consistently on upload, listing and rehydration', async (name, source, suggestedSlug) => {
+      const tree = taskTree();
+      tree[`${root}/task.toml`] = Buffer.from(`[task]\nname = "${name}"\n${source}\n`);
+      const upload = normalizeUploadedTaskFiles(
+        Object.entries(tree).map(([path, bytes]) => ({ path: path.slice(root.length + 1), bytes }))
+      );
+      const expected = { taskName: name.trim(), suggestedSlug };
+      expect(upload).toMatchObject(expected);
+      const opts = { ...options, reader: makeInMemoryVolumeReader(tree) };
+      expect((await listStagedTasksFromVolume(opts)).tasks).toMatchObject([expected]);
+      expect(await rehydrateStagedTaskFromVolume({ ...opts, stagingId, strictStudio: true })).toMatchObject({
+        ...expected,
+        taskChecksum: upload.taskChecksum,
+      });
+    });
+
     function editorRoutes(repo: string, metadata: string) {
       const { app, invoke } = makeMockApp();
       const tree = taskTree();
