@@ -426,7 +426,17 @@ def _history(data: dict, study: dict, original: dict) -> list:
             or digest != original.get(source)
         ):
             raise CliError(_CHANGED)
-    launches = [_launch(row) for row in _items(data.get("launches"))]
+    launches = []
+    expected = (original.get("claims_matrix") or {}).get("sealed_suite_digest")
+    for raw in _items(data.get("launches")):
+        row = _launch(raw)
+        if (
+            expected
+            and "grader" in row
+            and raw["grader"].get("suiteDigest") != expected
+        ):
+            row["grader"]["state"] = "different_benchmark"
+        launches.append(row)
     if len({row["kind"] for row in launches}) != len(launches):
         raise CliError(_INVALID)
     return launches
@@ -549,6 +559,13 @@ def _next(snapshot: dict) -> tuple[str | None, str]:
         return (
             "dispatch",
             "Wait for a verified dispatch receipt. Avoid a duplicate launch.",
+        )
+    if any(
+        row.get("grader", {}).get("state") == "different_benchmark" for row in launches
+    ):
+        return (
+            None,
+            "The known-answer report does not match the sealed cases. Reuse the setup and verify the current benchmark.",
         )
     if any(
         row.get("grader", {}).get("state") == "insufficient_controls"

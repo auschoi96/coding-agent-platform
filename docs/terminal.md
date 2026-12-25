@@ -20,7 +20,7 @@ Running `harnessops --profile team` alone also opens setup. The checks are read-
 |---|---|
 | User | Workspace sign-in, app and warehouse use, OAuth scopes, approval group, access to the study, conversation and staging areas |
 | App | Its service principal can run each required Job under the expected identity. An authorization to use the app alone is insufficient for launch. |
-| Evaluation runner | The assigned service principal has workspace and SQL access, result storage, and the right to read the trial credential inside the Job. Setup inspects privilege metadata only. |
+| Evaluation runner | The assigned service principal can use the warehouse, read staged inputs and the evaluation package, publish results and calibration records, and read the trial credential inside the Job. Setup inspects privilege metadata only. |
 | Trial identity | The isolated identity can use the selected model and warehouse and lacks privileged access to grading records. A real trial still checks the Sandbox, tools, source and domain. |
 | Deployment identity | The deployment Job runs as the expected principal. Benchmark installation requires a direct human approver. |
 
@@ -72,9 +72,11 @@ After acceptance you can disconnect. The workspace app uses the current delegate
 | A failed proof is eligible for correction | Read `eval cases STUDY_ID --case CASE`. Use `eval correct STUDY_ID --case CASE --edits edits.json`. The JSON object maps existing example file paths to replacement text. Corrections keep the original and leave the grader intact. Review `eval prove STUDY_ID --case CASE` for that new copy. |
 | Checks are still running | Use `eval watch STUDY_ID`. Check the exact run IDs. A submitted Job can finish before a verified report arrives. |
 
-If a verification batch stopped before submitting every case, verify the corrected case first. Review `eval prove STUDY_ID` again for the remaining unsubmitted packages. Confirm each selection separately. Uncertain dispatches stay blocked until the service can reconcile them.
+If a verification batch stopped before submitting every case, verify the corrected case first. Review `eval prove STUDY_ID` again for the remaining packages from that batch. Cases outside the original selection get a separate review. Uncertain submissions stay blocked until the service can reconcile them.
 
-For a new benchmark, use `eval install STUDY_ID` to review the verified packages. Run one `--step` at a time. The order is `draft`, `plan`, `approve`, `apply`. Check `--step status` between steps. Use the returned `--draft-run` number when needed. The dedicated install commands accept only the studied benchmark. They cannot approve arbitrary workspace changes. A batch supports up to 25 cases within the Job argument size limit. Long labels or additional metadata may require a smaller batch.
+If you have already prepared or proved cases, complete their installation on that revision before saving a different setup. This keeps the proof receipts attached to the files you reviewed. Use `eval cases STUDY_ID` to find unfinished work.
+
+For a new benchmark, use `eval install STUDY_ID` to review the verified packages. Run one `--step` at a time. The order is `draft`, `plan`, `approve`, `apply`. Check `--step status` between steps. Use the returned `--draft-run` number when needed. The dedicated install commands accept only the studied benchmark. They cannot approve arbitrary workspace changes. A batch supports up to 25 cases within the Job argument size limit. Long labels or additional metadata may require a smaller batch. The file preview shows content for up to 50 files. The CLI checks every manifest entry, including its hash, and the governed Jobs check the actual files.
 
 ## Confirm and measure
 
@@ -93,7 +95,7 @@ harnessops --profile team eval results inventory-pilot
 harnessops --profile team eval results inventory-pilot --format json
 ```
 
-Review each stage before proceeding. Sealing can take `--setup PLAN.json` for a reviewed setup. Use `--domain` with the exact published name when the comparison needs a specific Ontology domain. For a [data comparison](studio-readers.md), check `eval access STUDY_ID` and review temporary access with `--approve` after sealing. Access approval itself never starts the measurement.
+Review each stage before proceeding. Sealing records the task checksums as a suite digest. A change to the task files, checks or scoring rules needs fresh verification. If a sealed study refers to older tests, reuse the setup under a new study ID and review the current benchmark. You can supply a reviewed setup with `--setup PLAN.json`. Use `--domain` with the exact published name when the comparison needs a specific Ontology domain. For a [data comparison](studio-readers.md), check `eval access STUDY_ID` and review temporary access with `--approve` after sealing. Access approval itself never starts the measurement.
 
 Known-answer checks use compute. Consistency and measurement use models too. A small rehearsal may lack enough scored negative controls for calibration. With zero false passes the existing 95% upper bound needs at least 13 scored negatives to reach 25% or less. An excluded mutation contributes no score. A pricing gap requires an explicit acknowledgement. Keep the first verified result as the original reference. Review the actual metric denominators, task coverage, intervals and failure reasons before interpreting a difference.
 

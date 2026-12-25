@@ -31,7 +31,8 @@ class Api:
             "volume",
             "secret",
         ):
-            return {}
+            if (principal, path.split("/")[-1]) not in self.permissions:
+                return {}
         if principal == "member":
             principal = "cap-approvers-123-prod"
         grants = self.permissions.get(
@@ -106,7 +107,10 @@ class SetupWorkspace:
         self.warehouses = Row(
             list=lambda: [Row(name="cap-evals", id="wh")],
             get_permissions=lambda w: Row(
-                access_control_list=[permissions("CAN_USE", sp="trial")]
+                access_control_list=[
+                    permissions("CAN_USE", sp="trial"),
+                    permissions("CAN_USE", sp="eval"),
+                ]
             ),
         )
 
@@ -282,4 +286,58 @@ def test_inherited_job_model_is_resolved_for_permission_reviews(job, model):
         if path.endswith("/demo")
         else original(path)
     )
-    assert setup._delegated(setup.Report(), service, "demo") == {model}
+    assert setup._delegated(setup.Report(), service, "demo", "test_kit") == {model}
+
+
+def test_runner_needs_warehouse_and_receipt_writes_even_if_trial_can_run(
+    workspace, capsys
+):
+    workspace.warehouses.get_permissions = lambda w: Row(
+        access_control_list=[permissions("CAN_USE", sp="trial")]
+    )
+    workspace.api_client.permissions[
+        "eval", "test_kit.cap_evals.study_calibration_v1"
+    ] = ["SELECT"]
+    workspace.api_client.permissions[
+        "trial", "test_kit.cap_evals.harbor_gate_metric_results"
+    ] = ["MODIFY"]
+    report = get_report(capsys, "setup")
+    assert report["state"] == "needs_setup"
+    checks = {(r["role"], r["requirement"]): r["status"] for r in report["checks"]}
+    assert checks["cap-trial", "CAN_USE on the kit SQL warehouse"] == "verified"
+    assert checks["cap-eval", "CAN_USE on the kit SQL warehouse"] == "missing"
+    assert (
+        checks["cap-eval", "SELECT MODIFY on test_kit.cap_evals.study_calibration_v1"]
+        == "missing"
+    )
+    assert (
+        checks[
+            "cap-trial", "No privileged grant on cap_evals.harbor_gate_metric_results"
+        ]
+        == "missing"
+    )
+
+
+def test_study_checks_are_bound_to_this_kit_and_reader_registration(
+    workspace, capsys, monkeypatch
+):
+    service = Service()
+    original = service.get
+    monkeypatch.setattr(setup, "Client", lambda **kwargs: service)
+
+    def read(path):
+        if path.endswith("/reader-access"):
+            return {"studyId": "different", "revision": 1, "state": "approved"}
+        result = original(path)
+        if path.endswith("/pilot"):
+            result["study"]["arms_plan"] = {
+                "current_model": "openai/elsewhere.cap_gateway.coding_astra"
+            }
+        return result
+
+    service.get = read
+    report = get_report(capsys, "setup", "--study", "pilot")
+    checks = {e["requirement"]: e["status"] for e in report["checks"]}
+    assert checks["Registered pair for this revision"] == "missing"
+    assert checks["Selected model service"] == "unverified"
+    assert "EXECUTE on test_kit.cap_gateway.coding_astra" not in checks

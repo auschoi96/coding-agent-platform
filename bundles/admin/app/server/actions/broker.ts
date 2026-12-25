@@ -77,6 +77,7 @@ import {
 import type { BenchmarkSuiteProfileSummary } from '../../shared/benchmark-types';
 import { getClaimRefusalReason, hasValidSuiteMargin } from '../../shared/claim-eligibility';
 import { calibrationIssue, selectLatestCalibrationReceipt } from '../../shared/study-calibration';
+import { graderBlocker, type StudioLaunchHistory } from '../../shared/studio-launch-history';
 import { ontologyAccessScope } from '../studio-access';
 import { reviewReaders, type ReaderSource, type ReaderEnv } from '../studio-readers';
 import {
@@ -1937,7 +1938,19 @@ function recomputeStudyDigestsFromRow(row: {
   return { value_card_digest, study_lock_digest };
 }
 
+export interface StudyEvidence {
+  installed: (
+    matrix: StudyClaimsMatrix,
+    ontology: boolean,
+    metrics: StudyMetricTemplateSpec[],
+    executables?: readonly string[]
+  ) => Promise<{ inputs: string; release: string; suiteDigest: string } | undefined>;
+  history: (id: string) => Promise<StudioLaunchHistory>;
+}
+
 export async function resolveAndVerifyStudyBindingObo(opts: {
+  installation?: StudioInstallation;
+  evidence?: StudyEvidence;
   readers?: { env: ReaderEnv; read?: ReaderSource; user: string };
   oboRunSql: SqlRunner;
   catalog: string;
@@ -2360,6 +2373,56 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
     }
   }
 
+  // A suite path can be reused. Verify the sealed scoring contract and
+  // matching proofs in the current input tree on both sides of review.
+  if (lockedSuite.startsWith('envs/') && (opts.installation || claimsMatrix.sealed_suite_digest !== undefined)) {
+    if (!opts.evidence || (opts.installation && opts.installation.task_count !== claimsMatrix.rows.length))
+      throw studyInstallationRefusal();
+    let live;
+    try {
+      live = await opts.evidence.installed(
+        claimsMatrix,
+        Boolean(armsPlan.arms[0]?.mcp_tools),
+        metrics,
+        environment.allowed_cli_executables
+      );
+    } catch (error) {
+      throw studyInstallationRefusal(error);
+    }
+    if (
+      !live ||
+      !KNOWN_ANSWER_SUITE_DIGEST_RE.test(live.suiteDigest) ||
+      (opts.installation &&
+        (opts.installation.installed_inputs_digest !== live.inputs ||
+          opts.installation.installed_release !== live.release)) ||
+      (claimsMatrix.sealed_suite_digest !== undefined && claimsMatrix.sealed_suite_digest !== live.suiteDigest) ||
+      (resolvedSuiteDigest !== undefined && resolvedSuiteDigest !== live.suiteDigest)
+    )
+      throw studyInstallationRefusal();
+    if (opts.mode === 'eval' && opts.study_run_kind === 'calibration' && opts.installation) {
+      const history = await opts.evidence.history(opts.study_id).catch(() => undefined);
+      const known = history?.launches.find((r) => r.kind === 'known_answer');
+      if (
+        !history ||
+        history.studyId !== opts.study_id ||
+        history.revision !== revNum ||
+        history.studyLockDigest !== storedLockDigest ||
+        history.valueCardDigest !== storedCardDigest ||
+        history.launches.length !== 1 ||
+        !known?.runId ||
+        known.status !== 'succeeded' ||
+        graderBlocker(known.grader, claimsMatrix.rows.length, live.suiteDigest)
+      ) {
+        throw new ActionRefused(
+          'The completed known-answer check is missing, incomplete or for a different version of the benchmark.',
+          409,
+          'Check the latest known-answer report. If the tasks changed, reuse the setup in a new study and verify them again.',
+          'STUDY_PLAN_DRIFT'
+        );
+      }
+    }
+    resolvedSuiteDigest = live.suiteDigest;
+  }
   const access = ontologyAccessScope(armsPlan);
   const resolved: StudyLaunchBinding = {
     ...(access && { ontology_access: access }),
@@ -4779,7 +4842,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     body: unknown,
     studioOnce: boolean,
     oboApiCall?: ApiCall,
-    readReaders?: ReaderSource
+    readReaders?: ReaderSource,
+    evidence?: StudyEvidence
   ): Promise<PrepareActionResponse> {
     const { action_name, params: rawParams } = validateKnownAnswerPrepareRequest(body);
     const guardrails = parseGuardrailsOrThrow(actionsEnv(), env.target);
@@ -4788,8 +4852,14 @@ export function createActionBroker(deps: ActionBrokerDeps) {
 
     let studyBinding: StudyLaunchBinding | undefined;
     let params: LaunchKnownAnswerInput = rawParams;
+    if (studioOnce && rawParams.suite_digest !== undefined)
+      throw new ActionRefused('Studio requires the observed task checksums.', 400, 'Leave the suite digest unset.');
+    const obo = studioOnce ? requireOboApiCall(oboApiCall) : undefined;
+    const installation = obo ? (await reviewStudyInstallation(obo, oboRunSql, params.suite)).binding : undefined;
     if (rawParams.study_id) {
       studyBinding = await resolveAndVerifyStudyBindingObo({
+        evidence,
+        installation,
         readers: { env, user: clickedBy, read: readReaders },
         oboRunSql,
         catalog: env.catalog,
@@ -4811,8 +4881,6 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       };
     }
 
-    const obo = studioOnce ? requireOboApiCall(oboApiCall) : undefined;
-    const installation = obo ? (await reviewStudyInstallation(obo, oboRunSql, params.suite)).binding : undefined;
     const estimatedCostUsd = 0;
     const table = tableName(env.catalog);
     const dailySpentUsd = await queryDailySpendUsdObo(oboRunSql, table, guardrails.maxLaunchUsd);
@@ -4884,7 +4952,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     body: unknown,
     oboApiCall?: ApiCall,
     checkSuite: CheckCurrentSuite = uncheckedSuite,
-    readReaders?: ReaderSource
+    readReaders?: ReaderSource,
+    evidence?: StudyEvidence
   ): Promise<PrepareActionResponse> {
     const studioSuite = isObj(body) && body.studio_suite !== undefined;
     if (studioSuite && isObj(body)) {
@@ -4921,7 +4990,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       body = request;
     }
     if (isObj(body) && body.action_name === 'launch_known_answer') {
-      return prepareKnownAnswer(oboRunSql, body, studioOnce, oboApiCall, readReaders);
+      return prepareKnownAnswer(oboRunSql, body, studioOnce, oboApiCall, readReaders, evidence);
     }
     const effectiveOboApiCall = requireOboApiCall(oboApiCall);
     const { action_name, params: rawParams } = validatePrepareRequest(body, env.catalog, env.target);
@@ -4938,8 +5007,14 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     // Keep the browser contract closed. Only the verified guided runner can
     // supply these fields, before pricing, kill checks, reservation and signing.
     let params: LaunchEvalRunInput = gateway?.runnerOverride ? { ...rawParams, ...gateway.runnerOverride } : rawParams;
+    const review =
+      studioOnce || params.arms[0]?.reader_pair
+        ? await reviewStudyInstallation(effectiveOboApiCall, oboRunSql, params.suite)
+        : undefined;
     if (rawParams.study_id) {
       studyBinding = await resolveAndVerifyStudyBindingObo({
+        evidence,
+        installation: review?.binding,
         readers: { env, user: clickedBy, read: readReaders },
         oboRunSql,
         catalog: env.catalog,
@@ -4967,7 +5042,6 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       };
     }
 
-    const review = studioOnce ? await reviewStudyInstallation(effectiveOboApiCall, oboRunSql, params.suite) : undefined;
     await verifySubagentsDirsExistObo({
       params,
       env,
@@ -5186,7 +5260,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     oboApiCall?: ApiCall,
     createStudioClaim?: (path: string, bytes: Buffer) => Promise<void>,
     checkSuite: CheckCurrentSuite = uncheckedSuite,
-    readReaders?: ReaderSource
+    readReaders?: ReaderSource,
+    evidence?: StudyEvidence
   ): Promise<ConfirmActionResponse> {
     if (!isObj(body)) {
       throw new ActionRefused('Request body must be a JSON object', 400, 'Submit a valid confirmation payload.');
@@ -5331,8 +5406,12 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       // G5: Re-resolve locked study revision (+ calibration receipt for measurement runs) at confirm
       // BEFORE spend check, 'started' audit insert, or jobs/run-now to block TOCTOU plan drift.
       if (payload.study_binding) {
+        if (studioOnce && !payload.studio_installation && (kaParams ?? evalParams!)?.suite.startsWith('envs/'))
+          throw studyInstallationRefusal();
         if (payload.action_name === 'launch_known_answer' && kaParams) {
           await resolveAndVerifyStudyBindingObo({
+            evidence,
+            installation: payload.studio_installation,
             readers: { env, user: clickedBy, read: readReaders },
             oboRunSql,
             catalog: env.catalog,
@@ -5348,6 +5427,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           });
         } else if (evalParams) {
           await resolveAndVerifyStudyBindingObo({
+            evidence,
+            installation: payload.studio_installation,
             readers: { env, user: clickedBy, read: readReaders },
             oboRunSql,
             catalog: env.catalog,

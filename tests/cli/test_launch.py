@@ -140,6 +140,7 @@ def test_reviewed_installation_cannot_change_before_prepare(field):
     client = Broker("known_answer", 0)
     slug = "envs/prod/suites/sample.yaml"
     client.card["suite"] = client.preview["request"]["params"]["suite"] = slug
+    client.card["study_binding"]["study_suite_digest"] = "3" * 64
     names = [f"task-{i}" for i in range(14)]
     client.study["claims_matrix"] = {
         "suite_name": slug,
@@ -148,6 +149,7 @@ def test_reviewed_installation_cannot_change_before_prepare(field):
     snapshot = {
         "state": "ready",
         "installed": names,
+        "suiteDigest": "3" * 64,
         "inputsDigest": "d" * 64,
         "release": "e" * 64,
     }
@@ -164,6 +166,56 @@ def test_reviewed_installation_cannot_change_before_prepare(field):
     assert len(client.posts) == 2 and all(
         p.endswith("/prepare") for p, _ in client.posts
     )
+
+
+def test_replaced_tasks_cannot_reuse_a_successful_grader_check(monkeypatch):
+    app = Broker("calibration", 1)
+    suite = "envs/prod/suites/sample.yaml"
+    app.card["suite"] = app.preview["request"]["params"]["suite"] = suite
+    names = [f"case-{i}" for i in range(14)]
+    app.study["claims_matrix"] = {
+        "suite_name": suite,
+        "rows": [{"task_slug": name} for name in names],
+    }
+    observed = {
+        "state": "eligible",
+        "upper": 0.123,
+        "tested": 28,
+        "references": 14,
+        "suiteDigest": "a" * 64,
+    }
+    app.history = [
+        {
+            "kind": "known_answer",
+            "status": "succeeded",
+            "runId": "789",
+            "grader": observed,
+        }
+    ]
+    snapshot = {
+        "state": "ready",
+        "installed": names,
+        "suiteDigest": "3" * 64,
+        "inputsDigest": "d" * 64,
+        "release": "e" * 64,
+    }
+    read = app.get
+    app.get = lambda path, params=None: {**read(path, params), "benchmark": snapshot}
+    with pytest.raises(CliError, match="known-answer check does not match"):
+        launch(args("calibration"), app)
+    assert not app.posts
+    observed["suiteDigest"] = app.card["study_binding"]["study_suite_digest"] = (
+        snapshot["suiteDigest"]
+    )
+
+    def changed():
+        observed["suiteDigest"] = "9" * 64
+        return "launch calibration"
+
+    monkeypatch.setattr("builtins.input", changed)
+    with pytest.raises(CliError, match="known-answer check does not match"):
+        launch(args("calibration"), app)
+    assert len(app.posts) == 1 and app.posts[0][0].endswith("/prepare")
 
 
 def test_deterministic_check_and_calibration_are_separate(monkeypatch):

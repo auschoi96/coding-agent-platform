@@ -153,7 +153,21 @@ function makeStudy(overrides: Partial<StudySpecRevision> = {}): StudySpecRevisio
     card_locked_by: 'admin@example.com',
     card_locked_at: '2026-12-12T00:05:00Z',
     metrics: null,
-    claims_matrix: { suite_name: 'envs/prod/suites/demo.yaml', rows: [] },
+    claims_matrix: {
+      suite_name: 'envs/prod/suites/demo.yaml',
+      sealed_suite_digest: SUITE_DIGEST,
+      rows: Array.from({ length: 3 }, (_, i) => ({
+        task_slug: 'orders-' + i,
+        origin: 'uploaded' as const,
+        claim_id: 'C1',
+        claims_covered: ['C1'],
+        prompt_goal: 'Count open orders.',
+        work_type: 'report',
+        gating_reward_rule: 'correct == 1',
+        required_metrics: ['correct'],
+        report_only_metrics: [],
+      })),
+    },
     environment: null,
     arms_plan: {
       job_key: 'cap_harbor_regression',
@@ -197,6 +211,9 @@ function prepareResponse(overrides: Partial<ActionConfirmCardData> = {}) {
       expires_at: '2026-12-12T02:00:00Z',
       card: {
         studio_once: true,
+        installed_release: 'a'.repeat(64),
+        installed_inputs_digest: 'b'.repeat(64),
+        task_count: 3,
         action_name: 'launch_eval_run',
         job_key: 'cap_harbor_regression',
         target_resource: 'cap_harbor_regression:77',
@@ -363,6 +380,7 @@ describe('Step9LaunchPanel', () => {
         arms: DATA_PLAN.arms,
       };
       const study = makeStudy({ arms_plan: plan });
+      study.claims_matrix!.rows = [];
       study.claims_matrix!.rows.push({
         task_slug: 'orders',
         origin: 'uploaded',

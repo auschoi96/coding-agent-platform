@@ -44,6 +44,7 @@ import {
   type SqlRunner,
 } from './install-record';
 import type { KitEnv } from './kit';
+import { parseJsonStrict } from './input-edits';
 import {
   computeStudyLockDigest,
   computeValueCardDigest,
@@ -107,11 +108,12 @@ export function readGraderCheck(logs: string | undefined, runId: string, suite: 
   const line = logs.trimEnd().split('\n').pop();
   if (!line || !line.startsWith('{') || !line.includes('"calibration_precheck_v1"')) return;
   try {
-    const data: unknown = JSON.parse(line);
+    const data: unknown = parseJsonStrict(line, 'known-answer summary');
     const summary = z
       .object({
         job_run_id: numericId,
         suite: z.string(),
+        suite_digest: z.string().regex(/^[a-f0-9]{64}$/),
         dry_run: z.literal(false),
         known_bad: z.int(),
         fp: z.int(),
@@ -127,7 +129,7 @@ export function readGraderCheck(logs: string | undefined, runId: string, suite: 
       result.references !== summary.data.known_good
     )
       return;
-    return result;
+    return { ...result, suiteDigest: summary.data.suite_digest };
   } catch {
     return;
   }
@@ -720,7 +722,9 @@ async function statusOf(
   const latest =
     history.latest.get('measurement') ?? history.latest.get('calibration') ?? history.latest.get('known_answer');
   let grader: StudioLaunchRecord['grader'];
-  if (kind === 'known_answer' && status === 'succeeded' && latest === action) {
+  // An explicit digest overrides the one Harbor computed from its references.
+  // It cannot attest which tasks actually ran.
+  if (kind === 'known_answer' && status === 'succeeded' && latest === action && !params.suite_digest) {
     const tasks = runTasks.safeParse(run.tasks).data;
     if (
       tasks?.length === 1 &&

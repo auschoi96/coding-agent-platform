@@ -11,6 +11,7 @@ import pytest
 
 from harnessops import cli, studio
 from harnessops.errors import CliError
+from harnessops.studio_save import edited_benchmark
 from harnessops.transport import HttpError
 
 STUDIES = "/api/cc/studies"
@@ -168,6 +169,9 @@ class Service:
             "ontology": {"state": "checked", "permitsReads": True},
         }
         self.suggestion = None
+        self.execution = None
+        self.activity = {"operations": [], "pendingRuns": []}
+        self.benchmark = {"state": "missing", "installed": []}
 
     def get(self, path, params=None):
         self.gets.append(path)
@@ -180,13 +184,15 @@ class Service:
                 "readiness": {
                     "inventory": deepcopy(self.inventory),
                     "suggestedPlan": self.suggestion,
-                    "execution": self.study["purpose_brief"]["execution"],
+                    "execution": self.execution or (self.study.get("purpose_brief") or {}).get("execution"),
                 },
             }
         if path == f"{STUDIES}/{ID}":
+            if params == {"benchmark": 1}:
+                return {"study": deepcopy(self.study), "canEdit": self.can_edit, "benchmark": self.benchmark}
             return {"study": deepcopy(self.study), "canEdit": self.can_edit}
         if path == f"{STUDIES}/{ID}/experience":
-            return {"study": deepcopy(self.study), "operations": [], "pendingRuns": []}
+            return {"study": deepcopy(self.study), **deepcopy(self.activity)}
         if path == SESSION:
             return {"sessionId": "sess-example", "messages": deepcopy(self.history)}
         if path == "/api/cc/benchmarks/suites/exports/versions":
@@ -1319,17 +1325,28 @@ def test_replaced_session_with_same_last_message_refuses_preflight(run):
     assert not (client.streams or client.posts)
 
 
-def test_case_edit_of_copied_setup_proposes_a_fresh_suite(run, capsys):
+@pytest.mark.parametrize("stamped", [True, False])
+@pytest.mark.parametrize(
+    "edit",
+    [
+        "/edit case split-order Reconcile a changed reporting day.",
+        "/edit pass C1 Retain every order and no duplicates.",
+        "/edit check C1 Check the current order ledger.",
+    ],
+)
+def test_case_edit_of_copied_setup_proposes_a_fresh_suite(run, capsys, stamped, edit):
     study = saved()
     original = "envs/prod/suites/earlier.yaml"
-    study["claims_matrix"].update(suite_name=original, reused_suite=original)
+    study["claims_matrix"]["suite_name"] = original
+    if stamped:
+        study["claims_matrix"]["reused_suite"] = original
     client = Service(study=study)
     result = run(
         client,
         "resume",
         ID,
         lines=[
-            "/edit case split-order Reconcile a changed reporting day.",
+            edit,
             "/save",
             f"save {ID} r8",
         ],
@@ -1339,3 +1356,130 @@ def test_case_edit_of_copied_setup_proposes_a_fresh_suite(run, capsys):
     assert patch["claims_matrix"]["suite_name"] == f"envs/prod/suites/{ID}.yaml"
     assert patch["claims_matrix"]["reused_suite"] == original
     assert "new suite path" in capsys.readouterr().err
+
+
+def test_legacy_copy_setup_only_retains_source_without_inventing_stamp(run):
+    study = incomplete()
+    study["claims_matrix"]["suite_name"] = "envs/prod/suites/source.yaml"
+    client = Service(study=study)
+    run(client, "resume", ID, lines=["/setup", "/save", f"save {ID} r8"])
+    assert "claims_matrix" not in client.posts[0][1]
+    assert "reused_suite" not in client.study["claims_matrix"]
+
+
+@pytest.mark.parametrize("length", [32, 33])
+def test_legacy_copy_inference_respects_target_length(length):
+    study = saved()
+    target = "a" * length
+    source = f"envs/{target}/suites/original.yaml"
+    study["claims_matrix"]["suite_name"] = source
+    matrix = deepcopy(study["claims_matrix"])
+    matrix["rows"][0]["prompt_goal"] = "Reconcile daily amounts."
+    patch = edited_benchmark(study, {"claims_matrix": matrix})
+    if length == 32:
+        assert patch["suite_name"] == f"envs/{target}/suites/{ID}.yaml"
+        assert patch["reused_suite"] == source
+    else:
+        assert patch is None
+
+
+@pytest.mark.parametrize("harness", ["codex", "claude-code"])
+def test_null_brief_uses_current_execution_without_guessing_from_subject(run, harness):
+    study = incomplete()
+    study["purpose_brief"] = None
+    study["subject"]["subject_ref"] = "Compare against the earlier Codex report."
+    client = Service(study=study)
+    client.execution = {"kind": "offline", "verification": "offline", "harness": harness}
+    run(client, "resume", ID, lines=["/setup", "/save", f"save {ID} r8"])
+    patch = client.posts[0][1]
+    assert patch["environment"] == saved()["environment"]
+    assert "purpose_brief" not in patch
+    plan = patch["arms_plan"]
+    if harness == "codex":
+        assert plan["current_model"] == "openai/" + ASTRA and plan["reasoning_effort"] == "high"
+    else:
+        assert plan["job_key"] == "cap_harbor_regression" and "current_model" not in plan
+
+
+@pytest.mark.parametrize("case", ["missing", "unknown", "live", "data", "custom", "byo", "stale"])
+def test_null_brief_never_relaxes_execution_requirements(run, case):
+    study = incomplete()
+    study["purpose_brief"] = None
+    client = Service(study=study)
+    if case != "missing":
+        client.execution = {"kind": "offline", "verification": "offline", "harness": "codex"}
+    if case == "unknown":
+        client.execution["harness"] = "unknown"
+    if case == "live":
+        client.execution["verification"] = "live_workspace"
+    if case == "data":
+        client.execution["kind"] = "data"
+    if case == "custom":
+        study["environment"] = {"mode": "custom_image", "image_slug": "saved"}
+    if case == "byo":
+        study["subject"]["subject_kind"] = "byo_agent_runtime"
+    if case == "stale":
+        get = client.get
+
+        def stale(path, params=None):
+            data = get(path, params)
+            if path.endswith("/readiness"):
+                data["revision"] -= 1
+            return data
+
+        client.get = stale
+    with pytest.raises(CliError):
+        run(client, "resume", ID, lines=["/setup", "/save", f"save {ID} r8"])
+    assert not client.posts and not client.streams
+
+
+def journal_operation(status):
+    return {
+        "studyId": ID,
+        "revision": 8,
+        "operationId": "e" * 64,
+        "version": 4,
+        "command": "prove" if status == "submitted" else "prepare",
+        "status": status,
+        "tasks": [] if status in ("running", "reconcile") else [{"taskSlug": "split-order"}],
+    }
+
+
+@pytest.mark.parametrize("status", ["running", "ready", "paused", "submitted", "reconcile", "pending"])
+def test_setup_cannot_strand_revision_work(run, status):
+    client = Service(study=comparison())
+    client.suggestion = ontology_plan()
+    if status == "pending":
+        client.activity["pendingUploads"] = [{"taskSlug": "split-order"}]
+    else:
+        client.activity["operations"] = [journal_operation(status)]
+    if status == "submitted":
+        client.activity["pendingRuns"] = [107]
+    if status == "running":
+        client.benchmark = {"state": "ready", "installed": ["split-order"]}
+    with pytest.raises(CliError, match="eval watch" if status == "running" else "eval install") as error:
+        run(client, "resume", ID, lines=["/setup --domain Orders", "/save", f"save {ID} r8"])
+    assert "revision 8" in str(error.value) and not client.posts and not client.streams
+
+
+def test_setup_after_proof_requires_verified_installation_even_after_confirmation(run):
+    client = Service(study=comparison())
+    client.suggestion = ontology_plan()
+    client.activity.update(operations=[journal_operation("submitted")], pendingRuns=[107])
+    client.benchmark = {"state": "ready", "installed": ["split-order"]}
+    get = client.get
+
+    def changed(path, params=None):
+        if path.endswith("/experience") and client.gets.count(path) == 2:
+            client.activity["operations"].insert(0, journal_operation("running"))
+        return get(path, params)
+
+    client.get = changed
+    lines = ["/setup --domain Orders", "/save", f"save {ID} r8"]
+    with pytest.raises(CliError, match="active"):
+        run(client, "resume", ID, lines=lines)
+    assert not client.posts
+    client.get = get
+    client.activity["operations"].pop(0)
+    assert run(client, "resume", ID, lines=lines)["revision"] == 9
+    assert len(client.posts) == 1

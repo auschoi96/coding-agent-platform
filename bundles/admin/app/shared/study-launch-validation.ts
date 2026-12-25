@@ -1,5 +1,22 @@
-import { MAX_SUITE_PATH_CHARS, type EvalJobKey } from './action-types';
+import { MAX_SUITE_PATH_CHARS, type ActionConfirmCardData, type EvalJobKey } from './action-types';
 import type { StudySpecRevision } from './study-types';
+
+// A new lock includes the task digest. Older locks are still checked by
+// the broker against the current files, proofs and any previous check.
+export function matchesStudyInstallation(study: StudySpecRevision, card: ActionConfirmCardData) {
+  const matrix = study.claims_matrix;
+  if (!matrix?.suite_name?.startsWith('envs/')) return true;
+  const digest = card.study_binding?.study_suite_digest;
+  return (
+    !!digest &&
+    /^[0-9a-f]{64}$/.test(digest) &&
+    (matrix.sealed_suite_digest === undefined || matrix.sealed_suite_digest === digest) &&
+    /^[0-9a-f]{64}$/.test(card.installed_inputs_digest ?? '') &&
+    /^[0-9a-f]{64}$/.test(card.installed_release ?? '') &&
+    matrix.rows.length > 0 &&
+    card.task_count === matrix.rows.length
+  );
+}
 
 const SUITE_CHARS_RE = /^[A-Za-z0-9._/-]+$/;
 const SUITE_ROOTS = ['evals/harbor/suites/', 'evals/kit-tests/suites/'] as const;

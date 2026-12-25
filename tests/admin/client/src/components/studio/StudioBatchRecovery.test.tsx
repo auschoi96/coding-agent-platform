@@ -492,6 +492,144 @@ it.each(['request', 'receipt', 'poll'])(
   }
 );
 
+it('reviews a correction, resumes only the original five and waits for another click on the sixth case', async () => {
+  const six = { ...study, claims_matrix: { ...study.claims_matrix!, rows: study.claims_matrix!.rows.slice(0, 6) } };
+  const original = refs.slice(0, 6);
+  const copy = { ...refs[6], taskSlug: slugs[1] };
+  const receipt = (item: typeof copy, run: number) => ({
+    ...item,
+    run,
+    proofId: 'proof-' + 'b'.repeat(20) + '-' + String(run).padStart(32, '0'),
+  });
+  const prepared: StudioOperation = { ...saved[0], status: 'ready', tasks: original };
+  const failed = receipt(original[1], 2);
+  const stopped: StudioOperation = {
+    ...saved[1],
+    command: 'prove',
+    status: 'failed',
+    tasks: [receipt(original[0], 1), failed],
+  };
+  const corrected: StudioOperation = { ...saved[2], status: 'ready', tasks: [copy], corrects: failed };
+  const pending = original.slice(2, 5);
+  const log: StudioExperienceResponse = {
+    study: six,
+    operations: [corrected, stopped, prepared],
+    pendingRuns: [],
+    resumableProofs: pending,
+  };
+  const expected = [[copy], pending, [original[5]]];
+  let stale: StudioExperienceResponse | undefined;
+  const listing = {
+    suites: [],
+    customTasks: [],
+    activeEvalSuite: 'suites/other.yaml',
+    installInputsDigest: 'a'.repeat(64),
+  };
+  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => {
+    const reply = (body: unknown) => Promise.resolve(Response.json(body));
+    if (init?.method === 'POST') {
+      if (path === operationsUrl && typeof init.body === 'string') {
+        const body = JSON.parse(init.body) as StudioOperationRequest;
+        const i = posts.length;
+        posts.push({ headers: new Headers(init.headers), body });
+        const operation: StudioOperation = {
+          ...saved[3 + i],
+          command: 'prove',
+          status: i === 2 ? 'running' : 'submitted',
+          tasks: i === 2 ? [] : expected[i].map((task, j) => receipt(task, 3 + i + j)),
+        };
+        if (i === 1) stale = structuredClone(log);
+        log.operations.unshift(operation);
+        if (i === 1) delete log.resumableProofs;
+        return Promise.resolve(
+          Response.json(
+            {
+              operation: { ...operation, status: 'running', version: 1, tasks: [] },
+              replayed: false,
+            },
+            { status: 202 }
+          )
+        );
+      }
+    } else {
+      if (path === '/api/cc/context') return reply(kit);
+      if (path === api) return reply({ study: six, canEdit: true });
+      if (path === api + '/experience') {
+        const snapshot = stale ?? log;
+        stale = undefined;
+        return reply(snapshot);
+      }
+      if (path.startsWith('/api/cc/benchmarks/suites')) return reply(listing);
+      if (path.startsWith(operationsUrl + '/') && path.includes('/tasks/'))
+        return reply({
+          studyId: six.study_id,
+          expectedRevision: six.revision_num,
+          taskSlug: path.split('/').pop(),
+          files: [{ path: 'instruction.md', content: 'Sum synthetic entries.' }],
+        });
+      if (path.startsWith('/api/cc/benchmarks/runs/')) {
+        const [url, query] = path.split('?');
+        const params = new URLSearchParams(query);
+        return reply({
+          run: Number(url.split('/').pop()),
+          job: 'generate',
+          state: 'TERMINATED',
+          result: 'SUCCESS',
+          studioVerified: true,
+          generateSummary: {
+            genId: params.get('proofId'),
+            taskSlug: params.get('taskSlug'),
+            status: 'passed',
+            proofPassed: true,
+          },
+        });
+      }
+    }
+    unexpected.push(path);
+    return Promise.reject(new Error('Unexpected operation'));
+  });
+  await act(async () => {
+    app = mountReact(
+      <MemoryRouter>
+        <AgentSetup study={six} disabled={false} onSeal={vi.fn()} />
+      </MemoryRouter>,
+      dom.container
+    );
+    await Promise.resolve();
+  });
+  async function verify(i: number, resumeFrom?: string) {
+    const el = find('suite-prepare')!;
+    const key = Object.keys(el).find((k) => k.startsWith('__reactProps$'))!;
+    const button = Object.getOwnPropertyDescriptor(el, key)!.value as { disabled?: boolean; onClick: () => void };
+    expect(button.disabled, dom.container.textContent).toBeFalsy();
+    await act(async () => {
+      button.onClick();
+      button.onClick();
+      await vi.waitFor(() => expect(posts).toHaveLength(i + 1), { interval: 5 });
+    });
+    expect(posts[i].body).toEqual({
+      revision: six.revision_num,
+      command: { kind: 'prove', tasks: expected[i] },
+      ...(resumeFrom && { resumeFrom }),
+    });
+  }
+  expect(find('proof-selection')?.textContent).toContain('only case-02.');
+  await expectIdle(0);
+  await verify(0, stopped.operationId);
+  expect(find('proof-selection')?.textContent).toContain('only case-03, case-04, case-05.');
+  expect(find('proof-selection')?.textContent).toContain('case-06 separately');
+  await expectIdle(1);
+  await verify(1, saved[3].operationId);
+  expect(find('suite-prepare')).toBeUndefined();
+  expect(find('guided-draft-summary')?.textContent).toContain('Requesting verification');
+  await advance();
+  await expectIdle(2);
+  expect(find('proof-selection')).toBeUndefined();
+  expect(dom.container.textContent).toContain('5 of 6 tests verified');
+  expect(find('suite-prepare')?.textContent).toBe('Verify remaining tests');
+  await verify(2);
+});
+
 it('keeps only the approved batch moving at a lower cadence while hidden', async () => {
   await prepare();
   const reads = read.mock.calls.length;

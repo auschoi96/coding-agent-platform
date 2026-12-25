@@ -69,7 +69,8 @@ def _matches_receipt(row, study, payload, draft, client) -> bool:
         if "design" in payload and isinstance(row.get("claims_matrix"), dict):
             suite = row["claims_matrix"].get("suite_name")
             if isinstance(suite, str) and re.fullmatch(
-                rf"envs/[A-Za-z0-9_-]+/suites/{re.escape(draft.study_id)}\.yaml", suite
+                rf"envs/[a-z][a-z0-9-]{{0,31}}/suites/{re.escape(draft.study_id)}\.yaml",
+                suite,
             ):
                 expected["claims_matrix"] = {
                     **expected["claims_matrix"],
@@ -89,8 +90,14 @@ def _matches_receipt(row, study, payload, draft, client) -> bool:
 def edited_benchmark(study, patch):
     """Keep edited work out of the suite attached to the source study."""
     matrix = study.get("claims_matrix") or {}
-    source = matrix.get("reused_suite")
-    if not source or source != matrix.get("suite_name"):
+    source = matrix.get("suite_name")
+    if not source or (matrix.get("reused_suite") or source) != source:
+        return None
+    # Copies predating reused_suite still refer to the original study's files.
+    match = re.fullmatch(
+        r"envs/([a-z][a-z0-9-]{0,31})/suites/([a-z0-9][a-z0-9_-]{0,63})\.yaml", source
+    )
+    if not matrix.get("reused_suite") and (not match or match[2] == study["study_id"]):
         return None
     target = patch.get("claims_matrix", matrix)
     if (
@@ -102,15 +109,92 @@ def edited_benchmark(study, patch):
         )
     ):
         return None
-    match = re.fullmatch(
-        r"envs/([a-z][a-z0-9-]{0,39})/suites/[a-z0-9][a-z0-9_-]{0,63}\.yaml", source
-    )
     if not match:
         raise CliError("Create a new study to change the cases in a supplied suite.")
     fresh = f"envs/{match[1]}/suites/{study_id(study['study_id'])}.yaml"
     if fresh == source:
         raise CliError("Choose a new study ID for changed cases.")
-    return {**target, "suite_name": fresh, "reused_suite": source}
+    rows = [
+        {k: v for k, v in row.items() if k != "proof_status"} for row in target["rows"]
+    ]
+    return {"rows": rows, "suite_name": fresh, "reused_suite": source}
+
+
+def check_revision_work(client, study):
+    """A new revision cannot recover submissions from the current journal."""
+    matrix = study.get("claims_matrix") or {}
+    if study.get("status") != "card_locked" or not matrix.get("rows"):
+        return
+    sid = study_id(study["study_id"])
+    rev = study["revision_num"]
+    path = f"{STUDIES}/{sid}"
+    blocked = (
+        f"Keep revision {rev} open. Check eval cases {sid}, finish verification "
+        f"and use eval install {sid} on this revision before saving changes."
+    )
+    try:
+        activity = client.get(path + "/experience")
+    except CliError:
+        raise CliError(f"Could not verify saved activity. {blocked}") from None
+    operations = activity.get("operations")
+    if (
+        not same(activity.get("study"), study)
+        or not isinstance(operations, list)
+        or not isinstance(activity.get("pendingRuns"), list)
+        or any(
+            not isinstance(op, dict)
+            or op.get("studyId") != sid
+            or type(op.get("revision")) is not int
+            or op["revision"] != rev
+            or op.get("command") not in ("prepare", "prove")
+            or op.get("status")
+            not in (
+                "running",
+                "paused",
+                "ready",
+                "submitted",
+                "failed",
+                "cancelled",
+                "reconcile",
+            )
+            or not isinstance(op.get("tasks"), list)
+            for op in operations
+        )
+    ):
+        raise CliError(_STALE)
+    if any(op["status"] == "running" for op in operations):
+        raise CliError(
+            f"Work is active on revision {rev}. Follow it with eval watch {sid} before saving."
+        )
+    if activity.get("pendingUploads"):
+        raise CliError(
+            f"Review the interrupted upload with eval recover {sid}. {blocked}"
+        )
+    if not activity["pendingRuns"] and not any(
+        op["tasks"]
+        or op["command"] == "prove"
+        or op["status"] in ("paused", "reconcile")
+        for op in operations
+    ):
+        return
+    # pendingRuns are submission references, including already installed work.
+    # Only the service's checked installation can release the revision.
+    try:
+        detail = client.get(path, params={"benchmark": 1})
+    except CliError:
+        raise CliError(blocked) from None
+    if not same(checked_study(detail, sid, rev), study):
+        raise CliError(_STALE)
+    benchmark = detail.get("benchmark")
+    if (
+        not isinstance(benchmark, dict)
+        or benchmark.get("state") != "ready"
+        or not isinstance(benchmark.get("installed"), list)
+        or not all(isinstance(name, str) for name in benchmark["installed"])
+        or sorted(benchmark["installed"])
+        != sorted(row["task_slug"] for row in matrix["rows"])
+    ):
+        raise CliError(blocked)
 
 
 def save_draft(
@@ -134,6 +218,7 @@ def save_draft(
     else:
         if study["study_id"] != target or study["revision_num"] != draft.revision:
             raise CliError(_STALE)
+        check_revision_work(client, study)
         path += f"/{target}/revisions"
         patch = dict(draft.changes)
         fork = edited_benchmark(study, patch)
@@ -178,11 +263,14 @@ def save_draft(
         recheck_study(client, study)
         if not same(bind_setup(client, study, draft).changes, draft.changes):
             raise CliError(_STALE)
+        check_revision_work(client, study)
     uncertain = f"Could not verify the save. Check studio resume {target} before repeating the action."
     try:
         response = client.post(path, payload)
     except CliError as error:
         if getattr(error, "status", None) == 409:
+            if study and study["status"] == "card_locked":
+                check_revision_work(client, study)
             raise CliError(
                 f"Study ID or revision conflict. Check studio resume {target} before editing."
             ) from None

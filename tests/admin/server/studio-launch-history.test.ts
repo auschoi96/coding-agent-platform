@@ -38,6 +38,7 @@ it('exports only a bounded known-answer precheck for the exact Job run and suite
   const data = {
     job_run_id: 52,
     suite: 'suites/demo.yaml',
+    suite_digest: '8'.repeat(64),
     known_bad: 14,
     known_good: 7,
     fp: 0,
@@ -47,8 +48,10 @@ it('exports only a bounded known-answer precheck for the exact Job run and suite
   };
   const check = (patch: object) =>
     readGraderCheck('earlier\n' + JSON.stringify({ ...data, ...patch }) + '\n', '52', data.suite);
-  expect(check({})).toEqual(review);
+  expect(check({})).toEqual({ ...review, suiteDigest: data.suite_digest });
   for (const patch of [
+    { suite_digest: undefined },
+    { suite_digest: 'different' },
     { job_run_id: 53 },
     { suite: 'other' },
     { dry_run: true },

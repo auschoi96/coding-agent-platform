@@ -238,7 +238,8 @@ export async function verifyInstalledLookups(
   matrix: StudyClaimsMatrix,
   ontology: boolean,
   metrics?: StudyMetricTemplateSpec[] | null,
-  allowedExecutables?: readonly string[]
+  allowedExecutables?: readonly string[],
+  requireProof = false
 ) {
   // The lookup-only check has no catalog. Sealing always supplies one and
   // requires a verified scoring match for every case, regardless of origin.
@@ -257,6 +258,7 @@ export async function verifyInstalledLookups(
     new Set(matrix.rows.map((row) => row.task_slug)).size !== entries.size
   )
     throw new Error();
+  const definitions = new Map<string, string>();
   await mapWithConcurrency(matrix.rows, 4, async (row) => {
     const member = entries.get(row.task_slug);
     if (!member) throw new Error();
@@ -274,6 +276,7 @@ export async function verifyInstalledLookups(
     )
       throw new Error('Installed metrics differ from the study.');
     const toml = await snap.read(task + 'task.toml', 64 * 1024);
+    definitions.set(member.slice(6), toml);
     const expected = row.lookup ? lookupMetadata(row.lookup) : [];
     const actual = toml.split(/\r?\n/).filter((line) => /^\s*studio_lookup_/.test(line));
     if (
@@ -289,23 +292,46 @@ export async function verifyInstalledLookups(
       checkLookupDraft(row.lookup, instruction.trimEnd().slice(0, -notice.length), []);
     }
   });
+  const tasks = [...definitions.keys()];
+  if (requireProof) {
+    const proved = await proofCount(snap, `evals/harbor/envs/${input.target}/`, tasks, definitions);
+    if (proved !== entries.size) throw new Error('The installed tasks need matching proof.');
+  }
+  // Harbor hashes sorted unique task checksums without canaries. A guided
+  // study expects a reference for every case. Never guess which to exclude.
+  const profilePath = 'evals/harbor/' + path.replace(/\.yaml$/, '.profile.yaml');
+  if (snap.index.has(profilePath)) {
+    const { canaries } = parsePlainKitYaml(await snap.read(profilePath, 128 * 1024));
+    if (canaries !== undefined && !(Array.isArray(canaries) && !canaries.length)) throw new Error();
+  }
+  const checksums = new Set(tasks.map((task) => computeHarborTaskChecksum(taskFiles(snap.index, task))));
+  const suiteDigest = createHash('sha256')
+    .update([...checksums].sort().join('\n'))
+    .digest('hex');
   const after = await installed(input);
   if (record.inputs !== after.inputs || record.release !== after.release) throw new Error();
+  return { ...record, suiteDigest };
+}
+
+function taskFiles(index: Map<string, string>, task: string) {
+  const prefix = 'evals/harbor/tasks/' + task + '/';
+  const tree = new Map<string, string>();
+  for (const [path, sha] of index) {
+    if (!path.startsWith(prefix)) continue;
+    if (tree.size >= MAX_TASK_FILES) throw new Error();
+    tree.set(validateTaskRelPath(path.slice(prefix.length)), sha);
+  }
+  return tree;
 }
 
 // Receipts describe the installed tree only. Never load trials, instructions, graders or solutions.
-async function proofCount({ index, read }: Snapshot, env: string, tasks: string[]) {
+async function proofCount({ index, read }: Snapshot, env: string, tasks: string[], definitions?: Map<string, string>) {
   const withReceipt = tasks.filter((t) => index.has(env + 'proofs/' + t + '.json'));
-  if (withReceipt.length > MAX_BATCH_IMPORT_TASKS) return null;
+  if (withReceipt.length > (definitions ? MAX_SUITE_TASKS : MAX_BATCH_IMPORT_TASKS)) return null;
   async function proofId(task: string) {
     const [taskRepo, taskSlug] = task.split('/');
     const prefix = 'evals/harbor/tasks/' + task + '/';
-    const tree = new Map<string, string>();
-    for (const [path, sha] of index) {
-      if (!path.startsWith(prefix)) continue;
-      if (tree.size >= MAX_TASK_FILES) throw new Error();
-      tree.set(validateTaskRelPath(path.slice(prefix.length)), sha);
-    }
+    const tree = taskFiles(index, task);
     if (
       !['task.toml', 'instruction.md', 'environment/Dockerfile', 'tests/test.sh', 'solution/solve.sh'].every((f) =>
         tree.has(f)
@@ -323,7 +349,7 @@ async function proofCount({ index, read }: Snapshot, env: string, tasks: string[
       Date.parse(receipt.provenAt) > Date.now()
     )
       return null;
-    const toml = await read(prefix + 'task.toml', 64 * 1024);
+    const toml = definitions?.get(task) ?? (await read(prefix + 'task.toml', 64 * 1024));
     const metadata = toml.split(/^[ \t]*\[metadata\][ \t]*(?:#.*)?$/m);
     if (parseTaskNameFromToml(toml) !== task || metadata.length !== 2) return null;
     const stamps = metadata[1]

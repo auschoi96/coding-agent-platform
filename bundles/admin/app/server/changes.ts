@@ -10,6 +10,7 @@
 // button carries: the plan run and envelope hash shown, re-read before the insert.
 import { createHash } from 'node:crypto';
 import type { Application, Request, Response } from 'express';
+import { MAX_BATCH_IMPORT_TASKS } from '../shared/benchmark-types';
 import { detectInvisibleUnicode } from '../shared/change-types';
 import { parseMcpReplayLabel } from '../shared/mcp-replay';
 export { detectInvisibleUnicode as scanInvisibleUnicode };
@@ -62,6 +63,11 @@ type Method = 'GET' | 'POST' | 'DELETE';
 export const MAX_CHANGE_FILE_BYTES = 64 * 1024; // 64 KiB per-file verbatim display cap
 export const MAX_CHANGE_TOTAL_BYTES = 256 * 1024; // 256 KiB total verbatim payload cap
 export const MAX_CHANGE_FILES = 50; // max files read per change set
+const MAX_SUMMARY_PATHS = 500;
+// compileStudyTaskFiles: 12 fixed files, up to 12 starters and a proof
+// receipt per case. The single targeted suite and its profile add two paths.
+export const MAX_STUDIO_MANIFEST_FILES = MAX_BATCH_IMPORT_TASKS * (12 + 12 + 1) + 2;
+const MAX_CHANGE_JSON_BYTES = 1 << 20; // cap-deploy CHANGE_JSON_MAX
 export const CHANGE_BIND_CONCURRENCY = 4;
 
 export async function mapWithConcurrency<T, R>(
@@ -977,7 +983,10 @@ export function isSafeChangeFilePath(rawPath: string): boolean {
 
 function parseChangeManifestFiles(id: string, rawText: string, env: string): ManifestFileSpec[] {
   changeOf(id, rawText, env);
-  const body: unknown = JSON.parse(rawText);
+  return manifestSpecs(JSON.parse(rawText));
+}
+
+function manifestSpecs(body: unknown): ManifestFileSpec[] {
   if (!isObj(body)) {
     throw new Error(`change.json isn't a mapping`);
   }
@@ -1082,8 +1091,11 @@ async function readChangeFileObo(
 function changeOf(
   id: string,
   rawText: string,
-  env: string
-): ChangeRef & { note: string; author: string | null; files: string[] } {
+  env: string,
+  studioReview = false
+): ChangeRef & { note: string; author: string | null; files: string[]; manifestDigest?: string } {
+  if (studioReview && Buffer.byteLength(rawText, 'utf8') > MAX_CHANGE_JSON_BYTES)
+    throw new Error('Studio change manifest exceeds the kit size limit.');
   const body: unknown = JSON.parse(rawText);
   const pair = (v: unknown) =>
     isObj(v) &&
@@ -1098,16 +1110,36 @@ function changeOf(
   const tree = body.tree as { release: string; inputs: string };
   const author = typeof body.author === 'string' && body.author.trim() ? body.author.trim().slice(0, 200) : null;
   const files: string[] = [];
-  if (Array.isArray(body.files)) {
+  let manifestDigest: string | undefined;
+  if (studioReview) {
+    if (!Array.isArray(body.files) || !body.files.length || body.files.length > MAX_STUDIO_MANIFEST_FILES)
+      throw new Error('Studio change manifest is empty or too large.');
+    // Never clip or silently skip a malformed entry for a Studio review.
+    // Bind this snapshot to the independently read /files metadata without
+    // fetching any additional file contents or raising the display caps.
+    const specs = manifestSpecs(body).sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    files.push(...specs.map((spec) => spec.path));
+    manifestDigest = createHash('sha256')
+      .update(JSON.stringify(specs.map(({ path, op, mode, sha256 }) => [path, op, mode, sha256])))
+      .digest('hex');
+  } else if (Array.isArray(body.files)) {
     for (const entry of body.files) {
-      if (files.length >= 500) break;
+      if (files.length >= MAX_SUMMARY_PATHS) break;
       if (isObj(entry) && typeof entry.path === 'string' && isSafeChangeFilePath(entry.path)) {
         files.push(entry.path);
       }
     }
     files.sort();
   }
-  return { id, base, tree, note: typeof body.note === 'string' ? body.note.slice(0, 500) : '', author, files };
+  return {
+    id,
+    base,
+    tree,
+    note: typeof body.note === 'string' ? body.note.slice(0, 500) : '',
+    author,
+    files,
+    ...(manifestDigest && { manifestDigest }),
+  };
 }
 
 function lastApplyOf(
@@ -1353,7 +1385,7 @@ export function registerChanges(
     return out;
   };
 
-  const one = async (id: string) => {
+  const one = async (id: string, studioReview = false) => {
     let rows: string[][];
     try {
       rows = await sql(
@@ -1386,9 +1418,17 @@ export function registerChanges(
         `Ask the kit-admin agent to draft ${id} into ${changesDir}/${id}/change.json, or return to All change sets.`
       );
     }
+    if (studioReview && (rows.length !== 1 || row.length !== 1))
+      throw new Refused('Could not identify one Studio change manifest.', 409);
     try {
-      return changeOf(id, String(row[0]), env.target);
+      return changeOf(id, String(row[0]), env.target, studioReview);
     } catch (e) {
+      if (studioReview)
+        throw new Refused(
+          'Could not verify the complete Studio change manifest.',
+          400,
+          `Check the draft and its ${MAX_STUDIO_MANIFEST_FILES}-file limit before continuing.`
+        );
       throw new Refused(
         errorMessage(e),
         400,
@@ -1501,8 +1541,10 @@ export function registerChanges(
   };
 
   // ---- one change set, everything its page shows ----
-  const detail = async (req: Request, id: string): Promise<ChangeDetail> => {
-    const [me, rec, change, rows] = await asUser(req, () => Promise.all([user(), record(), one(id), approvals(id)]));
+  const detail = async (req: Request, id: string, studioReview = false): Promise<ChangeDetail> => {
+    const [me, rec, change, rows] = await asUser(req, () =>
+      Promise.all([user(), record(), one(id, studioReview), approvals(id)])
+    );
     if (!me) {
       const why = "your user identity couldn't be read: sign in again";
       throw new Refused(why, 403, nextActionForReason(why));
@@ -1832,7 +1874,10 @@ export function registerChanges(
         const why = `${id} isn't a change set's id`;
         throw new Refused(why, 400, nextActionForReason(why));
       }
-      return detail(req, id);
+      const review = req.query?.studioReview;
+      if (review !== undefined && (review !== '1' || !/^chg-batch-[a-f0-9]{48}$/.test(id)))
+        throw new Refused('Expected a Studio batch change ID and studioReview=1.', 400);
+      return detail(req, id, review === '1');
     })
   );
 

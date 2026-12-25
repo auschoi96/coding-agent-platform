@@ -101,12 +101,9 @@ def _agent(published, harness, catalog):
 
 
 def _plan(study, proposed, info, catalog):
-    brief = study["purpose_brief"]
+    brief = study.get("purpose_brief") or {}
     execution = brief.get("execution") or info.get("execution") or {}
     harness = execution.get("harness")
-    if not harness:
-        # shared/studio-readiness.ts uses the goal for legacy subjects.
-        harness = "codex" if re.search(r"\bcodex\b", brief["summary"], re.I) else "claude-code"
     _require(harness in _JOBS)
     card = study["value_card"]
     attempts = card.get("planned_attempts")
@@ -194,7 +191,7 @@ def _plan(study, proposed, info, catalog):
                     any(r.get("lookup") for r in study["claims_matrix"]["rows"])
                     or re.search(
                         r"\b(?:unity ontology|ontology_(?:search|list_domains|get_asset_info))\b",
-                        brief["summary"],
+                        brief.get("summary", ""),
                         re.I,
                     )
                 )
@@ -252,7 +249,7 @@ def bind_setup(client, study, draft):
             _require(matrix["suite_name"] == path, "Ask for the study's own suite in the active environment.")
 
         saved = study.get("environment")
-        brief = study["purpose_brief"]
+        brief = study.get("purpose_brief") or {}
         info = {}
         if draft.step == 7 or not study.get("arms_plan") or saved is None:
             try:
@@ -266,10 +263,21 @@ def bind_setup(client, study, draft):
                     or (brief.get("execution") or {}).get("verification") != "offline"
                 ):
                     raise
-        intents = (brief.get("execution") or {}, info.get("execution") or {})
+        declared, verified = brief.get("execution") or {}, info.get("execution") or {}
+        # Older studies can have a locked card without a purpose brief.
+        # Only the revision-bound readiness service may resolve their harness.
+        if not declared and (draft.step == 7 or not study.get("arms_plan") or saved is None):
+            _require(verified.get("harness") in _JOBS and verified.get("kind") and verified.get("verification"))
+        intents = (declared, verified)
         stock = (
             not study["subject"].get("byo_runtime")
+            and study["subject"].get("subject_kind") != "byo_agent_runtime"
             and not brief.get("byo_execution_brief")
+            and (
+                bool(declared)
+                or not verified
+                or (verified.get("kind") == "offline" and verified.get("verification") == "offline")
+            )
             and not any(intent.get("kind") == "data" for intent in intents)
             and (
                 saved in _STOCK_OPTIONS

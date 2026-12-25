@@ -1,4 +1,5 @@
 import { compileStudyDesign } from '@app/server/assistant/study-design';
+import * as studioDiscovery from '@app/server/assistant/studio-discovery';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -48,6 +49,10 @@ import {
   validateAndPrepareByoStudyConfigStage,
 } from '@app/server/studies';
 import { compileMetricTemplatesToTaskArtifacts, type MetricTemplateSpec } from '@app/server/metric-template';
+import type { BenchmarkSuitesResponse } from '@app/shared/benchmark-types';
+import type { StudioExperienceResponse } from '@app/shared/studio-operations';
+import { plannedMetrics } from '@app/shared/studio-metrics';
+import { env as journalEnv, fixture, id as journalId, latch, prepare, ref } from './studio-operation-fixture';
 
 const STUDIES_REPO_ROOT = path.resolve(process.cwd(), '../../..');
 
@@ -243,6 +248,269 @@ function makeValidArms(): StudyArmsPlan {
     arms: [{ name: 'with-skill', skills: 'skills/bundle-hygiene/v1' }],
   };
 }
+
+describe('Study saves and revision-bound packages', () => {
+  const headers = { 'content-type': 'application/json', 'x-cap-request': '1' };
+  const path = 'envs/prod/suites/' + journalId + '.yaml';
+  const setup = { job_key: 'cap_harbor_codex', attempts: 5, baseline_only: true, arms: [] };
+
+  it('protects an unstamped pre-upgrade copy on direct saves and lock requests', async () => {
+    const card = makeValidCard();
+    const original = makeValidMatrix();
+    const row: Record<string, string> = {
+      study_id: 'copy',
+      revision_num: '7',
+      status: 'draft',
+      current_step: '3',
+      owner_user: 'owner@example.com',
+      subject_json: JSON.stringify({ example_ids: [] }),
+      claims_matrix_json: JSON.stringify(original),
+      metrics_json: JSON.stringify(makeValidMetrics()),
+      value_card_json: JSON.stringify(card),
+    };
+    const writes: Record<string, string>[] = [];
+    const api = createFakeApp();
+    registerStudyRoutes(api.app, (_req, fn) => fn(), BASE_ENV, {
+      readDenylistObo: () => Promise.resolve([]),
+      oboRunSql: (sql, params = {}) => {
+        if (sql === 'SELECT current_user()') return Promise.resolve([[row.owner_user]]);
+        if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
+        if (sql.startsWith('INSERT INTO')) {
+          writes.push(params);
+          return Promise.resolve([]);
+        }
+        return Promise.resolve([STUDY_SPECS_EXPLICIT_COLUMNS.map((key) => row[key] ?? '')]);
+      },
+    });
+    const post = (body: Record<string, unknown>, route = 'revisions') =>
+      api.dispatch('POST', '/api/cc/studies/copy/' + route, {
+        headers,
+        body: { expected_revision: 7, ...body },
+      });
+    const edited = { ...original, rows: [{ ...original.rows[0], prompt_goal: 'A different public task.' }] };
+    const changedCard = { ...card, claims: [{ ...card.claims[0], falsifier_rule: 'A missing field passes.' }] };
+    expect((await post({ claims_matrix: edited })).status).toBe(409);
+    expect((await post({ metrics: [{ ...makeValidMetrics()[0], description: 'Different scoring.' }] })).status).toBe(
+      409
+    );
+    expect((await post({ value_card: changedCard }, 'lock-card')).status).toBe(409);
+    expect((await post({ claims_matrix: null })).status).toBe(409);
+    expect((await post({ claims_matrix: { ...edited, suite_name: 'envs/prod/suites/other.yaml' } })).status).toBe(409);
+    expect(writes).toHaveLength(0);
+    expect((await post({ arms_plan: makeValidArms() })).status).toBe(200);
+    expect(JSON.parse(writes[0].claims_matrix_json)).toEqual(original);
+    const fork = {
+      ...edited,
+      suite_name: 'envs/prod/suites/copy.yaml',
+      reused_suite: 'envs/prod/suites/forged.yaml',
+      sealed_suite_digest: '0'.repeat(64),
+      rows: [{ ...edited.rows[0], proof_status: { good: true, weak: true, nop: true, integrity: true } }],
+    };
+    expect((await post({ claims_matrix: fork })).status).toBe(200);
+    expect(JSON.parse(writes[1].claims_matrix_json)).toEqual({
+      rows: edited.rows,
+      suite_name: fork.suite_name,
+      reused_suite: original.suite_name,
+    });
+    row.claims_matrix_json = writes[1].claims_matrix_json;
+    expect((await post({ claims_matrix: original })).status).toBe(409);
+    expect(writes).toHaveLength(2);
+  });
+
+  async function revisionFixture(options: { fork?: boolean; onInsert?: () => Promise<void> } = {}) {
+    const f = fixture(true);
+    f.state.slugs = ['one'];
+    const writes: Record<string, string>[] = [];
+    const sql = f.deps.oboRunSql!;
+    f.deps.oboRunSql = async (statement, params) => {
+      if (statement.startsWith('INSERT INTO')) {
+        f.access();
+        if (options.onInsert) {
+          await options.onInsert();
+          f.state.revision++;
+        }
+        writes.push(params!);
+        return [];
+      }
+      const rows = await sql(statement, params);
+      if (statement.includes('WHERE study_id = :study_id')) {
+        const col = STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('claims_matrix_json');
+        for (const row of rows)
+          row[col] = JSON.stringify({
+            ...JSON.parse(row[col]),
+            suite_name: path,
+            ...(options.fork && { reused_suite: 'envs/prod/suites/original.yaml' }),
+          });
+      }
+      return rows;
+    };
+    const operate = f.register();
+    const { study } = (await operate<StudioExperienceResponse>('experience')).body;
+    const listing: BenchmarkSuitesResponse = {
+      activeEvalSuite: '',
+      installInputsDigest: 'c'.repeat(64),
+      installRelease: 'a'.repeat(64),
+      problem: null,
+      proofQueryError: null,
+      suites: [],
+      customTasks: [],
+    };
+    const install = (repo = 'studio-' + journalId) => {
+      const member = 'tasks/' + repo + '/one';
+      listing.suites = [
+        {
+          suiteName: journalId,
+          suitePath: path,
+          tasks: [member],
+          group: 'targeted',
+          isEditable: true,
+          isActiveDefault: false,
+          unprovenTasks: [],
+        },
+      ];
+      listing.customTasks = [
+        {
+          taskRepo: repo,
+          taskSlug: 'one',
+          taskName: repo + '/one',
+          taskRelPath: member,
+          taskChecksum: 'b'.repeat(64),
+          proofStatus: 'proven',
+          oraclePassed: true,
+          nopFailed: true,
+          lastOracleAt: null,
+          lastNopAt: null,
+          suites: [path],
+          studioMetricsDigest: plannedMetrics(study.claims_matrix!.rows[0], study.metrics),
+        },
+      ];
+    };
+    const installedSuites = vi.fn(() => {
+      f.access();
+      return Promise.resolve(listing);
+    });
+    const api = createFakeApp();
+    registerStudyRoutes(api.app, (_req, fn) => f.context.run(true, fn), journalEnv, {
+      oboRunSql: f.deps.oboRunSql,
+      readDenylistObo: () => Promise.resolve([]),
+      taskVolumeReader: f.deps.taskVolumeReader,
+      installedSuites,
+      nowIso: () => new Date(f.state.now).toISOString(),
+    });
+    const save = (patch: Record<string, unknown> = { arms_plan: setup }) =>
+      api.dispatch('POST', '/api/cc/studies/' + journalId + '/revisions', {
+        headers,
+        body: { expected_revision: 4, ...patch },
+      });
+    const seal = () =>
+      api.dispatch('POST', '/api/cc/studies/' + journalId + '/lock-study', {
+        headers,
+        body: { expected_revision: 4, arms_plan: setup },
+      });
+    return { ...f, operate, install, installedSuites, save, writes, study, listing, seal };
+  }
+
+  it('rejects a direct seal of a detached copy pointing at the original files, even without a journal', async () => {
+    const f = await revisionFixture({ fork: true });
+    vi.spyOn(studioDiscovery, 'verifyInstalledLookups').mockResolvedValue({
+      inputs: 'c'.repeat(64),
+      release: 'a'.repeat(64),
+      suiteDigest: 'd'.repeat(64),
+    });
+    f.install('studio-original');
+    expect((await f.seal()).status).toBe(409);
+    expect(f.installedSuites).toHaveBeenCalledOnce();
+    f.install();
+    f.listing.installInputsDigest = 'e'.repeat(64);
+    expect((await f.seal()).status).toBe(409);
+    expect(f.writes).toHaveLength(0);
+    f.listing.installInputsDigest = 'c'.repeat(64);
+    expect((await f.seal()).status).toBe(200);
+    expect(f.writes).toHaveLength(1);
+  });
+
+  it('rechecks a queued operation after a save wins the study lock', async () => {
+    const entered = latch();
+    const release = latch();
+    const f = await revisionFixture({
+      onInsert: () => {
+        entered.release();
+        return release.wait;
+      },
+    });
+    const saved = f.save();
+    await entered.wait;
+    const listed = vi.spyOn(f.deps.taskVolumeReader!, 'listDir');
+    const claim = f.operate('operations', prepare);
+    try {
+      await vi.waitFor(() => expect(listed).toHaveBeenCalled());
+      expect(f.files.size).toBe(0);
+    } finally {
+      release.release();
+    }
+    expect((await saved).status).toBe(200);
+    expect((await claim).code).toBe(409);
+    expect(f.files.size).toBe(0);
+    expect(f.execute).not.toHaveBeenCalled();
+  });
+
+  it('blocks browser and CLI edits after preparation and proof until the original revision is installed', async () => {
+    const f = await revisionFixture();
+    expect((await f.operate('operations', prepare)).body.operation.status).toBe('ready');
+    const before = await f.save({ current_step: 7, operations: [], installed: true });
+    expect(before.status).toBe(409);
+    expect(before.body).toHaveProperty('nextAction', expect.stringContaining('eval install ' + journalId));
+    const prove = { revision: 4, command: { kind: 'prove', tasks: [ref('one')] } };
+    expect((await f.operate('operations', prove)).body.operation.status).toBe('submitted');
+    const after = await f.save();
+    expect(after.status).toBe(409);
+    expect(after.body).toHaveProperty('error', expect.stringContaining('revision 4'));
+    expect((await f.save({ purpose_brief: { summary: 'Revised purpose' } })).status).toBe(409);
+    expect(f.writes).toEqual([]);
+    f.install();
+    const changed = { ...f.study.metrics![0], description: 'A newly defined calculation.' };
+    expect((await f.save({ metrics: [changed] })).status).toBe(409);
+    expect((await f.save()).status).toBe(200);
+    expect(f.writes).toHaveLength(1);
+    expect(f.writes[0]).toMatchObject({ revision_num: '5', status: 'card_locked' });
+  });
+
+  it('refuses an active worker even with a full installation and rejects stale clients', async () => {
+    const f = await revisionFixture();
+    f.install();
+    const started = latch();
+    const resume = latch();
+    f.execute.mockImplementationOnce(async () => {
+      started.release();
+      await resume.wait;
+      return { status: 'failed' };
+    });
+    const operation = f.operate('operations', prepare);
+    await started.wait;
+    try {
+      expect((await f.save()).status).toBe(409);
+      expect((await f.save({ expected_revision: 3 })).status).toBe(409);
+      expect(f.installedSuites).not.toHaveBeenCalled();
+      expect(f.writes).toEqual([]);
+    } finally {
+      resume.release();
+      await operation;
+    }
+  });
+
+  it('keeps an idle revision editable, refusing another actor or an unverifiable activity history', async () => {
+    const f = await revisionFixture();
+    expect((await f.save()).status).toBe(200);
+    f.state.user = 'other@example.org';
+    expect((await f.save()).status).toBe(403);
+    f.state.user = f.study.owner_user;
+    vi.spyOn(f.deps.taskVolumeReader!, 'listDir').mockRejectedValueOnce(new Error('private-marker'));
+    const result = await f.save();
+    expect(result.status).toBe(503);
+    expect(JSON.stringify(result.body)).not.toContain('private-marker');
+    expect(f.writes).toHaveLength(1);
+  });
+});
 
 describe('Isolated candidate study plans', () => {
   const artifact = 'test_cat.cap_images.sample-sdk';
@@ -640,7 +908,9 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       expect(matchesInstalledScoring(row, metrics, metricsJsonText, collectorsJsonText)).toBe(true);
       expect((await seal()).status).toBe(200);
       expect(writes).toHaveLength(1);
-      expect(JSON.parse(writes[0].claims_matrix_json)).toEqual(matrix);
+      const saved = JSON.parse(writes[0].claims_matrix_json) as StudyClaimsMatrix;
+      expect(saved.sealed_suite_digest).toMatch(/^[a-f0-9]{64}$/);
+      expect(saved).toEqual({ ...matrix, sealed_suite_digest: saved.sealed_suite_digest });
     }
   );
 
@@ -1508,6 +1778,10 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     expect(JSON.parse(String(storedRows[2].arms_plan_json))).toEqual(armsPlan);
     expect(storedRows[2].value_card_digest).toBe(expectedCardDigest);
     const canonicalMatrix = makeValidMatrix();
+    canonicalMatrix.sealed_suite_digest = (
+      JSON.parse(String(storedRows[2].claims_matrix_json)) as StudyClaimsMatrix
+    ).sealed_suite_digest;
+    expect(canonicalMatrix.sealed_suite_digest).toMatch(/^[a-f0-9]{64}$/);
     canonicalMatrix.rows[0] = { ...matrix.rows[0], gating_reward_rule: 'schema_gates >= 1' };
     const expectedStudyDigest = computeStudyLockDigest({
       value_card_digest: expectedCardDigest,
@@ -1563,6 +1837,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     });
     expect(storedRows).toHaveLength(4);
     expect(storedRows[3].claims_matrix_json).not.toContain('proof_status');
+    expect(storedRows[3].claims_matrix_json).not.toContain('sealed_suite_digest');
     expect(storedRows[3].claims_matrix_json).toContain('"required_metrics":["schema_gates"]');
     expect(storedRows[2].claims_matrix_json).toContain('proof_status');
     expect(JSON.stringify(storedRows[2])).toBe(original);
@@ -1689,6 +1964,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     expect(cleared.body).toMatchObject({ study: { revision_num: 3, environment: null, metrics: null } });
 
     const matrix = makeValidMatrix();
+    matrix.suite_name = 'envs/prod/suites/environment-study.yaml';
     matrix.rows[0].required_metrics = ['schema_gates'];
     const linked = await save('environment-study', {
       expected_revision: 3,

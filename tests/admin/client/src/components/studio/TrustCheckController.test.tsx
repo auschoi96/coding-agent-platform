@@ -151,6 +151,7 @@ function makeStudy(overrides: Partial<StudySpecRevision> = {}): StudySpecRevisio
     metrics: null,
     claims_matrix: {
       suite_name: 'envs/prod/suites/demo-suite.yaml',
+      sealed_suite_digest: 'c'.repeat(64),
       rows: Array.from({ length: 7 }, (_, i) => ({
         task_slug: 'case-' + i,
         claim_id: 'C1',
@@ -183,6 +184,9 @@ function makePrepareResponse(overrides: Partial<PrepareActionResponse['card']> =
     expires_at: '2026-12-12T01:00:00Z',
     card: {
       studio_once: true,
+      installed_release: 'a'.repeat(64),
+      installed_inputs_digest: 'b'.repeat(64),
+      task_count: 7,
       action_name: 'launch_known_answer',
       job_key: 'cap_known_answer',
       target_resource: 'cap_known_answer:42',
@@ -211,6 +215,7 @@ function makePrepareResponse(overrides: Partial<PrepareActionResponse['card']> =
         study_revision: 3,
         value_card_digest: DIGEST_CARD,
         study_lock_digest: DIGEST_LOCK,
+        study_suite_digest: 'c'.repeat(64),
         study_run_kind: 'calibration',
       },
       ...overrides,
@@ -266,7 +271,7 @@ const complete: StudioLaunchRecord = {
   kind: 'known_answer',
   status: 'succeeded',
   runId: '123',
-  grader: { state: 'eligible', tested: 14, falsePasses: 0, references: 7, upper: 0.232 },
+  grader: { state: 'eligible', tested: 14, falsePasses: 0, references: 7, upper: 0.232, suiteDigest: 'c'.repeat(64) },
 };
 const calibrationRun: StudioLaunchRecord = { kind: 'calibration', status: 'running', runId: '8881' };
 function runningCheck(overrides: Partial<NonNullable<StudioLaunchRecord['calibration']>> = {}): StudioLaunchRecord {
@@ -464,13 +469,35 @@ describe('TrustCheckController', () => {
       [
         {
           ...complete,
-          grader: { state: 'insufficient_controls', tested: 5, falsePasses: 0, references: 1, upper: 0.522 },
+          grader: {
+            state: 'insufficient_controls',
+            tested: 5,
+            falsePasses: 0,
+            references: 1,
+            upper: 0.522,
+            suiteDigest: 'c'.repeat(64),
+          },
         },
       ],
       true
     );
     try {
       expect(check.get('study-activity')?.textContent).toContain('at least 13');
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      expect(check.broker).not.toHaveBeenCalled();
+      expect(check.stage).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it('rejects stale known answers before staging a control or reviewing paid work', async () => {
+    const check = await guidedCheck(
+      [{ ...complete, grader: { ...complete.grader!, suiteDigest: 'e'.repeat(64) } }],
+      true
+    );
+    try {
+      expect(check.get('study-activity')?.textContent).toContain('does not match the installed tests');
       expect(check.get('launch-calibration-btn')).toBeUndefined();
       expect(check.broker).not.toHaveBeenCalled();
       expect(check.stage).not.toHaveBeenCalled();

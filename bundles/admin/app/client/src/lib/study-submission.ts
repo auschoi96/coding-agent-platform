@@ -320,8 +320,11 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
                     : 'Checking consistency across repeated attempts…'
                 : calibration || measurement || !known
                   ? null
-                  : (graderBlocker(known.grader, new Set(study.claims_matrix?.rows.map((r) => r.task_slug)).size) ??
-                    null);
+                  : (graderBlocker(
+                      known.grader,
+                      new Set(study.claims_matrix?.rows.map((r) => r.task_slug)).size,
+                      study.claims_matrix?.sealed_suite_digest
+                    ) ?? null);
 
   async function verify() {
     const signal = active.current?.signal;

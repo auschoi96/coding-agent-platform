@@ -289,6 +289,23 @@ def test_paused_preparation_is_an_explicit_stop_with_only_recorded_counts(
     assert "Proof run references · 56" in text and "passed" not in text
 
 
+def test_status_does_not_suggest_paid_calibration_with_different_cases(studies, capsys):
+    studies.row["claims_matrix"] = {"sealed_suite_digest": "3" * 64}
+    grader = {
+        "state": "eligible",
+        "tested": 30,
+        "falsePasses": 0,
+        "suiteDigest": "4" * 64,
+    }
+    studies.launches.append(
+        {"kind": "known_answer", "status": "succeeded", "runId": "41", "grader": grader}
+    )
+    text = run("status pilot", capsys).out
+    assert "does not match the sealed cases" in text and "eval calibrate" not in text
+    grader["suiteDigest"] = "3" * 64
+    assert "eval calibrate" in run("status pilot", capsys).out
+
+
 def test_known_answer_checks_executed_and_round_reports_are_not_scores(studies, capsys):
     studies.launches.extend(
         [

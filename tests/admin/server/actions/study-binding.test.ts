@@ -83,6 +83,7 @@ interface SealedFixture {
 
 function makeSealedStudy(
   overrides: {
+    caseSlugs?: string[];
     study_id?: string;
     revision_num?: number;
     status?: string;
@@ -120,7 +121,16 @@ function makeSealedStudy(
   const metrics: StudyMetricTemplateSpec[] = [];
   const claims_matrix: StudyClaimsMatrix = {
     suite_name: overrides.suite_name ?? DEFAULT_SUITE,
-    rows: [],
+    rows: (overrides.caseSlugs ?? (overrides.suite_name?.startsWith('envs/') ? ['orders'] : [])).map((task_slug) => ({
+      claim_id: 'claim-1',
+      task_slug,
+      origin: 'uploaded',
+      work_type: 'reports',
+      prompt_goal: 'Check the order totals.',
+      gating_reward_rule: 'accuracy == 1',
+      claims_covered: ['claim-1'],
+      report_only_metrics: [],
+    })),
   };
   const environment: StudyEnvironmentSpec = {
     mode: 'default_ubuntu',
@@ -209,6 +219,7 @@ function createStudyHarness(
     putStudioClaim?: ActionRoutesDeps['putStudioClaim'];
     readReaderFile?: ActionRoutesDeps['readReaderFile'];
     readSuiteBytes?: ActionRoutesDeps['readSuiteBytes'];
+    studyEvidence?: ActionRoutesDeps['studyEvidence'];
     installed?: ReturnType<typeof installedSuite>;
     onStart?: () => void;
     dailySpend?: number[];
@@ -365,6 +376,41 @@ function createStudyHarness(
   const confirmStore = opts.confirmStore ?? new ActionConfirmStore({ now: opts.now });
 
   registerActionRoutes(app, asUser, TEST_ENV, {
+    studyEvidence: opts.studyEvidence ?? {
+      installed: (matrix) => {
+        const expected = matrix.rows.map((r) => 'tasks/custom/' + r.task_slug);
+        if (installed.text !== installedSuite(expected).text) throw new Error('different tasks');
+        return Promise.resolve({
+          inputs: installed.record.inputs_digest,
+          release: installed.record.release,
+          suiteDigest: CAL_SUITE_DIGEST,
+        });
+      },
+      history: (studyId) => {
+        const sealed = opts.getStudy!()!;
+        return Promise.resolve({
+          studyId,
+          revision: sealed.revision_num,
+          valueCardDigest: sealed.value_card_digest,
+          studyLockDigest: sealed.study_lock_digest,
+          launches: [
+            {
+              kind: 'known_answer',
+              status: 'succeeded',
+              runId: '532',
+              grader: {
+                state: 'eligible',
+                tested: 14,
+                falsePasses: 0,
+                upper: 0.232,
+                references: sealed.claims_matrix.rows.length,
+                suiteDigest: CAL_SUITE_DIGEST,
+              },
+            },
+          ],
+        });
+      },
+    },
     putStudioClaim: opts.putStudioClaim,
     readReaderFile: opts.readReaderFile,
     readerModelEnabled: () => Promise.resolve(true),
@@ -921,12 +967,20 @@ describe('Once-only Studio launches', () => {
   ] as const)('Installed suite for %s', (_phase, action) => {
     function setup(onStart?: () => void) {
       const installed = installedSuite(['tasks/custom/first', 'tasks/custom/second']);
-      const sealed = makeSealedStudy({ suite_name: installed.suite });
+      const sealed = makeSealedStudy({ suite_name: installed.suite, caseSlugs: ['first', 'second'] });
       const { putStudioClaim } = storage();
       const h = createStudyHarness({ getStudy: () => sealed, getCalibration, putStudioClaim, installed, onStart });
       const review = () => h.callRoute(prepare, { ...action, params: { ...action.params, suite: installed.suite } });
       return { ...h, review, installed, putStudioClaim };
     }
+
+    it('refuses a changed suite before guided review even when the task count stays constant', async () => {
+      const h = setup();
+      Object.assign(h.installed, installedSuite(['tasks/custom/first', 'tasks/custom/other']));
+      expect(await h.review()).toMatchObject({ status: 409, body: { code: 'STUDY_PLAN_DRIFT' } });
+      expect(h.auditInserts).toHaveLength(0);
+      expect(h.runNowCalls).toHaveLength(0);
+    });
 
     it('signs the same installation and count shown on the card, without adding Job parameters', async () => {
       const h = setup();
@@ -1026,6 +1080,67 @@ describe('Once-only Studio launches', () => {
       expect(h.putStudioClaim).not.toHaveBeenCalled();
       expect(h.runNowCalls).toHaveLength(0);
     });
+  });
+
+  it('requires the installed task digest on the latest successful check at review and confirmation', async () => {
+    const installed = installedSuite();
+    const sealed = makeSealedStudy({ suite_name: installed.suite });
+    const studyId = sealed.study_id;
+    const request = { ...calibration, params: { ...calibration.params, suite: installed.suite } };
+    let observed = ALT_SUITE_DIGEST;
+    let current = CAL_SUITE_DIGEST;
+    const evidence: NonNullable<ActionRoutesDeps['studyEvidence']> = {
+      installed: () =>
+        Promise.resolve({
+          inputs: installed.record.inputs_digest,
+          release: installed.record.release,
+          suiteDigest: current,
+        }),
+      history: () =>
+        Promise.resolve({
+          studyId,
+          revision: sealed.revision_num,
+          valueCardDigest: sealed.value_card_digest,
+          studyLockDigest: sealed.study_lock_digest,
+          launches: [
+            {
+              kind: 'known_answer',
+              runId: '51',
+              status: 'succeeded',
+              grader: {
+                state: 'eligible',
+                tested: 14,
+                falsePasses: 0,
+                upper: 0.23,
+                references: 1,
+                suiteDigest: observed,
+              },
+            },
+          ],
+        }),
+    };
+    const h = createStudyHarness({ getStudy: () => sealed, installed, getCalibration, studyEvidence: evidence });
+    const blocked = { status: 409, body: { code: 'STUDY_PLAN_DRIFT' } };
+    expect(await h.callRoute(prepare, request)).toMatchObject(blocked);
+    observed = CAL_SUITE_DIGEST;
+    const prep = await h.callRoute(prepare, request);
+    expect(prep.status).toBe(200);
+    observed = ALT_SUITE_DIGEST;
+    expect(await h.callRoute(confirm, { confirm_token: prep.body.confirm_token })).toMatchObject(blocked);
+    // The new tasks have valid proofs, but neither the original calibration
+    // receipt nor the newer check can override a sealed task digest.
+    current = ALT_SUITE_DIGEST;
+    expect(
+      await h.callRoute(prepare, { ...measurement, params: { ...measurement.params, suite: installed.suite } })
+    ).toMatchObject(blocked);
+    sealed.claims_matrix.sealed_suite_digest = CAL_SUITE_DIGEST;
+    sealed.study_lock_digest = computeStudyLockDigest(sealed);
+    expect(await h.callRoute(prepare, request)).toMatchObject(blocked);
+    expect(await h.callRoute(prepare, { ...check, params: { ...check.params, suite: installed.suite } })).toMatchObject(
+      blocked
+    );
+    expect(h.auditInserts).toHaveLength(0);
+    expect(h.runNowCalls).toHaveLength(0);
   });
 
   it.each([
@@ -1276,7 +1391,7 @@ describe('Once-only Studio launches', () => {
         const binding = {
           ...f.binding,
           study_run_kind: measuring ? 'measurement' : 'calibration',
-          ...(measuring && { study_suite_digest: CAL_SUITE_DIGEST }),
+          study_suite_digest: CAL_SUITE_DIGEST,
         };
         const [signed] = sign.mock.calls[0];
         expect(signed.study_binding).toStrictEqual(binding);

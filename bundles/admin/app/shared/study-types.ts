@@ -269,6 +269,8 @@ export interface StudyLookup {
 
 export interface StudyClaimsMatrix {
   suite_name?: string | null;
+  /** Computed from the installed task trees at measurement lock. Never accepted from draft input. */
+  sealed_suite_digest?: string;
   /** Server-maintained origin of an editable recipe copy. Never a proof receipt. */
   reused_suite?: string;
   rows: StudyClaimsMatrixRow[];

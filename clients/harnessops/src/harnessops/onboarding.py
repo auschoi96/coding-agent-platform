@@ -134,6 +134,7 @@ def _grant(ws, principal, kind, name, required, *, forbidden=False, member_of=No
         not isinstance(data, dict)
         or data.get("next_page_token")
         or data.get("error_code")
+        or (data and not isinstance(data.get("privilege_assignments"), list))
     ):
         return None
     granted = set()
@@ -158,7 +159,9 @@ def _uc_checks(ws, report, catalog, principals, services, approvers=None):
     checks = [
         ("user", "schema", "cap_evals", "USE_SCHEMA"),
         ("user", "table", "cap_evals.study_specs_v1", "SELECT MODIFY"),
+        ("user", "table", "cap_evals.study_calibration_v1", "SELECT"),
         ("user", "volume", "cap_evals.upload_inbox", "READ_VOLUME WRITE_VOLUME"),
+        ("user", "volume", "cap_evals.study_config", "READ_VOLUME WRITE_VOLUME"),
         ("user", "schema", "cap_assistant", "USE_SCHEMA"),
         ("user", "table", "cap_assistant.assistant_sessions_v1", "SELECT MODIFY"),
         ("user", "schema", "cap_gateway", "USE_SCHEMA"),
@@ -167,12 +170,29 @@ def _uc_checks(ws, report, catalog, principals, services, approvers=None):
         ("user", "table", "cap_obs.change_approvals_v1", "SELECT MODIFY"),
         ("app", "schema", "cap_gateway", "USE_SCHEMA READ_METADATA"),
         ("cap-eval", "schema", "cap_evals", "USE_SCHEMA"),
+        ("cap-eval", "volume", "cap_evals.evals_code", "READ_VOLUME"),
+        ("cap-eval", "volume", "cap_evals.upload_inbox", "READ_VOLUME"),
+        ("cap-eval", "volume", "cap_evals.study_config", "READ_VOLUME"),
         ("cap-eval", "volume", "cap_evals.harbor_runs", "READ_VOLUME WRITE_VOLUME"),
-        ("cap-eval", "table", "cap_evals.harbor_trials", "SELECT MODIFY"),
+        ("cap-eval", "table", "cap_evals.study_specs_v1", "SELECT"),
         ("cap-eval", "schema", "cap_secrets", "USE_SCHEMA"),
         ("cap-eval", "secret", "cap_secrets.cap_trial_oauth", "READ_SECRET"),
         ("cap-trial", "schema", "cap_gateway", "USE_SCHEMA"),
     ]
+    # These are independent grants. A successful trial append proves nothing
+    # about the runner's ability to publish the corresponding gate or receipt.
+    results = [
+        ("table", "cap_evals." + name, "SELECT MODIFY")
+        for name in (
+            "harbor_trials",
+            "harbor_gate_results",
+            "harbor_gate_metric_results",
+            "harbor_quality",
+            "harbor_integrity",
+            "study_calibration_v1",
+        )
+    ]
+    checks.extend(("cap-eval", *entry) for entry in results)
     for role in ("user", "app", "cap-trial", "cap-eval"):
         checks.append((role, "catalog", "", "USE_CATALOG"))
     for name in sorted(services):
@@ -198,7 +218,7 @@ def _uc_checks(ws, report, catalog, principals, services, approvers=None):
             "Have the catalog owner verify this kit grant and its parent permissions.",
         )
     for kind, part, denied in (
-        ("table", "cap_evals.harbor_trials", "SELECT MODIFY"),
+        *results,
         ("volume", "cap_evals.harbor_runs", "READ_VOLUME WRITE_VOLUME"),
         ("secret", "cap_secrets.cap_trial_oauth", "READ_SECRET"),
     ):
@@ -297,7 +317,7 @@ def _warehouse_access(ws, principal):
     return None if any(e.group_name for e in acl) else False
 
 
-def _delegated(report, client, study):
+def _delegated(report, client, study, catalog):
     report.add("user", "App access and matching SQL identity", True)
     info = _try(lambda: client.get("/api/cc/studies"))
     report.add(
@@ -352,7 +372,7 @@ def _delegated(report, client, study):
         ]:
             if raw:
                 match = re.fullmatch(
-                    r"(?:openai|anthropic)/[a-zA-Z0-9_]+\.cap_gateway\.([a-z0-9_-]{1,63})",
+                    rf"(?:openai|anthropic)/{re.escape(catalog)}\.cap_gateway\.([a-z0-9_-]{{1,63}})",
                     raw,
                 )
                 if match:
@@ -373,6 +393,7 @@ def _delegated(report, client, study):
                 "study",
                 "Registered pair for this revision",
                 state in {"available", "approved"}
+                and access.get("studyId") == study
                 and access.get("revision") == saved["revision_num"]
                 if access
                 else None,
@@ -443,7 +464,7 @@ def _inspect(args, ws, report):
         raise CliError(
             "The app and profile no longer match. Check the workspace before continuing."
         )
-    services = _delegated(report, client, args.study)
+    services = _delegated(report, client, args.study, catalog)
     group = _try(lambda: _runner_group(ws, app, target))
     principals = {
         key: _principal(ws, report, key) for key in ("cap-eval", "cap-trial", "cap-ci")
@@ -495,12 +516,13 @@ def _inspect(args, ws, report):
             matched,
             "Verify the Job's run-as identity, trial binding and the app's runner permissions with the operator.",
         )
-    report.add(
-        "cap-trial",
-        "CAN_USE on the kit SQL warehouse",
-        _try(lambda: _warehouse_access(ws, principals["cap-trial"])),
-        "Verify direct and inherited warehouse use for the isolated trial identity.",
-    )
+    for role in ("cap-eval", "cap-trial"):
+        report.add(
+            role,
+            "CAN_USE on the kit SQL warehouse",
+            _try(lambda: _warehouse_access(ws, principals[role])),
+            f"Have the warehouse owner verify direct and inherited CAN_USE on cap-evals for {role}.",
+        )
     _uc_checks(
         ws,
         report,

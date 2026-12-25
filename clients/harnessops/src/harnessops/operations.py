@@ -75,7 +75,7 @@ def register(subparsers):
                 metavar="CASE",
                 help=(
                     "Verify only these cases after all cases are prepared or installed. "
-                    "Repeat for more cases. Review and submit the remainder separately."
+                    "Repeat for more cases. Resume interrupted proofs before reviewing new cases separately."
                     if name == "prove"
                     else "Select by case ID. Repeatable."
                 ),
@@ -434,6 +434,54 @@ def _review_task(client, snapshot, ref):
     return item
 
 
+def _proof_selection(snapshot, prepared, submitted, args):
+    """Keep corrections, the interrupted selection and new work distinct."""
+    previous = _latest(snapshot, "prove")
+    if previous and previous["status"] not in ("submitted", "failed", "cancelled"):
+        raise CliError(_UNCERTAIN)
+    pending = [name for name in prepared if name not in submitted]
+    outstanding = snapshot.get("resumableProofs", [])
+    _require(isinstance(outstanding, list))
+    resumable = set()
+    for raw in outstanding:
+        ref = _reference(raw)
+        name = ref["taskSlug"]
+        _require(
+            previous
+            and raw == ref == prepared.get(name)
+            and name in pending
+            and name not in resumable
+        )
+        resumable.add(name)
+    corrected = {
+        ref["taskSlug"]
+        for op in snapshot["operations"]
+        if op["command"] == "prepare" and op.get("corrects")
+        for ref in op["tasks"]
+        if ref == prepared.get(ref["taskSlug"]) and ref["taskSlug"] in pending
+    }
+    eligible = [
+        name
+        for name in pending
+        if not resumable or name in resumable or name in corrected
+    ]
+    if args.only and any(n in pending and n not in eligible for n in args.only):
+        raise CliError(
+            "Resume the interrupted proof first. Review new cases separately with eval prove --preview."
+        )
+    # Offer the corrected copies first by default. A user's explicit --case
+    # list still selects exactly those eligible packages, with no additions.
+    if corrected and not args.only:
+        eligible = [name for name in eligible if name in corrected]
+    names = _selected(eligible, args)
+    resume = None
+    if previous and (
+        previous["status"] in ("failed", "cancelled") or resumable.intersection(names)
+    ):
+        resume = previous
+    return [prepared[n] for n in names], resume, [n for n in pending if n not in names]
+
+
 def prove(args, client):
     snapshot = client.get(path_for(args.study_id) + "/experience")
     study, prepared, submitted = _receipts(snapshot, args.study_id)
@@ -447,28 +495,7 @@ def prove(args, client):
             raise CliError(
                 f"Finish preparing {len(missing)} remaining cases before submitting any proof. Use eval prepare."
             )
-    previous = _latest(snapshot, "prove")
-    if previous and previous["status"] == "reconcile":
-        raise CliError(_UNCERTAIN)
-    names = _selected([n for n in prepared if n not in submitted], args)
-    tasks = [prepared[n] for n in names]
-    # A submitted correction can be newer than the interrupted request.
-    # Use the server's exact outstanding inputs only to choose the resume
-    # anchor. Never add anything to the user's reviewed selection.
-    outstanding = snapshot.get("resumableProofs", [])
-    _require(isinstance(outstanding, list))
-    for ref in outstanding:
-        _require(
-            previous
-            and _reference(ref) == prepared.get(ref["taskSlug"])
-            and ref["taskSlug"] not in submitted
-        )
-    resume = None
-    if previous and (
-        previous["status"] in ("failed", "cancelled")
-        or any(task in outstanding for task in tasks)
-    ):
-        resume = previous
+    tasks, resume, deferred = _proof_selection(snapshot, prepared, submitted, args)
     if any(_review_task(client, snapshot, ref).get("unobservable") for ref in tasks):
         raise CliError(
             "A case has no observable result. Correct the case before proof."
@@ -479,9 +506,17 @@ def prove(args, client):
         {
             **_approval(study),
             "cases": tasks,
+            **(
+                {
+                    "deferredCases": deferred,
+                    "nextReview": f"eval prove {args.study_id} --preview",
+                }
+                if deferred
+                else {}
+            ),
             "inspection": "Review individual files with eval cases --case ID.",
         },
-        "prove " + str(len(names)) + " cases",
+        "prove " + str(len(tasks)) + " cases",
     )
     if pause:
         return pause

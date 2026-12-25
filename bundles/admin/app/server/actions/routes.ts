@@ -24,7 +24,9 @@ import { makeDefaultTaskVolumePutter } from '../tasks-staging';
 import { readVolumeStreamBounded } from '../volume-stream';
 import { readerSource } from '../studio-readers';
 import { assertStudioSuiteReady } from '../studio-suites';
-import { ActionRefused, createActionBroker, type SubagentsDirEntry } from './broker';
+import { ActionRefused, createActionBroker, type SubagentsDirEntry, type StudyEvidence } from './broker';
+import { readStudioLaunchHistory } from '../studio-launch-history';
+import { verifyInstalledLookups } from '../assistant/studio-discovery';
 import { ActionConfirmStore } from './confirm';
 import { createGateResultsFreshHandler, RateLimitRefused, type UncachedGateResultsQuery } from './gate-results-fresh';
 import { createRejudgeHandler } from './rejudge';
@@ -32,6 +34,7 @@ import { createRejudgeHandler } from './rejudge';
 export const ACTIONS_CSRF_HEADER = 'x-cap-request';
 
 export interface ActionRoutesDeps {
+  studyEvidence?: StudyEvidence;
   readReaderFile?: import('../studio-readers').ReadReaderFile;
   readerModelEnabled?: import('../studio-readers').ReaderSource['enabled'];
   assertSuiteReady?: typeof assertStudioSuiteReady;
@@ -137,6 +140,24 @@ export function registerActionRoutes(
       asUser(req, () => readVolumeStreamBounded(path, limit))
     );
 
+  const evidenceFor = (req: Request): StudyEvidence =>
+    deps.studyEvidence ?? {
+      installed: (matrix, ontology, metrics, executables) =>
+        verifyInstalledLookups(
+          {
+            ...env,
+            apiCall: oboApiFor(req),
+            readVolumeFileBytesObo: (path, limit) => asUser(req, () => readVolumeStreamBounded(path, limit)),
+          },
+          matrix,
+          ontology,
+          metrics,
+          executables,
+          true
+        ),
+      history: (id) => readStudioLaunchHistory(req, asUser, env, id, { spApiCall, oboRunSql: rawSqlRunner }),
+    };
+
   const send = async (res: Response, statusOnOk: number, fn: () => Promise<unknown>): Promise<void> => {
     try {
       const body = await fn();
@@ -186,7 +207,14 @@ export function registerActionRoutes(
   app.post('/api/cc/actions/prepare', (req, res) =>
     send(res, 200, async () => {
       checkCsrfAndJson(req);
-      return broker.prepareLaunchEval(oboSqlFor(req), req.body, oboApiFor(req), checkSuiteFor(req), readersFor(req));
+      return broker.prepareLaunchEval(
+        oboSqlFor(req),
+        req.body,
+        oboApiFor(req),
+        checkSuiteFor(req),
+        readersFor(req),
+        evidenceFor(req)
+      );
     })
   );
 
@@ -203,7 +231,8 @@ export function registerActionRoutes(
             return put(path, bytes, { overwrite: false });
           }),
         checkSuiteFor(req),
-        readersFor(req)
+        readersFor(req),
+        evidenceFor(req)
       );
     })
   );

@@ -17,6 +17,13 @@ _HARBOR = "evals/harbor"
 _SLUG = r"[a-z0-9][a-z0-9_-]{0,63}"
 _SHA = r"[0-9a-f]{64}"
 _PROOF = r"proof-[0-9a-f]{20}-[0-9a-f]{32}"
+_MAX_CASES = 25
+# server/assistant/study-task-files.ts and server/changes.ts. A generated
+# case has 12 fixed files, up to 12 starters and one added proof receipt.
+_MAX_MANIFEST_FILES = _MAX_CASES * (12 + 12 + 1) + 2  # suite and optional profile
+_MAX_TASK_FILES = 128  # server/tasks-staging.ts
+_MAX_JOB_BYTES = 10_000
+_PREVIEW_FILES = 50
 _ACTIVE = {"QUEUED", "PENDING", "RUNNING", "BLOCKED", "TERMINATING", "WAITING"}
 _CHANGED = "The study, installed inputs or reviewed change moved. Refresh and review this revision again."
 _SCOPE = "This change does not match the study's proven tasks and targeted suite. Review it in Change sets."
@@ -139,7 +146,7 @@ def _change_id(study, prepared):
 
 def _validate_refs(rows, prepared, submitted):
     _require(isinstance(prepared, dict) and isinstance(submitted, dict), _PROOFS)
-    _require(len(prepared) <= 25 and submitted.keys() <= prepared.keys() <= rows.keys(), _PROOFS)
+    _require(len(prepared) <= _MAX_CASES and submitted.keys() <= prepared.keys() <= rows.keys(), _PROOFS)
     for slug, task in prepared.items():
         _require(
             isinstance(task, dict)
@@ -282,11 +289,19 @@ def _staged(client, repos, prepared, submitted):
     entries = _records(listing.get("tasks"), _PROOFS)
     outcomes = {}
     used = set()
+    known_files = 0
     for slug, task in prepared.items():
         sid = task["stagingId"]
         matches = [t for t in entries if t.get("stagingId") == sid]
         _require(len(matches) == 1, _PROOFS)
         item = matches[0]
+        # After an app restart this count can be unknown. The signed preview
+        # always has the full count, including non-editable verifier files.
+        count = item.get("fileCount")
+        if count is not None:
+            _require(_run(count) and count <= _MAX_TASK_FILES, _PROOFS)
+            known_files += count
+            _check_file_budget(known_files, len(prepared))
         repo = item.get("suggestedRepo")
         _require(
             repo in repos
@@ -464,7 +479,10 @@ def _manifest(client, card, change, prepared, submitted, installed, rows):
     # Drafting consumes the uploads. Check the governed proof receipts, which
     # the draft Job wrote *after* adding proof_status to each task.toml.
     files = change.get("files")
-    _require(isinstance(files, list) and 0 < len(files) < 500 and len(set(files)) == len(files), _SCOPE)
+    _require(
+        isinstance(files, list) and 0 < len(files) <= _MAX_MANIFEST_FILES and len(set(files)) == len(files),
+        _SCOPE,
+    )
     for path in files:
         _require(
             isinstance(path, str)
@@ -493,22 +511,31 @@ def _manifest(client, card, change, prepared, submitted, installed, rows):
         document.get("changeId") == card["changeId"] and len(entries) == len(files) and by_path.keys() == set(files),
         _SCOPE,
     )
-    _require(document.get("truncatedFileList") is (len(files) > 50), _SCOPE)
+    _require(document.get("truncatedFileList") is (len(files) > _PREVIEW_FILES), _SCOPE)
     _check_members(by_path[suite], installed | {f"tasks/{repo}/{s}" for s in prepared})
     for index, f in enumerate(entries):
         # All hashes remain in change.json beyond the 50-file content preview.
         # Only the plan and apply Jobs can verify every byte against the manifest.
-        skipped = index >= 50 and document.get("truncatedFileList") is True and f.get("truncated") is True
+        skipped = index >= _PREVIEW_FILES
         _require(
             f.get("op") in (("add", "modify") if f["path"] in (suite, profile) else ("add",))
             and _matches(_SHA, f.get("sha256"))
             and f.get("mode") in ("100644", "100755")
             and f.get("integrityMismatch") is False
             and f.get("binary") is False
-            and (f.get("verified") is True or skipped)
+            and (
+                f.get("verified") is False and f.get("truncated") is True and f.get("content") is None
+                if skipped
+                else f.get("verified") is True
+            )
             and (not f.get("refusedReason") or f.get("truncated") is True),
             _SCOPE,
         )
+    digest = _digest(sorted((f["path"], f["op"], f["mode"], f["sha256"]) for f in entries))
+    # Older services silently stop at 500 paths. At that boundary and
+    # beyond, require the explicit complete manifest commitment.
+    if len(files) >= 500 or "manifestDigest" in change:
+        _require(change.get("manifestDigest") == digest, _SCOPE)
     tomls = {s: by_path[root + "task.toml"] for s, root in roots.items()}
     checksums = {}
     for slug, path in receipts.items():
@@ -533,13 +560,13 @@ def _manifest(client, card, change, prepared, submitted, installed, rows):
         _require(_harbor_checksum(hashes) == prepared[slug]["taskChecksum"], _PROOFS)
     card["manifestOnlyFiles"] = sum(f.get("truncated") is True for f in entries)
     card["adoptedChecksums"] = checksums
-    card["manifestDigest"] = _digest(sorted((f["path"], f["op"], f["mode"], f["sha256"]) for f in entries))
+    card["manifestDigest"] = digest
     card["inputChanges"] = sorted(f"{f['op']} {f['path']}" for f in entries)
 
 
 def _change(client, key):
     try:
-        return client.get(f"{_API}/change-sets/{key}")
+        return client.get(f"{_API}/change-sets/{key}", params={"studioReview": "1"})
     except CliError as error:
         if getattr(error, "status", None) != 404:
             raise
@@ -866,6 +893,10 @@ def _snapshot(client, name, draft_run, expected=None):
         elif card["missingCases"] or any(o != "passed" for o in outcomes.values()):
             state, action = "awaiting_proofs", None
         else:
+            _require(
+                _job_parameter_bytes(card) <= _MAX_JOB_BYTES,
+                "Draft Job parameters exceed 10,000 UTF-8 bytes. Review batch size and names before drafting.",
+            )
             state, action = "verified", "draft"
     else:
         _require(not card["missingCases"], _SUITE)
@@ -915,6 +946,50 @@ def _draft_body(card):
     }
 
 
+def _check_file_budget(task_files, count):
+    _require(
+        task_files + count + 2 <= _MAX_MANIFEST_FILES,
+        f"Draft could exceed the {_MAX_MANIFEST_FILES}-file Studio review limit. Check the staged cases.",
+    )
+
+
+def _job_parameter_bytes(card):
+    """Size the compact import with the nested JSON escaping used by benchmarkJobParameters."""
+
+    def compact(value):
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+    # The app resolves the release and file digests. Fixed-width placeholders
+    # suffice for sizing only. No manifest or user hash is sent by the CLI.
+    edits = {
+        "mode": "import_task",
+        "staging_user_hash": "0" * 16,
+        "tasks": [
+            {
+                "staging_id": task["stagingId"],
+                "task_repo": card["taskRepo"],
+                "task_slug": task["taskSlug"],
+                "manifest_digest": "0" * 64,
+                "overwrite_task": False,
+                "proof_id": task["proofId"],
+                "suite_name": card["suiteName"],
+                "work_type": task["workType"].strip(),
+            }
+            for task in card["tasks"]
+        ],
+    }
+    params = {
+        "action": "draft_benchmark_task",
+        "change_id": card["changeId"],
+        "base_release": "0" * 64,
+        "installed_digest": card["installInputsDigest"],
+        "edits_json": compact(edits),
+        "note": _note(card),
+        "by": card["user"],
+    }
+    return len(compact(params).encode("utf-8"))
+
+
 def _preview(card, proposal):
     problem = "The change preview does not match the proven tests, suite or installed inputs. Draft stopped."
     tasks = card["tasks"]
@@ -960,6 +1035,7 @@ def _preview(card, proposal):
         additions.add(("add", f"{_HARBOR}/tasks/{name}", name))
         additions.add(("add_unique", f"{_HARBOR}/{card['suitePath']}", f"tasks/{name}"))
     changes = []
+    task_files = 0
     for line in lines:
         match = (line.get("op"), line.get("file"), line.get("newValue"))
         _require(
@@ -970,14 +1046,20 @@ def _preview(card, proposal):
             and (line["op"] == "add" or line.get("path") == "tasks"),
             problem,
         )
+        if line["op"] == "add":
+            count = re.fullmatch(r"([1-9][0-9]{0,2}) UTF-8 text files \([0-9]{1,7} B\)", line.get("path") or "")
+            _require(count and int(count[1]) <= _MAX_TASK_FILES, problem)
+            task_files += int(count[1])
         additions.remove(match)
         changes.append({"op": line["op"], "file": line["file"], "value": line["newValue"]})
     _require(not additions, problem)
+    _check_file_budget(task_files, len(tasks))
     _require(_timestamp(proposal.get("expiresAt")) > time.time(), "The draft preview expired. Review it again.")
     return {
         "baseRelease": proposal["baseRelease"],
         "expiresAt": proposal["expiresAt"],
         "overwriteTasks": False,
+        "stagedFiles": task_files,
         "accessChanges": [],
         "inputChanges": changes,
     }

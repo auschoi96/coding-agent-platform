@@ -322,7 +322,7 @@ class Service:
             "result": "SUCCESS",
         }
         self.suites["installInputsDigest"] = NEW
-        self.populate(["north", "south"])
+        self.populate(list(self.installed))
 
     def get(self, path, params=None):
         self.reads.append((path, params))
@@ -1047,6 +1047,243 @@ def test_complete_input_diff_still_required_beyond_the_50_file_preview(install_c
     with pytest.raises(CliError):
         invoke("approve")
     assert not service.posts
+
+
+def _manifest_digest(files):
+    payload = sorted([entry[k] for k in ("path", "op", "mode", "sha256")] for entry in files)
+    return digest(json.dumps(payload, separators=(",", ":")))
+
+
+def _studio_batch(service, monkeypatch, count=502):
+    """Model the sorted kit output for 25 cases, including the 50-file display cap."""
+    slugs = [f"check-region-{i:02d}" for i in range(1, 26)]
+    fixed = (
+        "environment/Dockerfile",
+        "instruction.md",
+        "solution/solve.sh",
+        "solution/weak.sh",
+        "tests/test.sh",
+        "tests/verify.sh",
+        "tests/run_tests.py",
+        "tests/expected_tests.json",
+        "tests/metrics.json",
+        "tests/hidden/checks/__init__.py",
+        "tests/hidden/checks/test_task.py",
+    )
+    # One task.toml and one proof per case, plus the suite and profile.
+    starters, extra = divmod(count - 2 - len(slugs) * (len(fixed) + 2), len(slugs))
+    row = service.study["claims_matrix"]["rows"][0]
+    service.study["claims_matrix"]["rows"] = [{**row, "task_slug": slug, "work_type": "forecast"} for slug in slugs]
+    verdict = service.verdicts[1]
+    installed = service.installed["north"]
+    service.prepared, service.submitted, service.verdicts, service.installed = {}, {}, {}, {}
+    service.staged, service.staged_files, service.history = [], {}, []
+    suite = "tasks:\n" + "".join(f'- path: "tasks/{REPO}/{slug}"\n' for slug in slugs)
+    service.files = [file(SUITE, suite), file(SUITE[:-5] + ".profile.yaml", "anchors: []")]
+    service.preview["diffLines"] = []
+    for i, slug in enumerate(slugs, 1):
+        name = f"{REPO}/{slug}"
+        root = "tasks/" + name
+        toml = f'[task]\nname = "{name}"\n[metadata]\nsource_kind = "study-plan"\n'
+        paths = [*fixed, *(f"environment/base/data_{n}.csv" for n in range(starters + (i <= extra)))]
+        hashes = {p: digest("private fixture") for p in paths}
+        original = install._harbor_checksum({**hashes, "task.toml": digest(toml)})
+        proven = toml + 'proof_status = "proven"\n'
+        adopted = install._harbor_checksum({**hashes, "task.toml": digest(proven)})
+        sid = f"stg-{i:024d}"
+        proof = "proof-" + "b" * 20 + f"-{i:032d}"
+        task = {"taskSlug": slug, "stagingId": sid, "taskChecksum": original}
+        service.prepared[slug] = task
+        service.submitted[slug] = {**task, "proofId": proof, "run": i}
+        service.staged.append(
+            {**task, "suggestedRepo": REPO, "suggestedSlug": slug, "taskName": name, "fileCount": len(paths) + 1}
+        )
+        service.staged_files[sid] = {**task, "studioGenerated": True, "files": [{"content": "private fixture"}]}
+        service.verdicts[i] = {
+            **verdict,
+            "run": i,
+            "generateSummary": {
+                **verdict["generateSummary"],
+                "genId": proof,
+                "taskSlug": slug,
+            },
+        }
+        service.history.append(
+            {**task, "proofId": proof, "run": i, "proofPassed": True, "state": "TERMINATED", "result": "SUCCESS"}
+        )
+        service.installed[slug] = {
+            **installed,
+            "taskSlug": slug,
+            "taskName": name,
+            "taskRelPath": root,
+            "taskChecksum": adopted,
+        }
+        receipt = {
+            "schema_version": 1,
+            "task_repo": REPO,
+            "task_slug": slug,
+            "task_checksum": adopted,
+            "proof_id": proof,
+            "oracle_passed": True,
+            "nop_failed": True,
+            "proven_at": iso(-300),
+        }
+        service.files.append(file(f"envs/prod/proofs/{name}.json", json.dumps(receipt)))
+        service.files.append(file(root + "/task.toml", proven))
+        service.files.extend(file(root + "/" + p, "private fixture") for p in paths)
+        service.preview["diffLines"].extend(
+            [
+                {
+                    "op": "add",
+                    "file": "evals/harbor/" + root,
+                    "oldValue": None,
+                    "newValue": name,
+                    "accessImpact": False,
+                    "path": f"{len(paths) + 1} UTF-8 text files (2048 B)",
+                },
+                {
+                    "op": "add_unique",
+                    "file": "evals/harbor/" + SUITE,
+                    "oldValue": None,
+                    "newValue": root,
+                    "accessImpact": False,
+                    "path": "tasks",
+                },
+            ]
+        )
+    service.files.sort(key=lambda f: f["path"])
+    assert len(service.files) == count
+    for f in service.files[50:]:
+        f.update(content=None, truncated=True, verified=False, refusedReason="File preview limit.")
+    key = install._change_id(service.study, service.prepared)
+    monkeypatch.setitem(globals(), "CHANGE", key)
+    monkeypatch.setitem(globals(), "BASE", f"/api/cc/change-sets/{key}")
+    service.preview.update(changeId=key)
+    service.preview["params"].update(changeId=key, taskSlug=slugs[0], batchTaskCount=25)
+    draft = service.drafted
+
+    def complete_detail():
+        draft()
+        service.detail["change"]["manifestDigest"] = _manifest_digest(service.files)
+
+    monkeypatch.setattr(service, "drafted", complete_detail)
+
+
+@pytest.mark.parametrize("count", [499, 500, 501, 502, 627])
+def test_complete_studio_install_through_the_manifest_boundary(install_cli, monkeypatch, capsys, count):
+    service, invoke = install_cli
+    _studio_batch(service, monkeypatch, count)
+    assert invoke("draft")["state"] == "submitted"
+    assert not service.staged
+    assert service.prompts[0][1]["stagedFiles"] == count - 27
+    status = invoke("status")
+    assert (BASE, {"studioReview": "1"}) in service.reads
+    assert status["nextStep"] == "plan"
+    assert status["manifestOnlyFiles"] == count - 50
+    assert status["manifestDigest"] == _manifest_digest(service.files)
+    assert len(status["inputChanges"]) == count
+    assert len(status["adoptedChecksums"]) == 25
+    assert invoke("plan")["run"] == 11
+    assert invoke("approve")["state"] == "approved"
+    assert invoke("apply")["run"] == 12
+    assert invoke("status")["state"] == "applied"
+    assert len(service.posts) == 5
+    public = capsys.readouterr().err + json.dumps([service.prompts, status])
+    assert "private fixture" not in public and "opaque-proposal" not in public
+
+
+@pytest.mark.parametrize("count", [500, 502, 627])
+def test_clipped_legacy_summary_never_authorizes_a_large_install(install_cli, monkeypatch, count):
+    service, invoke = install_cli
+    _studio_batch(service, monkeypatch, count)
+    service.drafted()
+    change = service.detail["change"]
+    del change["manifestDigest"]
+    del change["files"][500:]
+    with pytest.raises(CliError):
+        invoke("plan")
+    assert not service.prompts and not service.posts
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda c: c.detail["change"].update(manifestDigest=OLD),
+        lambda c: c.detail["change"]["files"].pop(),
+        lambda c: c.files.pop(),
+        lambda c: c.files[-1].update(sha256=NEW),
+        lambda c: c.files[-1].update(mode="100755"),
+        lambda c: c.files[-1].update(path=c.files[-2]["path"]),
+        lambda c: c.files[-1].update(content="private unexpected contents"),
+        lambda c: c.files[-1].update(integrityMismatch=True),
+        lambda c: c.files[-1].update(truncated=False),
+        lambda c: c.files[24].update(verified=False),
+        lambda c: c.detail["plan"]["flags"].pop(),
+        lambda c: c.detail["plan"]["flags"].__setitem__(-1, c.detail["plan"]["flags"][0]),
+    ],
+)
+def test_complete_review_cannot_ignore_a_missing_or_mismatched_tail(install_cli, monkeypatch, mutation):
+    service, invoke = install_cli
+    _studio_batch(service, monkeypatch)
+    service.planned()
+    mutation(service)
+    with pytest.raises(CliError):
+        invoke("approve")
+    assert not service.prompts and not service.posts
+
+
+def test_self_consistent_manifest_still_requires_all_proof_checksums(install_cli, monkeypatch):
+    service, invoke = install_cli
+    _studio_batch(service, monkeypatch)
+    service.drafted()
+    service.files[-1]["sha256"] = NEW
+    service.detail["change"]["manifestDigest"] = _manifest_digest(service.files)
+    with pytest.raises(CliError, match="proof receipts"):
+        invoke("plan")
+    assert not service.posts
+
+
+@pytest.mark.parametrize("cold", [False, True])
+def test_overflow_cannot_consume_staging_even_when_cache_omits_counts(install_cli, monkeypatch, cold):
+    service, invoke = install_cli
+    _studio_batch(service, monkeypatch, 628)
+    if cold:
+        for task in service.staged:
+            task["fileCount"] = None
+    with pytest.raises(CliError, match="627-file"):
+        invoke("draft")
+    assert len(service.staged) == 25 and not service.prompts
+    assert [post[0] for post in service.posts] == ([PREVIEW] if cold else [])
+    service.drafted()
+    with pytest.raises(CliError):
+        invoke("plan")
+    assert [post[0] for post in service.posts] == ([PREVIEW] if cold else [])
+
+
+@pytest.mark.parametrize("text", [None, "unknown", "0 UTF-8 text files (0 B)", "129 UTF-8 text files (512 B)"])
+def test_signed_preview_requires_a_bounded_file_count(install_cli, text):
+    service, invoke = install_cli
+    service.preview["diffLines"][0]["path"] = text
+    with pytest.raises(CliError):
+        invoke("draft")
+    assert not service.prompts and [post[0] for post in service.posts] == [PREVIEW]
+
+
+def test_full_job_parameters_include_nested_json_escaping_and_exact_utf8_limit(install_cli, monkeypatch):
+    service, invoke = install_cli
+    _studio_batch(service, monkeypatch)
+    card = invoke("status")
+    # Same inputs and actual serialized byte counts as server/draft.test.ts.
+    assert install._job_parameter_bytes({**card, "user": "alice@example.com"}) == 9708
+    assert install._job_parameter_bytes({**card, "user": "alicé@example.com"}) == 9709
+    rows = service.study["claims_matrix"]["rows"]
+    for i, row in enumerate(rows):
+        row["work_type"] = "x" * (20 if i < 13 else 19)
+    assert install._job_parameter_bytes(invoke("status")) == 10_000
+    rows[-1]["work_type"] += "x"
+    with pytest.raises(CliError, match="10,000"):
+        invoke("draft")
+    assert not service.prompts and not service.posts and len(service.staged) == 25
 
 
 @pytest.mark.parametrize(

@@ -424,9 +424,56 @@ function dispatchSnapshot(study: StudySpecRevision, signal: AbortSignal) {
   return withStudioReadDeadline(signal, (readSignal) => request<StudioExperienceResponse>(path, readSignal));
 }
 
+// A correction has a new package identity. It can be reviewed separately
+// even while the original selection still has untouched cases. Never infer
+// that an unsubmitted package was part of the interrupted request.
+export function proofSelection(
+  data: StudioExperienceResponse,
+  { prepared, submitted }: ReturnType<typeof taskReceipts>,
+  tasks: readonly StudioTaskReference[]
+) {
+  const previous = data.operations.find((op) => op.command === 'prove');
+  const outstanding = data.resumableProofs === undefined ? [] : data.resumableProofs;
+  if (!Array.isArray(outstanding)) throw new Error(uncertain);
+  const resumable = new Set<string>();
+  for (const ref of outstanding) {
+    if (!ref || typeof ref !== 'object') throw new Error(uncertain);
+    const current = prepared.get(ref.taskSlug);
+    if (
+      !previous ||
+      !current ||
+      !/^stg-[0-9a-f]{24}$/.test(ref.stagingId) ||
+      !/^[0-9a-f]{64}$/.test(ref.taskChecksum) ||
+      !sameStudioTask(current.ref, ref) ||
+      Object.keys(ref).length !== 3 ||
+      submitted.has(ref.taskSlug) ||
+      resumable.has(ref.taskSlug)
+    )
+      throw new Error(uncertain);
+    resumable.add(ref.taskSlug);
+  }
+  const pending = tasks.filter((t) => !submitted.has(t.taskSlug));
+  const corrected = pending.filter((t) => prepared.get(t.taskSlug)?.op.corrects);
+  const selected = corrected.length ? corrected : pending.filter((t) => !resumable.size || resumable.has(t.taskSlug));
+  const deferred = pending.filter((t) => !selected.includes(t));
+  if (deferred.length && !selected.length) throw new Error(uncertain);
+  const resumeFrom =
+    previous && (['cancelled', 'failed'].includes(previous.status) || selected.some((t) => resumable.has(t.taskSlug)))
+      ? previous.operationId
+      : undefined;
+  return { selected, deferred, resumeFrom, previous };
+}
+
+// The suite validates the entire benchmark, including the cases held for a
+// separate click. Pin the displayed group through that preflight. Never send
+// this client-only field to the operations API.
+export type ReviewedProofTask = StudioTaskReference & {
+  proofReview?: { selected: boolean; previous?: string; onAccepted: (op: StudioOperation) => void };
+};
+
 export async function proveBatch(
   study: StudySpecRevision,
-  tasks: StudioTaskReference[],
+  tasks: ReviewedProofTask[],
   signal: AbortSignal,
   onProgress?: (count: number) => void,
   onDispatch?: (operation: StudioOperation) => void
@@ -436,21 +483,38 @@ export async function proveBatch(
   const data = await dispatchSnapshot(study, signal);
   const { submitted, prepared } = taskReceipts(study, data);
   if (
+    new Set(tasks.map((t) => t.taskSlug)).size !== tasks.length ||
     tasks.some((t) => {
       const current = prepared.get(t.taskSlug);
-      return current && !sameStudioTask(current.ref, t);
+      const proof = submitted.get(t.taskSlug);
+      return (current && !sameStudioTask(current.ref, t)) || (proof && !sameStudioTask(proof, t));
     })
   )
     throw new Error(uncertain);
-  const remaining = tasks.filter((t) => !submitted.has(t.taskSlug));
-  const previous = data.operations.find((op) => op.command === 'prove');
+  const { selected: remaining, deferred, resumeFrom, previous } = proofSelection(data, { submitted, prepared }, tasks);
+  for (const task of tasks) {
+    if (
+      task.proofReview &&
+      (task.proofReview.previous !== previous?.operationId ||
+        task.proofReview.selected !== remaining.includes(task) ||
+        !prepared.has(task.taskSlug))
+    )
+      throw new Error(uncertain);
+  }
   if (remaining.length) {
-    if (previous && ['running', 'reconcile'].includes(previous.status)) throw new Error(uncertain);
-    const resume = previous && ['cancelled', 'failed'].includes(previous.status) ? previous.operationId : undefined;
+    if (
+      data.operations.some((op) => op.status === 'running') ||
+      (previous && !['failed', 'cancelled', 'submitted'].includes(previous.status))
+    )
+      throw new Error(uncertain);
     signal.throwIfAborted();
-    let op = await startOperation(study, { kind: 'prove', tasks: remaining }, resume, signal);
+    const inputs = remaining.map(({ taskSlug, stagingId, taskChecksum }) => ({ taskSlug, stagingId, taskChecksum }));
+    let op = await startOperation(study, { kind: 'prove', tasks: inputs }, resumeFrom, signal);
     // Pin the accepted claim before the first fallible observation.
     onDispatch?.(op);
+    // For a split selection, Studio takes over observation by operation ID.
+    // A stale read cannot reopen the original group or authorize the next one.
+    if (deferred.length) tasks[0].proofReview?.onAccepted(op);
     // The ordered dispatch can exceed a browser request timeout. Observe the
     // same claim until it finishes. No poll or refresh submits another Job.
     let staleReads = 0;
@@ -488,19 +552,21 @@ export async function proveBatch(
     if (op.status !== 'submitted') throw new Error(uncertain);
     for (const ref of op.tasks) if ('run' in ref) submitted.set(ref.taskSlug, ref);
   }
-  return tasks.map((task) => {
-    const proof = submitted.get(task.taskSlug);
-    if (
-      !proof ||
-      proof.stagingId !== task.stagingId ||
-      proof.taskChecksum !== task.taskChecksum ||
-      !Number.isSafeInteger(proof.run) ||
-      proof.run < 1 ||
-      !/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/.test(proof.proofId)
-    )
-      throw new Error(uncertain);
-    return proof;
-  });
+  return tasks
+    .filter((task) => !deferred.includes(task))
+    .map((task) => {
+      const proof = submitted.get(task.taskSlug);
+      if (
+        !proof ||
+        proof.stagingId !== task.stagingId ||
+        proof.taskChecksum !== task.taskChecksum ||
+        !Number.isSafeInteger(proof.run) ||
+        proof.run < 1 ||
+        !/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/.test(proof.proofId)
+      )
+        throw new Error(uncertain);
+      return proof;
+    });
 }
 
 // The draft Job consumes staged files. Derive the same lookup key from the

@@ -60,7 +60,7 @@ def _history(client, root, study):
     return prior
 
 
-def _check_history(client, root, study, preview):
+def _check_history(client, root, study, preview, suite_digest=None):
     kind = preview["kind"]
     prior = _history(client, root, study)
     seen = set()
@@ -81,6 +81,11 @@ def _check_history(client, root, study, preview):
             )
         if kind == "calibration" and row["kind"] == "known_answer":
             check = row.get("grader") or {}
+            if suite_digest and check.get("suiteDigest") != suite_digest:
+                raise CliError(
+                    "The known-answer check does not match the installed cases. "
+                    "Reuse the setup in a new study and verify the current benchmark."
+                )
             if check.get("state") == "insufficient_controls":
                 raise CliError(
                     "Too few scored negative controls. At least 13 are required even with zero false passes."
@@ -335,15 +340,26 @@ def launch(args, client):
             params.get("study_run_kind") == kind
             and params.get("attempts") == study["arms_plan"]["attempts"]
         )
+    suite_digest = None
     if params["suite"].startswith("envs/"):
         installed = detail.get("benchmark") or {}
+        suite_digest = installed.get("suiteDigest")
+        locked = study["claims_matrix"].get("sealed_suite_digest", suite_digest)
+        if (
+            not isinstance(suite_digest, str)
+            or not _HEX.fullmatch(suite_digest)
+            or locked != suite_digest
+        ):
+            raise CliError(
+                "The installed tests changed or cannot be verified. Review the benchmark before launching."
+            )
         names = [r["task_slug"] for r in study["claims_matrix"]["rows"]]
         _require(
             installed.get("state") == "ready"
             and preview["cases"] == len(names) > 0
             and sorted(installed.get("installed", [])) == sorted(names)
         )
-    history = _check_history(client, root, study, preview)
+    history = _check_history(client, root, study, preview, suite_digest)
     if preview.get("control"):
         _require(kind == "calibration")
         pause = _stage_control(args, client, root, study, preview["control"], params)
@@ -355,6 +371,7 @@ def launch(args, client):
         _require(
             installed.get("inputsDigest") == card.get("installed_inputs_digest")
             and installed.get("release") == card.get("installed_release")
+            and suite_digest == card["study_binding"].get("study_suite_digest")
         )
     _require(
         type(card.get("task_count")) is int
@@ -384,7 +401,7 @@ def launch(args, client):
         if pause:
             return pause
         confirmation["acknowledge_unknown_cost"] = True
-    _require(_check_history(client, root, study, preview) == history)
+    _require(_check_history(client, root, study, preview, suite_digest) == history)
     try:
         result = client.post("/api/cc/actions/confirm", confirmation)
     except CliError as exc:

@@ -302,6 +302,112 @@ def test_correct_then_prove_only_copy_then_resume_outstanding(
     assert app.posts[2][2] == {"Prefer": "respond-async"}
 
 
+def interrupted_subset():
+    saved = op(1, "prepare", "ready", [ref(n) for n in range(1, 7)])
+    stopped = op(2, "prove", "failed", [ref(n, proof=True) for n in (1, 2)])
+    corrected = op(
+        3, "prepare", "ready", [ref(2, copy=True)], corrects=ref(2, proof=True)
+    )
+    app = App(corrected, stopped, saved)
+    app.log["study"]["claims_matrix"]["rows"] = STUDY["claims_matrix"]["rows"][:6]
+    app.log["resumableProofs"] = [ref(n) for n in (3, 4, 5)]
+    return app
+
+
+def test_resume_excludes_sixth_case_then_reviews_it_separately(monkeypatch):
+    app = interrupted_subset()
+    stopped = app.log["operations"][1]
+    answers = iter(["prove 1 cases", "prove 3 cases", "prove 1 cases"])
+    monkeypatch.setattr("builtins.input", lambda: next(answers))
+    preview = parse("prove", "sample", "--preview")
+    assert prove(preview, app)["review"]["cases"] == [ref(2, copy=True)]
+    assert not app.posts
+    prove(parse("prove", "sample", "--case", NAMES[1]), app)
+    assert app.posts[0][1] == {
+        "revision": 3,
+        "resumeFrom": stopped["operationId"],
+        "command": {"kind": "prove", "tasks": [ref(2, copy=True)]},
+    }
+    latest = op(
+        4, "prove", "submitted", [{**ref(2, copy=True, proof=True), "run": 5010}]
+    )
+    app.log["operations"].insert(0, latest)
+    review = prove(preview, app)["review"]
+    assert review["cases"] == [ref(n) for n in (3, 4, 5)]
+    assert review["deferredCases"] == [NAMES[5]]
+    assert len(app.posts) == 1
+    prove(parse("prove", "sample"), app)
+    assert app.posts[1][1] == {
+        "revision": 3,
+        "resumeFrom": latest["operationId"],
+        "command": {"kind": "prove", "tasks": review["cases"]},
+    }
+    app.log["operations"].insert(
+        0, op(5, "prove", "submitted", [ref(n, proof=True) for n in (3, 4, 5)])
+    )
+    del app.log["resumableProofs"]
+    assert prove(preview, app)["review"]["cases"] == [ref(6)]
+    assert len(app.posts) == 2
+    prove(parse("prove", "sample"), app)
+    assert app.posts[2][1] == {
+        "revision": 3,
+        "command": {"kind": "prove", "tasks": [ref(6)]},
+    }
+    app.log["operations"].insert(0, op(6, "prove", "submitted", [ref(6, proof=True)]))
+    with pytest.raises(CliError, match="unsubmitted"):
+        prove(preview, app)
+    assert len(app.posts) == 3
+
+
+@pytest.mark.parametrize("selected", [(3, 6), (6,)])
+def test_explicit_proof_never_silently_changes_the_selection(selected):
+    app = interrupted_subset()
+    app.log["operations"].insert(
+        0, op(4, "prove", "submitted", [ref(2, copy=True, proof=True)])
+    )
+    flags = [arg for n in selected for arg in ("--case", NAMES[n - 1])]
+    with pytest.raises(CliError, match="separately"):
+        prove(parse("prove", "sample", "--preview", *flags), app)
+    assert not app.posts
+
+
+@pytest.mark.parametrize("status", ["failed", "cancelled", "submitted"])
+def test_explicit_subset_keeps_the_latest_proof_id_and_excludes_other_work(
+    monkeypatch, status
+):
+    app = interrupted_subset()
+    latest = op(4, "prove", status, [ref(2, copy=True, proof=True)])
+    app.log["operations"].insert(0, latest)
+    monkeypatch.setattr("builtins.input", lambda: "prove 1 cases")
+    prove(parse("prove", "sample", "--case", NAMES[3]), app)
+    assert app.posts[0][1] == {
+        "revision": 3,
+        "resumeFrom": latest["operationId"],
+        "command": {"kind": "prove", "tasks": [ref(4)]},
+    }
+
+
+@pytest.mark.parametrize(
+    "outstanding",
+    [None, [ref(1)], [ref(3), ref(3)], [ref(3, copy=True)], [ref(4, proof=True)]],
+)
+def test_invalid_continuation_does_not_fall_back_to_fresh_work(outstanding):
+    app = interrupted_subset()
+    app.log["resumableProofs"] = outstanding
+    with pytest.raises(CliError, match="changed"):
+        prove(parse("prove", "sample", "--preview"), app)
+    assert not app.posts
+
+
+@pytest.mark.parametrize("status", ["running", "reconcile"])
+def test_unresolved_submission_stays_read_only(status):
+    app = interrupted_subset()
+    app.log["operations"].insert(0, op(4, "prove", status, []))
+    with pytest.raises(CliError):
+        prove(parse("prove", "sample", "--preview"), app)
+    assert not app.posts
+
+
 def test_nonce_poll_cannot_dispatch_and_cancel_is_versioned(monkeypatch):
     app = App(op(1, "prepare", "running", []))
     args = SimpleNamespace(**PARAMS)

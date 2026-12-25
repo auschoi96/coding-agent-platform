@@ -1,6 +1,23 @@
 import type { BenchmarkSuitesResponse } from './benchmark-types';
-import { canonicalJsonStringify, matchesRequiredRule, type StudySpecRevision } from './study-types';
+import { canonicalJsonStringify, matchesRequiredRule, STUDY_ID_RE, type StudySpecRevision } from './study-types';
 import { matchesInstalledMetrics } from './studio-metrics';
+import { sha256Utf8Hex } from './metric-lock';
+import { legacyStudioTaskRepo, studioTaskRepo } from './studio-task-repo';
+
+// Mirrors ENV_NAME_RE and SUITE_NAME_RE in server/input-edits.ts.
+const ownSuite = /^envs\/[a-z][a-z0-9-]{0,31}\/suites\/([a-z0-9][a-z0-9_-]{0,63})\.yaml$/;
+
+// Older copies kept the original suite path without stamping reused_suite.
+// Infer it only on read. Changing the stored matrix in place would invalidate
+// existing study digests and the scope of the revision's operation journal.
+export function reusedSuite(study: Pick<StudySpecRevision, 'study_id' | 'claims_matrix'>) {
+  const matrix = study.claims_matrix;
+  if (matrix?.reused_suite) return matrix.reused_suite;
+  const path = matrix?.suite_name;
+  if (!path) return undefined;
+  const name = ownSuite.exec(path)?.[1];
+  return name && name !== study.study_id ? path : undefined;
+}
 
 /** Reuse binds the instructions as well as the checks. A changed question
  * needs a distinct suite even if its slug and required metric names survive.
@@ -10,7 +27,7 @@ export function changesReusedWork(
   patch: Partial<Pick<StudySpecRevision, 'claims_matrix' | 'metrics' | 'value_card'>>
 ) {
   const original = study.claims_matrix;
-  if (!original?.reused_suite || original.suite_name !== original.reused_suite) return false;
+  if (!original?.suite_name || original.suite_name !== reusedSuite(study)) return false;
   const after = { ...study, ...patch };
   const work = (value: StudySpecRevision) =>
     canonicalJsonStringify({
@@ -58,10 +75,23 @@ export function installedStudyTasks(
   if (suite.unprovenTasks.length) return { state: 'unproven' };
   const tasks = new Map(data.customTasks.map((task) => [task.taskRelPath, task]));
   if (tasks.size !== data.customTasks.length) return { state: 'different' };
+  // A new suite that still points at the source files cannot establish that
+  // revised case text was verified. Studio assigns each study its own repo.
+  const fork = matrix.reused_suite && matrix.suite_name !== matrix.reused_suite;
+  const repos = new Set<string>();
+  if (fork) {
+    if (!STUDY_ID_RE.test(study.study_id) || ownSuite.exec(matrix.suite_name)?.[1] !== study.study_id)
+      return { state: 'different' };
+    const hash = sha256Utf8Hex(study.study_id);
+    repos.add(studioTaskRepo(study.study_id, hash));
+    repos.add(legacyStudioTaskRepo(hash));
+  }
   for (const path of suite.tasks) {
     const task = tasks.get(path);
     const row = task && planned.get(task.taskSlug);
     if (!task || !row || installed.has(task.taskSlug)) return { state: 'different' };
+    if (fork && (!repos.has(task.taskRepo) || path !== 'tasks/' + task.taskRepo + '/' + task.taskSlug))
+      return { state: 'different' };
     if (
       !digest(task.taskChecksum) ||
       task.proofStatus !== 'proven' ||

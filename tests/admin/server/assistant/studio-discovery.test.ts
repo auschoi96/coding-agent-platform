@@ -49,7 +49,7 @@ function fixture(extra: Record<string, string> = {}) {
   );
   tree.set(suiteRoot + 'clients.yaml', yaml(example) + '- path: tasks/examples/handle-timeouts\n');
   tree.set(suiteRoot + 'unrelated-sdk.yaml', yaml('other-sdk'));
-  tree.set(suiteRoot + 'clients.profile.yaml', 'private body');
+  tree.set(suiteRoot + 'clients.profile.yaml', 'suite_role: value\n');
   tree.set('evals/harbor/envs/dev/suites/mason.yaml', 'private body');
   for (const [path, body] of Object.entries(extra)) tree.set(path, body);
   const manifest = [...tree.keys()]
@@ -102,6 +102,48 @@ function fixture(extra: Record<string, string> = {}) {
 }
 
 describe('current Studio inventory', () => {
+  it('requires proof for the exact installed files and derives a fresh Harbor digest when a grader changes', async () => {
+    const sample = getStudyTemplateAsset('first_measurement_v1')!.body;
+    const design = compileStudyDesign(sample.design, { subject_ref: String(sample.subject_ref), example_ids: [] });
+    const row = { ...design.claims_matrix.rows[0], task_slug: example };
+    const metrics = studyTaskDraftMetrics(row, design.metrics)!;
+    const artifacts = compileMetricTemplatesToTaskArtifacts(metrics, {
+      testIdsByMetric: Object.fromEntries(metrics.map((m) => [m.name, ['checks.Example.test_' + m.name]])),
+    });
+    if (!artifacts.ok) throw new Error('Bad fixture');
+    const matrix = { rows: [row], suite_name: 'envs/prod/suites/clients.yaml' };
+    const prefix = taskRoot + example + '/';
+    const files = {
+      [suiteRoot + 'clients.yaml']: yaml(example),
+      [prefix + 'tests/metrics.json']: artifacts.value.metricsJsonText,
+    };
+    const { tree, proof } = fixture(files);
+    const checksum = (script: string) =>
+      computeHarborTaskChecksum(
+        new Map(
+          [...tree]
+            .filter(([path]) => path.startsWith(prefix))
+            .map(([path, body]) => [path.slice(prefix.length), hash(path === prefix + 'tests/test.sh' ? script : body)])
+        )
+      );
+    function read(script: string, proven: string, extra: Record<string, string> = {}) {
+      const { deps } = fixture({
+        ...files,
+        [prefix + 'tests/test.sh']: script,
+        [proof]: JSON.stringify({ ...JSON.parse(tree.get(proof)!), task_checksum: checksum(proven) }),
+        ...extra,
+      });
+      return verifyInstalledLookups(deps, matrix, false, design.metrics, [], true);
+    }
+    expect((await read('one', 'one'))?.suiteDigest).toBe(hash(checksum('one')));
+    await expect(read('two', 'one')).rejects.toThrow(/matching proof/);
+    expect((await read('two', 'two'))?.suiteDigest).toBe(hash(checksum('two')));
+    expect(checksum('one')).not.toBe(checksum('two'));
+    await expect(
+      read('two', 'two', { [suiteRoot + 'clients.profile.yaml']: 'canaries:\n- mason-sdk-create-client\n' })
+    ).rejects.toThrow();
+  });
+
   it('admits only an installed, live, single-service reader group', async () => {
     const group = 'cap-study-model-123-prod-coding_astra';
     const run = (

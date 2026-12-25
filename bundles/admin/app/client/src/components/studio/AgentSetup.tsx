@@ -15,6 +15,7 @@ import {
   cancelOperation,
   matchesStudy,
   nextApprovedCases,
+  proofSelection,
   reviewTask,
   startBackgroundPreparation,
   startOperation,
@@ -22,6 +23,7 @@ import {
   taskReceipts,
   suiteChangeId,
   type AcceptedOperation,
+  type ReviewedProofTask,
 } from '@/lib/studio-operations';
 import { validateStep7ArmsPlanClient } from '@/lib/studies';
 import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
@@ -728,6 +730,16 @@ function Preparation({
   }
   if (!pending.length && !working && !refreshNames) {
     const entries = names.map((n) => prepared.get(n)!);
+    let review;
+    try {
+      review = proofSelection(
+        data,
+        receipts,
+        entries.map(({ ref }) => ref)
+      );
+    } catch {
+      return <p role="alert">The verification records changed. Reopen this study to review the saved cases.</p>;
+    }
     const replace =
       canPrepare && !proofRequested && previous && !notice && !loading
         ? (ref: StudioTaskReference) =>
@@ -747,6 +759,7 @@ function Preparation({
         <ReviewedTests
           key={JSON.stringify(entries.map((e) => [e.ref.stagingId, e.ref.taskChecksum]))}
           entries={entries}
+          review={review}
           operations={data.operations}
           proofRequested={proofRequested}
           onReplace={replace}
@@ -754,7 +767,7 @@ function Preparation({
           study={study}
           disabled={disabled || loading}
           onApplied={onApplied}
-          onCorrected={(op) => {
+          onActivity={(op) => {
             if (op) setAccepted(op);
             reload();
           }}
@@ -1031,6 +1044,7 @@ function ContinueBatch({ onContinue, saved, total }: { onContinue: () => void; s
 type Receipts = ReturnType<typeof taskReceipts>;
 function ReviewedTests({
   entries,
+  review,
   operations,
   proofRequested,
   onReplace,
@@ -1038,9 +1052,10 @@ function ReviewedTests({
   study,
   disabled,
   onApplied,
-  onCorrected,
+  onActivity,
 }: {
   entries: Array<{ op: StudioOperation; ref: StudioTaskReference }>;
+  review: ReturnType<typeof proofSelection>;
   operations: StudioOperation[];
   proofRequested: boolean;
   onReplace?: (ref: StudioTaskReference) => void;
@@ -1048,7 +1063,7 @@ function ReviewedTests({
   study: StudySpecRevision;
   disabled: boolean;
   onApplied: () => void;
-  onCorrected: (op?: StudioOperation) => void;
+  onActivity: (op?: StudioOperation) => void;
 }) {
   const [drafts, setDrafts] = useState<Awaited<ReturnType<typeof reviewTask>>[]>();
   const [checked, setChecked] = useState(0);
@@ -1057,6 +1072,7 @@ function ReviewedTests({
   const { user, target } = useKit();
   const [installation, setInstallation] = useState<{ changeId: string; binding: string }>();
   const initial = useRef({ entries, study, submitted });
+  const requestingGroup = useRef(false);
   useEffect(() => {
     const controller = new AbortController();
     const saved = initial.current;
@@ -1146,18 +1162,52 @@ function ReviewedTests({
     drafts[i].unobservable ? [{ ref, canRedraft: drafts[i].canRedraft === true }] : []
   );
   const blocked = affected.length > 0;
+  const split = !!review.deferred.length;
+  const selected = review.selected.map((t) => t.taskSlug);
+  const later = review.deferred.map((t) => t.taskSlug);
   const suite = (
     <PrepareTaskSuite
       study={study}
       drafts={drafts}
-      prepared={entries.map((e) => e.ref)}
+      prepared={entries.map<ReviewedProofTask>(({ ref }) =>
+        split
+          ? {
+              ...ref,
+              proofReview: {
+                selected: selected.includes(ref.taskSlug),
+                previous: review.previous?.operationId,
+                onAccepted: (op) => {
+                  requestingGroup.current = false;
+                  onActivity(op);
+                },
+              },
+            }
+          : ref
+      )}
       recovered={[...submitted.values()]}
       corrected={entries.filter(({ op }) => op.corrects).map(({ ref }) => ref.taskSlug)}
-      onCorrected={blocked ? undefined : onCorrected}
+      onCorrected={blocked ? undefined : onActivity}
+      onWorkingChange={(busy) => {
+        // Re-read receipts after an explicit group, including an interrupted
+        // response. The new group always needs another review and click.
+        const completed = requestingGroup.current && !busy;
+        requestingGroup.current = busy && split;
+        if (completed) onActivity();
+      }}
       disabled={disabled || blocked}
       onApplied={onApplied}
     />
   );
+  if (!blocked && split)
+    return (
+      <>
+        <p className="break-words text-sm" role="status" data-testid="proof-selection">
+          This verification covers only {selected.join(', ')}. Review {later.join(', ')} separately after this request.
+          Each verification uses compute.
+        </p>
+        {suite}
+      </>
+    );
   if (!blocked) return suite;
   return (
     <section className="min-w-0 space-y-3 text-sm">

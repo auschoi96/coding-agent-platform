@@ -26,7 +26,7 @@ import { makeDefaultOboVolumeReader, Refused, type TaskVolumeReader } from './be
 import { mapWithConcurrency } from './changes';
 import { PLAIN_CATALOG_RE, runSqlStatement, type AsUser, type SqlRunner } from './install-record';
 import type { KitEnv } from './kit';
-import { computeValueCardDigest } from './studies';
+import { computeValueCardDigest, withStudyWriteLock } from './studies';
 import {
   digest,
   eventsOf,
@@ -444,10 +444,16 @@ export function registerStudioOperations(
       if (copy.taskChecksum !== checksum || !STAGING_ID_RE.test(copy.stagingId) || !SHA256_RE.test(checksum))
         throw conflict();
       await Promise.all([currentPackage(ctx, proof), checkCorrection(ctx, original, copy)]);
-      await checkCurrent();
-      await journal.load();
-      if ((await journal.priorProofUploads()).has(copy.stagingId)) throw conflict();
-      return journal.attachCorrection(proof, copy);
+      return withStudyWriteLock(
+        ctx.study.study_id,
+        async () => {
+          await checkCurrent();
+          await journal.load();
+          if ((await journal.priorProofUploads()).has(copy.stagingId)) throw conflict();
+          return journal.attachCorrection(proof, copy);
+        },
+        'claim'
+      );
     })
   );
 
@@ -735,7 +741,17 @@ export function registerStudioOperations(
         if (command.kind === 'prove') await reconcileDispatches(context, true);
         if (batch) await checkCurrent();
       };
-      if (!(await journal.claim(command, resumeFrom, checkNames, checkpoint))) {
+      // A save may have won since authorize(). Serialize the final revision
+      // check and create-only claim with saves, never the actual execution.
+      const claimed = await withStudyWriteLock(
+        study.study_id,
+        async () => {
+          await checkCurrent();
+          return journal.claim(command, resumeFrom, checkNames, checkpoint);
+        },
+        'claim'
+      );
+      if (!claimed) {
         const operation = journal.operations().find((o) => o.operationId === operationId);
         if (!operation) throw conflict();
         return { operation, replayed: true };

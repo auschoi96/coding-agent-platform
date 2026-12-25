@@ -121,11 +121,18 @@ export const graderCheck = z
       d.falsePasses <= d.tested &&
       (d.state !== 'eligible' || (d.references > 0 && d.tested >= 13 && d.upper !== null && d.upper <= 0.25))
   );
-export type GraderCheck = z.infer<typeof graderCheck>;
+const observedGrader = graderCheck.safeExtend({ suiteDigest: digest.optional() });
+export type GraderCheck = z.infer<typeof observedGrader>;
 
-export function graderBlocker(check: GraderCheck | undefined, cases: number): string | undefined {
+export function graderBlocker(
+  check: GraderCheck | undefined,
+  cases: number,
+  expectedDigest?: string
+): string | undefined {
   if (!check)
     return 'The known-answer report is unavailable. Check again before starting paid consistency. For an older run, reuse the setup in a new study.';
+  if (expectedDigest !== undefined && check.suiteDigest !== expectedDigest)
+    return 'The known-answer check does not match the installed tests. Reuse the setup in a new study and verify the current benchmark.';
   if (check.state === 'eligible') {
     if (cases < 1 || check.references !== cases)
       return 'Some reference answers lack a verified score. Review the known-answer report before starting paid consistency.';
@@ -151,7 +158,7 @@ const record = z
     runId: jobId.nullable(),
     reservation: digest.optional(),
     progress: knownAnswerProgress.optional(),
-    grader: graderCheck.optional(),
+    grader: observedGrader.optional(),
     calibration: calibrationStatus.optional(),
     measurement: measurementStatus.optional(),
     access: ontologyCheck.optional(),

@@ -21,7 +21,7 @@ import { useInRouterContext, useSearchParams } from 'react-router';
 import { Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
 import { AUTH_FAILURE_EVENT, KitContext } from '@/lib/kit';
-import { changesReusedWork } from '../../../../shared/installed-study';
+import { changesReusedWork, reusedSuite } from '../../../../shared/installed-study';
 import { ChatSetup } from '@/lib/studio-setup';
 import { resolveEvalsHubView } from '@/lib/navigation';
 import {
@@ -912,7 +912,7 @@ function StudioContent({
     source: 'editor' | 'proposal' = 'editor'
   ) => {
     if (!activeStudy || proposalReview.conflict || (pendingCardEdit && source === 'editor')) return;
-    const inherited = activeStudy.claims_matrix?.reused_suite;
+    const inherited = reusedSuite(activeStudy);
     if (inherited && changesReusedWork(activeStudy, patch)) {
       const matrix = patch.claims_matrix ?? activeStudy.claims_matrix;
       if (
@@ -926,7 +926,11 @@ function StudioContent({
       patch = {
         ...patch,
         claims_matrix: {
-          ...matrix,
+          rows: matrix.rows.map((row) => {
+            const copy = { ...row };
+            delete copy.proof_status;
+            return copy;
+          }),
           reused_suite: inherited,
           suite_name: `envs/${kit.target}/suites/${activeStudy.study_id}.yaml`,
         },
