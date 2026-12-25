@@ -992,6 +992,7 @@ describe('PartsPage (/parts) — fresh install, drift badge, zero-token form, Me
           {
             sourceKind: 'agent_turns',
             sessionId: 'sess-skill-rn-1',
+            sourceRevision: 'b'.repeat(64),
             codingAgent: 'claude_code',
             model: 'system.ai.databricks-claude-sonnet-5-5',
             turns: 6,

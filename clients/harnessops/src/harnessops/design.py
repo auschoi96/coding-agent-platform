@@ -1,0 +1,409 @@
+"""Study revisions are append-only. Each human decision applies to exactly one revision."""
+
+import json
+from pathlib import Path
+import re
+
+from .errors import CliError, safe_text
+from .review import checked_study, render_decision, review, study_id
+
+
+def register(subparsers):
+    for name, handler, summary in [
+        (
+            "design",
+            design,
+            "Review a study, its success criteria and the next decision",
+        ),
+        ("reuse", reuse, "Copy a setup to a new, unlocked study"),
+        ("lock", lock, "Review and lock the success criteria"),
+        ("seal", seal, "Review the installed benchmark and lock its measurement plan"),
+        (
+            "access",
+            access,
+            "Inspect the registered data readers or approve time-limited access",
+        ),
+    ]:
+        p = subparsers.add_parser(name, help=summary)
+        p.add_argument("study_id", type=study_id)
+        if name == "reuse":
+            p.add_argument(
+                "--as", dest="new_id", type=study_id, required=True, help="New study ID"
+            )
+        if name == "seal":
+            p.add_argument(
+                "--domain", help="Exact published domain for an Ontology access check"
+            )
+            p.add_argument(
+                "--setup",
+                metavar="JSON",
+                help="Review an explicit run setup from a local JSON file",
+            )
+        if name == "access":
+            p.add_argument(
+                "--approve",
+                action="store_true",
+                help="Review the precise access and expiry before approving",
+            )
+        if name != "design":
+            p.add_argument("--preview", action="store_true")
+        p.set_defaults(handler=handler, render=render_decision)
+
+
+def path_for(sid):
+    return "/api/cc/studies/" + study_id(sid)
+
+
+def design_file(path):
+    def unique(pairs):
+        result = dict(pairs)
+        if len(result) != len(pairs):
+            raise ValueError("Duplicate key")
+        return result
+
+    try:
+        location = Path(path)
+        if not location.is_file() or location.is_symlink():
+            raise ValueError("A regular file is required")
+        with location.open("rb") as stream:
+            body = stream.read(512 * 1024 + 1)
+        if len(body) <= 512 * 1024:
+            value = json.loads(body.decode("utf-8-sig"), object_pairs_hook=unique)
+            json.dumps(value, allow_nan=False)
+            if isinstance(value, dict):
+                return value
+    except (ValueError, OSError, RecursionError):
+        pass
+    raise CliError(
+        "Choose a JSON object with unique fields in a regular file up to 512 KiB.",
+        code=2,
+    )
+
+
+def _brief(study):
+    return {
+        "studyId": study["study_id"],
+        "revision": study["revision_num"],
+        "state": study["status"],
+        "successCriteria": study.get("value_card"),
+        "metrics": study.get("metrics"),
+        "suite": (study.get("claims_matrix") or {}).get("suite_name"),
+        "cases": (study.get("claims_matrix") or {}).get("rows", []),
+        "environment": study.get("environment"),
+        "setup": study.get("arms_plan"),
+    }
+
+
+def design(args, client):
+    path = path_for(args.study_id)
+    detail = client.get(path, params={"quality": 1})
+    study = detail.get("study")
+    if not isinstance(study, dict) or study.get("study_id") != args.study_id:
+        raise CliError("Study identity changed. Reopen the saved study.")
+    result = _brief(study)
+    if detail.get("quality"):
+        result["quality"] = detail["quality"]
+    if (
+        detail.get("canEdit")
+        and study.get("owner_user", "").lower() == client.user.lower()
+    ):
+        info = readiness(client, study)
+        result.update(
+            nextAction=info.get("nextAction"),
+            blockers=info.get("blockers"),
+            suggestedSetup=info.get("suggestedPlan"),
+        )
+    return result
+
+
+def readiness(client, study):
+    result = client.get(path_for(study["study_id"]) + "/readiness")
+    if (
+        result.get("studyId") != study["study_id"]
+        or result.get("revision") != study["revision_num"]
+        or not isinstance(result.get("readiness"), dict)
+    ):
+        raise CliError(
+            "Readiness belongs to a different study or revision. Reopen the study."
+        )
+    return result["readiness"]
+
+
+def _receipt(client, result, sid, revision, state):
+    study = result.get("study", {})
+    if (
+        study.get("study_id") != sid
+        or study.get("revision_num") != revision
+        or study.get("status") != state
+        or study.get("owner_user", "").lower() != client.user.lower()
+    ):
+        raise CliError(
+            "Could not confirm the saved change. Check eval status before continuing."
+        )
+    return {"studyId": sid, "revision": revision, "state": state}
+
+
+def reuse(args, client):
+    src = checked_study(client.get(path_for(args.study_id)), args.study_id)
+    dest = study_id(args.new_id)
+    if dest == src["study_id"]:
+        raise CliError("Choose a new study ID.", code=2)
+    if any(
+        arm.get("reader_pair") for arm in (src.get("arms_plan") or {}).get("arms", [])
+    ):
+        raise CliError(
+            "Start a new data comparison and register fresh reader access for that study."
+        )
+    payload = {
+        "study_id": dest,
+        "reuse_from": {"study_id": args.study_id, "revision_num": src["revision_num"]},
+    }
+    pause = review(
+        args,
+        "Create a fresh draft without copying scores, locks or proof receipts",
+        {"newId": dest, "source": _brief(src)},
+        "create " + dest,
+    )
+    if pause:
+        return pause
+    receipt = _receipt(
+        client, client.post("/api/cc/studies", payload), dest, 1, "draft"
+    )
+    return {**receipt, "next": "Review the copied design with eval design " + dest}
+
+
+def lock(args, client):
+    root = path_for(args.study_id)
+    detail = client.get(root, params={"quality": 1})
+    study = checked_study(detail, args.study_id)
+    if study.get("status") != "draft" or not study.get("value_card"):
+        raise CliError("Choose an editable study with saved success criteria.")
+    rev = study["revision_num"]
+    if not study["subject"].get("redaction_checked"):
+        pause = review(
+            args,
+            "Verify the source is authorized and redacted before saving that review",
+            {"subject": study["subject"], "design": _brief(study)},
+            "reviewed source",
+        )
+        if pause:
+            return pause
+        updated = client.post(
+            root + "/revisions",
+            {
+                "expected_revision": rev,
+                "subject": {**study["subject"], "redaction_checked": True},
+            },
+        )
+        _receipt(client, updated, args.study_id, rev + 1, "draft")
+        rev += 1
+        study = updated["study"]
+    pause = review(
+        args,
+        "Lock the criteria. Drafting and paid launches remain separate.",
+        {**_brief(study), "quality": detail.get("quality")},
+        "lock criteria",
+    )
+    if pause:
+        return pause
+    result = client.post(
+        root + "/lock-card",
+        {"expected_revision": rev, "value_card": study["value_card"]},
+    )
+    receipt = _receipt(client, result, args.study_id, rev + 1, "card_locked")
+    return {
+        **receipt,
+        "next": "Use eval prepare to check the suite or eval seal for an installed benchmark.",
+    }
+
+
+def _reviewed_benchmark(client, sid):
+    detail = client.get(path_for(sid), params={"benchmark": 1})
+    study = checked_study(detail, sid)
+    snapshot = detail.get("benchmark", {})
+    state = snapshot.get("state")
+    if study.get("status") != "card_locked":
+        raise CliError(
+            "Review and lock the criteria on a draft first. Check eval status."
+        )
+    if state not in ("ready", "partial", "missing"):
+        advice = {
+            "manual": "Review the suite format, existing checks and environment with the benchmark owner.",
+            "different": "The installed cases or scoring rules differ. Choose a new suite version.",
+            "destination_conflict": (
+                "The benchmark or a task name is already in use. "
+                "Choose a new destination or ask the benchmark owner to resolve the conflict."
+            ),
+            "unproven": "The installed benchmark needs valid proof before continuing.",
+        }
+        raise CliError(
+            advice.get(
+                state,
+                "Could not verify installed case metadata. Check the warehouse and access.",
+            )
+        )
+    names = [r["task_slug"] for r in study["claims_matrix"]["rows"]]
+    installed = snapshot.get("installed")
+    if (
+        not names
+        or len(names) != len(set(names))
+        or not isinstance(installed, list)
+        or len(set(installed)) != len(installed)
+        or not set(installed) <= set(names)
+        or (state == "ready") != (len(installed) == len(names))
+        or (state == "missing") != (not installed)
+    ):
+        raise CliError("Could not match this suite to the reviewed design.")
+    return study, set(installed), snapshot.get("suiteDigest")
+
+
+def benchmark(client, sid):
+    study, installed, _ = _reviewed_benchmark(client, sid)
+    return study, installed
+
+
+def _readers(client, study):
+    access = client.get(path_for(study["study_id"]) + "/reader-access")
+    if (
+        access.get("studyId") != study["study_id"]
+        or access.get("revision") != study["revision_num"]
+    ):
+        raise CliError("The reader review is stale. Check the registered readers.")
+    return access
+
+
+def access(args, client):
+    root = path_for(args.study_id)
+    study = checked_study(client.get(root), args.study_id)
+    data = _readers(client, study)
+    if not args.approve:
+        return data
+    if (
+        study["status"] != "study_locked"
+        or data["state"] != "available"
+        or not re.fullmatch("[0-9a-f]{64}", data.get("pair") or "")
+        or not data.get("expiresAt")
+        or len(data.get("readers", [])) != 2
+        or data.get("plan") != study["arms_plan"]
+    ):
+        raise CliError("Review the sealed study and the registered access pair first.")
+    pause = review(
+        args,
+        "Approve temporary access for one measurement. This does not launch it.",
+        data,
+        "approve access",
+    )
+    if pause:
+        return pause
+    result = client.post(
+        root + "/reader-access",
+        {"revision": study["revision_num"], "pair": data["pair"], "approve": True},
+    )
+    if (
+        result.get("state") != "approved"
+        or result.get("pair") != data["pair"]
+        or result.get("revision") != study["revision_num"]
+    ):
+        raise CliError("Check the current reader review before trying again.")
+    return {
+        "state": "approved",
+        "studyId": args.study_id,
+        "expiresAt": data["expiresAt"],
+    }
+
+
+def seal(args, client):
+    root = path_for(args.study_id)
+    study, installed, digest = _reviewed_benchmark(client, args.study_id)
+    if len(installed) != len(study["claims_matrix"]["rows"]):
+        raise CliError(
+            "Prepare, prove and install the remaining cases before sealing the measurement."
+        )
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise CliError(
+            "Could not verify the installed task version. Refresh the benchmark before sealing."
+        )
+    data = (study.get("purpose_brief") or {}).get("execution", {}).get("kind") == "data"
+    plan = design_file(args.setup) if args.setup else study.get("arms_plan")
+    if data:
+        readers = _readers(client, study)
+        if (
+            readers.get("state") != "available"
+            or not readers.get("plan")
+            or (plan and plan != readers["plan"])
+        ):
+            raise CliError(
+                "Confirm the registered pair with eval access before sealing the setup."
+            )
+        plan = readers["plan"]
+    if not plan:
+        info = readiness(client, study)
+        plan = info.get("suggestedPlan")
+        if not plan:
+            raise CliError(
+                "A complete setup is required. "
+                + safe_text(info.get("nextAction") or "Review eval design.")
+            )
+    if not isinstance(plan.get("arms"), list):
+        raise CliError("Review the planned setups before sealing.")
+    plan = {**plan, "arms": [a for a in plan["arms"] if a != {"name": "current"}]}
+    domain = getattr(args, "domain", None)
+    targeted = any(
+        "ontology_search" in (arm.get("mcp_tools") or "").split(",")
+        for arm in plan["arms"]
+    )
+    if domain is not None:
+        if (
+            data
+            or not domain.strip()
+            or domain != domain.strip()
+            or safe_text(domain) != domain
+            or not targeted
+        ):
+            raise CliError(
+                "Use the exact published domain name only with an Ontology tool setup."
+            )
+        plan = {**plan, "ontology_domain": domain}
+    pause = review(
+        args,
+        "Seal this measurement plan against the proven suite. No runs will start.",
+        {
+            **_brief(study),
+            "setup": plan,
+            "provenCases": len(installed),
+            "suiteDigest": digest,
+            **(
+                {
+                    "access": "Tool discovery only. Use --domain to check a specific domain as the trial identity."
+                }
+                if targeted and not plan.get("ontology_domain") and not data
+                else {}
+            ),
+        },
+        "seal plan",
+    )
+    if pause:
+        return pause
+    result = client.post(
+        root + "/lock-study",
+        {
+            "expected_revision": study["revision_num"],
+            "expected_suite_digest": digest,
+            "arms_plan": plan,
+        },
+    )
+    receipt = _receipt(
+        client, result, args.study_id, study["revision_num"] + 1, "study_locked"
+    )
+    if (result["study"].get("claims_matrix") or {}).get(
+        "sealed_suite_digest"
+    ) != digest:
+        raise CliError(
+            "Could not confirm the locked benchmark version. Check the saved study before continuing."
+        )
+    return {
+        **receipt,
+        "next": "Review temporary reader access."
+        if data
+        else f"eval known-answer {args.study_id}",
+    }

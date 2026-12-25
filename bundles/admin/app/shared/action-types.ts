@@ -259,6 +259,9 @@ export interface ActionConfirmCardData {
   /** May differ after a per-part rollback into a new installed tree. */
   gateway_config_inputs?: string;
   installed_inputs_digest?: string;
+  /** Guided study reviews bind the installed release and suite size even when model prices are unknown. */
+  installed_release?: string;
+  task_count?: number;
   job_key: BrokerJobKey;
   target_resource: string;
   suite: string;

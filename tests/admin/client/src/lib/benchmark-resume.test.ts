@@ -107,7 +107,6 @@ describe('readWizardState precedence & safety', () => {
     const state = readWizardState('?step=2&exampleId=ex-from-url&intakeRunId=9001', storage);
     expect(state).toEqual({
       step: 2,
-      exampleId: 'ex-from-url',
       intakeRunId: '9001',
     });
   });
@@ -166,6 +165,26 @@ describe('readWizardState precedence & safety', () => {
 });
 
 describe('writeWizardState & clearWizardState', () => {
+  it('does not store or restore intake drafts, session identifiers or source revisions', () => {
+    const storage = makeMemoryStorage({
+      [BENCHMARK_RESUME_STORAGE_KEY]: JSON.stringify({ step: 2, exampleId: 'session-private' }),
+    });
+    const replaceState = vi.fn();
+    const stale =
+      '?step=2&exampleId=session-private&sourceSessionId=session-private&sourceRevision=private&sessionKey=private';
+    expect(readWizardState('', storage)).toEqual({ step: 2 });
+    expect(readWizardState(stale, storage)).toEqual({ step: 2 });
+    expect(resolveResumePlan({ step: 2, exampleId: 'session-private' }, []).step).toBe(1);
+    writeWizardState(
+      { step: 2, exampleId: 'session-private', intakeRunId: '777' },
+      { replaceState },
+      storage,
+      'https://host.example/benchmarks' + stale
+    );
+    expect(replaceState).toHaveBeenCalledWith(null, '', '/benchmarks?step=2&intakeRunId=777');
+    expect(storage.getItem(BENCHMARK_RESUME_STORAGE_KEY)).toBe(JSON.stringify({ step: 2, intakeRunId: '777' }));
+  });
+
   it('writes URL via replaceState (preserving non-wizard params) and mirrors to sessionStorage', () => {
     const storage = makeMemoryStorage();
     const replaceState = vi.fn();
@@ -295,14 +314,14 @@ describe('resolveResumePlan (read-only invariant)', () => {
 
     expect(plan.step).toBe(2);
     expect(plan.resumed).toBe(true);
-    expect(plan.exampleId).toBe('ex-intake-1');
+    expect(plan.exampleId).toBeUndefined();
     expect(plan.intakeRunId).toBe('12345');
     expect(plan.action).toEqual({
       kind: 'poll_intake',
       runId: 12345,
       url: '/api/cc/benchmarks/runs/12345',
     });
-    expect(plan.banner).toContain('ex-intake-1');
+    expect(plan.banner).not.toContain('ex-intake-1');
     expect(plan.banner).toContain('12345');
   });
 

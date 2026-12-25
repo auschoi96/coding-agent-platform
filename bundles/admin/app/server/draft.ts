@@ -2,6 +2,7 @@
 // - POST /api/cc/draft/adopt            -> one-click Step 5 benchmark adoption
 // - POST /api/cc/draft/promote-baseline -> one-click Evals baseline promotion
 // - GET  /api/cc/draft/runs/:run        -> OBO-gated run watcher scoped strictly to cap-draft-change
+// - GET  /api/cc/draft/changes/:changeId/runs/:run -> read-only Studio installation status
 //
 // Identity & grant boundaries:
 // - Every route gates strictly inside asUser(req, ...) first (SELECT current_user() + readInstallRecord +
@@ -16,6 +17,7 @@ import { fileURLToPath } from 'node:url';
 import type { Application, Request, Response } from 'express';
 import { AGENT_NATIVE_OWNERSHIP_SPEC } from '../shared/agent-native-ownership';
 import { MAX_BATCH_IMPORT_TASKS } from '../shared/benchmark-types';
+import { canonicalJsonStringify } from '../shared/study-types';
 import { loadPricesAsUser } from './benchmarks';
 import { isValidChangeId, runParams, runState, stepsOf, type Step } from './change-binding';
 import {
@@ -99,7 +101,13 @@ import {
   buildUncheckedExternalNameWarnings,
   extractKitYamlExternalNameDiff,
 } from './external-name-audit';
-import { DRAFT_EXPIRED_ERROR, DraftConfirmStore } from './assistant/draft-confirm';
+import {
+  BENCHMARK_JOB_BYTES,
+  DRAFT_EXPIRED_ERROR,
+  DraftConfirmStore,
+  benchmarkJobParameters,
+  isCompactBenchmarkBatch,
+} from './assistant/draft-confirm';
 import { StagedSkillStore, cleanupStagedSkillFilesObo, type StagedSkillRecord } from './skills-staging';
 import { Refused, makeDefaultOboVolumeReader, type TaskVolumeReader } from './benchmarks';
 import { StagedTaskStore, TASK_SAFE_ID_RE, parseActiveEvalSuiteFromKitYaml } from './tasks-staging';
@@ -2552,6 +2560,8 @@ export async function prepareSetEnabledSkillsDraft(opts: {
 
 const MAX_TASK_EDITS_BYTES = 64 * 1024;
 export { MAX_BATCH_IMPORT_TASKS };
+const BATCH_TOO_LARGE = `Benchmark Job parameters exceed ${BENCHMARK_JOB_BYTES} UTF-8 bytes.`;
+const BATCH_NEXT_ACTION = 'Reduce the batch size or shorten task and suite names before reviewing the draft.';
 export const MAX_MARGIN_RATIONALE_CHARS = 300;
 const TASK_STAGING_USER_HASH_RE = /^[0-9a-f]{16,64}$/;
 const TASK_SHA256_RE = /^[0-9a-f]{64}$/;
@@ -2675,13 +2685,15 @@ export function validateDraftBenchmarkTaskInput(body: Json): DraftValidationResu
       nextAction: 'Stage a benchmark task folder or select an installed custom task to remove and retry.',
     };
   }
-  if (Buffer.byteLength(body.editsJson, 'utf8') > MAX_TASK_EDITS_BYTES) {
+  const editBytes = Buffer.byteLength(body.editsJson, 'utf8');
+  if (editBytes > MAX_TASK_EDITS_BYTES) {
     return {
       ok: false,
       error: `edits_json exceeds maximum allowed size of ${MAX_TASK_EDITS_BYTES} bytes`,
       nextAction: 'Reduce the number of files in the uploaded benchmark task and retry.',
     };
   }
+  if (editBytes > BENCHMARK_JOB_BYTES) return { ok: false, error: BATCH_TOO_LARGE, nextAction: BATCH_NEXT_ACTION };
   let parsed: unknown;
   try {
     parsed = parseJsonStrict(body.editsJson, 'editsJson');
@@ -2697,6 +2709,13 @@ export function validateDraftBenchmarkTaskInput(body: Json): DraftValidationResu
       ok: false,
       error: "draft_benchmark_task mode must be 'import_task' or 'remove_task'",
       nextAction: 'Retry from the Benchmarks page.',
+    };
+  }
+  if (editBytes > MAX_EDITS_BYTES && !isCompactBenchmarkBatch(parsed)) {
+    return {
+      ok: false,
+      error: 'Only a compact batch of proven Studio tasks may exceed the ordinary edit limit.',
+      nextAction: BATCH_NEXT_ACTION,
     };
   }
   if (parsed.mode === 'import_task' && Object.prototype.hasOwnProperty.call(parsed, 'tasks')) {
@@ -3294,8 +3313,7 @@ export async function prepareDraftBenchmarkTaskBatch(opts: {
     const coversMcpServers = normalizeOptionalCoversList(item.coversMcpServers, `tasks[${i}].coversMcpServers`);
     const coversHarnesses = normalizeOptionalCoversList(item.coversHarnesses, `tasks[${i}].coversHarnesses`);
 
-    // Compact manifest_digest when proof_id is present (keeps 10-25 task batches well under 64 KiB);
-    // unproven tasks keep inline files_manifest per draft_change.py contract.
+    // The worker verifies the compact digest against the proof's full file manifest.
     const manifestFields: Record<string, unknown> = proofId
       ? { manifest_digest: canonicalManifestDigest(staged.filesManifest) }
       : { files_manifest: staged.filesManifest };
@@ -3334,6 +3352,19 @@ export async function prepareDraftBenchmarkTaskBatch(opts: {
     });
   }
 
+  const topUserHash = resolvedItems[0].stagingUserHash;
+  const editsJson = JSON.stringify({
+    mode: 'import_task',
+    staging_user_hash: topUserHash,
+    tasks: resolvedItems.map((entry) =>
+      entry.stagingUserHash === topUserHash
+        ? entry.payloadItem
+        : { staging_user_hash: entry.stagingUserHash, ...entry.payloadItem }
+    ),
+  });
+  const validated = validateDraftBenchmarkTaskInput({ changeId: opts.changeId, editsJson, note: noteRes.value });
+  if (!validated.ok) throw new DraftRefused(validated.error, 400, validated.nextAction);
+
   let snapshot;
   try {
     snapshot = await readInstalledInputsObo({
@@ -3353,25 +3384,17 @@ export async function prepareDraftBenchmarkTaskBatch(opts: {
   }
 
   const activeEvalSuite = parseActiveEvalSuiteFromKitYaml(snapshot.kitYamlText);
-  const topUserHash = resolvedItems[0].stagingUserHash;
-  const payloadObj: Record<string, unknown> = {
-    mode: 'import_task',
-    staging_user_hash: topUserHash,
-    tasks: resolvedItems.map((entry) =>
-      entry.stagingUserHash === topUserHash
-        ? entry.payloadItem
-        : { staging_user_hash: entry.stagingUserHash, ...entry.payloadItem }
-    ),
-  };
-
-  const editsJson = JSON.stringify(payloadObj);
-  if (Buffer.byteLength(editsJson, 'utf8') > MAX_TASK_EDITS_BYTES) {
-    throw new DraftRefused(
-      `edits_json exceeds ${MAX_TASK_EDITS_BYTES} bytes`,
-      400,
-      'Split the batch into smaller groups or prove tasks so compact manifest_digest can be used.'
-    );
-  }
+  if (
+    !benchmarkJobParameters(
+      validated.value.changeId,
+      editsJson,
+      noteRes.value,
+      opts.callerUserId,
+      snapshot.baseRelease,
+      snapshot.installedDigest
+    )
+  )
+    throw new DraftRefused(BATCH_TOO_LARGE, 400, BATCH_NEXT_ACTION);
 
   const diffLines: InputEditDiffLine[] = [];
   let touchesActiveDefault = false;
@@ -5505,6 +5528,64 @@ export interface LaunchedDraftRun {
   changeUrl: string;
 }
 
+const STUDIO_BATCH_CHANGE = /^chg-batch-[a-f0-9]{48}$/;
+
+function unmatchedDraft() {
+  return new DraftRefused(
+    'Could not verify one benchmark draft run for this change and signed-in user.',
+    409,
+    'Check the existing draft in Change sets before continuing.'
+  );
+}
+
+// runParams intentionally flattens duplicates for the general watcher. An
+// installation must have a single unambiguous value for each binding.
+function draftParameter(run: Json, name: string) {
+  const entries: unknown[] = Array.isArray(run.job_parameters) ? run.job_parameters : [];
+  const matches = entries.filter(isObj).filter((p) => p.name === name);
+  if (matches.length !== 1 || run.next_page_token) return;
+  const item = matches[0];
+  const value = item.value ?? item.default;
+  if (typeof value !== 'string' || (item.default && item.default !== value)) return;
+  return value;
+}
+
+function matchesInstallation(run: Json, jobId: number, user: string, changeId: string) {
+  return (
+    run.job_id === jobId &&
+    draftParameter(run, 'by') === user &&
+    draftParameter(run, 'action') === 'draft_benchmark_task' &&
+    draftParameter(run, 'change_id') === changeId
+  );
+}
+
+// A signed preview expires and can be replaced while Jobs still has the first
+// request queued. Bind the Jobs key to the actual OBO launch parameters, never
+// the preview nonce, a browser session, or a caller-supplied idempotency key.
+function benchmarkBatchKey(env: KitEnv, jobId: number, params: Record<string, string>) {
+  if (params.action !== 'draft_benchmark_task') return;
+  const edits: unknown = JSON.parse(params.edits_json);
+  if (!isObj(edits) || edits.mode !== 'import_task' || !Array.isArray(edits.tasks) || !edits.tasks.length) return;
+  const tasks: unknown[] = edits.tasks;
+  // Other drafts can intentionally change between attempts. Proven batches
+  // bind every upload to its exact file manifest and proof.
+  if (!tasks.every((item) => isObj(item) && item.proof_id && item.manifest_digest)) return;
+  const items = tasks.map(canonicalJsonStringify);
+  // Studio and the CLI derive the same change from a set of task references.
+  // Preserve ordering for other batch imports where it can affect suite edits.
+  if (STUDIO_BATCH_CHANGE.test(params.change_id)) items.sort();
+  return sha256Hex(
+    canonicalJsonStringify([
+      'cap-draft-change:proven-batch:v1',
+      env.workspaceId,
+      env.target,
+      env.catalog,
+      jobId,
+      { ...params, edits_json: { ...edits, tasks: items } },
+    ])
+  );
+}
+
 export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: DraftLauncherDeps = {}) {
   const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.kitFolder.startsWith('/') && env.warehouse !== '';
   const examplesTable = `${env.catalog}.cap_evals.benchmark_examples`;
@@ -5671,10 +5752,12 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     jobId: number,
     params: Record<string, string>
   ): Promise<{ run: number; url: string | null }> => {
+    const key = benchmarkBatchKey(env, jobId, params);
     const r = (await wrapNotSetUpOn403(() =>
       apiCall('POST', '/api/2.2/jobs/run-now', undefined, {
         job_id: jobId,
         job_parameters: params,
+        ...(key && { idempotency_token: key }),
       })
     )) as Json;
     const run = Number(r.run_id);
@@ -6128,13 +6211,8 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
     v: ValidatedDraftBenchmarkTaskInput
   ): Promise<LaunchedDraftRun> => {
     assertReady();
-    if (Buffer.byteLength(v.editsJson, 'utf8') > MAX_TASK_EDITS_BYTES) {
-      throw new DraftRefused(
-        `edits_json exceeds maximum allowed size of ${MAX_TASK_EDITS_BYTES} bytes`,
-        400,
-        'Keep the benchmark task payload under 64 KB (and task files within 1 MB/file, 3 MB total) and retry.'
-      );
-    }
+    const checked = validateDraftBenchmarkTaskInput({ ...v });
+    if (!checked.ok) throw new DraftRefused(checked.error, 400, checked.nextAction);
 
     const { me, install } = await asUser(req, async () => {
       const who = await readCurrentUserObo();
@@ -6143,16 +6221,17 @@ export function createDraftLauncher(env: KitEnv & { warehouse: string }, deps: D
       return { me: who, install: rec };
     });
 
+    const params = benchmarkJobParameters(
+      v.changeId,
+      checked.value.editsJson,
+      checked.value.note,
+      me,
+      install.baseRelease,
+      install.installedDigest
+    );
+    if (!params) throw new DraftRefused(BATCH_TOO_LARGE, 400, BATCH_NEXT_ACTION);
     const jobId = await findDraftJobId();
-    const started = await launchDraftJob(jobId, {
-      action: 'draft_benchmark_task',
-      change_id: v.changeId,
-      base_release: install.baseRelease,
-      installed_digest: install.installedDigest,
-      edits_json: v.editsJson,
-      note: v.note,
-      by: me,
-    });
+    const started = await launchDraftJob(jobId, params);
 
     return {
       runId: started.run,
@@ -7632,6 +7711,106 @@ export function registerDraftRoutes(
     }
   });
 
+  async function draftReader(req: Request) {
+    const oboUserId = await asUser(req, async () => {
+      const user = await launcher.readCurrentUserObo();
+      await launcher.readRequiredInstallRecordObo();
+      return user;
+    });
+    return { oboUserId, draftJobId: await launcher.findDraftJobId() };
+  }
+
+  // The change may not exist yet if a draft confirmation reply was lost.
+  // Only an exact, unique active run can stand in for its missing receipt.
+  async function activeDraft(jobId: number, user: string, changeId: string) {
+    let found: number | null = null;
+    let token = '';
+    for (let page = 0; page < 4; page++) {
+      const result = await apiCallImpl('GET', '/api/2.2/jobs/runs/list', {
+        job_id: String(jobId),
+        active_only: 'true',
+        expand_tasks: 'true',
+        limit: '25',
+        ...(token && { page_token: token }),
+      });
+      if (!isObj(result) || (result.runs !== undefined && !Array.isArray(result.runs))) throw unmatchedDraft();
+      for (const run of (result.runs ?? []) as unknown[]) {
+        if (!isObj(run) || run.job_id !== jobId) throw unmatchedDraft();
+        const listed = draftParameter(run, 'change_id');
+        if (listed === undefined) throw unmatchedDraft();
+        if (listed !== changeId) continue;
+        if (
+          !matchesInstallation(run, jobId, user, changeId) ||
+          typeof run.run_id !== 'number' ||
+          !Number.isSafeInteger(run.run_id) ||
+          run.run_id <= 0 ||
+          found !== null
+        )
+          throw unmatchedDraft();
+        found = run.run_id;
+      }
+      if (!result.next_page_token && !result.has_more) return found;
+      if (typeof result.next_page_token !== 'string' || !result.next_page_token) throw unmatchedDraft();
+      token = result.next_page_token;
+    }
+    throw unmatchedDraft();
+  }
+
+  // Separate from the browser watcher below. Status reads must never consume
+  // either cleanup queue, including on an older deployment or a mismatched run.
+  app.get('/api/cc/draft/changes/:changeId/runs/:run', (req, res) => {
+    res.setHeader('Cache-Control', 'private, no-store');
+    return send(res, 200, async () => {
+      const { changeId, run: requested } = req.params;
+      if (
+        !STUDIO_BATCH_CHANGE.test(changeId) ||
+        (requested !== 'active' && (!/^[1-9]\d{0,15}$/.test(requested) || !Number.isSafeInteger(Number(requested))))
+      )
+        throw new DraftRefused('Invalid benchmark draft identity.', 400, 'Reopen the study to check its draft.');
+      const { oboUserId, draftJobId } = await draftReader(req);
+      const id = requested === 'active' ? await activeDraft(draftJobId, oboUserId, changeId) : Number(requested);
+      if (id === null) return { changeId, run: null, state: 'absent' };
+      const run = await apiCallImpl('GET', '/api/2.2/jobs/runs/get', { run_id: String(id) });
+      if (!isObj(run) || run.run_id !== id || !matchesInstallation(run, draftJobId, oboUserId, changeId))
+        throw unmatchedDraft();
+      const [state, result] = runState(run);
+      if (ACTIVE_STATES.includes(state)) return { changeId, run: id, state, result, changeUrl: null };
+
+      const child: unknown = Array.isArray(run.tasks) && run.tasks.length === 1 ? run.tasks[0] : null;
+      if (
+        state !== 'TERMINATED' ||
+        result !== 'SUCCESS' ||
+        !isObj(child) ||
+        child.task_key !== 'draft_change' ||
+        typeof child.run_id !== 'number' ||
+        !Number.isSafeInteger(child.run_id) ||
+        child.run_id <= 0 ||
+        child.run_id === id
+      )
+        throw unmatchedDraft();
+      const output = await apiCallImpl('GET', '/api/2.2/jobs/runs/get-output', { run_id: String(child.run_id) });
+      if (!isObj(output) || output.error || output.logs_truncated || typeof output.logs !== 'string')
+        throw unmatchedDraft();
+      const steps = stepsOf(output.logs);
+      const [draft] = steps;
+      const changeUrl = '/change-sets/' + changeId;
+      if (
+        steps.length !== 1 ||
+        draft.step !== 'draft' ||
+        draft.ok !== true ||
+        draft.action !== 'draft_benchmark_task' ||
+        draft.source !== 'uploaded_task_batch' ||
+        draft.proof_status !== 'proven' ||
+        draft.solvability_checked !== true ||
+        draft.env !== env.target ||
+        draft.id !== changeId ||
+        draft.change_url !== changeUrl
+      )
+        throw unmatchedDraft();
+      return { changeId, run: id, state, result, changeUrl };
+    });
+  });
+
   // ---- Route 3: GET /api/cc/draft/runs/:run ----
   app.get('/api/cc/draft/runs/:run', (req, res) =>
     send(res, 200, async (): Promise<DraftRunStatusResponse> => {
@@ -7644,14 +7823,7 @@ export function registerDraftRoutes(
         );
       }
 
-      // Strict OBO gate FIRST — never falls back to SP.
-      let oboUserId = '';
-      await asUser(req, async () => {
-        oboUserId = await launcher.readCurrentUserObo();
-        await launcher.readRequiredInstallRecordObo();
-      });
-
-      const draftJobId = await launcher.findDraftJobId();
+      const { oboUserId, draftJobId } = await draftReader(req);
       const run = (await databricksRequest('GET', '/api/2.2/jobs/runs/get', { run_id: runId })) as Json;
       if (!isObj(run) || run.job_id !== draftJobId) {
         throw new DraftRefused(

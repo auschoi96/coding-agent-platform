@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import ts from 'typescript';
@@ -6,6 +7,7 @@ import type { Application, Request, Response } from 'express';
 import {
   BEHAVIOR_HACK_ACK_REQUIRED_CODE,
   CHANGE_BIND_CONCURRENCY,
+  MAX_STUDIO_MANIFEST_FILES,
   evaluateLinkedVerdictBlock,
   formatBehaviorHackApprovalNoteSuffix,
   mapWithConcurrency,
@@ -83,6 +85,7 @@ interface TestResponse {
 interface TestRequestOptions {
   method: 'GET' | 'POST';
   path: string;
+  query?: Record<string, string>;
   headers?: Record<string, string>;
   body?: unknown;
   contentType?: string | false;
@@ -177,6 +180,7 @@ function createTestHarness(
     const headers = opts.headers ?? {};
     const reqObj: Partial<Request> = {
       params,
+      query: opts.query ?? {},
       header: ((name: string): string | undefined => {
         const lc = name.toLowerCase();
         for (const [k, v] of Object.entries(headers)) {
@@ -736,6 +740,107 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
   });
 
   describe('4. GET /api/cc/change-sets/:id (change detail)', () => {
+    const studioId = 'chg-batch-' + 'a'.repeat(48);
+    const studioPath = '/api/cc/change-sets/' + studioId;
+    const studioReview = () => harness.dispatch({ method: 'GET', path: studioPath, query: { studioReview: '1' } });
+    const studioSpecs = (count: number) =>
+      Array.from({ length: count }, (_, i) => ({
+        path: `evals/harbor/tasks/studio-test/task-${Math.floor(i / 24)}/item-${i}.txt`,
+        op: 'add',
+        mode: '100644',
+        sha256: createHash('sha256')
+          .update('fixture ' + i)
+          .digest('hex'),
+      }));
+
+    it.each([499, 500, 501, 502, 627])(
+      'returns all %i validated paths and the canonical manifest digest only for explicit Studio review',
+      async (count) => {
+        expect(MAX_STUDIO_MANIFEST_FILES).toBe(627);
+        const files = studioSpecs(count);
+        mockReadFilesOne = [[JSON.stringify({ ...defaultChange, id: studioId, format: 1, files })]];
+        const ordinary = await harness.dispatch({ method: 'GET', path: studioPath });
+        const summary = (ordinary.body as { change: { files: string[] } }).change;
+        expect(summary.files).toHaveLength(Math.min(count, 500));
+        expect(summary).not.toHaveProperty('manifestDigest');
+        const result = await studioReview();
+        expect(result.status).toBe(200);
+        const sorted = files.map(({ path, op, mode, sha256 }) => [path, op, mode, sha256]).sort();
+        const manifestDigest = createHash('sha256').update(JSON.stringify(sorted)).digest('hex');
+        expect(result.body).toMatchObject({ change: { files: sorted.map(([path]) => path), manifestDigest } });
+        expect(JSON.stringify(result.body)).not.toContain(files[count - 1].sha256);
+        expect(sqlCalls.some((call) => call.statement.includes('/files/'))).toBe(false);
+        expect(
+          sqlCalls.filter((call) => call.statement.includes('change.json')).every((call) => call.inUserContext)
+        ).toBe(true);
+        expect(apiCalls.some((call) => call.path.endsWith('/run-now'))).toBe(false);
+      }
+    );
+
+    it('keeps a maximum-size manifest complete but reads only 50 file bodies as the caller', async () => {
+      const files = studioSpecs(627);
+      mockReadFilesOne = [[JSON.stringify({ ...defaultChange, id: studioId, format: 1, files })]];
+      customSqlHandler = (statement) => {
+        if (!statement.includes("format => 'binaryFile'")) return undefined;
+        const match = statement.match(/read_files\('([^']+\/item-(\d+)\.txt)'/);
+        if (!match) throw new Error('Unexpected Studio preview path');
+        const data = Buffer.from('fixture ' + match[2]);
+        return {
+          status: { state: 'SUCCEEDED' },
+          result: {
+            data_array: [[match[1], String(data.byteLength), files[Number(match[2])].sha256, data.toString('base64')]],
+          },
+        };
+      };
+      const response = await harness.dispatch({ method: 'GET', path: `/api/cc/changes/${studioId}/files` });
+      expect(response.status).toBe(200);
+      const body = response.body as {
+        files: { path: string; sha256: string; content: string | null }[];
+        truncatedFileList: boolean;
+      };
+      expect(body.truncatedFileList).toBe(true);
+      expect(body.files.map((f) => [f.path, f.sha256])).toEqual(files.map((f) => [f.path, f.sha256]));
+      expect(body.files[49].content).toBe('fixture 49');
+      expect(body.files.slice(50).every((f) => f.content === null)).toBe(true);
+      expect(sqlCalls.filter((call) => call.statement.includes('/files/'))).toHaveLength(50);
+      expect(sqlCalls.every((call) => call.inUserContext)).toBe(true);
+      expect(apiCalls.some((call) => call.path.includes('/jobs/'))).toBe(false);
+    });
+
+    it('rejects ambiguous manifest rows before consulting Jobs', async () => {
+      const row = [JSON.stringify({ ...defaultChange, id: studioId, files: studioSpecs(502) })];
+      mockReadFilesOne = [row, row];
+      expect((await studioReview()).status).toBe(409);
+      expect(apiCalls.some((call) => call.path.includes('/jobs/'))).toBe(false);
+    });
+
+    it.each(['overflow', 'unsafe', 'duplicate', 'bad hash', 'oversize'])(
+      'rejects a Studio manifest with %s even after the ordinary summary boundary',
+      async (problem) => {
+        const files = studioSpecs(problem === 'overflow' ? 628 : 502);
+        if (problem === 'unsafe') files[501].path = '../private';
+        if (problem === 'duplicate') files[501].path = files[0].path;
+        if (problem === 'bad hash') files[501].sha256 = 'private';
+        const note = problem === 'oversize' ? 'private' + 'é'.repeat(1 << 19) : '';
+        mockReadFilesOne = [[JSON.stringify({ ...defaultChange, id: studioId, note, files })]];
+        const result = await studioReview();
+        expect(result.status).toBe(400);
+        expect(JSON.stringify(result.body)).not.toContain('private');
+        expect(apiCalls.some((call) => call.path.includes('/jobs/'))).toBe(false);
+      }
+    );
+
+    it('rejects invalid Studio review options and unrelated change IDs before reading', async () => {
+      for (const [path, value] of [
+        [studioPath, 'all'],
+        ['/api/cc/change-sets/chg', '1'],
+      ]) {
+        const result = await harness.dispatch({ method: 'GET', path, query: { studioReview: value } });
+        expect(result.status).toBe(400);
+      }
+      expect(apiCalls).toHaveLength(0);
+    });
+
     it('refuses with 400 when change ID is malformed or invalid', async () => {
       const res = await harness.dispatch({ method: 'GET', path: '/api/cc/change-sets/invalid/id/slash' });
       expect(res.status).toBe(404); // does not match route pattern with slash

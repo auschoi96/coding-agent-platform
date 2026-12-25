@@ -87,7 +87,8 @@ interface Dependencies {
 async function draftWhenAvailable(
   deps: Dependencies,
   context: StudioOperationContext,
-  taskSlug: string
+  taskSlug: string,
+  budget: { repairs: number }
 ): Promise<{ draft: StudyTaskFilesProposal } | { category: StudioFailureCategory }> {
   const { req, study, signal } = context;
   let remainingSeconds = 65;
@@ -104,7 +105,6 @@ async function draftWhenAvailable(
       if (status === 401 || status === 403 || error.message === 'Sign in to continue.')
         return { category: 'authorization' };
       if (status === 409) return { category: 'identity' };
-      if ('noTaskProposal' in error && error.noTaskProposal === true) return { category: 'generation' };
       if (status === 429) {
         if (
           !('beforeStudioTurn' in error) ||
@@ -138,11 +138,17 @@ async function draftWhenAvailable(
         if ('refusalKind' in error && error.refusalKind === 'screening') return { category: 'screening' };
         return { category: 'validation' };
       }
-      if (!repairable) return { category: 'generation' };
-      if (repair) return { category: 'validation' };
+      if ('noTaskProposal' in error && error.noTaskProposal === true) return { category: 'generation' };
+      if (!repairable) {
+        // An unclassified exception in a batch may have followed a paid turn.
+        // Preserve browser recovery semantics but stop unattended work.
+        return { category: context.command.kind === 'prepare' && context.command.batch ? 'uncertain' : 'generation' };
+      }
+      if (repair || budget.repairs === 0) return { category: 'validation' };
       // This transition must win before sending a second turn. Never catch
       // a cancellation, a changed study or an ambiguous journal write here.
       await context.emit({ phase: 'repairing', taskSlug });
+      budget.repairs--;
       repair = true;
     }
   }
@@ -380,7 +386,12 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
         for (const reference of command.tasks) {
           signal.throwIfAborted();
           await emit({ phase: 'proving', taskSlug: reference.taskSlug });
-          signal.throwIfAborted();
+          // Cancellation can also land between the final intent check and
+          // this continuation. Nothing has reached Jobs for this case yet.
+          if (signal.aborted) {
+            await emit({ phase: 'failed', taskSlug: reference.taskSlug });
+            return { status: 'failed' };
+          }
           try {
             const { run, proofId, taskSlug } = await deps.proveForStudio(req, { ...reference, operationId });
             if (taskSlug !== reference.taskSlug) return { status: 'reconcile' };
@@ -395,9 +406,11 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
       }
 
       let failed = false;
+      const selection = command.taskSlugs ?? [];
+      const budget = { repairs: command.batch?.maxRepairs ?? selection.length };
       const hash = sha256Hex(study.study_id);
       const repo = studioTaskRepo(study.study_id, hash);
-      for (const taskSlug of command.taskSlugs ?? []) {
+      for (const taskSlug of selection) {
         signal.throwIfAborted();
         const saved = previousTasks.find((t) => t.taskSlug === taskSlug);
         // Renaming is a file operation. Missing cases require a fresh, scoped
@@ -429,7 +442,7 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
           continue;
         }
         await emit({ phase: 'preparing', taskSlug });
-        const result = replacement ? { draft: replacement } : await draftWhenAvailable(deps, context, taskSlug);
+        const result = replacement ? { draft: replacement } : await draftWhenAvailable(deps, context, taskSlug, budget);
         signal.throwIfAborted();
         if ('category' in result) {
           const { category } = result;
@@ -468,15 +481,23 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
           // reconciliation against this exact ID and checksum.
           if (context.checkpoint)
             await emit({ phase: 'staging', taskSlug, stagingId, taskChecksum: normalized.taskChecksum });
-          await asUser(req, async () => {
-            for (const file of normalized.files) {
-              signal.throwIfAborted();
-              await put(taskStagingVolumePath(env.catalog, owner, stagingId, file.relPath), file.bytes, {
-                overwrite: false,
-              });
-            }
-          });
           reference = { taskSlug, stagingId, taskChecksum: normalized.taskChecksum };
+          try {
+            await asUser(req, async () => {
+              for (const file of normalized.files) {
+                signal.throwIfAborted();
+                await put(taskStagingVolumePath(env.catalog, owner, stagingId, file.relPath), file.bytes, {
+                  overwrite: false,
+                });
+              }
+            });
+          } catch (error) {
+            if (!command.batch) throw error;
+            // A lost final PUT response may still leave the entire package.
+            // Never resend bytes. Only exact caller-owned readback can save it.
+            signal.throwIfAborted();
+            await context.checkCurrent?.();
+          }
           await review({ ...context, reference });
         } catch {
           signal.throwIfAborted();

@@ -1,0 +1,343 @@
+"""First use never provisions an identity or substitutes admin access for a missing role."""
+
+import json
+from types import SimpleNamespace as Row
+
+import pytest
+from databricks.sdk.errors import NotFound, PermissionDenied
+
+from harnessops import cli, onboarding as setup
+
+
+class Api:
+    def __init__(self):
+        self.permissions = {}
+        self.calls = []
+        self.group = {
+            "displayName": "cap-approvers-123-prod",
+            "members": [{"$ref": "Users/9", "value": "9"}],
+        }
+
+    def do(self, method, path, query=None):
+        self.calls.append((method, path, query))
+        assert method == "GET"
+        if path == "/api/2.0/account/scim/v2/Groups/50":
+            return self.group
+        assert path.startswith("/api/2.1/unity-catalog/effective-permissions/")
+        assert set(query) == {"principal"}
+        principal = query["principal"]
+        if principal == "trial" and path.split("/")[-2] in (
+            "table",
+            "volume",
+            "secret",
+        ):
+            if (principal, path.split("/")[-1]) not in self.permissions:
+                return {}
+        if principal == "member":
+            principal = "cap-approvers-123-prod"
+        grants = self.permissions.get(
+            (principal, path.split("/")[-1]), ["ALL_PRIVILEGES"]
+        )
+        if grants is None:
+            raise PermissionDenied("untrusted text")
+        return {
+            "privilege_assignments": [
+                {
+                    "principal": principal,
+                    "privileges": [{"privilege": p} for p in grants],
+                }
+            ]
+        }
+
+
+def permissions(value, sp=None, group=None):
+    return Row(
+        group_name=group,
+        service_principal_name=sp,
+        all_permissions=[Row(permission_level=Row(value=value))],
+    )
+
+
+class SetupWorkspace:
+    def __init__(self):
+        self.api_client = Api()
+        self.config = Row(host="https://workspace.example.invalid")
+        self.current_user = Row(me=lambda: Row(id="9"))
+        self.apps = Row(
+            get=lambda name: Row(
+                service_principal_id="364",
+                service_principal_client_id="client",
+                user_api_scopes=[],
+                effective_user_api_scopes=[
+                    "sql",
+                    "workspace.workspace:read",
+                    "files.files",
+                    "ai-gateway",
+                ],
+            )
+        )
+        self.groups = Row(
+            list=lambda **kw: [Row(id="65")],
+            get=lambda n: Row(
+                display_name="cap-benchmark-runners-prod", members=[Row(value="364")]
+            ),
+        )
+        self.service_principals = Row(
+            list=lambda filter: [Row(id=filter.split('"')[1])],
+            get=lambda name: Row(
+                active=True,
+                display_name=name,
+                application_id=name.removeprefix("cap-"),
+                entitlements=[
+                    Row(value="workspace-access"),
+                    Row(value="databricks-sql-access"),
+                ],
+            ),
+        )
+        self.trial = "trial"
+        self.jobs = Row(
+            list=lambda name: [Row(job_id=name)],
+            get=self.get_job,
+            get_permissions=lambda job_id: Row(
+                access_control_list=[
+                    permissions("CAN_MANAGE_RUN", group="cap-benchmark-runners-prod")
+                ]
+            ),
+        )
+        self.warehouses = Row(
+            list=lambda: [Row(name="cap-evals", id="wh")],
+            get_permissions=lambda w: Row(
+                access_control_list=[
+                    permissions("CAN_USE", sp="trial"),
+                    permissions("CAN_USE", sp="eval"),
+                ]
+            ),
+        )
+
+    def get_workspace_id(self):
+        return "123"
+
+    def get_job(self, job_id):
+        deploy = job_id == "cap-deploy-prod"
+        params = (
+            ["--approvers-group", "50"] if deploy else ["--trial-client-id", self.trial]
+        )
+        return Row(
+            job_id=job_id,
+            run_as_user_name="ci" if deploy else "eval",
+            settings=Row(
+                name=job_id,
+                tasks=[
+                    Row(
+                        task_key=setup._JOBS.get(job_id),
+                        python_wheel_task=Row(parameters=params),
+                    )
+                ],
+            ),
+        )
+
+
+class Service:
+    workspace_id = "123"
+    workspace_url = "https://workspace.example.invalid"
+    user = "member"
+    features = ["studio"]
+
+    def get(self, path):
+        return {
+            "/api/cc/context": {
+                "user": "member",
+                "workspaceId": "123",
+                "catalog": "test_kit",
+                "target": "prod",
+                "evalAppId": "eval",
+            },
+            "/api/cc/studies": {"canEdit": True},
+            "/api/cc/actions/status": {
+                "auditTableReady": True,
+                "allowEvalLaunch": True,
+            },
+            "/api/cc/studies/pilot": {
+                "study": {
+                    "study_id": "pilot",
+                    "revision_num": 1,
+                    "purpose_brief": {"execution": {"kind": "data"}},
+                }
+            },
+            "/api/cc/studies/pilot/reader-access": {"state": "missing"},
+        }[path]
+
+
+@pytest.fixture
+def workspace(monkeypatch):
+    ws = SetupWorkspace()
+    monkeypatch.setattr(setup, "_workspace", lambda *args: ws)
+    monkeypatch.setattr(setup, "_human", lambda w: "member")
+    monkeypatch.setattr(setup, "Client", lambda **kwargs: Service())
+    return ws
+
+
+def get_report(capsys, *args, code=3):
+    assert cli.main(["--profile", "team", "--format", "json", *args]) == code
+    return json.loads(capsys.readouterr().out)
+
+
+def test_first_use_checks_distinct_jobs_and_grants_without_reading_secrets(
+    workspace, capsys
+):
+    result = get_report(capsys, code=0)
+    assert result["state"] == "checked"
+    assert {row["role"] for row in result["checks"]} >= {
+        "user",
+        "app",
+        "workspace",
+        "cap-eval",
+        "cap-trial",
+        "cap-ci",
+    }
+    assert all(row["status"] == "verified" for row in result["checks"])
+    assert workspace.api_client.calls
+    assert all(
+        method == "GET"
+        and ("effective-permissions" in path or path.endswith("/Groups/50"))
+        for method, path, _ in workspace.api_client.calls
+    )
+
+
+@pytest.mark.parametrize("err", [NotFound, PermissionDenied])
+def test_missing_kit_or_app_access_has_actionable_first_step(workspace, capsys, err):
+    def fail(name):
+        raise err("example private error")
+
+    workspace.apps = Row(get=fail)
+    report = get_report(capsys, "setup")
+    assert (
+        report["state"] == "needs_setup" and "CAN_USE" in report["checks"][-1]["next"]
+    )
+    assert "private" not in json.dumps(report)
+    assert not workspace.api_client.calls
+
+
+def test_mismatched_trial_binding_inherited_permissions_and_missing_grant(
+    workspace, capsys
+):
+    workspace.trial = "eval"
+    workspace.api_client.permissions["trial", "test_kit.cap_gateway.coding_codex"] = []
+    workspace.api_client.permissions["eval", "test_kit.cap_secrets.cap_trial_oauth"] = (
+        None
+    )
+    workspace.api_client.group["members"] = [{"$ref": "Groups/9", "value": "9"}]
+    result = get_report(capsys, "setup")
+    assert "untrusted text" not in json.dumps(result)
+    states = {entry["requirement"]: entry["status"] for entry in result["checks"]}
+    assert states["cap-harbor-codex runner and CAN_MANAGE_RUN"] == "missing"
+    assert states["READ_SECRET on test_kit.cap_secrets.cap_trial_oauth"] == "unverified"
+    assert states["EXECUTE on test_kit.cap_gateway.coding_codex"] == "missing"
+    assert states["EXECUTE on test_kit.cap_gateway.coding_default"] == "verified"
+    assert "EXECUTE on test_kit.cap_gateway.coding_astra" not in states
+    assert states["Direct human membership for benchmark installation"] == "missing"
+    assert any(
+        row["role"] == "user"
+        and row["requirement"] == "USE_CATALOG on test_kit"
+        and row["status"] == "unverified"
+        for row in result["checks"]
+    )
+    assert states["SELECT MODIFY on test_kit.cap_evals.study_specs_v1"] == "unverified"
+
+
+def test_unexpected_trial_privilege_is_a_failure():
+    ws = Row(
+        api_client=Row(
+            do=lambda *a, **kw: {
+                "privilege_assignments": [
+                    {"principal": "trial", "privileges": [{"privilege": "SELECT"}]}
+                ]
+            }
+        )
+    )
+    assert (
+        setup._grant(
+            ws,
+            "trial",
+            "table",
+            "kit.cap_evals.harbor_trials",
+            "SELECT MODIFY",
+            forbidden=True,
+        )
+        is False
+    )
+
+
+def test_an_unregistered_reader_pair_cannot_pass_setup(workspace, capsys):
+    result = get_report(capsys, "setup", "--study", "pilot")
+    assert result["state"] == "needs_setup"
+    assert any("eval access" in row.get("next", "") for row in result["checks"])
+
+
+@pytest.mark.parametrize(
+    ("job", "model"),
+    [("cap_harbor_codex", "coding_codex"), ("cap_harbor_regression", "coding_default")],
+)
+def test_inherited_job_model_is_resolved_for_permission_reviews(job, model):
+    service = Service()
+    original = service.get
+    service.get = lambda path: (
+        {"study": {"study_id": "demo", "arms_plan": {"job_key": job}}}
+        if path.endswith("/demo")
+        else original(path)
+    )
+    assert setup._delegated(setup.Report(), service, "demo", "test_kit") == {model}
+
+
+def test_runner_needs_warehouse_and_receipt_writes_even_if_trial_can_run(
+    workspace, capsys
+):
+    workspace.warehouses.get_permissions = lambda w: Row(
+        access_control_list=[permissions("CAN_USE", sp="trial")]
+    )
+    workspace.api_client.permissions[
+        "eval", "test_kit.cap_evals.study_calibration_v1"
+    ] = ["SELECT"]
+    workspace.api_client.permissions[
+        "trial", "test_kit.cap_evals.harbor_gate_metric_results"
+    ] = ["MODIFY"]
+    report = get_report(capsys, "setup")
+    assert report["state"] == "needs_setup"
+    checks = {(r["role"], r["requirement"]): r["status"] for r in report["checks"]}
+    assert checks["cap-trial", "CAN_USE on the kit SQL warehouse"] == "verified"
+    assert checks["cap-eval", "CAN_USE on the kit SQL warehouse"] == "missing"
+    assert (
+        checks["cap-eval", "SELECT MODIFY on test_kit.cap_evals.study_calibration_v1"]
+        == "missing"
+    )
+    assert (
+        checks[
+            "cap-trial", "No privileged grant on cap_evals.harbor_gate_metric_results"
+        ]
+        == "missing"
+    )
+
+
+def test_study_checks_are_bound_to_this_kit_and_reader_registration(
+    workspace, capsys, monkeypatch
+):
+    service = Service()
+    original = service.get
+    monkeypatch.setattr(setup, "Client", lambda **kwargs: service)
+
+    def read(path):
+        if path.endswith("/reader-access"):
+            return {"studyId": "different", "revision": 1, "state": "approved"}
+        result = original(path)
+        if path.endswith("/pilot"):
+            result["study"]["arms_plan"] = {
+                "current_model": "openai/elsewhere.cap_gateway.coding_astra"
+            }
+        return result
+
+    service.get = read
+    report = get_report(capsys, "setup", "--study", "pilot")
+    checks = {e["requirement"]: e["status"] for e in report["checks"]}
+    assert checks["Registered pair for this revision"] == "missing"
+    assert checks["Selected model service"] == "unverified"
+    assert "EXECUTE on test_kit.cap_gateway.coding_astra" not in checks

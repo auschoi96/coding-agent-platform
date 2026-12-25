@@ -1,11 +1,13 @@
+import { createHash } from 'node:crypto';
 import { act } from 'react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { PrepareTaskSuite } from '@/components/studio/PrepareTaskSuite';
 import { AgentSetup } from '@/components/studio/AgentSetup';
 import { taskReadiness } from '@/components/studio/GuidedSetup';
+import { sha256Utf8Hex } from '@app/shared/metric-lock';
 import { ChatSetup } from '@/lib/studio-setup';
-import { prepareMissingTests, proveBatch } from '@/lib/studio-operations';
+import { prepareMissingTests, proveBatch, StudioDestinationConflictError } from '@/lib/studio-operations';
 import { sanitizeArmsPlanForServer } from '@/lib/studies';
 import { buildCalibrationPrepareRequest } from '@/lib/trust-check-actions';
 import { buildStep9MeasurementRequest, resolveStep9LaunchContext } from '@/lib/study-launch-actions';
@@ -111,6 +113,8 @@ const drafts = slugs.map((taskSlug) => ({
   ],
 }));
 const api = '/api/cc/benchmarks/';
+const setupUrl = api + 'suites?studySuite=forecast';
+const inventoryUrl = api + 'suites?studioInventory=forecast';
 const stage = api + 'stage-task';
 const prove = api + 'prove-uploaded';
 const preview = '/api/cc/draft/quick-preview';
@@ -157,6 +161,20 @@ const working = vi.fn();
 let dom: ReturnType<typeof installTestDom>;
 let app: ReturnType<typeof mountReact>;
 let changeId: string;
+const reviewPath = () => '/api/cc/change-sets/' + changeId + '?studioReview=1';
+const manifestPath = () => '/api/cc/changes/' + changeId + '/files';
+const previewText = 'private preview';
+const previewHash = createHash('sha256').update(previewText).digest('hex');
+const manifestPaths = [
+  'evals/harbor/' + suitePath,
+  ...drafts.flatMap((d) => [
+    'evals/harbor/envs/prod/proofs/' + repo + '/' + d.taskSlug + '.json',
+    ...d.files.map((f) => 'evals/harbor/tasks/' + repo + '/' + d.taskSlug + '/' + f.path),
+  ]),
+].sort();
+const manifestDigest = createHash('sha256')
+  .update(JSON.stringify(manifestPaths.map((path) => [path, 'add', '100644', previewHash])))
+  .digest('hex');
 let respond: (path: string, value: Record<string, unknown>) => unknown;
 const posts: Array<{
   path: string;
@@ -268,8 +286,9 @@ beforeEach(async () => {
     if (path.startsWith(operations + '/') && path.includes('/tasks/'))
       return reply({ ...drafts.find((d) => path.endsWith('/' + d.taskSlug)) });
     if (path === '/api/cc/studies/' + study.study_id) return reply({ study, canEdit: true });
-    if (path === api + 'suites' || path === api + 'suites?studySuite=forecast')
+    if (path === inventoryUrl || path === setupUrl)
       return reply({
+        ...(path === inventoryUrl && { studioInventory: 'forecast' }),
         suites: [],
         activeEvalSuite: 'suites/calibrated.yaml',
         customTasks: [],
@@ -341,7 +360,26 @@ beforeEach(async () => {
     }
     if (path === confirm) return reply({ changeId, runId: 72, url: null });
     if (path === '/api/cc/change-sets/' + changeId + '/plan') return reply({ run: 73 });
-    if (path === '/api/cc/change-sets/' + changeId)
+    if (path === manifestPath())
+      return reply({
+        changeId,
+        truncatedFileList: false,
+        totalBytes: manifestPaths.length * previewText.length,
+        files: manifestPaths.map((path) => ({
+          path,
+          op: 'add',
+          mode: '100644',
+          sha256: previewHash,
+          binary: false,
+          integrityMismatch: false,
+          verified: true,
+          truncated: false,
+          refusedReason: null,
+          sizeBytes: previewText.length,
+          content: previewText,
+        })),
+      });
+    if (path === reviewPath())
       return reply({
         user: kit.user,
         jobRelease: release,
@@ -352,13 +390,8 @@ beforeEach(async () => {
           upgrade: false,
           base: { release, inputs: digest },
           tree: { release, inputs: 'e'.repeat(64) },
-          files: [
-            'evals/harbor/' + suitePath,
-            ...drafts.flatMap((d) => [
-              'evals/harbor/envs/prod/proofs/' + repo + '/' + d.taskSlug + '.json',
-              ...d.files.map((f) => 'evals/harbor/tasks/' + repo + '/' + d.taskSlug + '/' + f.path),
-            ]),
-          ],
+          files: manifestPaths,
+          manifestDigest,
         },
         active: [],
         approvals: [],
@@ -408,9 +441,9 @@ function enterDomain(value: string) {
   act(() => field.onChange({ target: { value } }));
 }
 function setupReview() {
-  const onSeal = vi.fn<(plan: StudyArmsPlan) => void>();
+  const onSeal = vi.fn<(plan: StudyArmsPlan, suiteDigest: string) => void>();
   respond = (path, value) =>
-    path.startsWith(api + 'suites')
+    path === setupUrl
       ? {
           ...value,
           suites: [{ suitePath, isEditable: true, tasks: slugs, unprovenTasks: [] }],
@@ -471,7 +504,10 @@ it('asks once and locks only the normalized top-level domain from the reviewed p
   expect(dom.container.textContent).not.toContain('domain access remains unknown');
   expect(onSeal).not.toHaveBeenCalled();
   await click('guided-seal');
-  expect(onSeal).toHaveBeenCalledExactlyOnceWith({ ...ontologyPlan, ontology_domain: 'Retail Sales' });
+  expect(onSeal).toHaveBeenCalledExactlyOnceWith(
+    { ...ontologyPlan, ontology_domain: 'Retail Sales' },
+    sha256Utf8Hex(digest)
+  );
   expect(ontologyPlan).not.toHaveProperty('ontology_domain');
   expect(writes()).toEqual([]);
 });
@@ -568,15 +604,18 @@ it('keeps the reviewed Astra MCP comparison through sealing, calibration and mea
   expect(dom.container.textContent).toContain('Current model · openai/' + service + ' · High reasoning');
   expect(onSeal).not.toHaveBeenCalled();
   await click('guided-seal');
-  expect(onSeal).toHaveBeenCalledExactlyOnceWith({
-    job_key: 'cap_harbor_codex',
-    current_model: 'openai/' + service,
-    reasoning_effort: 'high',
-    shipped_components: 'none',
-    attempts: 2,
-    n_concurrent: 2,
-    arms: [{ name: 'with-tool', mcp_servers: target }],
-  });
+  expect(onSeal).toHaveBeenCalledExactlyOnceWith(
+    {
+      job_key: 'cap_harbor_codex',
+      current_model: 'openai/' + service,
+      reasoning_effort: 'high',
+      shipped_components: 'none',
+      attempts: 2,
+      n_concurrent: 2,
+      arms: [{ name: 'with-tool', mcp_servers: target }],
+    },
+    sha256Utf8Hex(digest)
+  );
   const arms_plan: StudyArmsPlan = validateArmsPlan(sanitizeArmsPlanForServer(onSeal.mock.calls[0][0]), kit.catalog);
   expect(studioSetupError(saved, arms_plan)).toBeNull();
   expect(arms_plan).toStrictEqual(onSeal.mock.calls[0][0]);
@@ -762,6 +801,83 @@ it.each(['partial', 'unavailable', undefined])(
     expect(writes()).toEqual([]);
   }
 );
+
+it.each([false, true])(
+  'explains a blocked resume without retrying or losing saved cases (background %s)',
+  async (background) => {
+    const { previous, snapshot, open } = pausedCases();
+    respond = (path, value) => {
+      if (path === experience) return snapshot(previous);
+      if (path === operations)
+        return Response.json({ code: 'STUDIO_DESTINATION_CONFLICT', error: 'private server detail' }, { status: 409 });
+      return value;
+    };
+    await open();
+    if (background) {
+      const enable = (id: string) => {
+        const control = controlProps<{ onChange: (event: { target: { checked: boolean } }) => void }>(id);
+        act(() => control.onChange({ target: { checked: true } }));
+      };
+      enable('guided-draft-background');
+      expect(button('guided-draft-all').disabled).toBe(true);
+      enable('guided-draft-retry');
+    }
+    await click('guided-draft-all', true);
+    expect(posts[0].body).toMatchObject({ resumeFrom: previous.operationId, command: { kind: 'prepare' } });
+    if (background) expect(posts[0].body.command).toMatchObject({ batch: { retryTaskSlugs: ['case-6'] } });
+    else expect(posts[0].body.command).not.toHaveProperty('batch');
+    expect(find('guided-draft-summary')?.textContent).toContain('5 of 12 cases saved');
+    expect(dom.container.textContent).toContain('A suite or task name is already in use');
+    expect(dom.container.textContent).toContain('This request used no model credits');
+    expect(dom.container.textContent).toContain('Start a new study with a different name');
+    expect(dom.container.textContent).not.toMatch(/private server detail|STUDIO_DESTINATION_CONFLICT|couldn’t confirm/);
+    await advance(60_000);
+    expect(writes()).toEqual([operations]);
+    expect(find('suite-prepare')).toBeUndefined();
+  }
+);
+
+it.each<[number, string | null]>([
+  [409, 'STUDIO_DESTINATION_CONFLICT_OTHER'],
+  [409, null],
+  [500, 'STUDIO_DESTINATION_CONFLICT'],
+])('keeps the usual uncertainty message for a different refusal (%i, %s)', async (status, code) => {
+  const { previous, snapshot, open } = pausedCases();
+  respond = (path, value) => {
+    if (path === experience) return snapshot(previous);
+    if (path === operations) return Response.json({ code, error: 'private server detail' }, { status });
+    return value;
+  };
+  await open();
+  await click('guided-draft-all');
+  expect(dom.container.textContent).toContain('I couldn’t confirm the request. Check the latest activity');
+  expect(dom.container.textContent).not.toMatch(/private server detail|already in use|used no model credits/);
+  expect(writes()).toEqual([operations]);
+});
+
+it('shows a conflict from design approval without treating it as a new authorization', async () => {
+  const received = vi.fn();
+  respond = (path, value) => (path === experience ? { study, operations: [], draftDiscovery: 'complete' } : value);
+  await act(async () => {
+    app.rerender(
+      <MemoryRouter>
+        <AgentSetup
+          study={study}
+          disabled={false}
+          onSeal={vi.fn()}
+          destinationConflict
+          onReceivedPreparation={received}
+        />
+      </MemoryRouter>
+    );
+    await Promise.resolve();
+  });
+  expect(received).toHaveBeenCalledOnce();
+  expect(dom.container.textContent).toContain('A suite or task name is already in use');
+  expect(dom.container.textContent).not.toContain('couldn’t confirm that preparation started');
+  expect(find('guided-draft-all')?.textContent).toBe('Prepare tests');
+  expect(writes()).toEqual([]);
+});
 
 it('checks an unconfirmed upload with its exact reference and does not redraft it', async () => {
   const { previous, snapshot, open } = pausedCases(6);
@@ -1247,7 +1363,7 @@ it('reviews all files before one explicit click, verifies each run and previews 
 
 it('ignores another suite’s legacy path with the same slug and uses the scoped destination', async () => {
   respond = (path, v) =>
-    path === api + 'suites'
+    path === inventoryUrl
       ? {
           ...v,
           customTasks: [
@@ -1270,6 +1386,7 @@ it('ignores another suite’s legacy path with the same slug and uses the scoped
 
 function partialSuite(): BenchmarkSuitesResponse {
   return {
+    studioInventory: 'forecast',
     installInputsDigest: digest,
     activeEvalSuite: 'suites/calibrated.yaml',
     problem: null,
@@ -1304,14 +1421,55 @@ function partialSuite(): BenchmarkSuitesResponse {
   };
 }
 
+it.each([undefined, 'forecast-study', 'forecast.yaml'])(
+  'refuses preparation and staging for an invalid Studio inventory marker (%s)',
+  async (studioInventory) => {
+    const listing = { ...partialSuite(), studioInventory };
+    respond = (path, value) => (path === inventoryUrl ? listing : value);
+    await expect(prepareMissingTests(study)).rejects.toThrow(/verify the installed benchmark/);
+    expect(calls).toEqual([inventoryUrl]);
+    app.rerender(view(drafts.slice(1)));
+    await click();
+    expect(calls.filter((p) => p.startsWith(api + 'suites'))).toEqual([inventoryUrl, inventoryUrl]);
+    expect(dom.container.textContent).toContain('verify the installed benchmark');
+    expect(writes()).toEqual([]);
+  }
+);
+
+it('blocks a partial suite with historical oracle and nop results but no installed proof receipt', async () => {
+  const listing = partialSuite();
+  const task = listing.customTasks[0];
+  task.lastOracleAt = task.lastNopAt = '2026-01-01T01:00:00Z';
+  task.proofStatus = 'not_proven';
+  listing.suites[0].unprovenTasks = [task.taskName!];
+  respond = (path, value) => (path === inventoryUrl ? listing : value);
+  expect(taskReadiness(study, listing)).toBe('unproven');
+  await prepareMissingTests(study);
+  expect(calls).toEqual([inventoryUrl]);
+  app.rerender(view(drafts.slice(1)));
+  await click();
+  expect(calls.filter((p) => p.startsWith(api + 'suites'))).toEqual([inventoryUrl, inventoryUrl]);
+  expect(dom.container.textContent).toContain('missing verification');
+  expect(writes()).toEqual([]);
+});
+
+it.each(['suites/forecast.yaml', 'envs/prod/suites/forecast.yaml.yaml', 'envs/prod/suites/../forecast.yaml'])(
+  'never falls back to a general listing for an invalid suite path (%s)',
+  async (suite_name) => {
+    const invalid = { ...study, claims_matrix: { ...study.claims_matrix!, suite_name } };
+    await expect(prepareMissingTests(invalid)).rejects.toThrow();
+    expect(calls).toEqual([]);
+  }
+);
+
 it.each([null, '', 'invalid', undefined])(
   'does not interpret installation digest %s as an empty library',
   async (value) => {
     const listing = { ...partialSuite(), suites: [], customTasks: [], installInputsDigest: value ?? null };
-    respond = (path, v) => (path === api + 'suites' ? { ...listing, installInputsDigest: value } : v);
+    respond = (path, v) => (path === inventoryUrl ? { ...listing, installInputsDigest: value } : v);
     expect(taskReadiness(study, listing)).toBe('unavailable');
     await expect(prepareMissingTests(study)).rejects.toThrow();
-    expect(calls).toEqual([api + 'suites']);
+    expect(calls).toEqual([inventoryUrl]);
     expect(writes()).toEqual([]);
   }
 );
@@ -1334,11 +1492,11 @@ it.each([
   if (mode === 'invalid checksum') task.taskChecksum = 'invalid';
   if (mode === 'missing scoring') task.studioMetricsDigest = null;
   if (mode === 'changed scoring') task.studioMetricsDigest = release;
-  respond = (path, v) => (path === api + 'suites' ? listing : v);
+  respond = (path, v) => (path === inventoryUrl ? listing : v);
   const expected = mode === 'missing scoring' ? 'manual' : mode === 'changed scoring' ? 'different' : 'unproven';
   expect(taskReadiness(study, listing)).toBe(expected);
   await prepareMissingTests(study);
-  expect(calls).toEqual([api + 'suites']);
+  expect(calls).toEqual([inventoryUrl]);
   app.rerender(view(drafts.slice(1)));
   await click();
   expect(writes()).toEqual([]);
@@ -1351,7 +1509,7 @@ it.each([true, false])('withholds paid preparation for an unresolved saved rule 
   if (linked) row.required_metrics = ['gap'];
   const listing = partialSuite();
   respond = (path, v) =>
-    path.startsWith(api + 'suites')
+    path === inventoryUrl || path === setupUrl
       ? listing
       : path === experience
         ? { study: plan, operations: [], draftDiscovery: 'complete' }
@@ -1368,31 +1526,159 @@ it.each([true, false])('withholds paid preparation for an unresolved saved rule 
   expect(row.gating_reward_rule).toBe('all required checks pass');
 });
 
-it('requests only the missing case after verifying a proven partial suite', async () => {
+it('stops before drafting when the shipped smoke suite owns the name of a missing custom suite', async () => {
+  const smoke = structuredClone(study);
+  smoke.study_id = 'smoke';
+  smoke.claims_matrix!.suite_name = 'envs/prod/suites/smoke.yaml';
+  const listing: BenchmarkSuitesResponse = {
+    ...partialSuite(),
+    studioInventory: 'smoke',
+    suites: [
+      {
+        suiteName: 'smoke',
+        suitePath: 'suites/smoke.yaml',
+        group: 'shipped',
+        isActiveDefault: false,
+        isEditable: false,
+        tasks: [],
+        unprovenTasks: [],
+      },
+    ],
+    customTasks: [],
+  };
+  const fetch = vi.fn((path: string) => {
+    if (path.endsWith('/experience'))
+      return Promise.resolve(Response.json({ study: smoke, operations: [], draftDiscovery: 'complete' }));
+    if (path.endsWith('/operations'))
+      return Promise.resolve(Response.json({ operation: { ...saved, studyId: smoke.study_id }, replayed: false }));
+    return Promise.resolve(Response.json(listing));
+  });
+  vi.stubGlobal('fetch', fetch);
+  expect(taskReadiness(smoke, listing)).toBe('missing');
+  await expect(prepareMissingTests(smoke)).rejects.toBeInstanceOf(StudioDestinationConflictError);
+  expect(fetch.mock.calls.map(([path]) => path)).toEqual([api + 'suites?studioInventory=smoke']);
+});
+
+it('requests only the missing case when a different repo uses its slug outside the proven partial suite', async () => {
   const listing = partialSuite();
+  listing.customTasks.push({
+    ...listing.customTasks[0],
+    taskRepo: 'other',
+    taskSlug: 'south',
+    taskName: 'other/south',
+    taskRelPath: 'tasks/other/south',
+    suites: ['envs/prod/suites/other.yaml'],
+  });
   respond = (path, v) => {
-    if (path === api + 'suites') return listing;
+    if (path === inventoryUrl) return listing;
     if (path === experience) return { study, operations: [], draftDiscovery: 'complete' };
     if (path === operations) return { operation: { ...saved, tasks: prepared.slice(1) }, replayed: false };
     return v;
   };
   expect(taskReadiness(study, listing)).toBe('partial');
   await prepareMissingTests(study);
+  expect(calls).toEqual([inventoryUrl, experience, operations]);
   expect(writes()).toEqual([operations]);
   expect(posts[0].body.command).toEqual({ kind: 'prepare', taskSlugs: ['south'] });
 });
 
 it('adds only the missing task when the existing suite contains a proven planned task', async () => {
   app.rerender(view(drafts.slice(1)));
-  respond = (path, v) => (path === api + 'suites' ? partialSuite() : v);
+  respond = (path, v) => (path === inventoryUrl ? partialSuite() : v);
   await click();
   expect(writes()).toEqual([stage, prove, preview]);
   expect(posts[1].body.taskSlug).toBe('south');
 });
 
-it.each(['before proof', 'before preview', 'before confirmation', 'lost member'])(
-  'rechecks installed scoring for a saved batch (%s)',
-  async (when) => {
+it.each(['suite name', 'default suite', 'repository and slug', 'task name', 'task path'])(
+  'checks the full inventory for a %s collision outside the partial suite',
+  async (collision) => {
+    const listing = partialSuite();
+    if (collision === 'suite name')
+      listing.suites.push({ ...listing.suites[0], suitePath: 'suites/forecast.yaml', group: 'shipped', tasks: [] });
+    else if (collision === 'default suite') listing.activeEvalSuite = 'suites/forecast.yaml';
+    else
+      listing.customTasks.push({
+        ...listing.customTasks[0],
+        taskRepo: collision === 'repository and slug' ? repo : 'other',
+        taskSlug: 'south',
+        taskName: collision === 'task name' ? repo + '/south' : 'other/south',
+        taskRelPath: collision === 'task path' ? 'tasks/' + repo + '/south' : 'tasks/other/south',
+        suites: ['envs/prod/suites/other.yaml'],
+      });
+    expect(taskReadiness(study, listing)).toBe('partial');
+    respond = (path, value) => {
+      if (path === inventoryUrl) return listing;
+      if (path === experience) return { study, operations: [], draftDiscovery: 'complete' };
+      if (path === operations) return { operation: { ...saved, tasks: prepared.slice(1) }, replayed: false };
+      return value;
+    };
+    await expect(prepareMissingTests(study)).rejects.toBeInstanceOf(StudioDestinationConflictError);
+    expect(calls).toEqual([inventoryUrl]);
+    app.rerender(view(drafts.slice(1)));
+    await click();
+    expect(dom.container.textContent).toContain('conflict with this plan');
+    expect(writes()).toEqual([]);
+  }
+);
+
+it('checks the last destination before paying to draft the first case of a missing suite', async () => {
+  respond = (path, value) => {
+    if (path === inventoryUrl)
+      return {
+        ...value,
+        customTasks: [
+          {
+            taskRepo: 'other',
+            taskSlug: 'existing',
+            taskName: repo + '/south',
+            taskRelPath: 'tasks/other/existing',
+            suites: ['envs/prod/suites/other.yaml'],
+          },
+        ],
+      };
+    if (path === experience) return { study, operations: [], draftDiscovery: 'complete' };
+    if (path === operations) return { operation: saved, replayed: false };
+    return value;
+  };
+  await expect(prepareMissingTests(study)).rejects.toBeInstanceOf(StudioDestinationConflictError);
+  expect(calls).toEqual([inventoryUrl]);
+  expect(writes()).toEqual([]);
+});
+
+it('checks the legacy destination when the reviewed files still use the original repository', async () => {
+  const legacy = 'study-' + sha256Utf8Hex(study.study_id).slice(0, 32);
+  const draft = structuredClone(drafts[1]);
+  draft.files.find((f) => f.path === 'task.toml')!.content = 'name = "' + legacy + '/south"';
+  const listing = partialSuite();
+  listing.customTasks.push({
+    ...listing.customTasks[0],
+    taskRepo: legacy,
+    taskSlug: 'south',
+    taskName: legacy + '/south',
+    taskRelPath: 'tasks/' + legacy + '/south',
+    suites: ['envs/prod/suites/other.yaml'],
+  });
+  respond = (path, value) => (path === inventoryUrl ? listing : value);
+  app.rerender(view([draft]));
+  await click();
+  expect(dom.container.textContent).toContain('conflict with this plan');
+  expect(writes()).toEqual([]);
+});
+
+it.each<[string, string[]]>([
+  ['lost member', []],
+  ['changed scoring', []],
+  ['changed scoring', [operations]],
+  ['changed scoring', [operations, preview]],
+  ['missing marker', [operations]],
+  ['unproven member', [operations, preview]],
+  ['wrong marker', [operations, preview, confirm]],
+  ['new collision', [operations, preview, confirm]],
+  ['changed digest', [operations, preview, confirm]],
+])(
+  'rechecks the partial suite before each write and stops the saved batch on %s after %j',
+  async (change, allowedWrites) => {
     const plan = structuredClone(study);
     plan.claims_matrix!.rows[0].origin = 'from_session';
     const listing = partialSuite();
@@ -1411,14 +1697,15 @@ it.each(['before proof', 'before preview', 'before confirmation', 'lost member']
     );
     respond = (path, v) => {
       if (path === studyApi) return { ...v, study: plan };
-      if (path === api + 'suites') {
-        if (when === 'lost member') return v;
-        if (
-          when === 'before proof' ||
-          (when === 'before preview' && writes().includes(operations)) ||
-          writes().includes(preview)
-        )
-          listing.customTasks[0].studioMetricsDigest = release;
+      if (path === inventoryUrl) {
+        if (posts.length < allowedWrites.length) return listing;
+        if (change === 'lost member') return v;
+        if (change === 'missing marker') delete listing.studioInventory;
+        if (change === 'wrong marker') listing.studioInventory = 'elsewhere';
+        if (change === 'unproven member') listing.customTasks[0].proofStatus = 'not_proven';
+        if (change === 'new collision') listing.activeEvalSuite = 'suites/forecast.yaml';
+        if (change === 'changed digest') listing.installInputsDigest = release;
+        if (change === 'changed scoring') listing.customTasks[0].studioMetricsDigest = release;
         return listing;
       }
       if (path === experience) return { study: plan, operations: [{ ...saved, tasks: prepared.slice(1) }] };
@@ -1426,10 +1713,11 @@ it.each(['before proof', 'before preview', 'before confirmation', 'lost member']
       return v;
     };
     await click();
-    if (when === 'before confirmation') await click('suite-confirm');
-    expect(writes()).toEqual(
-      when === 'before confirmation' ? [operations, preview] : when === 'before preview' ? [operations] : []
-    );
+    if (allowedWrites.includes(preview)) await click('suite-confirm');
+    expect(writes()).toEqual(allowedWrites);
+    expect(calls.filter((p) => p === inventoryUrl)).toHaveLength(allowedWrites.length + 1);
+    expect(calls.includes(reviewPath())).toBe(false);
+    expect(find('suite-confirm')).toBeUndefined();
     expect(find('adopt')).toBeUndefined();
   }
 );
@@ -1455,7 +1743,7 @@ it.each([
       if (mode === 'digest') return { ...v, study: { ...study, value_card_digest: 'c'.repeat(64) } };
       if (mode === 'matrix') return { ...v, study: { ...study, claims_matrix: null } };
     }
-    if (path === api + 'suites') {
+    if (path === inventoryUrl) {
       if (mode === 'default') return { ...v, activeEvalSuite: suitePath };
       if (mode === 'extra')
         return {
@@ -1472,7 +1760,11 @@ it.each([
             },
           ],
         };
-      if (mode === 'conflict') return { ...v, customTasks: [{ taskRepo: repo, taskSlug: 'north' }] };
+      if (mode === 'conflict')
+        return {
+          ...v,
+          customTasks: [{ taskRepo: repo, taskSlug: 'north', taskName: null, taskRelPath: 'tasks/' + repo + '/north' }],
+        };
       if (mode === 'unavailable') return { ...v, proofQueryError: 'unknown' };
     }
     return v;
@@ -1766,6 +2058,7 @@ it('uses the saved AgentSetup files and scoped runs after reopening, then plans 
   });
   expect(writes()).toEqual([]);
   expect(find('suite-prepare')?.textContent, dom.container.textContent).toBe('Review installation');
+  expect(calls.filter((p) => p.startsWith(api + 'suites'))).toEqual([setupUrl]);
   expect(dom.container.textContent).toContain('2 of 2 tests verified');
   await act(async () => {
     const control = button('suite-prepare');
@@ -1788,6 +2081,16 @@ it('uses the saved AgentSetup files and scoped runs after reopening, then plans 
     });
   });
   expect(posts.at(-1)?.headers.get('X-CC-Action')).toBe('plan');
+  expect(calls.filter((p) => p.startsWith(api + 'suites') || writes().includes(p))).toEqual([
+    setupUrl,
+    inventoryUrl,
+    inventoryUrl,
+    preview,
+    inventoryUrl,
+    confirm,
+    inventoryUrl,
+    '/api/cc/change-sets/' + changeId + '/plan',
+  ]);
   expect(find('adopt')?.textContent).toBe(changeId);
   expect(applied).not.toHaveBeenCalled();
 });
@@ -2013,6 +2316,15 @@ async function startDraft() {
   });
 }
 
+async function waitForPlan() {
+  await act(async () => {
+    await vi.waitFor(() => expect(writes()).toEqual([preview, confirm, '/api/cc/change-sets/' + changeId + '/plan']), {
+      interval: 5,
+    });
+  });
+  expect(calls.includes(manifestPath())).toBe(true);
+}
+
 it.each(['foreground', 'background'])('continues a confirmed draft once in the %s', async (mode) => {
   let complete = false;
   respond = (path, value) =>
@@ -2025,7 +2337,7 @@ it.each(['foreground', 'background'])('continues a confirmed draft once in the %
   expect(writes()).toEqual([preview, confirm]);
   if (mode === 'foreground') await visibility(false);
   else await advance(backgroundMs - 60_000);
-  expect(writes()).toEqual([preview, confirm, '/api/cc/change-sets/' + changeId + '/plan']);
+  await waitForPlan();
   await visibility(false);
   await advance(backgroundMs);
   expect(calls.filter((p) => p === draftStatusPath)).toHaveLength(2);
@@ -2037,7 +2349,7 @@ it.each(['foreground', 'background'])('continues a confirmed draft once in the %
 it('retains the single plan receipt after a 90s detail GET followed by a 40s plan POST', async () => {
   respond = (path, value) => {
     const detail = '/api/cc/change-sets/' + changeId;
-    const delay = path === detail ? 90_000 : path === detail + '/plan' ? 40_000 : 0;
+    const delay = path === reviewPath() ? 90_000 : path === detail + '/plan' ? 40_000 : 0;
     if (!delay) return value;
     return new Promise<Response>((resolve) => setTimeout(() => resolve(Response.json(value)), delay));
   };
@@ -2045,7 +2357,7 @@ it('retains the single plan receipt after a 90s detail GET followed by a 40s pla
   const plan = '/api/cc/change-sets/' + changeId + '/plan';
   expect(writes()).toEqual([preview, confirm]);
   await advance(90_000);
-  expect(writes()).toEqual([preview, confirm, plan]);
+  await waitForPlan();
   await advance(40_000);
   expect(find('adopt')?.getAttribute('data-plan-run')).toBe('73');
   expect(find('suite-check-draft')).toBeUndefined();
@@ -2057,7 +2369,7 @@ it.each(['stalled', 'exhausted', 'stalled plan detail'])('rechecks only the exis
   let late: (() => void) | undefined;
   let complete = false;
   respond = (path, value) => {
-    const stalledDetail = mode === 'stalled plan detail' && path === '/api/cc/change-sets/' + changeId;
+    const stalledDetail = mode === 'stalled plan detail' && path === reviewPath();
     if (!late && (stalledDetail || (mode === 'stalled' && path === draftStatusPath)))
       return new Promise<Response>((resolve) => {
         late = () => resolve(Response.json(value));
@@ -2405,7 +2717,7 @@ it('watches a long confirmation without resubmitting proof on a stale read', asy
 it('submits only the remaining saved case through the coordinator after interruption', async () => {
   const previous = { ...submitted, status: 'failed', tasks: recovered.slice(0, 1) };
   respond = (path, value) => {
-    if (path === experience) return { study, operations: [previous, saved] };
+    if (path === experience) return { study, operations: [previous, saved], resumableProofs: prepared.slice(1) };
     if (path === operations) return { operation: { ...submitted, tasks: recovered.slice(1) } };
     return value;
   };
@@ -2422,6 +2734,23 @@ it('submits only the remaining saved case through the coordinator after interrup
   });
   expect(posts[0].headers.get('X-CAP-Request')).toBe('1');
   expect(posts[1].body.tasks).toMatchObject(recovered.map(({ proofId }) => ({ proofId })));
+});
+
+it('reviews the fresh case separately after cancellation retained the only requested proof', async () => {
+  const previous = { ...submitted, status: 'cancelled', tasks: recovered.slice(0, 1) };
+  respond = (path, value) => {
+    if (path === experience) return { study, operations: [previous, saved] };
+    if (path === operations)
+      return { operation: { ...submitted, operationId: 'e'.repeat(64), tasks: recovered.slice(1) } };
+    return value;
+  };
+  await settle(() => app.rerender(view(drafts, study, false, previous.tasks)));
+  expect(writes()).toEqual([]);
+  expect(dom.container.textContent).toContain('1 of 2 tests verified');
+  expect(find('suite-prepare')?.textContent).toBe('Verify remaining tests');
+  await click('suite-prepare', true);
+  expect(posts.filter((post) => post.path === operations)).toHaveLength(1);
+  expect(posts[0].body).toEqual({ revision: 7, command: { kind: 'prove', tasks: prepared.slice(1) } });
 });
 
 it('reconciles a lost response without another dispatch even when the journal initially lags', async () => {
@@ -2620,7 +2949,7 @@ it.each(['draft', 'changed files', 'lost plan'])(
     await click();
     respond = (path, value) => {
       if (mode === 'draft' && path === '/api/cc/draft/runs/72') return { ...value, changeId: 'different' };
-      if (mode === 'changed files' && path === '/api/cc/change-sets/' + changeId) {
+      if (mode === 'changed files' && path === reviewPath()) {
         const change = value.change as { files: string[] };
         return { ...value, change: { ...change, files: change.files.filter((p) => !p.endsWith('weak.sh')) } };
       }
@@ -2648,7 +2977,7 @@ it.each([true, false])(
       // A lost response was recovered only in memory before the draft consumed the uploads.
       if (path === experience) return { study, operations: [{ ...submitted, status: 'reconcile', tasks: [] }, saved] };
       if (path.startsWith(operations + '/')) return Response.json({}, { status: 404 });
-      if (path === '/api/cc/change-sets/' + changeId) {
+      if (path === reviewPath()) {
         const detail = value.change as { files: string[] };
         return {
           ...value,
@@ -2661,28 +2990,29 @@ it.each([true, false])(
       }
       return value;
     };
-    await act(async () => {
-      app.rerender(
-        <MemoryRouter>
-          <AgentSetup study={study} disabled={false} onSeal={vi.fn()} />
-        </MemoryRouter>
+    // The manifest and study hashes finish asynchronously after the last GET.
+    const recovery = vi.spyOn(await import('@/components/studio/StudioTaskAdoption'), 'recoverInstallation');
+    try {
+      await settle(() =>
+        app.rerender(
+          <MemoryRouter>
+            <AgentSetup study={study} disabled={false} onSeal={vi.fn()} />
+          </MemoryRouter>
+        )
       );
-      await Promise.resolve();
-    });
-    await vi.waitFor(
-      async () => {
-        await act(async () => {
-          await Promise.resolve();
+      await act(async () => {
+        await vi.waitFor(() => expect(recovery.mock.settledResults[0]?.type).toBe(matches ? 'fulfilled' : 'rejected'), {
+          interval: 5,
         });
-        expect(
-          matches
-            ? find('adopt')?.textContent === changeId
-            : dom.container.textContent?.includes('No new verification was requested')
-        ).toBe(true);
-      },
-      { interval: 10 }
-    );
-    expect(calls.includes('/api/cc/change-sets/' + changeId)).toBe(true);
+      });
+    } finally {
+      recovery.mockRestore();
+    }
+    if (matches) expect(find('adopt')?.textContent).toBe(changeId);
+    else expect(dom.container.textContent).toContain('No new verification was requested');
+    expect(calls.includes(reviewPath())).toBe(true);
+    expect(calls.includes(manifestPath())).toBe(matches);
+    expect(dom.container.textContent).not.toContain(previewText);
     expect(writes()).toEqual([]);
   }
 );

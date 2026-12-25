@@ -4,8 +4,9 @@ import { createVisibilityAwareScheduler } from './poll-visibility';
 import type { StudyTaskFilesProposal } from '../../../shared/assistant-types';
 import type { BenchmarkSuitesResponse } from '../../../shared/benchmark-types';
 import { sameStudioProof, sameStudioTask } from '../../../shared/studio-operations';
-import { matchesInstalledMetrics } from '../../../shared/studio-metrics';
-import { matchesRequiredRule, studyTaskDraftMetrics, type StudySpecRevision } from '../../../shared/study-types';
+import { installedStudyTasks, studioDestinationConflict } from '../../../shared/installed-study';
+export { installedStudyTasks };
+import { studyTaskDraftMetrics, type StudySpecRevision } from '../../../shared/study-types';
 import type {
   StudioDraftPreview,
   StudioExperienceResponse,
@@ -27,6 +28,7 @@ export class IncompatibleTestError extends Error {
   }
 }
 export class CorrectionInputError extends Error {}
+export class StudioDestinationConflictError extends Error {}
 
 async function request<T>(
   url: string,
@@ -59,6 +61,10 @@ async function request<T>(
     throw new CorrectionInputError(
       'The copy was not saved. Check the example files for unsupported edits or sensitive data.'
     );
+  if (body && response.status === 409 && url.endsWith('/operations')) {
+    const detail = (await response.json().catch(() => null)) as { code?: unknown } | null;
+    if (detail?.code === 'STUDIO_DESTINATION_CONFLICT') throw new StudioDestinationConflictError();
+  }
   if (!response.ok)
     throw new Error(response.status === 409 ? 'This study or its activity changed. Refresh to continue.' : uncertain);
   const result = (await response.json()) as T;
@@ -70,11 +76,46 @@ export function matchesStudy(study: StudySpecRevision, op: StudioOperation) {
   return op.studyId === study.study_id && op.revision === study.revision_num && /^[0-9a-f]{64}$/.test(op.operationId);
 }
 
-// This grant lives only on the page that received a fresh acceptance. A GET,
-// replay or reload cannot send another model request.
+// Only the browser checkpoint protocol needs a page-local continuation.
+// A server batch, GET, replay or reload cannot grant one.
 export type AcceptedOperation = StudioOperation & {
   selection?: { names: string[]; reuse: StudioTaskReference[] };
 };
+
+export const backgroundPreparationMinutes = 30;
+
+/** Called only from the signed-in user's explicit Prepare or Resume click. */
+export function startBackgroundPreparation(
+  study: StudySpecRevision,
+  taskSlugs: string[],
+  previous: StudioOperation | undefined,
+  retryTaskSlugs: string[]
+) {
+  if (
+    !study.value_card_digest ||
+    !taskSlugs.length ||
+    (previous && (!matchesStudy(study, previous) || previous.command !== 'prepare' || previous.status === 'running'))
+  )
+    throw new Error(uncertain);
+  return startOperation(
+    study,
+    {
+      kind: 'prepare',
+      taskSlugs,
+      batch: {
+        criteriaDigest: study.value_card_digest,
+        maxDrafts: taskSlugs.length,
+        maxRepairs: taskSlugs.length,
+        expiresAt: new Date(Date.now() + backgroundPreparationMinutes * 60_000).toISOString(),
+        acceptUnknownCost: true,
+        continueAfterDisconnect: true,
+        ...(previous && { resumeVersion: previous.version }),
+        ...(retryTaskSlugs.length && { retryTaskSlugs }),
+      },
+    },
+    previous?.operationId
+  );
+}
 
 export async function startOperation(
   study: StudySpecRevision,
@@ -96,7 +137,12 @@ export async function startOperation(
   )
     throw new Error(uncertain);
   const selection =
-    replayed === false && command.kind === 'prepare' && !command.refreshTaskNames && !command.replaceUnobservable
+    replayed === false &&
+    command.kind === 'prepare' &&
+    !command.batch &&
+    !operation.batch &&
+    !command.refreshTaskNames &&
+    !command.replaceUnobservable
       ? {
           names: command.taskSlugs ?? study.claims_matrix?.rows.map((r) => r.task_slug) ?? [],
           reuse: command.reuse ?? [],
@@ -115,8 +161,10 @@ export function nextApprovedCases(
   if (
     !accepted ||
     !selection ||
+    accepted.batch ||
     !matchesStudy(study, accepted) ||
     !op ||
+    op.batch ||
     op.operationId !== accepted.operationId ||
     op.version < accepted.version ||
     op.command !== 'prepare' ||
@@ -381,9 +429,77 @@ function dispatchSnapshot(study: StudySpecRevision, signal: AbortSignal) {
   return withStudioReadDeadline(signal, (readSignal) => request<StudioExperienceResponse>(path, readSignal));
 }
 
+// A correction has a new package identity. It can be reviewed separately
+// even while the original selection still has untouched cases. Never infer
+// that an unsubmitted package was part of the interrupted request.
+export function proofSelection(
+  data: StudioExperienceResponse,
+  { prepared, submitted }: ReturnType<typeof taskReceipts>,
+  tasks: readonly StudioTaskReference[]
+) {
+  const previous = data.operations.find((op) => op.command === 'prove');
+  const waiting = new Set<string>();
+  for (const op of data.operations) {
+    const event = op.latestEvent;
+    if (op.command !== 'prove' || !['cancelled', 'reconcile'].includes(op.status) || event?.category !== 'uncertain')
+      continue;
+    const current = event.taskSlug && prepared.get(event.taskSlug);
+    if (
+      !current ||
+      event.operationId !== op.operationId ||
+      event.version !== op.version ||
+      current.ref.stagingId !== event.stagingId ||
+      current.ref.taskChecksum !== event.taskChecksum
+    )
+      throw new Error(uncertain);
+    // The Jobs lookup can recover the receipt without rewriting the event.
+    if (!submitted.has(current.ref.taskSlug)) waiting.add(current.ref.taskSlug);
+  }
+  const outstanding = data.resumableProofs === undefined ? [] : data.resumableProofs;
+  if (!Array.isArray(outstanding)) throw new Error(uncertain);
+  const resumable = new Set<string>();
+  for (const ref of outstanding) {
+    if (!ref || typeof ref !== 'object') throw new Error(uncertain);
+    const current = prepared.get(ref.taskSlug);
+    if (
+      !previous ||
+      !current ||
+      !/^stg-[0-9a-f]{24}$/.test(ref.stagingId) ||
+      !/^[0-9a-f]{64}$/.test(ref.taskChecksum) ||
+      !sameStudioTask(current.ref, ref) ||
+      Object.keys(ref).length !== 3 ||
+      submitted.has(ref.taskSlug) ||
+      waiting.has(ref.taskSlug) ||
+      resumable.has(ref.taskSlug)
+    )
+      throw new Error(uncertain);
+    resumable.add(ref.taskSlug);
+  }
+  const pending = tasks.filter((t) => !submitted.has(t.taskSlug));
+  const eligible = pending.filter((t) => !waiting.has(t.taskSlug));
+  const corrected = eligible.filter((t) => prepared.get(t.taskSlug)?.op.corrects);
+  const selected = corrected.length ? corrected : eligible.filter((t) => !resumable.size || resumable.has(t.taskSlug));
+  const deferred = pending.filter((t) => !selected.includes(t));
+  if (deferred.length && !selected.length && eligible.length) throw new Error(uncertain);
+  // Even a cancelled operation may already have all its receipts. A new
+  // package is independent unless it corrects an open interrupted selection.
+  const continuing =
+    selected.some((t) => resumable.has(t.taskSlug)) ||
+    (resumable.size > 0 && corrected.length > 0 && (previous?.status === 'failed' || previous?.status === 'cancelled'));
+  const resumeFrom = continuing ? previous?.operationId : undefined;
+  return { selected, deferred, waiting, resumeFrom, previous };
+}
+
+// The suite validates the entire benchmark, including the cases held for a
+// separate click. Pin the displayed group through that preflight. Never send
+// this client-only field to the operations API.
+export type ReviewedProofTask = StudioTaskReference & {
+  proofReview?: { selected: boolean; previous?: string; onAccepted: (op: StudioOperation) => void };
+};
+
 export async function proveBatch(
   study: StudySpecRevision,
-  tasks: StudioTaskReference[],
+  tasks: ReviewedProofTask[],
   signal: AbortSignal,
   onProgress?: (count: number) => void,
   onDispatch?: (operation: StudioOperation) => void
@@ -393,21 +509,39 @@ export async function proveBatch(
   const data = await dispatchSnapshot(study, signal);
   const { submitted, prepared } = taskReceipts(study, data);
   if (
+    new Set(tasks.map((t) => t.taskSlug)).size !== tasks.length ||
     tasks.some((t) => {
       const current = prepared.get(t.taskSlug);
-      return current && !sameStudioTask(current.ref, t);
+      const proof = submitted.get(t.taskSlug);
+      return (current && !sameStudioTask(current.ref, t)) || (proof && !sameStudioTask(proof, t));
     })
   )
     throw new Error(uncertain);
-  const remaining = tasks.filter((t) => !submitted.has(t.taskSlug));
-  const previous = data.operations.find((op) => op.command === 'prove');
+  const { selected: remaining, deferred, resumeFrom, previous } = proofSelection(data, { submitted, prepared }, tasks);
+  if (deferred.length && !remaining.length) throw new Error(uncertain);
+  for (const task of tasks) {
+    if (
+      task.proofReview &&
+      (task.proofReview.previous !== previous?.operationId ||
+        task.proofReview.selected !== remaining.includes(task) ||
+        !prepared.has(task.taskSlug))
+    )
+      throw new Error(uncertain);
+  }
   if (remaining.length) {
-    if (previous && ['running', 'reconcile'].includes(previous.status)) throw new Error(uncertain);
-    const resume = previous && ['cancelled', 'failed'].includes(previous.status) ? previous.operationId : undefined;
+    if (
+      data.operations.some((op) => op.status === 'running') ||
+      (previous && !['failed', 'cancelled', 'submitted'].includes(previous.status))
+    )
+      throw new Error(uncertain);
     signal.throwIfAborted();
-    let op = await startOperation(study, { kind: 'prove', tasks: remaining }, resume, signal);
+    const inputs = remaining.map(({ taskSlug, stagingId, taskChecksum }) => ({ taskSlug, stagingId, taskChecksum }));
+    let op = await startOperation(study, { kind: 'prove', tasks: inputs }, resumeFrom, signal);
     // Pin the accepted claim before the first fallible observation.
     onDispatch?.(op);
+    // For a split selection, Studio takes over observation by operation ID.
+    // A stale read cannot reopen the original group or authorize the next one.
+    if (deferred.length) tasks[0].proofReview?.onAccepted(op);
     // The ordered dispatch can exceed a browser request timeout. Observe the
     // same claim until it finishes. No poll or refresh submits another Job.
     let staleReads = 0;
@@ -445,19 +579,21 @@ export async function proveBatch(
     if (op.status !== 'submitted') throw new Error(uncertain);
     for (const ref of op.tasks) if ('run' in ref) submitted.set(ref.taskSlug, ref);
   }
-  return tasks.map((task) => {
-    const proof = submitted.get(task.taskSlug);
-    if (
-      !proof ||
-      proof.stagingId !== task.stagingId ||
-      proof.taskChecksum !== task.taskChecksum ||
-      !Number.isSafeInteger(proof.run) ||
-      proof.run < 1 ||
-      !/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/.test(proof.proofId)
-    )
-      throw new Error(uncertain);
-    return proof;
-  });
+  return tasks
+    .filter((task) => !deferred.includes(task))
+    .map((task) => {
+      const proof = submitted.get(task.taskSlug);
+      if (
+        !proof ||
+        proof.stagingId !== task.stagingId ||
+        proof.taskChecksum !== task.taskChecksum ||
+        !Number.isSafeInteger(proof.run) ||
+        proof.run < 1 ||
+        !/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/.test(proof.proofId)
+      )
+        throw new Error(uncertain);
+      return proof;
+    });
 }
 
 // The draft Job consumes staged files. Derive the same lookup key from the
@@ -484,59 +620,13 @@ export async function suiteChangeId(study: StudySpecRevision, receipts: readonly
   );
 }
 
-type InstalledStudyTasks =
-  | { state: 'missing' | 'partial' | 'ready'; installed: Set<string> }
-  | { state: 'unavailable' | 'manual' | 'different' | 'unproven' };
-
-const digest = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
-
-// The initial review, paid preparation and subsequent staging rechecks must
-// agree on which cases are installed. A partial suite still needs full proof
-// and the reviewed scoring contract for every member it already contains.
-export function installedStudyTasks(
-  study: StudySpecRevision,
-  data: BenchmarkSuitesResponse | null
-): InstalledStudyTasks {
-  if (
-    !data ||
-    data.problem ||
-    data.proofQueryError ||
-    !digest(data.installInputsDigest) ||
-    !Array.isArray(data.suites) ||
-    !Array.isArray(data.customTasks)
-  )
-    return { state: 'unavailable' };
-  const matrix = study.claims_matrix;
-  if (!matrix?.suite_name || !matrix.rows.length) return { state: 'manual' };
-  if (matrix.rows.some((row) => !matchesRequiredRule(row, study.metrics ?? []))) return { state: 'manual' };
-  const planned = new Map(matrix.rows.map((row) => [row.task_slug, row]));
-  const matches = data.suites.filter((s) => s.suitePath === matrix.suite_name);
-  if (planned.size !== matrix.rows.length || matches.length > 1) return { state: 'different' };
-  const suite = matches[0];
-  const installed = new Set<string>();
-  if (!suite) return { state: 'missing', installed };
-  if (suite.isEditable !== true) return { state: 'manual' };
-  if (!Array.isArray(suite.tasks) || !suite.tasks.length || !Array.isArray(suite.unprovenTasks))
-    return { state: 'unavailable' };
-  if (suite.unprovenTasks.length) return { state: 'unproven' };
-  const tasks = new Map(data.customTasks.map((task) => [task.taskRelPath, task]));
-  if (tasks.size !== data.customTasks.length) return { state: 'different' };
-  for (const path of suite.tasks) {
-    const task = tasks.get(path);
-    const row = task && planned.get(task.taskSlug);
-    if (!task || !row || installed.has(task.taskSlug)) return { state: 'different' };
-    if (
-      !digest(task.taskChecksum) ||
-      task.proofStatus !== 'proven' ||
-      task.oraclePassed !== true ||
-      task.nopFailed !== true
-    )
-      return { state: 'unproven' };
-    if (!task.studioMetricsDigest) return { state: 'manual' };
-    if (!matchesInstalledMetrics(row, study.metrics, task.studioMetricsDigest)) return { state: 'different' };
-    installed.add(task.taskSlug);
-  }
-  return { state: installed.size === planned.size ? 'ready' : 'partial', installed };
+// Only the selected suite has strict proof checks. Keep the other entries
+// for collision detection and reject a server that ignored the selector.
+export async function readStudioInventory(name: string, read: (url: string) => Promise<BenchmarkSuitesResponse>) {
+  const data = await read('/api/cc/benchmarks/suites?studioInventory=' + encodeURIComponent(name));
+  if (data?.studioInventory !== name)
+    throw new Error('Could not verify the installed benchmark for this study. Refresh and try again.');
+  return data;
 }
 
 // This is invoked only by the explicit design approval. Reading availability
@@ -544,10 +634,15 @@ export function installedStudyTasks(
 export async function prepareMissingTests(study: StudySpecRevision, signal?: AbortSignal) {
   const rows = study.claims_matrix?.rows;
   if (!rows?.length || !study.claims_matrix?.suite_name) return;
-  const data = await request<BenchmarkSuitesResponse>('/api/cc/benchmarks/suites', signal);
+  const name = /^envs\/[a-z][a-z0-9-]{0,31}\/suites\/([a-z0-9][a-z0-9_-]{0,63})\.yaml$/.exec(
+    study.claims_matrix.suite_name
+  )?.[1];
+  if (!name) throw new Error(uncertain);
+  const data = await readStudioInventory(name, (url) => request(url, signal));
   const check = installedStudyTasks(study, data);
   if (check.state === 'unavailable') throw new Error(uncertain);
   if (check.state !== 'partial' && check.state !== 'missing') return;
+  if (studioDestinationConflict(study, data)) throw new StudioDestinationConflictError();
   const existing = check.installed;
   const remaining = rows.filter((r) => !existing.has(r.task_slug));
   if (

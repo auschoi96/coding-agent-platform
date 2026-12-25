@@ -1,6 +1,7 @@
 import { act, type ComponentProps } from 'react';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { ReaderAccess } from '@/components/studio/ReaderAccess';
+import { sha256Utf8Hex } from '@app/shared/metric-lock';
 import { AUTH_FAILURE_EVENT, KitContext } from '@/lib/kit';
 import type { ContextView } from '@/lib/types';
 import { plannedMetrics } from '@app/shared/studio-metrics';
@@ -367,7 +368,7 @@ it('seals the reviewed plan only on request after checking the matching installe
   expect(onSeal).not.toHaveBeenCalled();
   expect(content()).toContain('4 planned trials');
   await click(seal, true);
-  expect(onSeal).toHaveBeenCalledExactlyOnceWith(plan);
+  expect(onSeal).toHaveBeenCalledExactlyOnceWith(plan, sha256Utf8Hex('f'.repeat(64)));
   expect(posts()).toEqual([]);
 });
 

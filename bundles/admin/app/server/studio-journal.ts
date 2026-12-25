@@ -2,6 +2,7 @@
 // authorization, task contents, proof results, or evidence that a Job finished.
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import { MAX_BATCH_IMPORT_TASKS } from '../shared/benchmark-types';
 import {
   canResumeStudioDraft,
   sameStudioProof,
@@ -26,8 +27,10 @@ import { MAX_STAGED_TASKS_PER_USER } from './tasks-staging';
 // revision so even different subsets cannot acquire the same idle slot.
 // A bounded snapshot includes older events to make polling one LIST + one GET.
 const MAX_EVENTS = 256;
+const MAX_REVISIONS = 256;
 const MAX_BYTES = 192 * 1024;
 const LEASE_MS = 15 * 60 * 1000;
+const MAX_BATCH_MS = 60 * 60 * 1000;
 const id = z.string().regex(SHA256_RE);
 const slug = z.string().regex(STUDY_TASK_SLUG_RE);
 const task = z.strictObject({ taskSlug: slug, stagingId: z.string().regex(STAGING_ID_RE), taskChecksum: id });
@@ -36,10 +39,22 @@ export const proofReference = task.extend({
   proofId: z.string().regex(/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/),
 });
 const selection = z.array(slug).min(1).max(MAX_STAGED_TASKS_PER_USER);
+// A reviewed batch must fit in a single governed benchmark import.
+const batchApproval = z.strictObject({
+  criteriaDigest: id,
+  maxDrafts: z.int().positive().max(MAX_BATCH_IMPORT_TASKS),
+  maxRepairs: z.int().nonnegative().max(MAX_BATCH_IMPORT_TASKS),
+  expiresAt: z.iso.datetime().max(32),
+  acceptUnknownCost: z.literal(true),
+  continueAfterDisconnect: z.literal(true),
+  resumeVersion: z.int().positive().max(MAX_EVENTS).optional(),
+  retryTaskSlugs: selection.optional(),
+});
 const commands = z.discriminatedUnion('kind', [
   z.strictObject({
     kind: z.literal('prepare'),
     taskSlugs: selection.optional(),
+    batch: batchApproval.optional(),
     refreshTaskNames: z.literal(true).optional(),
     reuse: z.array(task).min(1).max(MAX_STAGED_TASKS_PER_USER).optional(),
     replaceUnconfirmed: z.literal(true).optional(),
@@ -47,12 +62,33 @@ const commands = z.discriminatedUnion('kind', [
   }),
   z.strictObject({ kind: z.literal('prove'), tasks: z.array(task).min(1).max(MAX_STAGED_TASKS_PER_USER) }),
 ]);
-export const operationRequest = z.strictObject({
-  revision: z.int().positive(),
-  command: commands,
-  checkpoint: z.literal(1).optional(),
-  resumeFrom: id.optional(),
-});
+function validBatchSelection(command: StudioOperationCommand, resumeFrom: string | undefined, checkpoint: boolean) {
+  if (command.kind !== 'prepare' || !command.batch) return true;
+  const { taskSlugs, batch } = command;
+  const retries = batch.retryTaskSlugs ?? [];
+  return (
+    checkpoint &&
+    !command.refreshTaskNames &&
+    !command.reuse &&
+    !command.replaceUnconfirmed &&
+    !command.replaceUnobservable &&
+    taskSlugs?.length === batch.maxDrafts &&
+    new Set(taskSlugs).size === taskSlugs.length &&
+    batch.maxRepairs <= batch.maxDrafts &&
+    !!resumeFrom === !!batch.resumeVersion &&
+    (!!resumeFrom || !retries.length) &&
+    retries.length === new Set(retries).size &&
+    retries.every((name) => taskSlugs.includes(name))
+  );
+}
+export const operationRequest = z
+  .strictObject({
+    revision: z.int().positive(),
+    command: commands,
+    checkpoint: z.literal(1).optional(),
+    resumeFrom: id.optional(),
+  })
+  .refine((r) => validBatchSelection(r.command, r.resumeFrom, r.checkpoint === 1));
 const progress = z.union([
   z.strictObject({ phase: z.enum(['preparing', 'repairing', 'proving']), taskSlug: slug }),
   task.extend({ phase: z.literal('staging') }),
@@ -99,7 +135,17 @@ const count = (records: Entry[]) => records.reduce((n, r) => n + r.log.length, 0
 const filename = (n: number) => String(n).padStart(4, '0') + '.json';
 const unavailable = () =>
   new JournalError(503, 'Could not verify saved study activity. Check the existing work before continuing.');
-const expired = (entry: Entry, now: number) => Date.parse(entry.log[entry.log.length - 1].at) + LEASE_MS <= now;
+const batchOf = (command: StudioOperationCommand) => (command.kind === 'prepare' ? command.batch : undefined);
+function withinWindow(expiresAt: string, now: number) {
+  const remaining = Date.parse(expiresAt) - now;
+  return remaining > 0 && remaining <= MAX_BATCH_MS;
+}
+function leaseEnd(entry: Entry) {
+  const lease = Date.parse(entry.log[entry.log.length - 1].at) + LEASE_MS;
+  const batch = batchOf(entry.command);
+  return batch ? Math.min(lease, Date.parse(batch.expiresAt)) : lease;
+}
+const expired = (entry: Entry, now: number) => leaseEnd(entry) <= now;
 
 function taskRef({ taskSlug, stagingId, taskChecksum }: StudioTaskReference): StudioTaskReference {
   return { taskSlug, stagingId, taskChecksum };
@@ -114,18 +160,35 @@ function replacementOf(command: StudioOperationCommand) {
 const repairKey = (command: StudioOperationCommand, slug: string) =>
   slug + ':' + (replacementOf(command)?.stagingId ?? '');
 
-export function eventsOf(entry: Entry): StudioOperationEvent[] {
-  return entry.log.map(({ at, change }, index) => ({
+function eventAt(entry: Entry, index: number): StudioOperationEvent {
+  const { at, change } = entry.log[index];
+  const prior = entry.log[index - 1]?.change;
+  // A stop can win between proof intent and receipt. Preserve the exact
+  // package on the stop event so it can't be mistaken for fresh work. A
+  // later receipt supersedes this hint. Never change the persisted history.
+  const inFlight =
+    entry.command.kind === 'prove' &&
+    (change.phase === 'cancelled' || change.phase === 'reconcile') &&
+    prior?.phase === 'proving'
+      ? entry.command.tasks.find((t) => t.taskSlug === prior.taskSlug)
+      : undefined;
+  return {
     operationId: entry.operationId,
     version: index + 1,
     at,
     ...change,
-  }));
+    ...(inFlight && { ...taskRef(inFlight), category: 'uncertain' }),
+  };
+}
+
+export function eventsOf(entry: Entry): StudioOperationEvent[] {
+  return entry.log.map((_, i) => eventAt(entry, i));
 }
 
 function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioOperation {
   const { log } = entry;
   const latest = log[log.length - 1];
+  const batch = batchOf(entry.command);
   // Reuse is an explicit, prevalidated, create-only attachment. The claim itself
   // records all references together. No model or proof runs during attachment.
   const reuse = entry.command.kind === 'prepare' ? entry.command.reuse : undefined;
@@ -147,25 +210,22 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
       const { taskSlug, category = 'uncertain' } = change;
       // A recorded failure while awaiting a read-only draft precedes file
       // staging. Older workers recorded a model timeout as "uncertain".
-      // Only an explicit continuation may retry this case. A lost checkpoint,
-      // failed repair, possible upload or proof dispatch is still ambiguous.
+      // A batch logs every staging intent separately, even when the process
+      // dies before closing the operation. Only a fresh retry decision can
+      // repeat a possibly charged turn. Never retry a repair or upload here.
+      const hasUpload = log.some((e) => e.change.phase === 'staging' && e.change.taskSlug === taskSlug);
       const interrupted =
         pendingDraft === taskSlug &&
         change.category === 'uncertain' &&
         !repaired.has(taskSlug) &&
-        latest.change.phase === 'reconcile' &&
-        log[log.length - 2]?.change === change &&
+        (batch ? !hasUpload : latest.change.phase === 'reconcile' && log[log.length - 2]?.change === change) &&
         !tasks.some((task) => task.taskSlug === taskSlug);
       // Validation before the first staging call has no side effects beyond
       // drafting. Allow a fresh proposal from the locked brief on explicit
       // resume, including older workers' fixed "validation" failure codes.
       // Never replay rejected content, a repair, or an uncertain upload.
       let failure = category;
-      if (
-        entry.checkpoint &&
-        category === 'staging' &&
-        !log.some((e) => e.change.phase === 'staging' && e.change.taskSlug === taskSlug)
-      )
+      if (entry.checkpoint && category === 'staging' && !hasUpload)
         failure = repaired.has(taskSlug) ? 'repair_exhausted' : 'draft_interrupted';
       else if (interrupted) failure = 'draft_interrupted';
       else if (repaired.has(taskSlug) && canResumeStudioDraft(category)) failure = 'repair_exhausted';
@@ -211,19 +271,27 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
     command: entry.command.kind,
     status,
     version: log.length,
-    leaseExpiresAt: status === 'running' ? new Date(Date.parse(latest.at) + LEASE_MS).toISOString() : null,
+    leaseExpiresAt: status === 'running' ? new Date(leaseEnd(entry)).toISOString() : null,
     startedAt: log[0].at,
     updatedAt: latest.at,
     tasks,
     ...(entry.corrects && { corrects: entry.corrects }),
     ...(failures.length ? { failures } : {}),
     pendingRuns,
-    ...(status === 'paused' && { remainingTaskSlugs: remaining() }),
+    ...(batch && {
+      batch: {
+        ...batch,
+        taskSlugs: slugsOf(entry.command),
+        draftIntents: log.filter(({ change }) => change.phase === 'preparing').length,
+        repairIntents: repaired.size,
+      },
+    }),
+    ...((status === 'paused' || batch) && { remainingTaskSlugs: remaining() }),
     ...(entry.command.kind === 'prepare' &&
       entry.command.replaceUnconfirmed && { replacedDraft: slugsOf(entry.command)[0] }),
     ...(replacing && { replacingUnobservable: replacing.taskSlug }),
     ...(retryReplacement && { canRetryReplacement: true }),
-    latestEvent: { operationId: entry.operationId, version: log.length, at: latest.at, ...latest.change },
+    latestEvent: eventAt(entry, log.length - 1),
   };
 }
 
@@ -268,6 +336,72 @@ function attemptedProofs(entry: Entry) {
   return attempts;
 }
 
+// Validate batch snapshots on both write and reload. In particular, a receipt
+// must match the exact upload intent. No later intent may pass an unresolved
+// dispatch, a stop, or a spent repair budget.
+function checkBatchLog(entry: Entry) {
+  const batch = batchOf(entry.command);
+  if (!batch) return;
+  const { log } = entry;
+  const names = slugsOf(entry.command);
+  let index = 0;
+  let repairs = 0;
+  let failed = false;
+  for (let i = 1; i < log.length; i++) {
+    const { change } = log[i];
+    const last = log[i - 1].change;
+    if (!('taskSlug' in change)) {
+      const next = log[i + 1]?.change;
+      const lateReceipt =
+        change.phase === 'cancelled' && i === log.length - 2 && next.phase === 'ready' && 'taskSlug' in next;
+      if (
+        (i !== log.length - 1 && !lateReceipt) ||
+        change.phase === 'accepted' ||
+        change.phase === 'submitted' ||
+        change.phase === 'paused' ||
+        (change.phase === 'ready' && (failed || index !== names.length))
+      )
+        throw unavailable();
+      continue;
+    }
+    if (change.taskSlug !== names[index]) throw unavailable();
+    const drafting = last.phase === 'preparing' || last.phase === 'repairing';
+    switch (change.phase) {
+      case 'preparing':
+        if (
+          last.phase !== 'accepted' &&
+          last.phase !== 'ready' &&
+          !(
+            last.phase === 'failed' &&
+            'taskSlug' in last &&
+            (last.category === 'generation' || last.category === 'validation')
+          )
+        )
+          throw unavailable();
+        break;
+      case 'repairing':
+        if (last.phase !== 'preparing' || ++repairs > batch.maxRepairs) throw unavailable();
+        break;
+      case 'staging':
+        if (!drafting) throw unavailable();
+        break;
+      case 'ready': {
+        const intent = last.phase === 'cancelled' ? log[i - 2]?.change : last;
+        if (intent?.phase !== 'staging' || !sameStudioTask(intent, change)) throw unavailable();
+        index++;
+        break;
+      }
+      case 'failed':
+        if (last.phase === 'staging' ? change.category !== 'staging' : !drafting) throw unavailable();
+        failed = true;
+        index++;
+        break;
+      default:
+        throw unavailable();
+    }
+  }
+}
+
 export class StudioJournal {
   private records: Entry[] = [];
   constructor(
@@ -301,15 +435,10 @@ export class StudioJournal {
     return saved;
   }
 
-  // Reuse must not turn an old, possibly submitted proof into a new Job
-  // under a new operation ID. Prior journals can only exclude a package.
-  // No old receipt, authorization or score is imported.
-  async priorProofUploads() {
-    const blocked = new Set<string>();
-    if (this.study.revision_num < 2) return blocked;
+  private async revisionDirectories() {
     const parent = this.root.slice(0, this.root.lastIndexOf('/'));
     const dirs = (await this.files.listDir(parent)) ?? [];
-    if (dirs.length > MAX_EVENTS) throw unavailable();
+    if (dirs.length > MAX_REVISIONS) throw unavailable();
     for (const dir of dirs) {
       const path = parent + '/' + dir.name;
       if (
@@ -319,8 +448,19 @@ export class StudioJournal {
         (dir.path !== path && dir.path !== path + '/')
       )
         throw unavailable();
+    }
+    return dirs;
+  }
+
+  // Reuse must not turn an old, possibly submitted proof into a new Job
+  // under a new operation ID. Prior journals can only exclude a package.
+  // No old receipt, authorization or score is imported.
+  async priorProofUploads() {
+    const blocked = new Set<string>();
+    if (this.study.revision_num < 2) return blocked;
+    for (const dir of await this.revisionDirectories()) {
       if (Number(dir.name) >= this.study.revision_num) continue;
-      const previous = await this.readSnapshot(path);
+      const previous = await this.readSnapshot(dir.path.replace(/\/$/, ''));
       if (!previous) throw unavailable();
       for (const entry of previous.records) {
         if (entry.command.kind !== 'prove') continue;
@@ -348,6 +488,19 @@ export class StudioJournal {
         throw unavailable();
       seen.add(entry.operationId);
       const names = slugsOf(entry.command);
+      const batch = batchOf(entry.command);
+      if (batch) {
+        const previous = saved.records[seen.size - 2];
+        if (
+          !validBatchSelection(entry.command, entry.resumeFrom, !!entry.checkpoint) ||
+          !withinWindow(batch.expiresAt, Date.parse(entry.log[0].at)) ||
+          batch.criteriaDigest !== this.study.value_card_digest ||
+          (entry.resumeFrom &&
+            (previous?.operationId !== entry.resumeFrom || previous.log.length !== batch.resumeVersion))
+        )
+          throw unavailable();
+        checkBatchLog(entry);
+      }
       const replacing = replacementOf(entry.command);
       if (replacing) {
         const before = saved.records
@@ -436,6 +589,18 @@ export class StudioJournal {
     }
     this.records = saved.records;
   }
+  // A new file or a same-version rewrite may stop this process. Neither can
+  // supply it with a new selection, grant, budget or authorization window.
+  async checkRunning(operationId: string) {
+    const before = digest(this.records);
+    await this.load();
+    if (
+      before !== digest(this.records) ||
+      this.records[this.records.length - 1]?.operationId !== operationId ||
+      this.operation(operationId).status !== 'running'
+    )
+      throw new JournalError(409, 'The activity changed. Check its progress before continuing.');
+  }
   operations() {
     return this.records.map((r) => summarize(r, this.study, this.now())).reverse();
   }
@@ -487,9 +652,29 @@ export class StudioJournal {
     );
   }
 
-  // A GET can discover a lost receipt in Jobs. Only the explicit correction
-  // POST may persist it, after confirming a terminal failure for these bytes.
-  lostDispatch(proof: StudioProofReference) {
+  // Bind a continuation to the newest proof operation, even when a later
+  // selection covered only a correction. Keep the earlier exact packages
+  // eligible across restarts, excluding any dispatch without a definite refusal.
+  resumableProofs() {
+    const current = this.previousTasks();
+    const pending = new Set<string>();
+    const attempted = new Set<string>();
+    for (const entry of this.records) {
+      if (entry.command.kind !== 'prove') continue;
+      const sent = attemptedProofs(entry);
+      const interrupted = ['failed', 'cancelled', 'reconcile'].includes(this.operation(entry.operationId).status);
+      for (const task of entry.command.tasks) {
+        if (!current.some((ref) => sameStudioTask(ref, task))) continue;
+        if (sent.has(task.taskSlug)) attempted.add(task.taskSlug);
+        else if (interrupted) pending.add(task.taskSlug);
+      }
+    }
+    return current.filter((t) => pending.has(t.taskSlug) && !attempted.has(t.taskSlug));
+  }
+
+  // An attempt is only a hint. A correction needs an authoritative failed
+  // Job, and releasing a revision needs the matching installed receipt.
+  lostDispatch(proof: StudioTaskReference) {
     if (!this.previousTasks().some((t) => sameStudioTask(t, proof))) return;
     const ops = this.operations();
     if (ops.some((o) => o.status === 'running')) return;
@@ -673,6 +858,27 @@ export class StudioJournal {
       throw new JournalError(409, 'This study is already busy. Check its activity.');
     const previous = operations.find((op) => op.command === command.kind);
     const requested = slugsOf(command);
+    const batch = batchOf(command);
+    if (batch) {
+      if (
+        !validBatchSelection(command, resumeFrom, checkpoint) ||
+        batch.criteriaDigest !== this.study.value_card_digest ||
+        !withinWindow(batch.expiresAt, this.now()) ||
+        operations.some((op) => op.command === 'prove') ||
+        (resumeFrom && (previous?.operationId !== resumeFrom || previous.version !== batch.resumeVersion))
+      )
+        throw new JournalError(409, 'Review the current preparation, locked criteria and expiry before continuing.');
+      // A missing draft receipt can still represent a paid model turn. Require
+      // a fresh decision for exactly those selected cases, including when a
+      // later operation finished a different subset.
+      const retries = new Set(batch.retryTaskSlugs);
+      const failures = operations.flatMap((o) => o.failures ?? []);
+      for (const name of requested) {
+        const failure = failures.find((f) => f.taskSlug === name);
+        if ((failure?.category === 'draft_interrupted') !== retries.has(name))
+          throw new JournalError(409, 'Review possible charges before retrying an interrupted draft.');
+      }
+    }
     const replacing = replacementOf(command);
     if (replacing && !canReplaceSaved(command, resumeFrom, checkpoint, operations))
       throw new JournalError(409, 'This saved case cannot be replaced. Check its latest activity.');
@@ -694,23 +900,22 @@ export class StudioJournal {
       if (!previous || previous.operationId !== resumeFrom)
         throw new JournalError(409, 'The work changed. Refresh before continuing.');
       const interrupted = ['failed', 'cancelled', 'reconcile'].includes(previous.status);
-      const paused = command.kind === 'prepare' && previous.status === 'paused';
-      if (!interrupted && !paused && !(command.kind === 'prepare' && previous.status === 'ready'))
-        throw new JournalError(409, 'The work changed. Refresh before continuing.');
-      const prior = this.entry(resumeFrom).command;
-      const eligible = new Set(interrupted && command.kind === 'prove' ? slugsOf(prior) : []);
+      const outstanding = command.kind === 'prove' ? this.resumableProofs() : [];
+      const continuing =
+        command.kind === 'prepare'
+          ? previous.status === 'paused' || previous.status === 'ready'
+          : previous.status === 'submitted' &&
+            command.tasks.some((task) => outstanding.some((t) => sameStudioTask(t, task)));
+      if (!interrupted && !continuing) throw new JournalError(409, 'The work changed. Refresh before continuing.');
+      const eligible = new Set<string>();
       if (replace || reconcile || replacing) eligible.add(requested[0]);
-      if (command.kind === 'prove' && prior.kind === 'prove') {
+      if (command.kind === 'prove') {
         for (const task of command.tasks) {
           // A confirmation can cover a corrected case and the untouched
           // remainder. checkNames also rechecks the predecessor's failed Job.
-          if (this.correctionFor(task)) {
-            eligible.add(task.taskSlug);
-            continue;
-          }
-          const original = prior.tasks.find((t) => t.taskSlug === task.taskSlug);
-          if (!original || original.stagingId !== task.stagingId || original.taskChecksum !== task.taskChecksum)
+          if (!this.correctionFor(task) && !outstanding.some((t) => sameStudioTask(t, task)))
             throw new JournalError(409, 'The proof inputs changed. Review the saved tests again.');
+          eligible.add(task.taskSlug);
         }
       }
       if (refresh) {
@@ -759,24 +964,48 @@ export class StudioJournal {
     }
     // Reserve a repair checkpoint per draft as well as dispatch, receipt and outcome.
     const perTask = command.kind === 'prepare' ? (checkpoint ? 4 : 3) : 2;
-    if (count(this.records) + requested.length * perTask + 3 > MAX_EVENTS)
+    const reserve = (batch ? batch.maxDrafts * 3 + batch.maxRepairs : requested.length * perTask) + 3;
+    if (count(this.records) + reserve > MAX_EVENTS)
       throw new JournalError(409, 'Activity history is full for this version. Review the saved work.');
+    if (batch && !this.records.length) {
+      // A new directory must remain discoverable within the same bound used
+      // to exclude previously submitted packages on later revisions.
+      const dirs = await this.revisionDirectories();
+      const revision = String(this.study.revision_num);
+      if (
+        !/^[1-9][0-9]{0,9}$/.test(revision) ||
+        (dirs.length === MAX_REVISIONS && !dirs.some((d) => d.name === revision))
+      )
+        throw new JournalError(409, 'There is no room for another version of this study.');
+    }
     await checkNames();
+    const now = this.now();
+    if (batch && !withinWindow(batch.expiresAt, now))
+      throw new JournalError(409, 'Preparation approval expired. Review the selection again.');
     const entry: Entry = {
       operationId,
       command,
       ...(checkpoint && { checkpoint: true as const }),
       resumeFrom,
-      log: [{ at: new Date(this.now()).toISOString(), change: { phase: 'accepted' } }],
+      log: [{ at: new Date(now).toISOString(), change: { phase: 'accepted' } }],
     };
-    return this.write([...this.records, entry]);
+    const records = [...this.records, entry];
+    // With bounded slugs, IDs and timestamps, even a full staging event fits
+    // in 320 UTF-8 bytes. Reserve receipt space before spending any turns.
+    if (batch && this.encode(records).byteLength + (reserve - 1) * 320 > MAX_BYTES)
+      throw new JournalError(409, 'Activity history is full for this version. Review the saved work.');
+    return this.write(records);
+  }
+
+  private encode(records: Entry[]) {
+    return Buffer.from(JSON.stringify({ scope: this.scope, records }));
   }
 
   // Any PUT error (including an ambiguous success or a concurrent cancel)
   // loses the claim. A read-back can report what won, never grant execution.
   private async write(records: Entry[]) {
     const n = count(records);
-    const bytes = Buffer.from(JSON.stringify({ scope: this.scope, records }));
+    const bytes = this.encode(records);
     if (n > MAX_EVENTS || bytes.byteLength > MAX_BYTES) throw unavailable();
     try {
       await this.files.create(this.root + '/' + filename(n), bytes);
@@ -791,17 +1020,27 @@ export class StudioJournal {
 
   async append(operationId: string, change: Change) {
     const entry = this.entry(operationId);
-    const records = this.records.map((r) =>
-      r === entry ? { ...r, log: [...r.log, { at: new Date(this.now()).toISOString(), change }] } : r
-    );
-    return this.write(records);
+    const now = this.now();
+    const next = { ...entry, log: [...entry.log, { at: new Date(now).toISOString(), change }] };
+    if (batchOf(entry.command)) {
+      if (this.records[this.records.length - 1] !== entry || expired(entry, now)) throw unavailable();
+      checkBatchLog(next);
+    }
+    return this.write(this.records.map((r) => (r === entry ? next : r)));
   }
 
   async progress(operationId: string, raw: StudioOperationProgress) {
     const change = progress.parse(raw);
     const { command, log, checkpoint } = this.entry(operationId);
     if (!slugsOf(command).includes(change.taskSlug)) throw unavailable();
-    const last = log[log.length - 1].change;
+    const latest = log[log.length - 1].change;
+    // The worker re-reads the journal after recording proof intent. A stop
+    // can win then, before Jobs is called. Only the worker's definitive
+    // non-dispatch may release that exact case for a fresh confirmation.
+    const last =
+      command.kind === 'prove' && latest.phase === 'cancelled' && change.phase === 'failed'
+        ? log[log.length - 2].change
+        : latest;
     const isDispatch = change.phase === 'preparing' || change.phase === 'repairing' || change.phase === 'proving';
     const start = command.kind === 'prepare' ? 'preparing' : 'proving';
     if (change.phase === 'staging') {

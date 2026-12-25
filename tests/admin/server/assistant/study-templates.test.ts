@@ -6,6 +6,7 @@ import { assessStudioReadiness, offlineBlocker, studioSetupError } from '@app/sh
 import { findProductivityClaimViolations } from '@app/shared/study-types';
 import { benchmarkPatterns, benchmarkPrompt } from '@app/shared/benchmark-patterns';
 import { benchmarkReference, needsSeparateReaders, studioInstructions } from '@app/server/assistant/studio-skills';
+import { reviewStudyQuality } from '@app/shared/study-quality';
 
 function example(id: string) {
   expect(STUDY_TEMPLATE_IDS).toContain(id);
@@ -23,6 +24,50 @@ function example(id: string) {
 }
 
 describe('Studio workflow templates', () => {
+  it('distinguishes a single-task teaching example from the runnable first-measurement design', () => {
+    const rehearsal = example('first_measurement_v1');
+    expect(reviewStudyQuality(rehearsal.draft).notes.join(' ')).toContain('cannot produce');
+    const { draft, readiness } = example('first_measurement_v2');
+    expect(readiness).toMatchObject({ canPrepare: true, taskCount: 7, setups: 1 });
+    expect(reviewStudyQuality(draft)).toMatchObject({ distinctBriefs: 7, notes: [] });
+    expect(draft.value_card.claims.every((c) => c.pre_registered_claim === 'baseline')).toBe(true);
+  });
+  it('keeps a business question check independent of the number and a data comparison blocked until verified', () => {
+    const { draft, readiness } = example('business_answers_v1');
+    expect(readiness.canPrepare).toBe(true);
+    expect(draft.arms_plan?.baseline_only).toBe(true);
+    expect(draft.value_card.claims[1].falsifier_rule).toContain('agree on the number');
+    expect(reviewStudyQuality(draft)).toMatchObject({
+      cases: 7,
+      distinctBriefs: 7,
+      notes: [],
+      requiredCoverage: [
+        { metric: 'usable_balance', cases: 7 },
+        { metric: 'correct_basis', cases: 7 },
+      ],
+    });
+    const data = example('portfolio_exposure_v1');
+    expect(data.readiness.canPrepare).toBe(false);
+    expect(data.draft.arms_plan).toBeNull();
+    expect(data.draft.value_card.claims[0].claim_text).toContain('half a cent');
+    expect(reviewStudyQuality(data.draft).notes.join(' ')).toContain('reader isolation');
+    expect(studioInstructions('Score business questions with an answer key')).toContain('withdrawn-close');
+    expect(studioInstructions('Compare original and modeled portfolio data')).toContain('portfolio_exposure_v1');
+    expect(studioInstructions('Repair an index in Python')).not.toContain('withdrawn-close');
+  });
+
+  it('keeps repetitions visible without changing an approved benchmark or counting repetitions as new briefs', () => {
+    const { draft } = example('business_answers_v1');
+    const rows = draft.claims_matrix.rows;
+    rows[1].prompt_goal = rows[0].prompt_goal.toUpperCase() + ' ';
+    for (const row of rows) row.required_metrics = ['usable_balance'];
+    const original = JSON.stringify(draft);
+    const check = reviewStudyQuality(draft);
+    expect(check.distinctBriefs).toBe(6);
+    expect(check.notes.join(' ')).toContain(rows[1].task_slug);
+    expect(check.notes.join(' ')).toContain('correct_basis');
+    expect(JSON.stringify(draft)).toBe(original);
+  });
   it('keeps both readers on the same tools and allows review before registering an isolated pair', () => {
     const { draft, readiness } = example('data_comparison_v1');
     expect(draft.arms_plan).toBeNull();

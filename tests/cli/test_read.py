@@ -1,0 +1,503 @@
+"""Synthetic study, owner journal, caller-scoped receipts and canonical export."""
+
+import json
+import sys
+from copy import deepcopy
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+SRC = Path(__file__).resolve().parents[2] / "clients" / "harnessops" / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+from harnessops import cli, read  # noqa: E402
+from harnessops.errors import CliError  # noqa: E402
+from harnessops.transport import HttpError  # noqa: E402
+
+LIST = "/api/cc/studies"
+STUDY = LIST + "/pilot"
+EXPERIENCE = STUDY + "/experience"
+HISTORY = STUDY + "/launch-history"
+RESULTS = STUDY + "/results"
+EXPORT = {
+    "version": 1,
+    "revision": 3,
+    "metrics": [{"name": "correct", "unit": None, "direction": "higher"}],
+    "runs": [
+        {
+            "runId": "job-51",
+            "originalReference": True,
+            "costUsd": None,
+            "verdict": "no_baseline",
+            "evidence": {"passRate": 0.5, "observedTasks": 2, "delta": None},
+            "referenceMetrics": [
+                {"name": "correct", "mean": 0.5, "observed": 2, "eligible": 4}
+            ],
+        }
+    ],
+}
+
+
+class Studies:
+    user = "owner@example.com"
+
+    def __init__(self):
+        self.calls = []
+        self.row = {
+            "study_id": "pilot",
+            "revision_num": 3,
+            "current_step": 8,
+            "owner_user": self.user,
+            "status": "study_locked",
+            "study_lock_digest": "a" * 64,
+            "value_card_digest": "b" * 64,
+            "assistant_session_id": "private",
+            "subject": {"description": "private"},
+        }
+        self.launches = []
+        self.result = {
+            "version": 1,
+            "studyId": "pilot",
+            "revision": 3,
+            "state": "pending",
+            "summary": "Waiting for published evidence.",
+            "results": None,
+        }
+        self.routes = {
+            LIST: {"studies": [self.row], "canEdit": True},
+            STUDY: {"study": self.row, "canEdit": True, "calibrations": []},
+            EXPERIENCE: {"study": self.row, "operations": [], "pendingRuns": []},
+            HISTORY: {
+                "studyId": "pilot",
+                "revision": 3,
+                "studyLockDigest": "a" * 64,
+                "valueCardDigest": "b" * 64,
+                "launches": self.launches,
+            },
+            RESULTS: self.result,
+        }
+
+    def get(self, path, params=None):
+        self.calls.append(path)
+        value = self.routes[path]
+        if isinstance(value, Exception):
+            raise value
+        return deepcopy(value)
+
+    def publish(self):
+        self.result.update(
+            state="ready", summary="Original reference published.", results=EXPORT
+        )
+
+
+@pytest.fixture
+def studies(monkeypatch):
+    service = Studies()
+    monkeypatch.setattr(cli, "Client", lambda **kwargs: service)
+    return service
+
+
+def run(command, capsys):
+    assert cli.main(["--profile", "team", "eval", *command.split()]) == 0
+    return capsys.readouterr()
+
+
+def test_list_is_stable_and_omits_private_fields(studies, capsys):
+    studies.routes[LIST]["studies"].append(
+        {**studies.row, "study_id": "a-2", "status": "draft"}
+    )
+    output = run("list --format json", capsys)
+    assert not output.err and "private" not in output.out and "owner" not in output.out
+    assert [row["studyId"] for row in json.loads(output.out)["studies"]] == [
+        "a-2",
+        "pilot",
+    ]
+    assert studies.calls == [LIST]
+    assert "revision 3" in run("list", capsys).out
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"readerComparison": "Matched observations.", "extension": {"x": [None, 3]}}],
+)
+def test_results_json_preserves_exact_inner_export_once_and_on_reconnect(
+    studies, extra, capsys
+):
+    studies.publish()
+    studies.result["results"] = {**EXPORT, **extra}
+    for _ in range(2):
+        output = run("results pilot --format json", capsys)
+        assert not output.err
+        assert json.loads(output.out) == studies.result["results"]
+    assert studies.calls == [RESULTS, RESULTS]
+    text = run("results pilot", capsys).out
+    assert (
+        "Original reference published." in text
+        and "--format json" in text
+        and "$0" not in text
+    )
+    assert "correct · 0.5 · 2/4 observed" in text and "cost unknown" in text
+
+
+@pytest.mark.parametrize("state", ["pending", "withheld", "unavailable"])
+def test_never_exports_scores_on_a_hold_even_if_response_also_contains_results(
+    studies, state, capsys
+):
+    studies.result.update(
+        state=state, summary="Check the study.", results=EXPORT, extra="private"
+    )
+    data = json.loads(run("results pilot --format json", capsys).out)
+    assert data == {
+        "studyId": "pilot",
+        "revision": 3,
+        "version": 1,
+        "state": state,
+        "summary": "Check the study.",
+        "results": None,
+    }
+    text = run("results pilot", capsys).out
+    assert state in text and "private" not in text and "0.5" not in text
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"version": True},
+        {"version": 2},
+        {"studyId": "other"},
+        {"revision": True},
+        {"state": "failed"},
+        {"summary": None},
+        {"results": None},
+        {"results": []},
+        {"results": {"revision": 2}},
+        {"results": {"version": 2}},
+    ],
+)
+def test_invalid_result_identity_or_shape_refused(studies, changes, capsys):
+    studies.publish()
+    studies.result.update(changes)
+    assert (
+        cli.main(["--profile", "team", "eval", "results", "pilot", "--format", "json"])
+        == 1
+    )
+    assert not capsys.readouterr().out
+
+
+def test_locked_view_reader_sees_results_without_private_activity(studies, capsys):
+    studies.routes[STUDY]["canEdit"] = False
+    studies.publish()
+    snapshot = json.loads(run("status pilot --format json", capsys).out)
+    assert studies.calls == [STUDY, RESULTS]
+    assert (
+        snapshot["operations"]
+        is snapshot["launches"]
+        is snapshot["pendingRuns"]
+        is None
+    )
+    assert snapshot["results"]["state"] == "ready"
+    assert "private" not in str(snapshot) and "owner" not in str(snapshot)
+
+
+def test_other_approver_skips_journal_and_checks_own_history(studies, capsys):
+    studies.user = "other@example.com"
+    run("status pilot", capsys)
+    assert studies.calls == [STUDY, HISTORY, RESULTS]
+
+
+def test_owner_mismatch_in_a_journal_response_cannot_reveal_activity(studies):
+    studies.routes[EXPERIENCE]["study"] = {
+        **studies.row,
+        "owner_user": "other@example.com",
+    }
+    with pytest.raises(CliError, match="changed"):
+        read.status(SimpleNamespace(study_id="pilot"), studies)
+
+
+@pytest.mark.parametrize(
+    "setups", [[None], [{"name": "current"}] * 2, [{"name": "candidate"}]]
+)
+def test_malformed_measurement_cannot_generate_counts(studies, setups):
+    studies.launches.append(
+        {
+            "kind": "measurement",
+            "status": "running",
+            "runId": "51",
+            "measurement": {"phase": "running", "attempts": 4, "setups": setups},
+        }
+    )
+    with pytest.raises(CliError):
+        read.status(SimpleNamespace(study_id="pilot"), studies)
+
+
+@pytest.mark.parametrize("code", [403, 503])
+def test_lost_activity_access_is_explicit_not_an_empty_history(studies, capsys, code):
+    studies.routes[EXPERIENCE] = studies.routes[HISTORY] = HttpError(code)
+    output = run("status pilot", capsys)
+    assert (
+        "Owner activity unavailable" in output.out
+        and "Launch history unavailable" in output.out
+    )
+    snapshot = json.loads(run("status pilot --format json", capsys).out)
+    assert snapshot["operations"] is snapshot["launches"] is None
+
+
+@pytest.mark.parametrize(
+    "path,change",
+    [
+        (STUDY, {"study": {"study_id": "other", "revision_num": 3, "status": "draft"}}),
+        (
+            EXPERIENCE,
+            {"study": {"study_id": "pilot", "revision_num": 4, "status": "draft"}},
+        ),
+        (HISTORY, {"revision": 2}),
+        (HISTORY, {"studyId": "other"}),
+        (HISTORY, {"studyLockDigest": "b" * 64}),
+        (HISTORY, {"valueCardDigest": "a" * 64}),
+        (RESULTS, {"revision": 2}),
+    ],
+)
+def test_snapshot_never_merges_different_revisions(studies, path, change):
+    studies.routes[path].update(change)
+    with pytest.raises(CliError, match="changed"):
+        read.status(SimpleNamespace(study_id="pilot"), studies)
+
+
+def test_paused_preparation_is_an_explicit_stop_with_only_recorded_counts(
+    studies, capsys
+):
+    studies.row["status"] = "card_locked"
+    operation = {
+        "studyId": "pilot",
+        "revision": 3,
+        "command": "prepare",
+        "operationId": "c" * 64,
+        "status": "paused",
+        "tasks": [{"taskSlug": "a", "stagingId": "private"}],
+        "remainingTaskSlugs": ["b", "c"],
+    }
+    studies.routes[EXPERIENCE]["operations"].append(operation)
+    text = run("watch pilot", capsys).out
+    assert studies.calls == [STUDY, EXPERIENCE]
+    assert "paused" in text and "2 cases remaining" in text and "private" not in text
+    operation.update(command="prove", status="submitted", tasks=[{"run": 56}])
+    del operation["remainingTaskSlugs"]
+    studies.routes[EXPERIENCE]["pendingRuns"] = [56]
+    text = run("status pilot", capsys).out
+    assert "Proof run references · 56" in text and "passed" not in text
+
+
+def test_status_does_not_suggest_paid_calibration_with_different_cases(studies, capsys):
+    studies.row["claims_matrix"] = {"sealed_suite_digest": "3" * 64}
+    grader = {
+        "state": "eligible",
+        "tested": 30,
+        "falsePasses": 0,
+        "suiteDigest": "4" * 64,
+    }
+    studies.launches.append(
+        {"kind": "known_answer", "status": "succeeded", "runId": "41", "grader": grader}
+    )
+    text = run("status pilot", capsys).out
+    assert "does not match the sealed cases" in text and "eval calibrate" not in text
+    grader["suiteDigest"] = "3" * 64
+    assert "eval calibrate" in run("status pilot", capsys).out
+
+
+def test_known_answer_checks_executed_and_round_reports_are_not_scores(studies, capsys):
+    studies.launches.extend(
+        [
+            {
+                "kind": "known_answer",
+                "status": "running",
+                "runId": "41",
+                "progress": {"completed": 0, "total": 12},
+            },
+            {
+                "kind": "calibration",
+                "status": "running",
+                "runId": "42",
+                "calibration": {"phase": "running", "attempts": 5, "roundsDone": 1},
+            },
+            {
+                "kind": "measurement",
+                "status": "running",
+                "runId": "51",
+                "measurement": {
+                    "phase": "running",
+                    "attempts": 4,
+                    "setups": [
+                        {"name": "current", "activity": {"requests": 999}},
+                        {
+                            "name": "candidate",
+                            "rounds": [
+                                {"state": "reported"},
+                                {"state": "retried", "excluded": 3, "remaining": 2},
+                                {"state": "retrying", "excluded": 1},
+                            ],
+                        },
+                    ],
+                },
+            },
+        ]
+    )
+    text = run("status pilot", capsys).out
+    assert "0 of 12 checks executed" in text and "1 of 5 rounds reported" in text
+    assert "current · awaiting round reports" in text and "999" not in text
+    assert "candidate · 2 of 4 rounds reported" in text
+    assert "still excluded 2" in text and "still excluded unknown" in text
+    assert "passed" not in text and "score" not in text
+    studies.launches[0]["progress"]["completed"] = 13
+    with pytest.raises(CliError):
+        read.status(SimpleNamespace(study_id="pilot"), studies)
+
+
+@pytest.mark.parametrize("state", ["unknown", "partial", "failed"])
+def test_terminal_or_ambiguous_launch_never_automatically_restarts(
+    studies, capsys, state
+):
+    studies.launches.append(
+        {
+            "kind": "measurement",
+            "status": state,
+            "runId": "51" if state == "failed" else None,
+        }
+    )
+    output = run("watch pilot --format json", capsys)
+    data = json.loads(output.out)
+    assert data["waitingFor"] is None and "Check" in data["nextAction"]
+    assert data["launches"][0]["status"] == state
+    assert studies.calls == [STUDY, EXPERIENCE, HISTORY, RESULTS]
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    sleeps = []
+
+    def sleep(seconds):
+        sleeps.append(seconds)
+        timer.on_sleep()
+
+    timer = SimpleNamespace(
+        monotonic=lambda: sum(sleeps), sleep=sleep, sleeps=sleeps, on_sleep=lambda: None
+    )
+    monkeypatch.setattr(read, "time", timer)
+    return timer
+
+
+def test_watch_waits_for_publication_after_job_completion(studies, clock, capsys):
+    studies.launches.append({"kind": "measurement", "status": "running", "runId": "51"})
+
+    def advance():
+        if len(clock.sleeps) == 1:
+            studies.launches[0]["status"] = "succeeded"
+        else:
+            studies.publish()
+
+    clock.on_sleep = advance
+    output = run("watch pilot --format json", capsys)
+    assert clock.sleeps == [2, 4]
+    assert "run 51 · running" in output.err and "Execution finished" in output.err
+    snapshot = json.loads(output.out)
+    assert snapshot["waitingFor"] is None and snapshot["results"]["state"] == "ready"
+    assert studies.calls == [STUDY, EXPERIENCE, HISTORY, RESULTS] * 3
+
+
+def test_older_export_and_one_side_of_a_comparison_cannot_finish_a_watch(
+    studies, clock, capsys
+):
+    studies.row["arms_plan"] = {"arms": [{"name": "candidate"}]}
+    studies.launches.append(
+        {"kind": "measurement", "status": "succeeded", "runId": "52"}
+    )
+    studies.publish()
+    studies.result["results"] = deepcopy(EXPORT)
+
+    def publish_setup():
+        run_id = "job-52" if len(clock.sleeps) == 1 else "job-52-candidate"
+        studies.result["results"]["runs"].append(
+            {"runId": run_id, "currentRunId": "job-52"}
+        )
+
+    clock.on_sleep = publish_setup
+    output = run("watch pilot --format json", capsys)
+    assert "every setup" in output.err and clock.sleeps == [2, 4]
+    assert json.loads(output.out)["results"]["latestMeasurementIncluded"] is True
+
+
+def test_watch_stops_at_integrity_hold(studies, clock, capsys):
+    studies.launches.append(
+        {"kind": "measurement", "status": "succeeded", "runId": "51"}
+    )
+    studies.result.update(
+        state="withheld", summary="Evidence review required.", results=EXPORT
+    )
+    output = run("watch pilot", capsys)
+    assert not clock.sleeps and not output.err
+    assert "withheld" in output.out and "0.5" not in output.out
+
+
+def test_watch_bounds_backoff_and_returns_latest_snapshot_on_timeout(
+    studies, clock, capsys
+):
+    studies.launches.append({"kind": "measurement", "status": "running", "runId": "51"})
+    output = run("watch pilot --timeout 65 --format json", capsys)
+    assert clock.sleeps == [2, 4, 8, 16, 30, 5]
+    assert output.err.count("run 51") == 1
+    snapshot = json.loads(output.out)
+    assert snapshot["watchStopped"] is True and snapshot["waitingFor"] == "activity"
+    assert "No cancellation" in snapshot["nextAction"]
+
+
+def test_watch_stops_polling_an_unresolved_dispatch(studies, clock, capsys):
+    studies.launches.append(
+        {
+            "kind": "measurement",
+            "status": "pending",
+            "runId": None,
+            "reservation": "private",
+        }
+    )
+    output = run("watch pilot --format json", capsys)
+    assert studies.calls.count(HISTORY) == 6
+    assert "private" not in output.err + output.out
+    assert json.loads(output.out)["watchStopped"] is True
+
+
+@pytest.mark.parametrize("change", ["revision", "removed", "different"])
+def test_watch_rejects_lost_or_replaced_launch_and_revision(
+    studies, clock, capsys, change
+):
+    studies.launches.append({"kind": "measurement", "status": "running", "runId": "51"})
+
+    def advance():
+        if change == "revision":
+            studies.row["revision_num"] = studies.result["revision"] = studies.routes[
+                HISTORY
+            ]["revision"] = 4
+        elif change == "removed":
+            studies.launches.clear()
+        else:
+            studies.launches[0]["runId"] = "57"
+
+    clock.on_sleep = advance
+    assert (
+        cli.main(["--profile", "team", "eval", "watch", "pilot", "--format", "json"])
+        == 1
+    )
+    output = capsys.readouterr()
+    assert "changed" in output.err and not output.out
+
+
+def test_interrupt_stops_observation_only(studies, clock, capsys):
+    studies.launches.append({"kind": "measurement", "status": "running", "runId": "51"})
+
+    def interrupt():
+        raise KeyboardInterrupt
+
+    clock.on_sleep = interrupt
+    assert cli.main(["--profile", "team", "eval", "watch", "pilot"]) == 130
+    assert "No cancellation" in capsys.readouterr().err
+    assert studies.calls == [STUDY, EXPERIENCE, HISTORY, RESULTS]

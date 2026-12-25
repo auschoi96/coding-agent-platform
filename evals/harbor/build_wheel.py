@@ -25,8 +25,12 @@ per file, COMMIT included). MANIFEST's SHA-256, published beside the zip, is its
 everything else. Run the check from trusted code (the reviewed checkout that built the release, or cap-deploy's installed copy),
 never from the build_wheel.py inside the release being checked.
 
+The default release builds the entire admin app. For a fresh API-only installation, --studio-only selects the commit's server
+package and lockfile and omits the web client. The two releases have distinct anchors but the same resources and eval wheel.
+Keep the selected release variant on upgrades. A change of variant requires explicitly choosing a different release anchor.
+
     python3 evals/harbor/build_wheel.py --out bundles/evals/dist [--kit-tests]
-    python3 evals/harbor/build_wheel.py --write-release <zip> [--commit <rev>] [--kit-tests]
+    python3 evals/harbor/build_wheel.py --write-release <zip> [--commit <rev>] [--kit-tests] [--studio-only]
     python3 evals/harbor/build_wheel.py --verify-release <zip or folder> --expect <sha256> [--into <new folder>]
 """
 
@@ -50,6 +54,10 @@ ROOTS = ["evals/harbor", "config", "bundles/core/resources", "skills"]
 KIT_TEST_ROOTS = ["evals/kit-tests"]
 # Root-relative only. In particular, the tests/ below real benchmark tasks are runtime graders.
 DEVELOPER_DIRS = ("tests/", "docs/evidence/")
+ADMIN_APP = "bundles/admin/app/"
+STUDIO_PACKAGE = ADMIN_APP + "studio-only/"
+STUDIO_PACKAGE_FILES = ("package.json", "pnpm-lock.yaml", "pnpm-workspace.yaml", "tsconfig.json")
+STUDIO_BUILD_FILES = ("tsconfig.server.json", "tsconfig.shared.json", "tsdown.server.config.ts")
 SKIP_PARTS = {"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", "dist", ".DS_Store"}
 # Terraform's and the bundles' input file: workspace IDs, client IDs and people's emails. No eval task reads it, and cap-eval and every
 # trial Sandbox can read the wheel, so it stays out.
@@ -297,10 +305,27 @@ def repo_files(repo: Path, roots: list[str]) -> list[tuple[str, bool, bytes]]:
     refuse(f"{repo} has neither .git (a checkout: the files git tracks) nor {MANIFEST} (a release: the files it lists)")
 
 
-def release_files(repo: Path, commit: str, *, kit_tests: bool = False) -> tuple[str, list[tuple[str, str, bytes]], bytes]:
+def app_release_path(path: str, studio_only: bool) -> str | None:
+    """Select the admin app at release time. Use only committed blobs, including the standalone package's frozen dependency graph."""
+    if path.startswith(STUDIO_PACKAGE):
+        name = path.removeprefix(STUDIO_PACKAGE)
+        return ADMIN_APP + name if studio_only and name in STUDIO_PACKAGE_FILES else None
+    if not studio_only or not path.startswith(ADMIN_APP):
+        return path
+    name = path.removeprefix(ADMIN_APP)
+    # Keep server code, skills, verifier assets, shared contracts and SQL. AppKit's generated React types belong to the client.
+    if name.startswith("shared/appkit-types/"):
+        return None
+    if name in STUDIO_BUILD_FILES or name.startswith(("server/", "shared/", "config/")):
+        return path
+    return None
+
+
+def release_files(repo: Path, commit: str, *, kit_tests: bool = False,
+                  studio_only: bool = False) -> tuple[str, list[tuple[str, str, bytes]], bytes]:
     """A release of one commit, from the commit's objects only (no uncommitted or skip-worktree edit reaches it): its full SHA, its
     files sorted by path as (path, git mode, bytes), including COMMIT, and MANIFEST's bytes, which list them all.
-    The commit and choice of development benchmarks determine the manifest. Validate paths and modes even on omitted files."""
+    The commit, app variant and choice of development benchmarks determine the manifest. Validate paths and modes even on omitted files."""
     if commit.startswith("-"):
         refuse(f"--commit {commit!r} isn't a revision")
     sha = git(repo, "rev-parse", "--verify", f"{commit}^{{commit}}").decode().strip()
@@ -315,7 +340,16 @@ def release_files(repo: Path, commit: str, *, kit_tests: bool = False) -> tuple[
                 refuse(f"{sha} tracks a root {path}, which a release or cap-deploy writes: rename it")
             if path.startswith(DEVELOPER_DIRS) or (not kit_tests and path.startswith("evals/kit-tests/")):
                 continue
-            entries.append((path, mode, oid))
+            target = app_release_path(path, studio_only)
+            if target is not None:
+                entries.append((target, mode, oid))
+    paths = {path for path, _, _ in entries}
+    if studio_only:
+        required = (*STUDIO_PACKAGE_FILES, *STUDIO_BUILD_FILES, "server/server.ts", "server/build-guard.ts")
+        if missing := [name for name in required if ADMIN_APP + name not in paths]:
+            refuse(f"--studio-only requires a commit with the standalone app package and server ({sha} lacks {', '.join(missing)})")
+    elif ADMIN_APP + "package.json" in paths and ADMIN_APP + "client/index.html" not in paths:
+        refuse(f"{sha} lacks {ADMIN_APP}client/index.html required for the full app")
     blobs = git(repo, "cat-file", "--batch", stdin="".join(f"{oid}\n" for _, _, oid in entries).encode())
     files, pos = [], 0
     for path, mode, oid in entries:
@@ -331,11 +365,11 @@ def release_files(repo: Path, commit: str, *, kit_tests: bool = False) -> tuple[
     return sha, files, manifest
 
 
-def write_release(repo: Path, out: Path, commit: str, *, kit_tests: bool = False) -> tuple[str, str, int]:
+def write_release(repo: Path, out: Path, commit: str, *, kit_tests: bool = False, studio_only: bool = False) -> tuple[str, str, int]:
     """The release zip at <out>: the commit's files, COMMIT and MANIFEST at its root, sorted, with fixed times (so the same commit and
     zlib give the same bytes) and no folder entries; and <out without .zip>.manifest.sha256 beside it, the anchor to publish
     ("<sha256>  MANIFEST", which `sha256sum -c` reads in an unpacked release). Returns the commit, MANIFEST's SHA-256 and the count."""
-    sha, files, manifest = release_files(repo, commit, kit_tests=kit_tests)
+    sha, files, manifest = release_files(repo, commit, kit_tests=kit_tests, studio_only=studio_only)
     with zipfile.ZipFile(out, "w") as z:
         for path, mode, data in sorted(files + [(MANIFEST, "100644", manifest)]):
             info, data = entry(path, data, executable=MODES[mode])
@@ -425,6 +459,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     p.add_argument("--out", help="Directory for the wheel; older cap_kit_evals wheels there are removed")
     p.add_argument("--kit-tests", action="store_true", help="Include development benchmarks in a wheel or release")
+    p.add_argument("--studio-only", action="store_true",
+                   help="With --write-release, package the API without the web client for a fresh installation or matching upgrade")
     p.add_argument("--repo", default=str(Path(__file__).resolve().parents[2]),
                    help="The kit repository's root, a checkout or a release (default: this file's)")
     p.add_argument("--write-release", metavar="ZIP", help="Instead of building, write the release zip of --commit and its anchor file")
@@ -434,13 +470,17 @@ def main() -> None:
     p.add_argument("--into", help="With a zip: unpack it into this new folder (default: a temporary one)")
     a = p.parse_args()
     repo = Path(a.repo).resolve()
+    if a.studio_only and (not a.write_release or a.verify_release or a.out):
+        p.error("--studio-only goes with --write-release only")
     if a.commit and not a.write_release:
         p.error("--commit goes with --write-release; a build reads the checkout or release it's given")
     if bool(a.verify_release) != bool(a.expect) or (a.into and not a.verify_release):
         p.error("--verify-release takes --expect (and, for a zip, optionally --into)")
     if a.write_release:
-        sha, anchor, count = write_release(repo, Path(a.write_release).resolve(), a.commit or "HEAD", kit_tests=a.kit_tests)
-        print(f"{a.write_release}: {count} files of {sha}; MANIFEST SHA-256 {anchor}")
+        sha, anchor, count = write_release(repo, Path(a.write_release).resolve(), a.commit or "HEAD",
+                                           kit_tests=a.kit_tests, studio_only=a.studio_only)
+        variant = " (Studio API only)" if a.studio_only else ""
+        print(f"{a.write_release}{variant}: {count} files of {sha}; MANIFEST SHA-256 {anchor}")
     elif a.verify_release:
         target = Path(a.verify_release).resolve()
         if target.is_dir():

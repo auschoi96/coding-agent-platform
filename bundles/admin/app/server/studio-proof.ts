@@ -12,6 +12,7 @@ const staged = z.object({
 });
 export const studioProofInput = staged.extend({ operationId: z.string().trim().min(1).max(256) });
 export const studioProofQuery = staged.extend({ proofId: z.string().regex(/^proof-[a-f0-9]{20}-[a-f0-9]{32}$/) });
+export const adoptionProofQuery = staged.strict();
 export type StudioProofInput = z.infer<typeof studioProofInput>;
 export type StudioProofReceipt = { run: number; proofId: string; taskSlug: string };
 export type CheckFailedStudioProof = (req: Request, receipt: StudioProofReference) => Promise<boolean>;
@@ -50,4 +51,12 @@ export function stagedDispatch(task: z.infer<typeof staged>, taskDir: string, ta
     taskDir,
     target
   );
+}
+
+// Before installation we can recover the dispatch from Jobs. After adoption
+// consumes staging, the governed receipt must bind one of the same IDs.
+export function studioDispatchIds(task: StudioProofInput, taskDir: string, target: string, repo: string) {
+  const ids = new Set([studioDispatch(task, taskDir, target).proofId]);
+  if (!repo.startsWith('study-')) ids.add(stagedDispatch(task, taskDir, target).proofId);
+  return ids;
 }

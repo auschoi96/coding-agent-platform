@@ -308,7 +308,13 @@ export function visibleDraftContext(raw: unknown, denylist: string[], message?: 
 
 // Only these application-owned resources are trusted. Tool output, attachments and
 // messages are never treated as instructions or used to construct a filename.
-type Skill = 'design-evaluation' | 'compare-workflows' | 'prepare-benchmark' | 'source-lookup' | 'challenge-benchmark';
+type Skill =
+  | 'design-evaluation'
+  | 'compare-workflows'
+  | 'prepare-benchmark'
+  | 'source-lookup'
+  | 'challenge-benchmark'
+  | 'business-answers';
 const cache = new Map<Skill, string>();
 function instructions(skill: Skill) {
   const existing = cache.get(skill);
@@ -359,10 +365,19 @@ export function needsSeparateReaders(text: string) {
 
 export function studioInstructions(context: string, task = false, lookup = false) {
   const challenge = instructions('challenge-benchmark');
-  if (task)
-    return [instructions('prepare-benchmark'), challenge, ...(lookup ? [instructions('source-lookup')] : [])].join(
-      '\n\n'
+  const business =
+    lookup ||
+    /\b(?:business (?:questions?|answers?)|answer key|question bank|portfolio|exposures?|holdings|position[s]?|approved source|denominator|revenue|as[- ]of|metric definition|stale (?:data|sources?|copies)|inventory balance)\b/i.test(
+      context
     );
+  const answerGuide = business ? [instructions('business-answers')] : [];
+  if (task)
+    return [
+      instructions('prepare-benchmark'),
+      challenge,
+      ...answerGuide,
+      ...(lookup ? [instructions('source-lookup')] : []),
+    ].join('\n\n');
   const knowledge = lookup || knowledgeQuestion(context);
   const data = !lookup && needsSeparateReaders(context);
   const comparison =
@@ -373,11 +388,19 @@ export function studioInstructions(context: string, task = false, lookup = false
     instructions('design-evaluation'),
     challenge,
     ...(comparison || knowledge || data ? [instructions('compare-workflows')] : []),
+    ...(business || data || knowledge ? [instructions('business-answers')] : []),
+    ...(data && /\b(?:portfolio|exposure|holdings)\b/i.test(context)
+      ? [
+          'For a financial example, consult portfolio_exposure_v1 if needed. Preserve any supplied question bank and scoring rules.',
+        ]
+      : []),
     ...(data
       ? [workedExample('data_comparison_v1')]
       : knowledge
         ? [instructions('source-lookup'), workedExample('source_lookup_v1')]
-        : []),
+        : business
+          ? [workedExample('business_answers_v1')]
+          : []),
   ].join('\n\n');
 }
 
@@ -396,7 +419,7 @@ export function taskInstructions(study: StudySpecRevision, slug: string) {
     ontologyRequested(study) ||
     study.purpose_brief?.execution?.target === STUDIO_MCP_SERVER;
   return (
-    studioInstructions('', true) +
+    studioInstructions([study.purpose_brief?.summary, task?.prompt_goal].join(' '), true) +
     (control
       ? '\nThis is a control. Keep the question answerable from the supplied evidence. Never disclose the definitions needed by other cases.'
       : '')

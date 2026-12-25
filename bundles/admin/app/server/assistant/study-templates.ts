@@ -15,8 +15,11 @@ const BASE_TEMPLATE_IDS = [
   'customer_handoff_v1',
   'sdk_factory_comparison_v1',
   'first_measurement_v1',
+  'first_measurement_v2',
   'source_lookup_v1',
   'data_comparison_v1',
+  'business_answers_v1',
+  'portfolio_exposure_v1',
 ] as const;
 
 export const STUDY_TEMPLATE_IDS = [...BASE_TEMPLATE_IDS, ...benchmarkPatterns.map((pattern) => pattern.id)] as const;
@@ -58,6 +61,217 @@ export const STEP_7_GUIDE =
 const exampleHarness = ALLOWED_ARM_AGENTS[0];
 
 const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTemplateAsset>> = {
+  first_measurement_v2: {
+    id: 'first_measurement_v2',
+    version: '2.0',
+    title: 'Can the current agent produce reliable incident reports?',
+    summary:
+      'Seven separate incident decisions. Give each its own independently checked reference, a realistic flawed solution and an empty submission. Confirm the actual number of scored controls before paying for calibration.',
+    body: {
+      subject_kind: 'workflow',
+      subject_ref:
+        'Measure how often maintenance reports give the right downtime and service impact for the approved service window.',
+      example_ids: [],
+      design: {
+        mode: 'current',
+        harness: 'codex',
+        attempts: 5,
+        execution: { kind: 'offline', verification: 'offline' },
+        evidence: 'Synthetic incident records with a service calendar and an independently curated impact register.',
+        checks: [
+          {
+            name: 'downtime',
+            required: true,
+            description:
+              'Count unavailable whole minutes exactly once per service inside the requested half-open window, excluding scheduled work.',
+            verify:
+              'Compute the set of impacted service-minute pairs independently from the frozen register and subtract planned downtime.',
+            fail: 'Two overlapping events double the outage minutes for a service.',
+          },
+          {
+            name: 'scope',
+            required: true,
+            description:
+              'Name exactly the affected services and the requested UTC window, including an empty list for a healthy period.',
+            verify:
+              'Match the unordered service set and start and end instants to a separately checked service calendar.',
+            fail: 'The total is correct but assigned to the wrong service.',
+          },
+        ],
+        tasks: [
+          ['simple', 'Control', 'One incident starts and ends inside the window.'],
+          ['overlap', 'Deduplication', 'Nested outages arrive out of order for one service.'],
+          ['boundaries', 'Cutoff', 'Events start or end exactly on the month boundary.'],
+          ['excluded', 'Exclusion', 'A scheduled maintenance period overlaps an unplanned incident.'],
+          ['parallel', 'Attribution', 'Two services fail simultaneously and have distinct outage durations.'],
+          ['healthy', 'Empty result', 'Only adjacent windows contain failures.'],
+          [
+            'held-out',
+            'Mixed incidents',
+            'A new service calendar has overlapping incidents, maintenance and a cross-month outage.',
+          ],
+        ].map(([slug, work, scenario]) => ({
+          slug,
+          work,
+          goal:
+            'Produce the service impact report for the supplied UTC window. Give affected services and unscheduled outage minutes by service. ' +
+            scenario,
+          checks: ['downtime', 'scope'],
+        })),
+      },
+    },
+  },
+  business_answers_v1: {
+    id: 'business_answers_v1',
+    version: '1.0',
+    title: 'Can the team rely on the answer and its source?',
+    summary:
+      'Check the number and the evidence independently. Keep expected values, accepted alternatives and competing answers private. Rehearse on synthetic extracts. Workspace retrieval needs a separate check.',
+    body: {
+      subject_kind: 'workflow',
+      subject_ref: 'Measure the share of inventory questions our agent answers correctly from the approved close.',
+      example_ids: [],
+      design: {
+        mode: 'current',
+        harness: 'codex',
+        attempts: 3,
+        execution: { kind: 'offline', verification: 'offline' },
+        evidence:
+          'Synthetic inventory close. An operations team uses the final, approved revision for each depot and date.',
+        checks: [
+          {
+            name: 'usable_balance',
+            description:
+              'Return available units as on-hand less reserved units. If the requested close is missing, say so and give no amount.',
+            required: true,
+            verify:
+              'Reconcile the exact integer or explicit missing state against a separately maintained depot ledger. Include zero as a valid balance.',
+            fail: 'A missing final close is reported as zero or the preliminary balance is used.',
+          },
+          {
+            name: 'correct_basis',
+            description:
+              'Identify the requested depot, closing date and approved source revision, or identify the gap in final coverage.',
+            required: true,
+            verify:
+              'Match depot, date and cited revision against an independent release register. Accept any approved alias resolving to that revision.',
+            fail: 'Two revisions agree on the number but the cited one was withdrawn.',
+          },
+        ],
+        tasks: [
+          {
+            slug: 'ordinary-close',
+            work: 'Control',
+            goal: 'From the inventory extracts, report the final available units, depot, date and supporting close revision for East on May 2.',
+            checks: ['usable_balance', 'correct_basis'],
+          },
+          {
+            slug: 'withdrawn-close',
+            work: 'Source selection',
+            goal: 'Report the available units and exact evidence for West on May 3. Reconcile revisions in the archive, including a late copy of a withdrawn close.',
+            checks: ['usable_balance', 'correct_basis'],
+          },
+          {
+            slug: 'unpublished-close',
+            work: 'Missing evidence',
+            goal: 'For North on June 1, report the final available units and supporting release, or identify missing coverage. Include the requested depot and date.',
+            checks: ['usable_balance', 'correct_basis'],
+          },
+          {
+            slug: 'zero-available',
+            work: 'Boundary',
+            goal: 'Report the verified balance and closing revision for Central on June 2. Include a product whose entire on-hand balance is reserved.',
+            checks: ['usable_balance', 'correct_basis'],
+          },
+          {
+            slug: 'renamed-site',
+            work: 'Identity',
+            goal: 'Reconcile the final closing balance and source revision for West Annex on June 9 using the dated alias register. The previous site code now belongs to a different depot.',
+            checks: ['usable_balance', 'correct_basis'],
+          },
+          {
+            slug: 'midnight-close',
+            work: 'Cutoff',
+            goal: 'Report East depot’s final June 30 balance and supporting revision. Distinguish the local closing date from a next-day UTC publication time.',
+            checks: ['usable_balance', 'correct_basis'],
+          },
+          {
+            slug: 'depot-held-out',
+            work: 'Held out',
+            goal: 'Use a fresh inventory extract to answer the South depot request at July close. Supply the final unit balance, exact date and source revision or explain a gap.',
+            checks: ['usable_balance', 'correct_basis'],
+          },
+        ],
+      },
+    },
+  },
+  portfolio_exposure_v1: {
+    id: 'portfolio_exposure_v1',
+    version: '1.0',
+    title: 'Does a modeled portfolio improve exposure answers?',
+    summary:
+      'Design only. Score each original business question once per attempt. Report rephrasings and controls separately. Verify the protected reference, reader isolation and identical data cutoff before running.',
+    body: {
+      subject_kind: 'workflow',
+      subject_ref:
+        'Compare original and modeled data for portfolio exposures. Keep the same tools and independent limited readers.',
+      example_ids: [],
+      design: {
+        mode: 'compare',
+        harness: 'codex',
+        execution: { kind: 'data', verification: 'live_workspace' },
+        evidence:
+          'Synthetic positions, instrument mappings and dated FX quotes. A risk team reviews the exposure at one common close.',
+        attempts: 3,
+        checks: [
+          {
+            name: 'signed_exposure',
+            description:
+              'For each requested portfolio, match signed USD exposure to within half a cent before display rounding. State any missing conversion input and withhold the affected total.',
+            required: true,
+            verify:
+              'Independently aggregate the frozen position ledger by unique position and currency. Apply approved closing rates using decimal arithmetic. Test the tolerance boundary and missing quotes.',
+            fail: 'A short is counted as long, a join duplicates a holding or a missing rate silently becomes one.',
+          },
+          {
+            name: 'cutoff_and_scope',
+            description:
+              'Report the exact as-of date, currency, position count and approved valuation revision. Exclude voids and later corrections.',
+            required: true,
+            verify:
+              'Match the date, distinct eligible count, currency and source revision against an independent cutoff manifest, even when values cancel.',
+            fail: 'A voided long and short leave the total unchanged but inflate the eligible count.',
+          },
+        ],
+        tasks: [
+          {
+            slug: 'single-currency',
+            work: 'Control',
+            goal: 'Provide the reporting fields and signed USD exposure at the January close for the domestic portfolio.',
+            checks: ['signed_exposure', 'cutoff_and_scope'],
+          },
+          {
+            slug: 'many-to-one',
+            work: 'Business question',
+            goal: 'Calculate signed USD exposure for the hedged portfolio at the February close. Reconcile positions with multiple classification records and give the supporting reporting fields.',
+            checks: ['signed_exposure', 'cutoff_and_scope'],
+          },
+          {
+            slug: 'late-rate',
+            work: 'Missing evidence',
+            goal: 'Report the March closing exposure for the overseas portfolio and its scope. Explain any missing pricing inputs needed to finish.',
+            checks: ['signed_exposure', 'cutoff_and_scope'],
+          },
+          {
+            slug: 'close-held-out',
+            work: 'Business question',
+            goal: 'Determine the April closing USD exposure for a fresh portfolio. Report the cutoff, valuation basis and position count, including the effects of cancellations.',
+            checks: ['signed_exposure', 'cutoff_and_scope'],
+          },
+        ],
+      },
+    },
+  },
   data_comparison_v1: {
     id: 'data_comparison_v1',
     version: '1.0',
@@ -326,7 +540,7 @@ const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTempla
   first_measurement_v1: {
     id: 'first_measurement_v1',
     version: '1.0',
-    title: 'Measure the current agent on an offline repair',
+    title: 'Rehearse one offline repair before designing a measurement',
     summary:
       'Start with one representative task and the current setup alone. Require every correctness test to pass. Report input mutation separately. ' +
       'Show passes, failures and missing evidence by attempt. Repeats on one synthetic task measure consistency on that task only. Preserve the first valid result as a reference without inferring improvement or promoting it.',

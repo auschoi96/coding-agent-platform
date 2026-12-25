@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { sha256Utf8Hex } from '@app/shared/metric-lock';
 import type { ReactNode } from 'react';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -405,7 +406,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 
 const CARD_DIGEST = '1'.repeat(64);
 const LOCK_DIGEST = '2'.repeat(64);
-const SUITE_DIGEST = '3'.repeat(64);
+const SUITE_DIGEST = sha256Utf8Hex('3'.repeat(64));
 const CATALOG = 'demo_cat';
 const MODEL_CLAUDE = `anthropic/${CATALOG}.cap_gateway.claude-sonnet-4-5`;
 const MODEL_OPUS = `anthropic/${CATALOG}.cap_gateway.claude-opus-4-6`;
@@ -499,6 +500,33 @@ function installStatefulJourneyServer(realServer: RealStudyServerValidators): St
     }
     if (url === '/api/cc/assistant/sessions') {
       return Promise.resolve(jsonResponse({ sessions: [] }));
+    }
+    if (url.startsWith('/api/cc/benchmarks/suites?studySuite=journey-sql')) {
+      const taskSlug = 'sql-merge-rollback';
+      const taskRelPath = 'tasks/demo/' + taskSlug;
+      return Promise.resolve(
+        jsonResponse({
+          installInputsDigest: '9'.repeat(64),
+          suites: [
+            {
+              suitePath: 'envs/prod/suites/journey-sql.yaml',
+              isEditable: true,
+              tasks: [taskRelPath],
+              unprovenTasks: [],
+            },
+          ],
+          customTasks: [
+            {
+              taskSlug,
+              taskRelPath,
+              taskChecksum: '3'.repeat(64),
+              proofStatus: 'proven',
+              oraclePassed: true,
+              nopFailed: true,
+            },
+          ],
+        })
+      );
     }
     if (url.startsWith('/api/cc/benchmarks')) {
       return Promise.resolve(jsonResponse({ examples: [], suites: [], tasks: [], stagedTasks: [] }));
@@ -660,6 +688,8 @@ function installStatefulJourneyServer(realServer: RealStudyServerValidators): St
         }
         const requiredClaimIds = study.value_card ? new Set(study.value_card.claims.map((c) => c.claim_id)) : undefined;
         const claimsMatrix = validateClaimsMatrix(body?.claims_matrix, requiredClaimIds);
+        if (body?.expected_suite_digest !== SUITE_DIGEST) throw new Error('Unreviewed benchmark');
+        claimsMatrix.sealed_suite_digest = SUITE_DIGEST;
         const armsPlan = validateArmsPlan(body?.arms_plan);
         // Mirror Codex d39d4db6 server seal preflight: refuse bare suite names or invalid models with 400
         const suiteErr = validateCanonicalSuitePathClient(claimsMatrix.suite_name);

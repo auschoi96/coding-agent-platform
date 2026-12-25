@@ -18,6 +18,7 @@ const env = {
   kitFolder: '/Workspace/kit',
   probeAppId: '',
   workspaceId: '1234',
+  evalAppId: 'evaluation-runner',
   workspaceUrl: 'https://example.invalid',
 };
 const stagingId = 'stg-' + 'a'.repeat(24);
@@ -58,6 +59,7 @@ function fixture(repo = legacyRepo, extraFiles: typeof files = []) {
     empty: false,
     wrong: false,
     reportFailure: false,
+    runner: env.evalAppId,
     readable: true,
     run: {} as Record<string, unknown>,
     output: {} as Record<string, unknown>,
@@ -102,6 +104,7 @@ function fixture(repo = legacyRepo, extraFiles: typeof files = []) {
       expect(obo).toBe(false);
       if (path.endsWith('/jobs/list'))
         return { jobs: [{ job_id: query.name === 'cap-benchmark-generate' ? 7 : 8, settings: { name: query.name } }] };
+      if (path.endsWith('/jobs/get')) return { job_id: 7, run_as_user_name: state.runner };
       if (path.endsWith('/run-now')) {
         sent.push(payload);
         if (!runs.has(payload.idempotency_token)) runs.set(payload.idempotency_token, 100 + runs.size);
@@ -159,6 +162,8 @@ function fixture(repo = legacyRepo, extraFiles: typeof files = []) {
     files: cached.files.map((f) => ({ ...f, bytes: f.bytes.length })),
   });
   let watch!: (req: Request, res: Response) => Promise<void>;
+  let adoption!: typeof watch;
+  let recent!: typeof watch;
   let proveManual!: typeof watch;
   function services() {
     const app: Partial<Application> = { post: vi.fn() };
@@ -170,6 +175,8 @@ function fixture(repo = legacyRepo, extraFiles: typeof files = []) {
     Object.defineProperty(app, 'get', {
       value: (path: string, fn: typeof watch) => {
         if (path.endsWith('/runs/:run')) watch = fn;
+        if (path.endsWith('/adoption-proof/:run')) adoption = fn;
+        if (path.endsWith('/proof-runs')) recent = fn;
       },
     });
     return registerBenchmarks(
@@ -225,9 +232,120 @@ function fixture(repo = legacyRepo, extraFiles: typeof files = []) {
     return status;
   }
   const ref = { stagingId, taskSlug, taskChecksum: cached.taskChecksum };
-  return { register, check, sent, runs, state, outputs, services, manual, ref, listRuns };
+  async function history(query: Record<string, string> | null = ref, run = '100') {
+    services();
+    const setHeader = vi.fn();
+    let code = 200;
+    let body: unknown;
+    const res: Partial<Response> = { setHeader };
+    res.status = (n: number) => {
+      code = n;
+      return res as Response;
+    };
+    res.json = (json: unknown) => {
+      body = json;
+      return res as Response;
+    };
+    const request: Partial<Request> = { params: { run }, query: query ?? {} };
+    await (query ? adoption : recent)(request as Request, res as Response);
+    if (query) expect(setHeader).toHaveBeenCalledWith('Cache-Control', 'private, no-store');
+    return { code, body };
+  }
+  return { register, check, sent, runs, state, outputs, services, manual, ref, listRuns, history };
 }
 const req = {} as Request;
+
+const passed = { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } };
+const child = { task_key: 'generate_and_prove', run_id: 101, status: passed };
+
+async function consumed(repo = 'studio-sample') {
+  const f = fixture(repo);
+  const receipt = await f.register()(req, { ...input, ...f.ref });
+  f.state.body = [];
+  f.state.run.tasks = [child];
+  return { ...f, receipt };
+}
+
+it.each(['studio-sample', legacyRepo])(
+  'checks an aged-out proof for %s after the draft consumed staging',
+  async (repo) => {
+    const f = await consumed(repo);
+    f.listRuns.mockReturnValue({ runs: [], next_page_token: 'more' });
+    expect(await f.history(null)).toEqual({ code: 200, body: { runs: [], truncated: true } });
+    expect(f.listRuns).toHaveBeenCalledTimes(4);
+    f.listRuns.mockClear();
+    expect(await f.history()).toEqual({
+      code: 200,
+      body: { ...f.ref, ...f.receipt, result: 'SUCCESS', state: 'TERMINATED', proofPassed: true },
+    });
+    expect(f.outputs).toHaveBeenCalledWith('101');
+    expect(f.listRuns).not.toHaveBeenCalled();
+    expect(f.sent).toHaveLength(1);
+    // A historical receipt cannot substitute for staged bytes in a watch or correction.
+    expect((await f.check({ ...f.ref })).code).not.toBe(200);
+  }
+);
+
+it('checks the signed-in approver and exact package before reading any proof output', async () => {
+  const f = await consumed();
+  for (const run of ['100.0', '0100', '9007199254740992', '0']) expect((await f.history(f.ref, run)).code).toBe(400);
+  expect((await f.history({ ...f.ref, proofId: f.receipt.proofId })).code).toBe(400);
+  f.state.allowed = false;
+  expect((await f.history()).code).toBe(403);
+  f.state.allowed = true;
+  f.state.readable = false;
+  expect((await f.history()).code).toBe(403);
+  f.state.readable = true;
+  f.state.user = 'someone-else@example.invalid';
+  expect((await f.history()).code).toBe(409);
+  f.state.user = who;
+  f.state.runner = 'trial';
+  expect((await f.history()).code).toBe(409);
+  f.state.runner = env.evalAppId;
+  for (const ref of [
+    { ...f.ref, taskSlug: 'another' },
+    { ...f.ref, taskChecksum: '7'.repeat(64) },
+    { ...f.ref, stagingId: 'stg-' + '7'.repeat(24) },
+  ])
+    expect((await f.history(ref)).code).toBe(409);
+  const params = Object.entries(f.sent[0].job_parameters).map(([name, value]) => ({ name, value }));
+  for (const run of [
+    { job_id: 8 },
+    { run_id: 102 },
+    { status: { state: 'RUNNING' } },
+    { next_page_token: 'missing' },
+    { tasks: [child, child] },
+    { tasks: [{ ...child, status: undefined }] },
+    { tasks: [{ ...child, run_id: 100 }] },
+    { tasks: [{ ...child, task_key: 'other' }] },
+    { job_parameters: [...params, { name: 'task_slug', value: taskSlug }] },
+    { job_parameters: params.map((p) => (p.name === 'mode' ? { ...p, default: 'generate' } : p)) },
+  ]) {
+    f.state.run = { tasks: [child], ...run };
+    expect((await f.history()).code).toBe(409);
+  }
+  expect(f.outputs).not.toHaveBeenCalled();
+  expect(f.sent).toHaveLength(1);
+});
+
+it('requires successful unambiguous matching terminal proof output and never echoes it', async () => {
+  const f = await consumed();
+  const line = 'proof_id=' + f.receipt.proofId + ' task_slug=example status=passed proof_passed=True advisories=0';
+  for (const output of [
+    { logs_truncated: true },
+    { error: 'private-marker' },
+    { logs: 'private-marker' },
+    { logs: line + '\n' + line },
+    { logs: line.replace('example', 'different') },
+    { logs: line.replace('True', 'False') },
+    { logs: line.replace(f.receipt.proofId, 'other') },
+  ]) {
+    f.state.output = output;
+    const answer = await f.history();
+    expect(answer.code).toBe(409);
+    expect(JSON.stringify(answer)).not.toContain('private-marker');
+  }
+});
 
 function mappedFixture(repo: string, observation: 'always missing' | 'conditional') {
   const id = 'checks.test_task.Suite.test_optional';

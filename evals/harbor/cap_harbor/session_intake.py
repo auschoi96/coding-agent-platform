@@ -1413,58 +1413,84 @@ def _spark_row_dict(row: Any) -> dict[str, Any]:
     return dict(row)
 
 
-def _load_agent_turns(spark: Any, turns_view: str, session_id: str) -> list[dict[str, Any]]:
-    if not isinstance(turns_view, str) or not TABLE_NAME_RE.fullmatch(turns_view):
-        raise ValueError(f"turns_view must be a plain three-part identifier, got {turns_view!r}")
-    if not isinstance(session_id, str) or not session_id.strip():
-        raise ValueError("source_session_id is required for agent_turns ingest")
-    rows = spark.sql(
-        f"SELECT client_session_id, time, coding_agent, agent_version, destination_model, prompt, reply, tool_calls, tool_results "
-        f"FROM {turns_view} WHERE client_session_id = :sid ORDER BY time, request_id",
-        args={"sid": session_id.strip()},
-    ).collect()
-    turns = [_spark_row_dict(r) for r in rows]
-    if not turns:
-        raise ValueError(f"no turns found in {turns_view} for the requested source_session_id")
-    return turns
+# Same SQL serialization as server/benchmarks.ts. Never hash one query then
+# convert another. The view can change even between consecutive SELECTs.
+SESSION_TURN_JSON = (
+    "to_json(named_struct('client_session_id', client_session_id, 'request_id', request_id, "
+    "'time_us', unix_micros(time), 'coding_agent', coding_agent, 'agent_version', agent_version, "
+    "'destination_model', destination_model, 'prompt', prompt, 'reply', reply, "
+    "'tool_calls', tool_calls, 'tool_results', tool_results), map('ignoreNullFields', 'false'))"
+)
+_SESSION_REFERENCE = re.compile(r"v1~([0-9a-f]{64})~([0-9a-f]{64})")
+_REVIEW_AGAIN = "Cannot verify the selected workspace session. Review the current session before importing."
 
 
-def _load_session_review(spark: Any, table: str, session_id: str) -> dict[str, Any]:
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _load_reviewed_session(
+    spark: Any, table: str, kind: str, reference: str, created_by: str
+) -> list[dict[str, Any]]:
     if not isinstance(table, str) or not TABLE_NAME_RE.fullmatch(table):
-        raise ValueError(f"session_review_table must be a plain three-part identifier, got {table!r}")
-    if not isinstance(session_id, str) or not session_id.strip():
-        raise ValueError("source_session_id is required for session_review ingest")
-    # Match the latest snapshot shown in the benchmark session picker.
-    rows = spark.sql(
-        f"SELECT inputs FROM {table} WHERE get_json_object(inputs, '$.session_id') = :sid "
-        "ORDER BY try_cast(get_json_object(inputs, '$.last_request_at') AS TIMESTAMP) DESC NULLS LAST, "
-        "try_cast(get_json_object(inputs, '$.queued_at') AS TIMESTAMP) DESC NULLS LAST, sha2(inputs, 256) ASC LIMIT 1",
-        args={"sid": session_id.strip()},
-    ).collect()
-    if not rows:
-        raise ValueError(f"no record found in {table} for the requested source_session_id")
-    raw = _spark_row_dict(rows[0])
-    inputs = raw.get("inputs")
-    if isinstance(inputs, str):
-        try:
-            inputs = json.loads(inputs)
-        except json.JSONDecodeError:
-            raise ValueError(f"invalid JSON in {table}.inputs for the requested source_session_id") from None
-    return {"inputs": inputs}
+        raise ValueError("session source must be a plain three-part identifier")
+    match = _SESSION_REFERENCE.fullmatch(reference) if isinstance(reference, str) else None
+    if not match or not isinstance(created_by, str) or not created_by.strip():
+        raise ValueError(
+            "source_session_id requires a reviewed selection and caller. "
+            "Refresh the updated workspace picker or CLI, select the session again and confirm its revision."
+        )
+    key, expected = match.groups()
+    if kind == "agent_turns":
+        query = (
+            f"SELECT {SESSION_TURN_JSON} AS snapshot FROM {table} "
+            "WHERE sha2(client_session_id, 256) = :session_key ORDER BY time, request_id"
+        )
+    else:
+        query = (
+            f"SELECT inputs AS snapshot FROM {table} WHERE sha2(get_json_object(inputs, '$.session_id'), 256) = :session_key "
+            "ORDER BY try_cast(get_json_object(inputs, '$.last_request_at') AS TIMESTAMP) DESC NULLS LAST, "
+            "try_cast(get_json_object(inputs, '$.queued_at') AS TIMESTAMP) DESC NULLS LAST, sha2(inputs, 256) ASC LIMIT 1"
+        )
+    try:
+        rows = spark.sql(query, args={"session_key": key}).collect()
+        if not rows or (kind == "session_review" and len(rows) != 1):
+            raise ValueError
+        snapshots = [_spark_row_dict(row)["snapshot"] for row in rows]
+        # SQL sorts fixed-size hex strings, retaining repeated rows. A change
+        # in prompt, reply, tool data or identity invalidates consent even
+        # when the turn count and last timestamp appear unchanged.
+        digests = "".join(sorted(_sha256_text(snapshot) for snapshot in snapshots))
+        if _sha256_text(f"v1|{kind}|{_sha256_text(created_by)}|{digests}") != expected:
+            raise ValueError
+        records = [json.loads(snapshot) for snapshot in snapshots]
+        for record in records:
+            sid = record["client_session_id" if kind == "agent_turns" else "session_id"]
+            if _sha256_text(sid) != key:
+                raise ValueError
+            if kind == "agent_turns":
+                micros = record.pop("time_us")
+                record["time"] = None if micros is None else _EPOCH + timedelta(microseconds=micros)
+        return records
+    except Exception:
+        # SQL errors and malformed JSON can quote private session data.
+        raise ValueError(_REVIEW_AGAIN) from None
 
 
 def _load_and_convert(
     stage: Path | None, *, source_kind: str, source_session_id: str | None,
-    spark: Any, turns_view: str | None, session_review_table: str | None,
+    created_by: str, spark: Any, turns_view: str | None, session_review_table: str | None,
 ) -> dict[str, Any]:
     if source_kind == "agent_turns":
         if spark is None or not turns_view:
             raise ValueError("spark and turns_view are required for agent_turns ingest")
-        return convert_agent_turns(_load_agent_turns(spark, turns_view, source_session_id or ""), session_id=source_session_id)
+        turns = _load_reviewed_session(spark, turns_view, source_kind, source_session_id or "", created_by)
+        return convert_agent_turns(turns, session_id=turns[0]["client_session_id"])
     if source_kind == "session_review":
         if spark is None or not session_review_table:
             raise ValueError("spark and session_review_table are required for session_review ingest")
-        return convert_session_review(_load_session_review(spark, session_review_table, source_session_id or ""))
+        [inputs] = _load_reviewed_session(spark, session_review_table, source_kind, source_session_id or "", created_by)
+        return convert_session_review({"inputs": inputs})
     if stage is None:
         raise ValueError("staging directory is required for upload ingest")
     if source_kind == "claude_code":
@@ -1577,7 +1603,7 @@ def ingest_example(
                 "refusing to overwrite existing files; choose a fresh example_id"
             )
         traj = _load_and_convert(
-            stage, source_kind=source_kind, source_session_id=source_session_id,
+            stage, source_kind=source_kind, source_session_id=source_session_id, created_by=created_by,
             spark=spark, turns_view=turns_view, session_review_table=session_review_table,
         )
         row = save_example(
@@ -1586,7 +1612,7 @@ def ingest_example(
             trajectory=traj,
             source_kind=source_kind,
             label=label,
-            source_session_id=source_session_id or traj.get("session_id"),
+            source_session_id=(source_session_id if stage is not None else None) or traj.get("session_id"),
             suite_goal=suite_goal,
             work_type=work_type,
             notes=notes,
@@ -1698,7 +1724,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--example-id", default="")
     p.add_argument("--source-kind", default="")
     p.add_argument("--label", default="")
-    p.add_argument("--source-session-id", default="")
+    p.add_argument("--source-session-id", default="", help="Reviewed workspace selection from the session picker")
     p.add_argument("--work-type", default="")
     p.add_argument("--suite-goal", default="")
     p.add_argument("--notes", default="")

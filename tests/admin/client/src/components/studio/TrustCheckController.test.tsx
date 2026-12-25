@@ -149,7 +149,20 @@ function makeStudy(overrides: Partial<StudySpecRevision> = {}): StudySpecRevisio
     card_locked_at: '2026-12-12T00:05:00Z',
     card_locked_by: 'admin@example.com',
     metrics: null,
-    claims_matrix: { suite_name: 'envs/prod/suites/demo-suite.yaml', rows: [] },
+    claims_matrix: {
+      suite_name: 'envs/prod/suites/demo-suite.yaml',
+      sealed_suite_digest: 'c'.repeat(64),
+      rows: Array.from({ length: 7 }, (_, i) => ({
+        task_slug: 'case-' + i,
+        claim_id: 'C1',
+        claims_covered: ['C1'],
+        origin: 'uploaded' as const,
+        work_type: 'repair',
+        prompt_goal: 'Fix the report',
+        gating_reward_rule: 'correct == 1',
+        report_only_metrics: [],
+      })),
+    },
     environment: null,
     arms_plan: {
       job_key: 'cap_harbor_regression',
@@ -171,6 +184,9 @@ function makePrepareResponse(overrides: Partial<PrepareActionResponse['card']> =
     expires_at: '2026-12-12T01:00:00Z',
     card: {
       studio_once: true,
+      installed_release: 'a'.repeat(64),
+      installed_inputs_digest: 'b'.repeat(64),
+      task_count: 7,
       action_name: 'launch_known_answer',
       job_key: 'cap_known_answer',
       target_resource: 'cap_known_answer:42',
@@ -199,6 +215,7 @@ function makePrepareResponse(overrides: Partial<PrepareActionResponse['card']> =
         study_revision: 3,
         value_card_digest: DIGEST_CARD,
         study_lock_digest: DIGEST_LOCK,
+        study_suite_digest: 'c'.repeat(64),
         study_run_kind: 'calibration',
       },
       ...overrides,
@@ -250,7 +267,12 @@ function prepareParams(init: RequestInit) {
   return (requestBody(init) as { params: LaunchEvalRunInput }).params;
 }
 
-const complete: StudioLaunchRecord = { kind: 'known_answer', status: 'succeeded', runId: '123' };
+const complete: StudioLaunchRecord = {
+  kind: 'known_answer',
+  status: 'succeeded',
+  runId: '123',
+  grader: { state: 'eligible', tested: 14, falsePasses: 0, references: 7, upper: 0.232, suiteDigest: 'c'.repeat(64) },
+};
 const calibrationRun: StudioLaunchRecord = { kind: 'calibration', status: 'running', runId: '8881' };
 function runningCheck(overrides: Partial<NonNullable<StudioLaunchRecord['calibration']>> = {}): StudioLaunchRecord {
   return {
@@ -423,7 +445,7 @@ describe('TrustCheckController', () => {
       await click(check.get('trust-check-confirm-btn'));
       expect(requestBody(check.broker.mock.calls[1][1])).toMatchObject({ studio_once: true });
       expect(check.get('launch-calibration-btn')).toBeUndefined();
-      check.launches.push({ ...complete, status: 'running' });
+      check.launches.push({ ...complete, grader: undefined, status: 'running' });
       await act(async () => {
         await vi.advanceTimersByTimeAsync(20000);
       });
@@ -442,8 +464,64 @@ describe('TrustCheckController', () => {
     }
   });
 
+  it('stops before paid calibration if the successful check scored too few negative controls', async () => {
+    const check = await guidedCheck(
+      [
+        {
+          ...complete,
+          grader: {
+            state: 'insufficient_controls',
+            tested: 5,
+            falsePasses: 0,
+            references: 1,
+            upper: 0.522,
+            suiteDigest: 'c'.repeat(64),
+          },
+        },
+      ],
+      true
+    );
+    try {
+      expect(check.get('study-activity')?.textContent).toContain('at least 13');
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      expect(check.broker).not.toHaveBeenCalled();
+      expect(check.stage).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it('rejects stale known answers before staging a control or reviewing paid work', async () => {
+    const check = await guidedCheck(
+      [{ ...complete, grader: { ...complete.grader!, suiteDigest: 'e'.repeat(64) } }],
+      true
+    );
+    try {
+      expect(check.get('study-activity')?.textContent).toContain('does not match the installed tests');
+      expect(check.get('launch-calibration-btn')).toBeUndefined();
+      expect(check.broker).not.toHaveBeenCalled();
+      expect(check.stage).not.toHaveBeenCalled();
+    } finally {
+      check.cleanup();
+    }
+  });
+
+  it.each([undefined, { ...complete.grader!, references: 6 }])(
+    'requires complete reference evidence before paying for consistency',
+    async (grader) => {
+      const check = await guidedCheck([{ ...complete, grader }], true);
+      try {
+        expect(check.get('study-activity')?.textContent).toContain('paid consistency');
+        expect(check.get('launch-calibration-btn')).toBeUndefined();
+        expect(check.broker).not.toHaveBeenCalled();
+      } finally {
+        check.cleanup();
+      }
+    }
+  );
+
   it('recovers live progress without unlocking calibration at the last check or redispatching', async () => {
-    const running = { ...complete, status: 'running' as const };
+    const running = { ...complete, grader: undefined, status: 'running' as const };
     const check = await guidedCheck([{ ...running, progress: { completed: 17, total: 42 } }], true);
     try {
       const bar = () => check.get('known-answer-progress');
@@ -693,7 +771,10 @@ describe('TrustCheckController', () => {
   });
 
   it('uses a bounded burst of final reads without treating finished controls as Job success', async () => {
-    const check = await guidedCheck([{ ...complete, status: 'running', progress: { completed: 42, total: 42 } }], true);
+    const check = await guidedCheck(
+      [{ ...complete, grader: undefined, status: 'running', progress: { completed: 42, total: 42 } }],
+      true
+    );
     try {
       const start = check.history.mock.calls.length;
       await act(async () => {
@@ -838,7 +919,7 @@ describe('TrustCheckController', () => {
       expect(check.get('calibration-status')).toBeUndefined();
       check.launches[1] = runningCheck();
       for (const status of ['pending', 'partial', 'failed', 'unknown'] as const) {
-        check.launches[0] = { ...complete, status };
+        check.launches[0] = { ...complete, grader: undefined, status };
         await act(async () => {
           await vi.advanceTimersByTimeAsync(65_000);
         });
@@ -1208,7 +1289,7 @@ describe('TrustCheckController', () => {
   });
 
   it.each(['unknown', 'pending'] as const)('bounds %s receipts and blocks a missing launch', async (status) => {
-    const check = await guidedCheck([{ ...complete, status, runId: null }]);
+    const check = await guidedCheck([{ ...complete, grader: undefined, status, runId: null }]);
     try {
       await act(async () => {
         await vi.advanceTimersByTimeAsync(10 * 60_000);

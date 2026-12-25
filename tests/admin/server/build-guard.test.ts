@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { server as appkitServer } from '@databricks/appkit';
 import type { Application } from 'express';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CAP_BUILD_ENDPOINT,
   CAP_BUILD_HEADER,
@@ -82,6 +82,62 @@ describe('computeClientBuildId & isBuildGuardRequired', () => {
     expect(isBuildGuardRequired('POST', '/api/analytics/query/overview')).toBe(false);
     expect(isBuildGuardRequired('POST', '/api/analytics/query/service_usage_daily_7d')).toBe(false);
     expect(isBuildGuardRequired('POST', '/API/ANALYTICS/QUERY/overview')).toBe(false);
+  });
+});
+
+describe('Studio-only build ID', () => {
+  let tmp: string;
+  const files = {
+    'package.json': JSON.stringify({ harnessopsStudioOnly: true }),
+    'pnpm-lock.yaml': 'lockfileVersion: "9.0"',
+    'dist/server.js': 'import "./actions/routes.js";',
+    'dist/actions/routes.js': 'export const version = 1;',
+    'config/queries/gate_results.obo.sql': 'SELECT 1',
+    'server/assistant/skills/design-evaluation/SKILL.md': 'Study design',
+  };
+  function write(relative: string, text: string) {
+    const file = path.join(tmp, relative);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+  }
+
+  beforeEach(() => {
+    vi.stubEnv('NODE_ENV', 'production');
+    tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-package-'));
+    for (const [name, value] of Object.entries(files)) write(name, value);
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+
+  it('matches across clean copies and changes with nested server modules, dependencies, queries and skills', () => {
+    const id = computeClientBuildId(tmp);
+    expect(id).toMatch(/^[0-9a-f]{64}$/);
+    for (const [name, value] of Object.entries(files).reverse()) {
+      write(`copy/${name}`, value);
+      write(name, value + '\n');
+      expect(computeClientBuildId(tmp)).not.toBe(id);
+      write(name, value);
+    }
+    expect(computeClientBuildId(path.join(tmp, 'copy'))).toBe(id);
+    expect(computeClientBuildId(tmp)).toBe(id);
+  });
+
+  it('requires explicit opt-in and the server entry point', () => {
+    fs.unlinkSync(path.join(tmp, 'dist/server.js'));
+    expect(() => computeClientBuildId(tmp)).toThrow('requires a built dist/server.js');
+    write('dist/server.js', files['dist/server.js']);
+    write('package.json', '{}');
+    expect(() => computeClientBuildId(tmp)).toThrow('Full app requires a client');
+    write('client/dist/index.html', 'full');
+    expect(computeClientBuildId(tmp)).toBe(crypto.createHash('sha256').update('full').digest('hex'));
+  });
+
+  it.each(['client/dist', 'dist', 'build', 'public', 'out'])('refuses stale AppKit static assets in %s', (dir) => {
+    write(`${dir}/index.html`, 'stale');
+    expect(() => computeClientBuildId(tmp)).toThrow('Studio-only package contains unexpected');
   });
 });
 

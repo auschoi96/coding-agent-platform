@@ -6,6 +6,31 @@ import type { SuiteMetricLockSummary } from './metric-lock';
 /** Mirrors `evals/harbor/cap_harbor/draft_change.py:SAFE_ID_RE`. */
 export const BENCHMARK_SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
+// The old picker lowercased session IDs, replaced punctuation, clipped at
+// 48 characters and sometimes appended a collision suffix. Keep those
+// aliases, as well as the original ID, out of public example metadata.
+export function referencesSession(value: string, sessionId: string): boolean {
+  const normalize = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+  const raw = sessionId.trim().toLowerCase();
+  if (!raw || !value) return false;
+  if (value.trim().toLowerCase() === raw) return true;
+  const old = raw
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+/g, '-')
+    .slice(0, 48);
+  const candidate = normalize(value);
+  return [normalize(raw), normalize(old)].some(
+    (key) =>
+      key &&
+      (candidate === key || candidate.replace(/-\d+$/, '') === key || (key.length >= 4 && candidate.includes(key)))
+  );
+}
+
 // Only the editable lines in the Studio composer select examples. Document
 // bodies, previous chat messages and fields written by the model never do.
 export function studioExampleIds(message: string) {
@@ -42,6 +67,8 @@ export interface BenchmarkExample {
 export interface WorkspaceSessionOption {
   sourceKind: WorkspaceSourceKind;
   sessionId: string;
+  /** Caller-bound digest of the exact workspace snapshot, never its text. */
+  sourceRevision: string;
   codingAgent: string | null;
   model: string | null;
   turns: number | null;
@@ -239,6 +266,8 @@ export interface UploadedProofRunSummary {
 
 export interface UploadedProofRunsResponse {
   runs: UploadedProofRunSummary[];
+  /** The bounded recent history cannot rule out an older submission. */
+  truncated?: true;
   problem?: string | null;
 }
 
@@ -247,6 +276,8 @@ export type TaskProofStatus = 'proven' | 'not_proven';
 export type SuiteGroup = 'general' | 'targeted' | 'shipped';
 
 export interface CustomTaskEntry {
+  /** Binds an adopted task to the exact pre-adoption bytes and proof without exposing the proof ID. */
+  studioAdoptionDigest?: string;
   /** Test-backed declarations for Studio. The installed grader and proof have their own checksums. */
   studioMetricsDigest?: string | null;
   taskRepo: string;
@@ -307,6 +338,9 @@ export interface DiscardDraftBaselineResponse {
 }
 
 export interface BenchmarkSuitesResponse {
+  installRelease?: string;
+  /** Strict proof checks for this suite, with all other names retained for collision checks. */
+  studioInventory?: string;
   activeEvalSuite: string;
   suites: BenchmarkSuiteSummary[];
   customTasks: CustomTaskEntry[];

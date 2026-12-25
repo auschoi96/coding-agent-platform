@@ -15,9 +15,24 @@ import type { Application, Request, Response } from 'express';
 import type { SkillOverlayFilePreview } from '../shared/assistant-types';
 import { defaultStudioEnvironment, hasStudioArmPins, studioArmPinError } from '../shared/studio-arm-pins';
 import { assertRegistryImage } from './assistant/studio-registry';
+import { launchPreview } from './terminal-launch';
+import {
+  changesReusedWork,
+  installedStudyTasks,
+  reusedSuite,
+  studioDestinationConflict,
+} from '../shared/installed-study';
+import { reviewStudyQuality } from '../shared/study-quality';
+import { listBenchmarkSuitesAndTasks, taskStagingDirectory } from './tasks-staging';
+import { stagingUserHashOf } from './skills-staging';
+import { studioDispatchIds } from './studio-proof';
+import { legacyStudioTaskRepo, studioTaskRepo } from '../shared/studio-task-repo';
 import { lookupPlanError, lookupSpec } from './assistant/study-lookup';
-import { verifyInstalledLookups } from './assistant/studio-discovery';
+import { assertCurrentInstallation, verifyInstalledLookups } from './assistant/studio-discovery';
+import { sameStudioTask } from '../shared/studio-operations';
 import { parseStudioExecution, studioSetupError } from '../shared/studio-readiness';
+import { studyResultsResponseV1 } from '../shared/study-results';
+import { READOUT_UNAVAILABLE } from '../shared/study-results-readout';
 import {
   BYO_BUNDLE_SLUG_RE,
   BYO_CLAUDE_DROPIN_NAME_RE,
@@ -79,7 +94,7 @@ import {
 } from '../shared/action-types';
 import { ActionRefused, resolveCurrentUserObo, validatePrepareRequest, verifyApproverObo } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
-import { putVolumeFileAsUser } from './benchmarks';
+import { makeDefaultOboVolumeReader, putVolumeFileAsUser, type TaskVolumeReader } from './benchmarks';
 import {
   classifyDatabricksError,
   databricksRequest,
@@ -122,7 +137,47 @@ export class StudyRefused extends Error {
 
 export type ReadDenylistObo = (req: Request, volumePath: string) => Promise<string[]>;
 
+export class StudioDestinationConflict extends StudyRefused {
+  constructor() {
+    super('The benchmark or a task name is already in use. Choose a new destination before continuing.', 409);
+  }
+}
+
+/** Call under the signed-in user's authorization for a new preparation or proof
+ * or a direct single-task request. One full inventory covers all names. */
+export async function checkStudioDestination(
+  study: StudySpecRevision,
+  selected: string[],
+  env: KitEnv,
+  runSql: SqlRunner,
+  suites = listBenchmarkSuitesAndTasks,
+  apiCall: ApiCall = databricksRequest,
+  legacy = false
+) {
+  const suite = study.claims_matrix?.suite_name;
+  const prefix = 'envs/' + env.target + '/suites/';
+  const name = suite?.slice(prefix.length, -5);
+  if (!name || !STUDY_ID_RE.test(name) || suite !== prefix + name + '.yaml')
+    throw new StudyRefused('Save a benchmark destination before preparing cases.', 409);
+  const listing = await suites({
+    studioInventory: name,
+    catalog: env.catalog,
+    target: env.target,
+    kitFolder: env.kitFolder,
+    readInputBytes: readVolumeStreamBounded,
+    apiCall,
+    runSql,
+  });
+  const check = installedStudyTasks(study, listing);
+  if ((check.state !== 'missing' && check.state !== 'partial') || selected.some((slug) => check.installed.has(slug)))
+    throw new StudyRefused('Review the installed cases and their proof receipts before continuing.', 409);
+  const repo = legacy ? legacyStudioTaskRepo(createHash('sha256').update(study.study_id).digest('hex')) : undefined;
+  if (studioDestinationConflict(study, listing, repo)) throw new StudioDestinationConflict();
+}
+
 export interface StudyRoutesDeps {
+  installedSuites?: typeof listBenchmarkSuitesAndTasks;
+  taskVolumeReader?: TaskVolumeReader;
   /** App SP metadata reader. Never fall back to caller OBO for Artifact Registry. */
   registryApiCall?: ApiCall;
   oboRunSql?: SqlRunner;
@@ -608,6 +663,36 @@ export function validateEnvironmentSpec(raw: unknown): StudyEnvironmentSpec {
     allowed_cli_executables: allowedCli,
     ...(byoRuntimePin !== undefined ? { byo_runtime_pin: byoRuntimePin } : {}),
   };
+}
+
+function preserveReusedWork(
+  previous: StudySpecRevision,
+  matrix: StudyClaimsMatrix | null,
+  metrics: StudySpecRevision['metrics'],
+  card: StudySpecRevision['value_card'],
+  target: string
+) {
+  const source = reusedSuite(previous);
+  if (!source) return;
+  const fresh = `envs/${target}/suites/${previous.study_id}.yaml`;
+  const original = previous.claims_matrix?.suite_name === source && matrix?.suite_name === source;
+  if (
+    !matrix ||
+    (original
+      ? changesReusedWork(previous, { claims_matrix: matrix, metrics, value_card: card })
+      : matrix.suite_name !== fresh || fresh === source)
+  ) {
+    throw new StudyRefused(
+      'This edit changes the copied benchmark. Save the revised work as a new suite and verify it separately.',
+      409,
+      'Use the new study ID for the new suite. The original benchmark remains unchanged.'
+    );
+  }
+  // A newly detached draft cannot inherit the original proof checkboxes.
+  // Leave unchanged, unstamped legacy work byte-for-byte intact.
+  if (!original && previous.claims_matrix?.suite_name === source)
+    for (const row of matrix.rows) delete row.proof_status;
+  if (!original || previous.claims_matrix?.reused_suite) matrix.reused_suite = source;
 }
 
 export function validateArmsPlan(raw: unknown, catalog?: string): StudyArmsPlan {
@@ -1289,7 +1374,7 @@ export async function readVerifiedStudyResults(
     return {
       state: 'unavailable',
       studyId,
-      reason: 'A verified value card and sealed study plan are required.',
+      reason: READOUT_UNAVAILABLE.lock,
     } satisfies StudyReadoutResponse;
   }
   return await readStudyEvidence(oboRunSql, catalog, {
@@ -1324,6 +1409,35 @@ export async function verifyStudyAccess(
   return { user: identity.value, isApprover: membership.status === 'fulfilled' };
 }
 
+// Revisions must wait for earlier claims, and later claims must see a
+// completed revision. Claims can validate in parallel with one another:
+// their create-only journal already decides which competing claim wins.
+const studyLocks = new Map<string, { write?: Promise<void>; claims: Set<Promise<void>> }>();
+export async function withStudyWriteLock<T>(
+  id: string,
+  fn: () => Promise<T>,
+  kind: 'revision' | 'claim' = 'revision'
+): Promise<T> {
+  const lock = studyLocks.get(id) ?? { write: undefined, claims: new Set<Promise<void>>() };
+  studyLocks.set(id, lock);
+  const previous = kind === 'revision' ? Promise.all([lock.write, ...lock.claims]) : lock.write;
+  let release!: () => void;
+  const tail = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  if (kind === 'revision') lock.write = tail;
+  else lock.claims.add(tail);
+  await previous;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (lock.write === tail) delete lock.write;
+    lock.claims.delete(tail);
+    if (!lock.write && !lock.claims.size) studyLocks.delete(id);
+  }
+}
+
 export function registerStudyRoutes(
   app: Application,
   asUser: AsUser,
@@ -1340,24 +1454,6 @@ export function registerStudyRoutes(
   const lockedView = `${env.catalog}.${STUDY_SPECS_LOCKED_VIEW}`;
   const calibrationTable = `${env.catalog}.${STUDY_CALIBRATION_TABLE}`;
   const denylistVolumePath = `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`;
-
-  // Serialize writes within this app instance. Delta does not enforce unique revisions.
-  const writeTails = new Map<string, Promise<void>>();
-  async function withStudyWriteLock<T>(id: string, fn: () => Promise<T>): Promise<T> {
-    const previous = writeTails.get(id) ?? Promise.resolve();
-    let release!: () => void;
-    const tail = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    writeTails.set(id, tail);
-    await previous;
-    try {
-      return await fn();
-    } finally {
-      release();
-      if (writeTails.get(id) === tail) writeTails.delete(id);
-    }
-  }
 
   const oboSqlFor =
     (req: Request): SqlRunner =>
@@ -1392,6 +1488,168 @@ export function registerStudyRoutes(
       throw new StudyRefused('Ambiguous latest study revision.', 409);
     }
     return rowToStudyRevision(rows[0]);
+  }
+
+  function installationReader(req: Request): Parameters<typeof verifyInstalledLookups>[0] {
+    return {
+      ...env,
+      apiCall: (method, path, query, body) => asUser(req, () => databricksRequest(method, path, query, body)),
+      readVolumeFileBytesObo: (path, limit) => asUser(req, () => readVolumeStreamBounded(path, limit)),
+    };
+  }
+  function installedForRevision(req: Request, path: string | null | undefined) {
+    const prefix = 'envs/' + env.target + '/suites/';
+    const name = path?.slice(prefix.length, -5);
+    if (!name || !STUDY_ID_RE.test(name) || path !== prefix + name + '.yaml') return null;
+    return asUser(req, () =>
+      (deps.installedSuites ?? listBenchmarkSuitesAndTasks)({
+        studySuite: name,
+        catalog: env.catalog,
+        target: env.target,
+        kitFolder: env.kitFolder,
+        readInputBytes: readVolumeStreamBounded,
+        apiCall: databricksRequest,
+        runSql: rawSqlRunner,
+      })
+    );
+  }
+
+  // The operation API scopes both the directory and the caller's checkpoint
+  // history to one revision. Even an arms-only append loses that recovery
+  // path. Read the same journal, never a client progress flag.
+  async function checkRevisionWork(req: Request, study: StudySpecRevision, next: StudySpecRevision) {
+    if (study.status !== 'card_locked' || !study.claims_matrix?.rows.length) return;
+    if (next.owner_user !== study.owner_user)
+      throw new StudyRefused('Only the study owner can check outstanding work before saving this revision.', 403);
+    const id = study.study_id;
+    const revision = study.revision_num;
+    const advice =
+      'Check eval cases ' +
+      id +
+      '. Finish verification and run eval install ' +
+      id +
+      ' on revision ' +
+      revision +
+      ' before saving changes.';
+    // The journal builds its schemas from task-staging constants at module
+    // initialization. Resolve it after the studies / staging imports settle.
+    const { digest: journalDigest, StudioJournal } = await import('./studio-journal');
+    const owner = journalDigest([env.workspaceId, env.target, env.catalog, study.owner_user]);
+    const root =
+      '/Volumes/' +
+      env.catalog +
+      '/cap_evals/upload_inbox/_studio_operations/' +
+      owner +
+      '/' +
+      journalDigest(id) +
+      '/' +
+      revision;
+    const reader =
+      deps.taskVolumeReader ??
+      makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog, undefined, { requireComplete: true });
+    const journal = new StudioJournal(
+      {
+        listDir: (path) => asUser(req, () => reader.listDir(path)),
+        getFile: (path, options) => asUser(req, () => reader.getFile(path, options)),
+        create: () => Promise.reject(new Error('Read-only journal.')),
+      },
+      root,
+      journalDigest({ owner, study }),
+      study,
+      () => Date.parse(nowIso())
+    );
+    try {
+      await journal.load();
+      const operations = journal.operations();
+      if (operations.some((op) => op.status === 'running'))
+        throw new StudyRefused(
+          'Preparation or verification is active on revision ' + revision + '. Wait for it to finish before saving.',
+          409,
+          'Follow progress with eval watch ' + id + '.'
+        );
+      if (journal.pendingUploads().length)
+        throw new StudyRefused(
+          'Review the interrupted upload on revision ' + revision + ' before saving.',
+          409,
+          'Use eval recover ' + id + '. ' + advice
+        );
+      if (!operations.some((op) => op.tasks.length || op.command === 'prove' || op.status === 'reconcile')) return;
+
+      // Submitted Job IDs remain in the journal even after installation.
+      // Only a complete, proven installation can release that revision.
+      const path = study.claims_matrix.suite_name;
+      const blocked = () =>
+        new StudyRefused(
+          'Keep revision ' + revision + ' open. Install its saved cases before changing the study.',
+          409,
+          advice
+        );
+      const listing = await installedForRevision(req, path);
+      if (
+        !listing?.installInputsDigest ||
+        !listing.installRelease ||
+        installedStudyTasks(study, listing).state !== 'ready'
+      )
+        throw blocked();
+      // A different proven package under the same slug does not release
+      // the original journal. Bind the latest staging reference, the actual
+      // proof ID and the checksum after the governed adoption stamp.
+      const current = journal.previousTasks();
+      if (!current.length) throw blocked();
+      const members = listing.suites.find((s) => s.suitePath === path)?.tasks;
+      for (const item of current) {
+        const adopted = listing.customTasks.find(
+          (task) => task.taskSlug === item.taskSlug && members?.includes(task.taskRelPath)
+        );
+        if (!adopted?.studioAdoptionDigest) throw blocked();
+        const matches = (proofId: string) =>
+          adopted.studioAdoptionDigest === journalDigest([proofId, item.taskChecksum, adopted.taskChecksum]);
+        const proof = operations
+          .filter((op) => op.command === 'prove')
+          .flatMap((op) => op.tasks)
+          .find((t) => sameStudioTask(item, t));
+        if (proof) {
+          if (!('proofId' in proof) || !matches(proof.proofId)) throw blocked();
+          continue;
+        }
+        // A read-only poll can recover a dropped Job response without
+        // changing the journal. Once installation consumes the upload, bind
+        // the verified receipt directly to that exact attempted dispatch.
+        // Never infer a pass or authorize another submission from the log.
+        const operationId = journal.lostDispatch(item);
+        const hash = createHash('sha256').update(id).digest('hex');
+        if (
+          !operationId ||
+          journal.missingDispatches(operationId).length !== 1 ||
+          ![studioTaskRepo(id, hash), legacyStudioTaskRepo(hash)].includes(adopted.taskRepo)
+        )
+          throw blocked();
+        const dir = taskStagingDirectory(env.catalog, stagingUserHashOf(study.owner_user), item.stagingId);
+        const ids = studioDispatchIds({ ...item, operationId }, dir, env.target, adopted.taskRepo);
+        if (![...ids].some(matches)) throw blocked();
+      }
+      if (
+        next.claims_matrix &&
+        next.claims_matrix.suite_name === path &&
+        (canonicalJsonStringify(next.claims_matrix.rows) !== canonicalJsonStringify(study.claims_matrix.rows) ||
+          canonicalJsonStringify(next.metrics) !== canonicalJsonStringify(study.metrics))
+      )
+        throw new StudyRefused('Verify changes to installed cases and metrics separately in a new study.', 409);
+      // A correction or a new claim can arrive during the installation lookup.
+      await journal.load();
+      if (journalDigest(journal.operations()) !== journalDigest(operations)) throw blocked();
+      await assertCurrentInstallation(installationReader(req), {
+        inputs: listing.installInputsDigest,
+        release: listing.installRelease,
+      });
+    } catch (error) {
+      if (error instanceof StudyRefused) throw error;
+      throw new StudyRefused(
+        'Could not verify saved activity on revision ' + revision + '. Reopen the study.',
+        503,
+        advice
+      );
+    }
   }
 
   async function appendRevision(oboRunSql: SqlRunner, rev: StudySpecRevision): Promise<StudySpecRevision> {
@@ -1565,28 +1823,52 @@ export function registerStudyRoutes(
     })
   );
 
-  app.get('/api/cc/studies/:id/readout', (req, res) =>
-    send(res, 200, async () => {
+  // Both representations use the same caller, visible revision and evidence
+  // reads. Never look up a second revision while preparing the export.
+  function studyReport(req: Request, res: Response, format: 'readout' | 'results') {
+    res.setHeader('Cache-Control', 'private, no-store');
+    return send(res, 200, async () => {
       requireReadyCatalog();
       const studyId = validateStudyId(req.params.id);
       const oboRunSql = oboSqlFor(req);
+      let latest: StudySpecRevision | null = null;
       try {
         const { isApprover } = await verifyStudyAccess(oboRunSql, env, 'allow-locked-view');
-        const latest = await fetchLatestRevision(oboRunSql, studyId, isApprover);
+        latest = await fetchLatestRevision(oboRunSql, studyId, isApprover);
         if (!latest) {
           throw new StudyRefused(`Study '${studyId}' was not found.`, 404, 'Check the study ID or create a new study.');
         }
-        return await readVerifiedStudyResults(oboRunSql, env.catalog, studyId, latest);
+        if (
+          format === 'results' &&
+          (latest.study_id !== studyId || !Number.isSafeInteger(latest.revision_num) || latest.revision_num < 1)
+        )
+          throw new StudyRefused('Unable to verify the study revision.', 502, 'Reload the study and retry.');
+        const readout = await readVerifiedStudyResults(oboRunSql, env.catalog, studyId, latest);
+        return format === 'results' ? studyResultsResponseV1(latest, readout) : readout;
       } catch (error) {
-        if (error instanceof StudyRefused || (error instanceof ActionRefused && error.status < 500)) throw error;
-        return {
+        if (error instanceof StudyRefused) throw error;
+        const failure = {
           state: 'query_failed',
           studyId,
           reason: 'Unable to verify study evidence. Check read access and retry.',
         } satisfies StudyReadoutResponse;
+        if (format === 'readout') {
+          if (error instanceof ActionRefused && error.status < 500) throw error;
+          return failure;
+        }
+        // A results response must identify a visible revision. Do not invent
+        // a revision or disclose the warehouse error when access checks fail.
+        const denied = classifyDatabricksError(error) === 'permission_denied';
+        if (error instanceof ActionRefused || !latest || denied) {
+          const status = error instanceof ActionRefused ? error.status : denied ? 403 : 502;
+          throw new StudyRefused(failure.reason, status, 'Check your sign-in and study access before retrying.');
+        }
+        return studyResultsResponseV1(latest, failure);
       }
-    })
-  );
+    });
+  }
+  app.get('/api/cc/studies/:id/readout', (req, res) => studyReport(req, res, 'readout'));
+  app.get('/api/cc/studies/:id/results', (req, res) => studyReport(req, res, 'results'));
 
   // Get single study latest revision + calibration receipts (drafts hidden from non-approvers).
   app.get('/api/cc/studies/:id', (req, res) =>
@@ -1617,9 +1899,54 @@ export function registerStudyRoutes(
         }
         throw err;
       });
+      const calibrations = calRows.map(rowToCalibrationReceipt);
+      // Inspect the exact installed files on demand. A draft's task names
+      // and the journal cannot certify proof or scoring-rule compatibility.
+      let benchmark;
+      if (req.query?.benchmark === '1') {
+        if (!isApprover) throw new StudyRefused('Only approvers may review benchmark installation.', 403);
+        const prefix = `envs/${env.target}/suites/`;
+        const suite = latest.claims_matrix?.suite_name ?? '';
+        const name = suite.slice(prefix.length, -5);
+        if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name) || suite !== prefix + name + '.yaml') {
+          benchmark = { state: 'manual', installed: [] };
+        } else {
+          const preparing = latest.status === 'card_locked';
+          const listing = await asUser(req, () =>
+            (deps.installedSuites ?? listBenchmarkSuitesAndTasks)({
+              ...(preparing ? { studioInventory: name } : { studySuite: name }),
+              catalog: env.catalog,
+              target: env.target,
+              kitFolder: env.kitFolder,
+              readInputBytes: readVolumeStreamBounded,
+              apiCall: databricksRequest,
+              runSql: rawSqlRunner,
+            })
+          );
+          const check = installedStudyTasks(latest, listing);
+          const conflict =
+            preparing &&
+            (check.state === 'partial' || check.state === 'missing') &&
+            studioDestinationConflict(latest, listing);
+          benchmark = {
+            state: conflict ? 'destination_conflict' : check.state,
+            installed: 'installed' in check ? [...check.installed] : [],
+            inputsDigest: listing.installInputsDigest,
+            release: listing.installRelease,
+            ...(check.state === 'ready' && { suiteDigest: check.suiteDigest }),
+          };
+        }
+      }
+      const intent = req.query?.launch;
+      if (intent !== undefined && !isApprover) throw new StudyRefused('Only approvers may review a launch.', 403);
       return {
         study: latest,
-        calibrations: calRows.map(rowToCalibrationReceipt),
+        calibrations,
+        ...(req.query?.quality === '1' && { quality: reviewStudyQuality(latest) }),
+        ...(benchmark && { benchmark }),
+        ...(intent !== undefined && {
+          launch: launchPreview(latest, calibrations, env.catalog, intent, req.query.workers),
+        }),
         canEdit: isApprover,
       };
     })
@@ -1724,6 +2051,7 @@ export function registerStudyRoutes(
             ? validateClaimsMatrix(source.claims_matrix, undefined, metrics?.value ?? [])
             : null;
           if (matrix) for (const row of matrix.rows) delete row.proof_status;
+          if (matrix?.suite_name) matrix.reused_suite = matrix.suite_name;
           const recipe = {
             purpose_brief: source.purpose_brief ? validatePurposeBrief(source.purpose_brief) : null,
             value_card: card?.value ?? null,
@@ -1838,6 +2166,7 @@ export function registerStudyRoutes(
         } else if (body.metrics !== undefined && claimsMatrix?.rows.some((row) => row.required_metrics !== undefined)) {
           claimsMatrix = validateClaimsMatrix(claimsMatrix, undefined, metrics ?? []);
         }
+        preserveReusedWork(latest, claimsMatrix, metrics, valueCard, env.target);
         const armsPlan =
           body.arms_plan !== undefined
             ? body.arms_plan === null
@@ -1885,6 +2214,7 @@ export function registerStudyRoutes(
           arms_plan: armsPlan,
           created_at: nowIso(),
         };
+        await checkRevisionWork(req, latest, nextRev);
         return { study: await appendRevision(oboRunSql, nextRev) };
       });
     })
@@ -1938,6 +2268,7 @@ export function registerStudyRoutes(
         assertCleanG2AndG6(cardCheck.value, denylist);
 
         assertStudyPlan(cardCheck.value, null, latest.purpose_brief);
+        preserveReusedWork(latest, latest.claims_matrix, latest.metrics, cardCheck.value, env.target);
         const digest = computeValueCardDigest(cardCheck.value);
         const ts = nowIso();
         const lockedRev: StudySpecRevision = {
@@ -1996,6 +2327,7 @@ export function registerStudyRoutes(
           metricsCheck.value,
           'seal'
         );
+        preserveReusedWork(latest, claimsMatrix, metricsCheck.value, latest.value_card, env.target);
         const armsPlan = validateArmsPlan(
           body.arms_plan !== undefined ? body.arms_plan : latest.arms_plan,
           env.catalog
@@ -2055,23 +2387,44 @@ export function registerStudyRoutes(
             'The saved plan contains lookup cases. Review a revised plan before removing all of them.'
           );
         }
+        const installer = installationReader(req);
+        let verified;
         try {
-          await verifyInstalledLookups(
-            {
-              ...env,
-              apiCall: (method, path, query, body) => asUser(req, () => databricksRequest(method, path, query, body)),
-              readVolumeFileBytesObo: (path, limit) => asUser(req, () => readVolumeStreamBounded(path, limit)),
-            },
+          verified = await verifyInstalledLookups(
+            installer,
             claimsMatrix,
             Boolean(armsPlan.arms[0]?.mcp_tools),
             metricsCheck.value,
-            environment.allowed_cli_executables
+            environment.allowed_cli_executables,
+            true
           );
+          if (!verified) throw new Error();
+          claimsMatrix.sealed_suite_digest = verified.suiteDigest;
+          // Matching metric names and slugs alone cannot distinguish a
+          // separately proved edit from a suite pointing at the source files.
+          if (claimsMatrix.reused_suite && claimsMatrix.suite_name !== claimsMatrix.reused_suite) {
+            const listing = await installedForRevision(req, claimsMatrix.suite_name);
+            const candidate = { ...latest, claims_matrix: claimsMatrix, metrics: metricsCheck.value };
+            if (
+              !listing ||
+              listing.installInputsDigest !== verified.inputs ||
+              listing.installRelease !== verified.release ||
+              installedStudyTasks(candidate, listing).state !== 'ready'
+            )
+              throw new Error();
+          }
         } catch {
           throw new StudyRefused(
             'I could not match the installed cases to the reviewed scoring rules. Check the suite version, metrics and lookup rules before locking.',
             409,
             'In Manual setup, check each case’s required and report-only metrics. Recompile and prove changed task files before installing them.'
+          );
+        }
+        if (body.expected_suite_digest !== verified.suiteDigest) {
+          throw new StudyRefused(
+            'The installed tests changed or their reviewed version is missing.',
+            409,
+            'Reopen the benchmark and review the current cases before locking. No measurement was started.'
           );
         }
         const image = armsPlan.arms[0]?.runtime_image;
@@ -2110,6 +2463,15 @@ export function registerStudyRoutes(
           study_locked_by: user,
           created_at: ts,
         };
+        await checkRevisionWork(req, latest, sealedRev);
+        try {
+          await assertCurrentInstallation(installer, verified);
+        } catch {
+          throw new StudyRefused(
+            'Could not confirm the same installed tests. Review the benchmark again before locking.',
+            409
+          );
+        }
         return { study: await appendRevision(oboRunSql, sealedRev) };
       });
     })

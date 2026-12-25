@@ -671,7 +671,7 @@ describe('StudyStepRail & Step 7 Seal Study Lock — digest badges & two-stage l
       /disabled=""[^>]*data-testid="seal-study-lock-btn"|data-testid="seal-study-lock-btn"[^>]*disabled=""/
     );
 
-    // Stage 1 (card_locked) with valid Step 4, 5, 7 artifacts -> Step 7 seal enabled
+    // Even complete drafts must await the installed version before sealing.
     const cardLockedReady = makeStudy({
       status: 'card_locked',
       current_step: 7,
@@ -697,7 +697,7 @@ describe('StudyStepRail & Step 7 Seal Study Lock — digest badges & two-stage l
       />
     );
     expect(step7ReadyHtml).toContain('data-testid="seal-study-lock-btn"');
-    expect(step7ReadyHtml).not.toMatch(
+    expect(step7ReadyHtml).toMatch(
       /disabled=""[^>]*data-testid="seal-study-lock-btn"|data-testid="seal-study-lock-btn"[^>]*disabled=""/
     );
 
@@ -1234,6 +1234,7 @@ describe('StudyStudio interactive editing and navigation', () => {
 
   it.each([
     'linked',
+    'inherited',
     'different check',
     'changed claim',
     'changed attempts',
@@ -1246,6 +1247,9 @@ describe('StudyStudio interactive editing and navigation', () => {
     'reviews corrections before approving a saved design and only saves matching criteria and checks together (%s)',
     async (scenario) => {
       const study = completeWorkflow();
+      const inherited = scenario === 'inherited';
+      const freshSuite = 'envs/prod/suites/' + study.study_id + '.yaml';
+      if (!inherited) study.claims_matrix!.suite_name = freshSuite;
       const revised = structuredClone(study.value_card!);
       revised.claims[0].claim_text = 'The migrated rows and column types match.';
       if (scenario === 'different check') study.metrics![0].description = 'Count rows only.';
@@ -1258,6 +1262,8 @@ describe('StudyStudio interactive editing and navigation', () => {
       if (scenario === 'proof') study.claims_matrix!.rows[0].proof_status = makeValidMatrix().rows[0].proof_status;
       const { writes, patches } = mockCriteriaReview(study, revised, scenario);
       const dom = installTestDom();
+      const consent = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+      Object.assign(dom.windowTarget, { confirm: consent });
       const mounted = mountConversation(dom, study);
       const node = (id: string) => byTestId(dom.container, id);
       const approve = () =>
@@ -1280,7 +1286,7 @@ describe('StudyStudio interactive editing and navigation', () => {
         expect(node('studio-activity')).toBeUndefined();
         expect(approve()).toBeUndefined();
         expect(writes).toEqual(['/api/cc/assistant/chat']);
-        if (!['linked', 'refused save', 'stale checks', 'different suite'].includes(scenario)) {
+        if (!['linked', 'inherited', 'refused save', 'stale checks', 'different suite'].includes(scenario)) {
           expect(node('studio-accept-proposal')).toBeUndefined();
           expect(node('study-step-proposal-card')?.textContent).toContain('saved design');
           if (scenario === 'removed limits' || scenario === 'changed attempts') {
@@ -1309,9 +1315,26 @@ describe('StudyStudio interactive editing and navigation', () => {
         await clickBtn(node('studio-review-edits'));
         expect(node('study-step-proposal-card')?.textContent).toContain('matching checks and focus areas (rows)');
         expect(node('studio-accept-proposal')?.textContent).toContain('Save revised criteria');
+        if (inherited) {
+          await clickBtn(node('studio-accept-proposal'));
+          expect(consent).toHaveBeenCalledWith(expect.stringContaining('separate verification'));
+          expect(patches).toEqual([]);
+        }
         await clickBtn(node('studio-accept-proposal'));
+        expect(consent).toHaveBeenCalledTimes(inherited ? 2 : 0);
         expect(writes).toEqual(['/api/cc/assistant/chat', '/api/cc/studies/sql-migration-study/revisions']);
         expect(patches[0]).toEqual({
+          ...(inherited && {
+            claims_matrix: {
+              suite_name: freshSuite,
+              reused_suite: study.claims_matrix!.suite_name,
+              rows: study.claims_matrix!.rows.map((row) => {
+                const copy = { ...row };
+                delete copy.proof_status;
+                return copy;
+              }),
+            },
+          }),
           current_step: 3,
           expected_revision: 1,
           value_card: {
@@ -1324,7 +1347,7 @@ describe('StudyStudio interactive editing and navigation', () => {
             pillars: [{ ...study.purpose_brief!.pillars[0], description }],
           },
         });
-        if (scenario !== 'linked') {
+        if (scenario !== 'linked' && !inherited) {
           expect(node('studio-proposal-summary')?.textContent).toContain(description);
           expect(approve()).toBeUndefined();
           if (scenario !== 'refused save') expect(dom.container.textContent).toContain('Could not verify');

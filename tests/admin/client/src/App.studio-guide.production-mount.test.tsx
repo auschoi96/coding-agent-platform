@@ -2,6 +2,7 @@ import path from 'node:path';
 import type { ReactNode } from 'react';
 import { assessStudioReadiness, unavailableStudioInventory } from '@app/shared/studio-readiness';
 import { plannedMetrics } from '@app/shared/studio-metrics';
+import { sha256Utf8Hex } from '@app/shared/metric-lock';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
@@ -695,6 +696,9 @@ function installGuideMockServer(
       return Promise.resolve(jsonResponse({ available: true, reason: null }));
     if (url === '/api/cc/assistant/sessions') return Promise.resolve(jsonResponse({ sessions: [] }));
 
+    const inventoryRead = url.match(/^\/api\/cc\/benchmarks\/suites\?studioInventory=([a-z0-9][a-z0-9_-]{0,63})$/);
+    if (method === 'GET' && inventoryRead)
+      return Promise.resolve(jsonResponse({ ...suiteData, studioInventory: inventoryRead[1] }));
     if (/^\/api\/cc\/benchmarks\/suites(?:\?studySuite=[a-z0-9_-]+)?$/.test(url))
       return Promise.resolve(jsonResponse(suiteData));
     const stateRead = url.match(/^\/api\/cc\/studies\/([^/]+)\/(launch-history|experience|readiness|readout)$/);
@@ -917,6 +921,8 @@ function installGuideMockServer(
           return Promise.resolve(jsonResponse({ error: metricsCheck.errors.join(' ') }, 400));
         }
         const claimsMatrix = validateClaimsMatrix(body?.claims_matrix);
+        if (body?.expected_suite_digest !== sha256Utf8Hex('a'.repeat(64))) throw new Error('Wrong reviewed tasks.');
+        claimsMatrix.sealed_suite_digest = body.expected_suite_digest;
         const armsPlan = validateArmsPlan(body?.arms_plan);
         const lockDigest = computeStudyLockDigest({
           value_card_digest: cur.value_card_digest ?? CARD_DIGEST,
@@ -1884,6 +1890,9 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       if (scenario === 'stay') expected.push(api + '/operations');
       expect(writes()).toEqual(expected);
       if (scenario === 'stay') {
+        expect(server.calls.filter((c) => c.url.includes('?studioInventory='))).toEqual([
+          { method: 'GET', url: '/api/cc/benchmarks/suites?studioInventory=sdk-v2', body: null },
+        ]);
         expect(server.calls.filter((c) => c.url === api + '/operations').map((c) => c.body)).toEqual([
           { revision: draft.revision_num, checkpoint: 1, command: { kind: 'prepare' } },
           {
@@ -3055,7 +3064,15 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     async (sourceKind) => {
       const sessionId = 'Private/Source.5';
       const { app, node, field, server, send, writes } = await freshConversation([
-        { sourceKind, sessionId, codingAgent: 'codex', model: 'trace-model', turns: 9, lastTime: null },
+        {
+          sourceKind,
+          sessionId,
+          sourceRevision: 'd'.repeat(64),
+          codingAgent: 'codex',
+          model: 'trace-model',
+          turns: 9,
+          lastTime: null,
+        },
       ]);
       if (sourceKind === 'session_review')
         server.sessionNotes.push(
@@ -3087,7 +3104,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
           {
             method: 'POST',
             url: '/api/cc/benchmarks/ingest',
-            body: { sourceKind, sourceSessionId: sessionId, exampleId: 'weekly-check' },
+            body: { sourceKind, sourceSessionId: sessionId, sourceRevision: 'd'.repeat(64), exampleId: 'weekly-check' },
           },
         ]);
         expect(writes()[0].body?.intakeRequestId).toEqual(expect.any(String));
@@ -3275,7 +3292,10 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         }
         pending[0].resolve(jsonResponse({ examples: [{ exampleId: 'private-old', label: 'bad' }], runs: [] }));
         pending[1].resolve(
-          jsonResponse({ sessions: [{ sourceKind: 'agent_turns', sessionId: 'private-row' }], notes: [] })
+          jsonResponse({
+            sessions: [{ sourceKind: 'agent_turns', sessionId: 'private-row', sourceRevision: 'c'.repeat(64) }],
+            notes: [],
+          })
         );
         await flush();
         expect(app.container.textContent).not.toMatch(/private-old|private-row/);
@@ -3322,8 +3342,8 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
   it.each(['close', 'account'] as const)('stops a pending workspace queue on %s before a late success', async (end) => {
     const metadata = { codingAgent: null, model: null, turns: 3, lastTime: null };
     const { app, node, field, change, writes } = await freshConversation([
-      { ...metadata, sourceKind: 'agent_turns', sessionId: 'private-one' },
-      { ...metadata, sourceKind: 'session_review', sessionId: 'private-two' },
+      { ...metadata, sourceKind: 'agent_turns', sessionId: 'private-one', sourceRevision: 'a'.repeat(64) },
+      { ...metadata, sourceKind: 'session_review', sessionId: 'private-two', sourceRevision: 'b'.repeat(64) },
     ]);
     const originalFetch = globalThis.fetch;
     let resolve!: (result: Response) => void;
@@ -3370,7 +3390,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
           job: 'intake',
           state: 'TERMINATED',
           result: 'SUCCESS',
-          intakeSummary: { exampleId: 'private-one' },
+          intakeSummary: { exampleId: writes()[0].body?.exampleId },
         })
       );
       await flush();
@@ -3417,8 +3437,8 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
     async (mode) => {
       const metadata = { codingAgent: null, model: null, turns: 3, lastTime: null };
       const server = installGuideMockServer(await loadRealStudyServerValidators(), [
-        { ...metadata, sourceKind: 'agent_turns', sessionId: 'Session/A' },
-        { ...metadata, sourceKind: 'session_review', sessionId: 'Session/B' },
+        { ...metadata, sourceKind: 'agent_turns', sessionId: 'Session/A', sourceRevision: 'a'.repeat(64) },
+        { ...metadata, sourceKind: 'session_review', sessionId: 'Session/B', sourceRevision: 'b'.repeat(64) },
       ]);
       server.studies.length = 0;
       const app = await mountRealApp(dom);
@@ -3441,6 +3461,9 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         }
         await clickNode(node('workspace-review'));
         expect(writes()).toHaveLength(0);
+        const ids = [0, 1].map((index) => String(reactPropsOf(node('workspace-example-' + index)!)?.value));
+        expect(new Set(ids).size).toEqual(2);
+        for (const id of ids) expect(id).toMatch(/^ex-[a-f0-9]{16}$/);
         expect(reactPropsOf(node('workspace-intake')!)?.disabled).toBe(false);
         await clickNode(node('workspace-intake'));
         await flush(10);
@@ -3449,12 +3472,22 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
           {
             method: 'POST',
             url: '/api/cc/benchmarks/ingest',
-            body: { sourceKind: 'agent_turns', sourceSessionId: 'Session/A', exampleId: 'session-a' },
+            body: {
+              sourceKind: 'agent_turns',
+              sourceSessionId: 'Session/A',
+              sourceRevision: 'a'.repeat(64),
+              exampleId: ids[0],
+            },
           },
           {
             method: 'POST',
             url: '/api/cc/benchmarks/ingest',
-            body: { sourceKind: 'session_review', sourceSessionId: 'Session/B', exampleId: 'session-b' },
+            body: {
+              sourceKind: 'session_review',
+              sourceSessionId: 'Session/B',
+              sourceRevision: 'b'.repeat(64),
+              exampleId: ids[1],
+            },
           },
         ]);
         expect(server.calls).toEqual(
@@ -3465,8 +3498,8 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         );
         expect(reactPropsOf(draft())?.value).toBe(
           mode === 'chat'
-            ? 'Check these sessions.\nExample ID: session-a\nExample ID: session-b'
-            : 'ex-101, session-a, session-b'
+            ? `Check these sessions.\nExample ID: ${ids[0]}\nExample ID: ${ids[1]}`
+            : `ex-101, ${ids[0]}, ${ids[1]}`
         );
       } finally {
         app.unmount();

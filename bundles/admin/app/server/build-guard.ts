@@ -13,11 +13,45 @@ const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE']);
 
 const CLIENT_INDEX_CANDIDATES = ['client/dist/index.html', 'dist/index.html', 'client/index.html'] as const;
 
+function isStudioOnly(cwd: string): boolean {
+  const manifest = path.join(cwd, 'package.json');
+  if (!fs.existsSync(manifest)) return false;
+  const pkg: unknown = JSON.parse(fs.readFileSync(manifest, 'utf8'));
+  return typeof pkg === 'object' && pkg !== null && 'harnessopsStudioOnly' in pkg && pkg.harnessopsStudioOnly === true;
+}
+
+function studioBuildId(cwd: string): string {
+  // AppKit 0.84 auto-serves the first static directory with an index. Reject a mixed deployment before it can serve stale UI.
+  for (const rel of ['client', 'dist/index.html', 'build/index.html', 'public/index.html', 'out/index.html']) {
+    if (fs.existsSync(path.join(cwd, rel))) throw new Error(`Studio-only package contains unexpected ${rel}`);
+  }
+
+  // AppKit's unbundled tsdown preset emits route and verifier modules separately from server.js.
+  // Include the locked dependencies and files read at runtime. Ignore absolute paths, timestamps and traversal order.
+  const files = ['package.json', 'pnpm-lock.yaml'];
+  for (const dir of ['dist', 'config/queries', 'server/assistant/skills']) {
+    for (const entry of fs.readdirSync(path.join(cwd, dir), { recursive: true, withFileTypes: true })) {
+      if (entry.isFile()) {
+        const relative = path.relative(cwd, path.join(entry.parentPath, entry.name));
+        files.push(relative.split(path.sep).join('/'));
+      }
+    }
+  }
+  if (!files.includes('dist/server.js')) throw new Error('Studio-only package requires a built dist/server.js');
+  const hash = crypto.createHash('sha256').update('studio-only\0');
+  for (const file of files.sort()) {
+    const content = fs.readFileSync(path.join(cwd, file));
+    hash.update(file).update('\0').update(crypto.createHash('sha256').update(content).digest());
+  }
+  return hash.digest('hex');
+}
+
 /**
- * Compute the server's client build ID once at startup from the built client HTML
- * (whose asset tags carry Vite content hashes, so any client rebuild changes the hash).
+ * The full app hashes client HTML with Vite's asset hashes. Only the explicit
+ * standalone package uses the server build for the same X-CAP-Build contract.
  */
 export function computeClientBuildId(cwd: string = process.cwd()): string {
+  if (isStudioOnly(cwd)) return studioBuildId(cwd);
   for (const rel of CLIENT_INDEX_CANDIDATES) {
     const full = path.resolve(cwd, rel);
     if (fs.existsSync(full)) {
@@ -25,6 +59,7 @@ export function computeClientBuildId(cwd: string = process.cwd()): string {
       return crypto.createHash('sha256').update(bytes).digest('hex');
     }
   }
+  if (process.env.NODE_ENV === 'production') throw new Error('Full app requires a client index.html');
   return `dev-${crypto.randomBytes(8).toString('hex')}`;
 }
 

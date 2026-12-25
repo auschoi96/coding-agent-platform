@@ -15,6 +15,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
+import { z } from 'zod';
 import { getExecutionContext } from '@databricks/appkit';
 import type { Application, NextFunction, Request, Response } from 'express';
 import type {
@@ -56,6 +57,7 @@ import {
   STAGING_ID_RE,
   STAGING_USER_HASH_RE,
   SUITE_NAME_RE,
+  parseJsonStrict,
   parsePlainKitYaml,
   sha256Hex,
 } from './input-edits';
@@ -254,12 +256,7 @@ export function validateTaskRelPath(raw: string, where = 'task'): string {
   return norm;
 }
 
-export function taskStagingVolumePath(
-  catalog: string,
-  stagingUserHash: string,
-  stagingId: string,
-  relPath: string
-): string {
+export function taskStagingDirectory(catalog: string, stagingUserHash: string, stagingId: string): string {
   if (!PLAIN_CATALOG_RE.test(catalog)) {
     throw new TaskStagingRefused(`invalid catalog ${JSON.stringify(catalog)}`, 400);
   }
@@ -269,8 +266,16 @@ export function taskStagingVolumePath(
   if (!STAGING_ID_RE.test(stagingId)) {
     throw new TaskStagingRefused(`invalid staging_id ${JSON.stringify(stagingId)}`, 400);
   }
-  const checkedRel = validateTaskRelPath(relPath, 'staging');
-  return `/Volumes/${catalog}/cap_evals/upload_inbox/_tasks_staging/${stagingUserHash}/${stagingId}/${checkedRel}`;
+  return `/Volumes/${catalog}/cap_evals/upload_inbox/_tasks_staging/${stagingUserHash}/${stagingId}`;
+}
+
+export function taskStagingVolumePath(
+  catalog: string,
+  stagingUserHash: string,
+  stagingId: string,
+  relPath: string
+): string {
+  return taskStagingDirectory(catalog, stagingUserHash, stagingId) + '/' + validateTaskRelPath(relPath, 'staging');
 }
 
 /**
@@ -697,7 +702,7 @@ export function extractTaskZipEntries(zipBytes: Buffer): Array<{ path: string; b
 
 const utf8StrictDecoder = new TextDecoder('utf-8', { fatal: true });
 
-export function parseTaskNameFromToml(tomlText: string): string | null {
+function rawTaskNameFromToml(tomlText: string): string | null {
   const lines = tomlText.split(/\r?\n/);
   let inTask = false;
   for (const rawLine of lines) {
@@ -709,10 +714,14 @@ export function parseTaskNameFromToml(tomlText: string): string | null {
     }
     if (inTask) {
       const m = /^name\s*=\s*"([^"]+)"\s*(#.*)?$/.exec(line) ?? /^name\s*=\s*'([^']+)'\s*(#.*)?$/.exec(line);
-      if (m) return m[1].trim() || null;
+      if (m) return m[1];
     }
   }
   return null;
+}
+
+export function parseTaskNameFromToml(tomlText: string): string | null {
+  return rawTaskNameFromToml(tomlText)?.trim() || null;
 }
 
 // A cache hit only checks folder existence. Bind the editor decision to the
@@ -725,7 +734,11 @@ async function isStudioGenerated(rec: StagedTaskRecord, reader: TaskVolumeReader
   }
   const toml = utf8StrictDecoder.decode(bytes);
   const name = parseTaskNameFromToml(toml);
-  if (!name?.includes('/') || !isStudioTaskRepo(name.split('/')[0])) return false;
+  return !!name?.includes('/') && hasStudioSource(name.split('/', 1)[0], toml);
+}
+
+function hasStudioSource(repo: string, toml: string): boolean {
+  if (!isStudioTaskRepo(repo)) return false;
   // Both compiler generations emit this marker in [metadata]. A user-uploaded
   // task may share the repository name without belonging to Studio.
   let metadata = false;
@@ -865,46 +878,38 @@ export function normalizeUploadedTaskFiles(
     filesManifest[f.relPath] = f.sha256;
   }
 
-  const tomlEntry = normalized.find((f) => f.relPath === 'task.toml');
-  const taskName = tomlEntry ? parseTaskNameFromToml(tomlEntry.bytes.toString('utf8')) : null;
-
-  let suggestedRepo = 'custom';
-  let suggestedSlug = rootPrefix ? slugifySafeId(rootPrefix.slice(0, -1), 'custom-task') : 'custom-task';
-  if (taskName && taskName.includes('/')) {
-    const [rawRepo, rawSlug] = taskName.split('/', 2);
-    suggestedRepo = slugifySafeId(rawRepo, 'custom');
-    suggestedSlug = slugifySafeId(rawSlug, suggestedSlug);
-  } else if (taskName) {
-    suggestedSlug = slugifySafeId(taskName, suggestedSlug);
-  }
+  const toml = normalized.find((f) => f.relPath === 'task.toml')?.bytes.toString('utf8') ?? '';
+  const fallbackSlug = rootPrefix ? slugifySafeId(rootPrefix.slice(0, -1), 'custom-task') : 'custom-task';
 
   return {
     files: normalized,
     filesManifest,
     totalBytes,
-    taskName,
-    suggestedRepo,
-    suggestedSlug,
+    ...deriveTaskIds(toml, fallbackSlug),
     taskChecksum: computeHarborTaskChecksum(filesManifest),
     hasMetricsJson: seen.has('tests/metrics.json'),
     usesFromSessionTemplate: seen.has('tests/verify.sh') || seen.has('tests/run_tests.py'),
   };
 }
 
-function deriveSuggestedIdsFromTaskName(
-  taskName: string | null,
-  fallbackSlug = 'custom-task'
-): { suggestedRepo: string; suggestedSlug: string } {
+function deriveTaskIds(toml: string, fallbackSlug: string) {
+  const rawName = rawTaskNameFromToml(toml);
+  const taskName = rawName?.trim() || null;
   let suggestedRepo = 'custom';
   let suggestedSlug = fallbackSlug;
-  if (taskName && taskName.includes('/')) {
+  if (taskName?.includes('/')) {
     const [rawRepo, rawSlug] = taskName.split('/', 2);
+    // Repeated and trailing hyphens are significant in a saved Studio case ID.
+    // Only preserve an exact repo/slug, before any trimming or path truncation.
+    if (rawName === `${rawRepo}/${rawSlug}` && TASK_SAFE_ID_RE.test(rawSlug) && hasStudioSource(rawRepo, toml)) {
+      return { taskName, suggestedRepo: rawRepo, suggestedSlug: rawSlug };
+    }
     suggestedRepo = slugifySafeId(rawRepo, 'custom');
     suggestedSlug = slugifySafeId(rawSlug, suggestedSlug);
   } else if (taskName) {
     suggestedSlug = slugifySafeId(taskName, suggestedSlug);
   }
-  return { suggestedRepo, suggestedSlug };
+  return { taskName, suggestedRepo, suggestedSlug };
 }
 
 function confineEntryToPrefix(entry: VolumeDirectoryEntry, expectedPrefix: string): string {
@@ -951,7 +956,7 @@ export async function rehydrateStagedTaskFromVolume(opts: {
     throw new TaskStagingRefused('invalid caller staging hash', 400);
   }
 
-  const rootDir = `/Volumes/${opts.catalog}/cap_evals/upload_inbox/_tasks_staging/${userHash}/${opts.stagingId}`;
+  const rootDir = taskStagingDirectory(opts.catalog, userHash, opts.stagingId);
   const rootEntries = await opts.reader.listDir(rootDir);
   if (!rootEntries || rootEntries.length === 0) {
     if (opts.strictStudio) throw new TaskStagingRefused('Missing staged Studio task', 404);
@@ -1209,13 +1214,12 @@ export async function listStagedTasksFromVolume(opts: {
           const tomlBuf = await readMetadata();
           if (!tomlBuf) return null;
           const tomlText = utf8StrictDecoder.decode(tomlBuf);
-          const taskName = parseTaskNameFromToml(tomlText);
+          const { taskName, suggestedRepo, suggestedSlug } = deriveTaskIds(tomlText, folder.stagingId);
           if (
             opts.onIncomplete &&
             (!taskName || tomlBuf.byteLength > MAX_TASK_FILE_BYTES || hasDisallowedControlChar(tomlText))
           )
             incomplete = true;
-          const { suggestedRepo, suggestedSlug } = deriveSuggestedIdsFromTaskName(taskName, folder.stagingId);
           return {
             stagingId: folder.stagingId,
             suggestedRepo,
@@ -1474,6 +1478,45 @@ export function parseProofReceiptJson(
   };
 }
 
+// A historical oracle or nop score alone does not prove the current upload.
+// Use this same check in the selected-suite picker, at seal and at launch.
+export function verifiedStudioProof(key: string, files: Map<string, string>, toml: string, proof: string | undefined) {
+  if (
+    !proof ||
+    files.size > MAX_TASK_FILES ||
+    parseTaskNameFromToml(toml) !== key ||
+    !['task.toml', 'instruction.md', 'environment/Dockerfile', 'tests/test.sh', 'solution/solve.sh'].every((f) =>
+      files.has(f)
+    )
+  )
+    return null;
+  const metadata = toml.split(/^[ \t]*\[metadata\][ \t]*(?:#.*)?$/m);
+  if (metadata.length !== 2) return null;
+  const stamps = metadata[1]
+    .split(/^[ \t]*\[/m, 1)[0]
+    .split(/\r?\n/)
+    .filter((l) => /^\s*proof_status\s*=/.test(l));
+  if (stamps.length !== 1 || stamps[0].trim() !== 'proof_status = "proven"') return null;
+  const [taskRepo, taskSlug] = key.split('/');
+  const receipt = parseProofReceiptJson(proof, { taskRepo, taskSlug });
+  if (!receipt || !z.iso.datetime().safeParse(receipt.provenAt).success || Date.parse(receipt.provenAt) > Date.now())
+    return null;
+  const raw = parseJsonStrict(proof, 'proof');
+  if (!isObj(raw) || raw.task_checksum !== computeHarborTaskChecksum(files)) return null;
+  // The governed adopter inserts one stamp in generated task.toml before
+  // recording its new checksum. Reconstruct the reviewed input for the journal.
+  const marker = '\nproof_status = "proven"\n';
+  let adoptionDigest: string | undefined;
+  if (toml.split(marker).length === 2) {
+    const original = new Map(files);
+    original.set('task.toml', sha256Hex(toml.replace(marker, '\n')));
+    adoptionDigest = sha256Hex(
+      JSON.stringify([receipt.proofId, computeHarborTaskChecksum(original), receipt.taskChecksum])
+    );
+  }
+  return { ...receipt, adoptionDigest };
+}
+
 export const TASK_PROOF_STATUS_SQL =
   'SELECT task_name, task_checksum, ' +
   "max(CASE WHEN harness = 'oracle' AND reward >= 1.0 THEN 1 ELSE 0 END) AS oracle_passed, " +
@@ -1620,6 +1663,8 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   includeSampleCoverage?: boolean;
   /** Only the selected installed suite and its members are needed for Studio setup. */
   studySuite?: string;
+  /** Also keep unrelated names for collision checks before staging and installing. */
+  studioInventory?: string;
   readInputBytes?: InputReader;
   catalog: string;
   target: string;
@@ -1627,9 +1672,14 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   apiCall: ApiCall;
   runSql: SqlRunner;
 }): Promise<BenchmarkSuitesResponse> {
-  if (opts.studySuite !== undefined && !SUITE_NAME_RE.test(opts.studySuite))
+  const selectedName = opts.studySuite ?? opts.studioInventory;
+  if (
+    (opts.studySuite !== undefined && opts.studioInventory !== undefined) ||
+    (selectedName !== undefined && !SUITE_NAME_RE.test(selectedName))
+  )
     throw new TaskStagingRefused('Invalid study suite name.');
-  const selection = opts.studySuite ? `envs/${opts.target}/suites/${opts.studySuite}.yaml` : undefined;
+  const selection = selectedName ? `envs/${opts.target}/suites/${selectedName}.yaml` : undefined;
+  const selectedOnly = opts.studySuite !== undefined;
   if (!PLAIN_CATALOG_RE.test(opts.catalog) || !ENV_NAME_RE.test(opts.target)) {
     return {
       activeEvalSuite: 'suites/calibrated.yaml',
@@ -1704,6 +1754,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   );
   const manifestEntries = manifestText ? parseInputsManifestEntries(manifestText) : [];
   const index = opts.readInputBytes ? verifiedSuiteIndex(manifestText ?? '', manifestEntries) : null;
+  if (opts.studioInventory && !index) unverifiableInputs();
 
   // Group installed custom tasks by `<repo>/<slug>` and collect their file SHA-256 maps directly from INPUTS.
   const taskFilesByKey = new Map<string, { taskRepo: string; taskSlug: string; files: Map<string, string> }>();
@@ -1734,7 +1785,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       /^[a-z0-9][a-z0-9_-]*\.yaml$/.test(entry.path.slice(suitePrefix.length))
     ) {
       const relSuite = entry.path.slice('evals/harbor/'.length);
-      if (selection && relSuite !== selection) continue;
+      if (selectedOnly && relSuite !== selection) continue;
       if (!customSuitePaths.includes(relSuite)) {
         customSuitePaths.push(relSuite);
       }
@@ -1774,9 +1825,9 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     }
   }
   const taskKeys = Array.from(taskFilesByKey.keys())
-    .filter((key) => !members || members.has('tasks/' + key))
+    .filter((key) => !selectedOnly || members?.has('tasks/' + key))
     .sort();
-  const shippedSuites = selection ? [] : SHIPPED_DEFAULT_SUITES;
+  const shippedSuites = selectedOnly ? [] : SHIPPED_DEFAULT_SUITES;
   const kitRel = `config/${opts.target}/kit.yaml`;
   const acceptedYamlRel = `evals/harbor/envs/${opts.target}/accepted.yaml`;
   const profilePath = (suite: string) => 'evals/harbor/' + suite.replace(/\.yaml$/, '.profile.yaml');
@@ -1785,7 +1836,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     [acceptedYamlRel, MAX_TASK_FILE_BYTES],
   ]);
   for (const suite of customSuitePaths) {
-    if (!selection) requested.set('evals/harbor/' + suite, MAX_TASK_FILE_BYTES);
+    if (suite !== selection) requested.set('evals/harbor/' + suite, MAX_TASK_FILE_BYTES);
     requested.set(profilePath(suite), MAX_TASK_FILE_BYTES);
   }
   for (const { suitePath } of shippedSuites) requested.set(profilePath(suitePath), MAX_TASK_FILE_BYTES);
@@ -1854,7 +1905,9 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   let proofQueryError: string | null = null;
   const proofMap = new Map<string, ProofStatusRow>();
   const proofPromise = (async () => {
-    if (taskKeys.length === 0) return;
+    // A Studio selection needs an exact installed receipt. Avoid a costly
+    // history scan that cannot establish eligibility for this action.
+    if (selection || taskKeys.length === 0) return;
     try {
       const rows = await opts.runSql(TASK_PROOF_STATUS_SQL, { catalog: opts.catalog });
       for (const r of rows) {
@@ -1885,13 +1938,18 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   const activeEvalSuite = parseActiveEvalSuiteFromKitYaml(texts.get(kitRel) ?? '');
   const suiteContents = await mapWithConcurrency(customSuitePaths, SUITE_READ_CONCURRENCY, async (relSuite) => {
     const profileTxt = texts.get(profilePath(relSuite));
+    const selected = relSuite === selection;
+    if (selected && profileTxt) {
+      const { canaries } = parsePlainKitYaml(profileTxt);
+      if (canaries !== undefined && !(Array.isArray(canaries) && !canaries.length)) unverifiableInputs();
+    }
     const profile = profileTxt ? parseSuiteProfileYaml(profileTxt) : null;
     const yaml = texts.get('evals/harbor/' + relSuite) ?? '';
-    const tasks = members ? [...members] : installedSuiteTasks(yaml, false);
+    const tasks = selected && members ? [...members] : installedSuiteTasks(yaml, false);
     return {
       relSuite,
       tasks,
-      consistentCount: members !== undefined || consistentSuiteCount(yaml, tasks.length),
+      consistentCount: selected || consistentSuiteCount(yaml, tasks.length),
       profile,
       ...(opts.includeSampleCoverage && profileTxt && profile?.suite_role === 'value'
         ? { sampleCoverage: await sampleCoverage(profileTxt, opts.catalog, opts.runSql) }
@@ -1953,10 +2011,12 @@ export async function listBenchmarkSuitesAndTasks(opts: {
 
   const customTasks: CustomTaskEntry[] = [];
   const customTaskByRel = new Map<string, CustomTaskEntry>();
+  const proofIds = new Set<string>();
   for (const key of taskKeys) {
     const bucket = taskFilesByKey.get(key)!;
     const taskRelPath = `tasks/${bucket.taskRepo}/${bucket.taskSlug}`;
-    const taskName = parseTaskNameFromToml(texts.get(`evals/harbor/${taskRelPath}/task.toml`) ?? '');
+    const toml = texts.get(`evals/harbor/${taskRelPath}/task.toml`) ?? '';
+    const taskName = parseTaskNameFromToml(toml);
     const metrics = texts.get(`evals/harbor/${taskRelPath}/tests/metrics.json`);
     taskMetricsByRel.set(taskRelPath, metrics ? parseMetricsJsonDeclarations(metrics) : []);
     taskHasContinuousByRel.set(taskRelPath, hasContinuousMetricInMetricsJson(metrics));
@@ -1969,9 +2029,14 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     const receiptMatched = Boolean(
       receipt && receipt.taskChecksum === taskChecksum && receipt.oraclePassed && receipt.nopFailed
     );
-    const oraclePassed = (proof?.oraclePassed ?? false) || receiptMatched;
-    const nopFailed = (proof?.nopFailed ?? false) || receiptMatched;
+    const selected = members?.has(taskRelPath);
+    const verified = selected && index ? verifiedStudioProof(key, bucket.files, toml, receiptText) : null;
+    if (verified && proofIds.has(verified.proofId)) unverifiableInputs();
+    if (verified) proofIds.add(verified.proofId);
+    const oraclePassed = selected ? Boolean(verified) : (proof?.oraclePassed ?? false) || receiptMatched;
+    const nopFailed = selected ? Boolean(verified) : (proof?.nopFailed ?? false) || receiptMatched;
     const entry: CustomTaskEntry = {
+      ...(verified?.adoptionDigest && { studioAdoptionDigest: verified.adoptionDigest }),
       studioMetricsDigest: index && taskName === key ? installedMetrics(metrics) : null,
       taskRepo: bucket.taskRepo,
       taskSlug: bucket.taskSlug,
@@ -2048,6 +2113,8 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     suites,
     customTasks,
     installInputsDigest: installedDigest,
+    ...(selection && { installRelease: recRes.record.release }),
+    ...(opts.studioInventory && { studioInventory: opts.studioInventory }),
     proofQueryError,
     problem: null,
   };
@@ -2149,11 +2216,16 @@ export function registerTaskStagingRoutes(
   app.get('/api/cc/benchmarks/suites', async (req, res) => {
     try {
       const studySuite = req.query?.studySuite;
-      if (studySuite !== undefined && typeof studySuite !== 'string')
+      const studioInventory = req.query?.studioInventory;
+      if (
+        (studySuite !== undefined && typeof studySuite !== 'string') ||
+        (studioInventory !== undefined && typeof studioInventory !== 'string')
+      )
         throw new TaskStagingRefused('Invalid study suite name.');
       const payload = await asUser(req, () =>
         listBenchmarkSuitesAndTasks({
           studySuite,
+          studioInventory,
           includeSampleCoverage: req.query?.sampleCoverage === '1',
           // Injected SQL-only backends must not accidentally use the ambient workspace client.
           readInputBytes:
@@ -2291,7 +2363,7 @@ export function registerTaskStagingRoutes(
           }
         }
 
-        const volumePrefix = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${userHash}/${stagingId}`;
+        const volumePrefix = taskStagingDirectory(env.catalog, userHash, stagingId);
         return stagedTaskStore.put({
           stagingId,
           userId,

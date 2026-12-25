@@ -1,4 +1,4 @@
-import { useContext, useEffect, useRef, useState } from 'react';
+import { useContext, useEffect, useId, useRef, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { useJson, useKit, AUTH_FAILURE_EVENT } from '@/lib/kit';
 import { createVisibilityAwareScheduler } from '@/lib/poll-visibility';
@@ -11,15 +11,20 @@ import { ChatSetup, setupSuiteUrl, unchangedSetup } from '@/lib/studio-setup';
 import { interviewQuestion } from '@/lib/interview-question';
 import { studioText } from '@/lib/studio-language';
 import {
+  backgroundPreparationMinutes,
   cancelOperation,
   matchesStudy,
   nextApprovedCases,
+  proofSelection,
   reviewTask,
+  startBackgroundPreparation,
   startOperation,
   studioApi,
+  StudioDestinationConflictError,
   taskReceipts,
   suiteChangeId,
   type AcceptedOperation,
+  type ReviewedProofTask,
 } from '@/lib/studio-operations';
 import { validateStep7ArmsPlanClient } from '@/lib/studies';
 import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
@@ -31,7 +36,7 @@ import {
   type StudioTaskReference,
 } from '../../../../shared/studio-operations';
 import { studyTaskDraftMetrics, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
-import { taskReadiness } from './GuidedSetup';
+import { installedStudyTasks } from '../../../../shared/installed-study';
 import { OntologyDomainField } from './Step7ArmsEditor';
 import { StudioTaskAdoption, recoverInstallation } from './StudioTaskAdoption';
 import { PrepareTaskSuite, TaskFilePreview } from './PrepareTaskSuite';
@@ -45,9 +50,10 @@ interface Props {
   suggestedPlan?: StudyArmsPlan;
   inventory?: StudioInventory;
   onReviewCases?: () => void;
-  onSeal: (plan: StudyArmsPlan) => void;
+  onSeal: (plan: StudyArmsPlan, suiteDigest: string) => void;
   starting?: boolean;
   initialPreparation?: AcceptedOperation;
+  destinationConflict?: boolean;
   onReceivedPreparation?: () => void;
   unconfirmed?: boolean;
 }
@@ -58,11 +64,19 @@ export function AgentSetup(props: Props) {
   const { opened } = useStudioVisibility(!!props.starting || !!props.initialPreparation?.selection);
   const listing = useJson<BenchmarkSuitesResponse>(opened ? setupSuiteUrl(study, target) : null, 120_000);
   if (!opened) return null;
-  const state = taskReadiness(study, listing.data);
+  const check = installedStudyTasks(study, listing.data);
+  const state = check.state;
   const matrix = study.claims_matrix!;
   if (listing.loading && !listing.data) return <p role="status">Checking the saved benchmark…</p>;
-  if (!listing.error && listing.data && state === 'ready')
-    return <Configuration {...props} disabled={disabled || listing.loading} />;
+  if (!listing.error && listing.data && check.state === 'ready')
+    return (
+      <Configuration
+        {...props}
+        key={check.suiteDigest}
+        disabled={disabled || listing.loading}
+        onSeal={(plan) => props.onSeal(plan, check.suiteDigest)}
+      />
+    );
   if (!listing.error && listing.data && (state === 'partial' || state === 'missing')) {
     const suite = listing.data.suites.find((s) => s.suitePath === matrix.suite_name);
     const installed = new Set(
@@ -97,7 +111,9 @@ export function AgentSetup(props: Props) {
   );
 }
 
-function Configuration({ study, ...props }: Props) {
+type ReviewedProps = Omit<Props, 'onSeal'> & { onSeal: (plan: StudyArmsPlan) => void };
+
+function Configuration({ study, ...props }: ReviewedProps) {
   const context = useContext(ChatSetup);
   const scope = study.study_id + '@' + study.revision_num;
   const chat = context?.scope === scope ? context : null;
@@ -143,7 +159,7 @@ function SetupReview({
   suggestedPlan,
   inventory,
   chatPlan,
-}: Props & { chatPlan?: StudyArmsPlan }) {
+}: ReviewedProps & { chatPlan?: StudyArmsPlan }) {
   const { catalog } = useKit();
   const setup = useGuidedPlan(study, catalog);
   const workspace = useJson<ConfigView | null>('/api/cc/config');
@@ -348,7 +364,7 @@ function SetupLock({
   disabled,
   validate,
   onSeal,
-}: Pick<Props, 'disabled' | 'onSeal'> & { plan: StudyArmsPlan; validate: (plan: StudyArmsPlan) => boolean }) {
+}: Pick<ReviewedProps, 'disabled' | 'onSeal'> & { plan: StudyArmsPlan; validate: (plan: StudyArmsPlan) => boolean }) {
   const [edit, setEdit] = useState<StudyArmsPlan>();
   const reviewed = edit ?? plan;
   const invalid = !!edit && !validate(edit);
@@ -377,6 +393,9 @@ function SetupLock({
   );
 }
 
+const destinationConflictAdvice =
+  'A suite or task name is already in use. This request used no model credits. Start a new study with a different name or ask a workspace administrator to resolve the conflict before resuming.';
+
 const failureAdvice: Record<StudioFailureCategory, string> = {
   draft_invalid:
     'The generated files did not pass validation. Nothing was uploaded for this case. Resume to draft it again from the saved brief.',
@@ -401,6 +420,7 @@ function Preparation({
   onReviewCases,
   starting,
   initialPreparation,
+  destinationConflict,
   onReceivedPreparation,
   unconfirmed,
   onApplied,
@@ -417,13 +437,18 @@ function Preparation({
   const [notice, setNotice] = useState('');
   const [expired, setExpired] = useState(false);
   const [accepted, setAccepted] = useState<AcceptedOperation | null>(null);
+  const [background, setBackground] = useState<{ scope: string; retry: boolean }>();
+  const limitsId = useId();
   const interrupted = useRef(false);
   const [startFresh, setStartFresh] = useState(false);
   useEffect(() => {
-    if (!initialPreparation || !matchesStudy(study, initialPreparation)) return;
-    setAccepted(interrupted.current ? { ...initialPreparation, selection: undefined } : initialPreparation);
+    if (destinationConflict) setNotice(destinationConflictAdvice);
+    else {
+      if (!initialPreparation || !matchesStudy(study, initialPreparation)) return;
+      setAccepted(interrupted.current ? { ...initialPreparation, selection: undefined } : initialPreparation);
+    }
     onReceivedPreparation?.();
-  }, [study, initialPreparation, onReceivedPreparation]);
+  }, [study, initialPreparation, destinationConflict, onReceivedPreparation]);
   let receipts;
   try {
     if (data) receipts = taskReceipts(study, data);
@@ -450,6 +475,7 @@ function Preparation({
   useEffect(() => {
     function stop() {
       interrupted.current = true;
+      setBackground(undefined);
       setAccepted((op) => (op?.selection ? { ...op, selection: undefined } : op));
     }
     if (interruptedRead) stop();
@@ -598,6 +624,31 @@ function Preparation({
     (refreshNames
       ? !!resume && !repeatFailures.size && [...failures.values()].every(canResumeStudioDraft)
       : remaining.length > 0);
+  // A terminal can have selected only part of the study. A fresh batch
+  // may cover outstanding work from that request, never an uncertain upload.
+  const outstanding = remaining.filter(
+    (name) =>
+      !data.pendingUploads?.some((upload) => upload.taskSlug === name) &&
+      (!resume ||
+        failures.has(name) ||
+        data.unstartedDrafts?.includes(name) ||
+        previous?.remainingTaskSlugs?.includes(name))
+  );
+  const retries = outstanding.filter((name) => failures.get(name) === 'draft_interrupted');
+  const batchScope = JSON.stringify([
+    study.study_id,
+    study.revision_num,
+    study.value_card_digest,
+    previous?.operationId,
+    previous?.version,
+    outstanding,
+    retries,
+  ]);
+  const offerBatch =
+    !proofRequested && study.status === 'card_locked' && !!study.value_card_digest && outstanding.length > 0;
+  const inBackground = offerBatch && !refreshNames && background?.scope === batchScope;
+  const batchCases =
+    inBackground && !background.retry ? outstanding.filter((name) => !retries.includes(name)) : outstanding;
   const canRetry = (name: string) =>
     Boolean(
       !refreshNames &&
@@ -612,19 +663,29 @@ function Preparation({
     if (guard.current || disabled) return;
     guard.current = true;
     interrupted.current = false;
+    setBackground(undefined);
     setNotice('');
     setPosting(true);
     setAccepted(null);
     try {
       const operation = await request();
       setAccepted(operation && interrupted.current ? { ...operation, selection: undefined } : operation);
-    } catch {
-      setNotice(failure);
+    } catch (error) {
+      setNotice(error instanceof StudioDestinationConflictError ? destinationConflictAdvice : failure);
     } finally {
       guard.current = false;
       setPosting(false);
       setRefreshPending(true);
     }
+  }
+  function prepare() {
+    if (!inBackground) return command();
+    if (working || loading || !canResume || !batchCases.length) return;
+    return submit(
+      () =>
+        startBackgroundPreparation(study, batchCases, resume ? previous : undefined, background.retry ? retries : []),
+      'I couldn’t confirm background preparation. Check Activity before trying again.'
+    );
   }
   function command(cancel?: StudioOperation, retry?: string, selected?: string[], reuse?: StudioTaskReference[]) {
     const recoverUpload = previous && reuse?.length === 1 && data?.pendingUploads?.includes(reuse[0]);
@@ -688,6 +749,16 @@ function Preparation({
   }
   if (!pending.length && !working && !refreshNames) {
     const entries = names.map((n) => prepared.get(n)!);
+    let review;
+    try {
+      review = proofSelection(
+        data,
+        receipts,
+        entries.map(({ ref }) => ref)
+      );
+    } catch {
+      return <p role="alert">The verification records changed. Reopen this study to review the saved cases.</p>;
+    }
     const replace =
       canPrepare && !proofRequested && previous && !notice && !loading
         ? (ref: StudioTaskReference) =>
@@ -707,6 +778,7 @@ function Preparation({
         <ReviewedTests
           key={JSON.stringify(entries.map((e) => [e.ref.stagingId, e.ref.taskChecksum]))}
           entries={entries}
+          review={review}
           operations={data.operations}
           proofRequested={proofRequested}
           onReplace={replace}
@@ -714,7 +786,7 @@ function Preparation({
           study={study}
           disabled={disabled || loading}
           onApplied={onApplied}
-          onCorrected={(op) => {
+          onActivity={(op) => {
             if (op) setAccepted(op);
             reload();
           }}
@@ -761,7 +833,10 @@ function Preparation({
             size="sm"
             data-testid="back-to-saved-tests"
             disabled={disabled || loading}
-            onClick={() => setStartFresh(false)}
+            onClick={() => {
+              setBackground(undefined);
+              setStartFresh(false);
+            }}
           >
             Back to saved tests
           </Button>
@@ -774,7 +849,16 @@ function Preparation({
             : running.latestEvent.phase === 'ready'
               ? 'Saved'
               : 'Drafting'}{' '}
-          <strong>{running.latestEvent.taskSlug}</strong>. Keep this tab open to continue between cases.
+          <strong>{running.latestEvent.taskSlug}</strong>.
+          {!running.batch && ' Keep this tab open to continue between cases.'}
+        </p>
+      )}
+      {running?.command === 'prepare' && running.batch && (
+        <p>
+          Drafting in the background. You can close this tab or terminal. Approval expires{' '}
+          <time dateTime={running.batch.expiresAt}>{new Date(running.batch.expiresAt).toLocaleString()}</time>. Reopen
+          this study to check progress. If access expires or Studio restarts, sign in and approve the remaining work
+          again.
         </p>
       )}
       {unconfirmed && !previous && !working && !notice && (
@@ -853,11 +937,62 @@ function Preparation({
         </p>
       )}
       {!working && !refreshNames && canResume && remaining.length > 0 && (
-        <p>
-          I’ll prepare and save {remaining.length} {remaining.length === 1 ? 'test' : 'tests'} in your workspace.
-          Drafting uses model credits. Keep this tab open to continue between cases. You can review each case before
-          verification.
-        </p>
+        <div className="space-y-2">
+          {!inBackground && (
+            <p>
+              I’ll prepare and save {remaining.length} {remaining.length === 1 ? 'test' : 'tests'} in your workspace.
+              Drafting uses model credits. Keep this tab open to continue between cases. You can review each case before
+              verification.
+            </p>
+          )}
+          {offerBatch && (
+            <label className="flex items-start gap-2">
+              <input
+                type="checkbox"
+                className="mt-1 shrink-0"
+                data-testid="guided-draft-background"
+                aria-describedby={inBackground ? limitsId : undefined}
+                disabled={disabled || loading}
+                checked={inBackground}
+                onChange={(event) =>
+                  setBackground(event.target.checked ? { scope: batchScope, retry: false } : undefined)
+                }
+              />
+              Keep drafting in the background if I close this tab or terminal
+            </label>
+          )}
+          {inBackground && (
+            <>
+              {retries.length > 0 && (
+                <label className="flex items-start gap-2">
+                  <input
+                    type="checkbox"
+                    className="mt-1 shrink-0"
+                    data-testid="guided-draft-retry"
+                    disabled={disabled || loading}
+                    checked={background.retry}
+                    onChange={(event) => setBackground({ scope: batchScope, retry: event.target.checked })}
+                  />
+                  <span className="min-w-0 break-words">
+                    Retry {retries.join(', ')}. Earlier attempts may already have used model credits.
+                  </span>
+                </label>
+              )}
+              <p id={limitsId} role="status">
+                {batchCases.length ? (
+                  <>
+                    Revision {study.revision_num} · {batchCases.length} {batchCases.length === 1 ? 'case' : 'cases'} ·
+                    up to one draft and one repair per case. Model credits apply. Total cost is unknown. Approval lasts
+                    up to {backgroundPreparationMinutes} minutes. If access expires or Studio restarts, sign in and
+                    approve the remaining work again.
+                  </>
+                ) : (
+                  'Only interrupted drafts remain. Confirm the retry to continue.'
+                )}
+              </p>
+            </>
+          )}
+        </div>
       )}
       {running ? (
         <Button variant="outline" size="sm" disabled={disabled || loading} onClick={() => void command(running)}>
@@ -866,14 +1001,22 @@ function Preparation({
       ) : (
         !working &&
         canResume && (
-          <Button data-testid="guided-draft-all" disabled={disabled || loading} onClick={() => void command()}>
+          <Button
+            data-testid="guided-draft-all"
+            disabled={disabled || loading || (inBackground && !batchCases.length)}
+            onClick={() => void prepare()}
+          >
             {refreshNames
               ? 'Update test names'
-              : repeatFailures.size
-                ? 'Continue with other cases'
-                : resume
-                  ? 'Resume preparation'
-                  : 'Prepare tests'}
+              : inBackground
+                ? resume
+                  ? 'Resume in background'
+                  : 'Prepare in background'
+                : repeatFailures.size
+                  ? 'Continue with other cases'
+                  : resume
+                    ? 'Resume preparation'
+                    : 'Prepare tests'}
           </Button>
         )
       )}
@@ -881,15 +1024,18 @@ function Preparation({
         <summary className="cursor-pointer">View cases</summary>
         <ul className="mt-2 space-y-1">
           {study.claims_matrix?.rows.map((r) => (
-            <li key={r.task_slug}>
+            <li key={r.task_slug} className="break-words">
+              {inBackground && <strong>{r.task_slug} · </strong>}
               {r.prompt_goal} ·{' '}
-              {prepared.has(r.task_slug)
-                ? 'Saved'
-                : failures.has(r.task_slug)
-                  ? 'Needs review'
-                  : pending.includes(r.task_slug)
-                    ? 'Pending'
-                    : 'Installed'}
+              {inBackground && batchCases.includes(r.task_slug)
+                ? 'Selected'
+                : prepared.has(r.task_slug)
+                  ? 'Saved'
+                  : failures.has(r.task_slug)
+                    ? 'Needs review'
+                    : pending.includes(r.task_slug)
+                      ? 'Pending'
+                      : 'Installed'}
             </li>
           ))}
         </ul>
@@ -917,6 +1063,7 @@ function ContinueBatch({ onContinue, saved, total }: { onContinue: () => void; s
 type Receipts = ReturnType<typeof taskReceipts>;
 function ReviewedTests({
   entries,
+  review,
   operations,
   proofRequested,
   onReplace,
@@ -924,9 +1071,10 @@ function ReviewedTests({
   study,
   disabled,
   onApplied,
-  onCorrected,
+  onActivity,
 }: {
   entries: Array<{ op: StudioOperation; ref: StudioTaskReference }>;
+  review: ReturnType<typeof proofSelection>;
   operations: StudioOperation[];
   proofRequested: boolean;
   onReplace?: (ref: StudioTaskReference) => void;
@@ -934,7 +1082,7 @@ function ReviewedTests({
   study: StudySpecRevision;
   disabled: boolean;
   onApplied: () => void;
-  onCorrected: (op?: StudioOperation) => void;
+  onActivity: (op?: StudioOperation) => void;
 }) {
   const [drafts, setDrafts] = useState<Awaited<ReturnType<typeof reviewTask>>[]>();
   const [checked, setChecked] = useState(0);
@@ -943,6 +1091,7 @@ function ReviewedTests({
   const { user, target } = useKit();
   const [installation, setInstallation] = useState<{ changeId: string; binding: string }>();
   const initial = useRef({ entries, study, submitted });
+  const requestingGroup = useRef(false);
   useEffect(() => {
     const controller = new AbortController();
     const saved = initial.current;
@@ -1032,18 +1181,69 @@ function ReviewedTests({
     drafts[i].unobservable ? [{ ref, canRedraft: drafts[i].canRedraft === true }] : []
   );
   const blocked = affected.length > 0;
+  const split = !!review.deferred.length;
+  const selected = review.selected.map((t) => t.taskSlug);
+  const later = review.deferred.map((t) => t.taskSlug).filter((name) => !review.waiting.has(name));
   const suite = (
     <PrepareTaskSuite
       study={study}
       drafts={drafts}
-      prepared={entries.map((e) => e.ref)}
+      prepared={entries.map<ReviewedProofTask>(({ ref }) =>
+        split
+          ? {
+              ...ref,
+              proofReview: {
+                selected: selected.includes(ref.taskSlug),
+                previous: review.previous?.operationId,
+                onAccepted: (op) => {
+                  requestingGroup.current = false;
+                  onActivity(op);
+                },
+              },
+            }
+          : ref
+      )}
       recovered={[...submitted.values()]}
       corrected={entries.filter(({ op }) => op.corrects).map(({ ref }) => ref.taskSlug)}
-      onCorrected={blocked ? undefined : onCorrected}
-      disabled={disabled || blocked}
+      onCorrected={blocked ? undefined : onActivity}
+      onWorkingChange={(busy) => {
+        // Re-read receipts after an explicit group, including an interrupted
+        // response. The new group always needs another review and click.
+        const completed = requestingGroup.current && !busy;
+        requestingGroup.current = busy && split;
+        if (completed) onActivity();
+      }}
+      disabled={disabled || blocked || (split && !selected.length)}
       onApplied={onApplied}
     />
   );
+  if (!blocked && split)
+    return (
+      <>
+        <p className="break-words text-sm" role="status" data-testid="proof-selection">
+          {!!selected.length && (
+            <>
+              This verification covers only {selected.join(', ')}.{' '}
+              {!!later.length && <>Review {later.join(', ')} separately after this request. </>}
+              Each verification uses compute.{' '}
+            </>
+          )}
+          {!!review.waiting.size && <>Waiting for a verification receipt for {[...review.waiting].join(', ')}.</>}
+        </p>
+        {!selected.length && (
+          <Button
+            type="button"
+            variant="outline"
+            disabled={disabled}
+            onClick={() => onActivity()}
+            data-testid="check-proof-receipts"
+          >
+            Check saved requests
+          </Button>
+        )}
+        {suite}
+      </>
+    );
   if (!blocked) return suite;
   return (
     <section className="min-w-0 space-y-3 text-sm">

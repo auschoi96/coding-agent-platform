@@ -4,12 +4,16 @@ import { StudyTaskImport } from '@/components/StudyTaskImport';
 import { HarborExamples } from '@/components/HarborExamples';
 import { generationPayload } from '@/lib/study-task-import';
 import {
-  availableExampleId,
+  newExampleId,
   exampleIdIssue,
   ingestSession,
   IntakeRejected,
+  manualSessionSnapshot,
   sessionKey,
+  snapshotFields,
+  snapshotLabel,
   validSession,
+  validSessionId,
   type WorkspacePick,
 } from '@/lib/workspace-intake';
 import { WorkspaceIntakeReview } from '@/components/WorkspaceIntakeReview';
@@ -123,6 +127,7 @@ import {
 } from '../../../shared/metric-spec-contract';
 import type { DraftStartResponse } from '../../../shared/draft-types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
+import { referencesSession } from '../../../shared/benchmark-types';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const PICKER_READ_TIMEOUT_MS = 60_000;
@@ -646,8 +651,9 @@ export function BenchmarksPage({
   useLayoutEffect(() => () => intakeController.current?.abort(), []);
   const [manualSource, setManualSource] = useState<WorkspaceSessionOption['sourceKind']>();
   const [manualSessionId, setManualSessionId] = useState('');
+  const [manualSnapshot, setManualSnapshot] = useState<WorkspaceSessionOption>();
 
-  const [exampleId, setExampleId] = useState(() => initialPlan.exampleId ?? `ex-${Date.now().toString(36)}`);
+  const [exampleId, setExampleId] = useState(() => initialPlan.exampleId ?? newExampleId());
   const [label, setLabel] = useState<BenchmarkLabel>('good');
   const [workType, setWorkType] = useState('');
   const [suiteGoal, setSuiteGoal] = useState('');
@@ -756,13 +762,24 @@ export function BenchmarksPage({
         )
     );
   const selectionUnavailable = hasUnavailableSelection(exampleNow);
+  const privateIds =
+    sourceMode === 'workspace' ? [...picks.map((pick) => pick.sessionId), manualSessionId.trim()].filter(Boolean) : [];
+  const metadataIssue = privateIds.some((id) =>
+    [workType, suiteGoal, notes].some((field) => referencesSession(field, id))
+  );
   const pickIssues = picks.map((pick, index) =>
     pick.status === 'registered' || pick.status === 'unconfirmed'
       ? null
-      : exampleIdIssue(pick.exampleId, [...existingIds, ...picks.filter((_, i) => i !== index).map((p) => p.exampleId)])
+      : exampleIdIssue(
+          pick.exampleId,
+          [...existingIds, ...picks.filter((_, i) => i !== index).map((p) => p.exampleId)],
+          privateIds
+        )
   );
   const singleIssue =
-    !batch && (sourceMode === 'workspace' || selectExample) ? exampleIdIssue(exampleId.trim(), existingIds) : null;
+    !batch && (sourceMode === 'workspace' || selectExample)
+      ? exampleIdIssue(exampleId.trim(), existingIds, privateIds)
+      : null;
   const filteredSessions = useMemo(() => {
     const all = sessionsRes.data?.sessions ?? [];
     const targetHarness = clusterFilter.harness?.toLowerCase();
@@ -784,7 +801,41 @@ export function BenchmarksPage({
   const manualSessionKind = manualSource ?? (tracesDenied && !reviewDenied ? 'session_review' : 'agent_turns');
   const manualSessionValid =
     !(manualSessionKind === 'agent_turns' ? tracesDenied : reviewDenied) &&
-    validSession({ sourceKind: manualSessionKind, sessionId: manualSessionId });
+    validSessionId({ sourceKind: manualSessionKind, sessionId: manualSessionId });
+  const reviewedSession =
+    selectedSession ??
+    (manualSessionValid &&
+    manualSnapshot?.sessionId === manualSessionId.trim() &&
+    manualSnapshot.sourceKind === manualSessionKind
+      ? manualSnapshot
+      : undefined);
+  useEffect(() => {
+    if (step !== 2 || sourceMode !== 'workspace' || selectedSession || !manualSessionValid) return;
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), PICKER_READ_TIMEOUT_MS);
+    let live = true;
+    void manualSessionSnapshot(
+      { sourceKind: manualSessionKind, sessionId: manualSessionId.trim() },
+      controller.signal
+    ).then(
+      (snapshot) => {
+        clearTimeout(timeout);
+        if (live && !controller.signal.aborted) setManualSnapshot(snapshot);
+      },
+      (error) => {
+        clearTimeout(timeout);
+        if (!live) return;
+        if (error instanceof IntakeRejected && error.status === 401)
+          window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+        setIntakeError('Could not verify this session. Check access and choose the source again.');
+      }
+    );
+    return () => {
+      live = false;
+      clearTimeout(timeout);
+      controller.abort();
+    };
+  }, [step, sourceMode, selectedSession, manualSessionValid, manualSessionKind, manualSessionId]);
   const installBaseRelease = examplesRes.data?.installBaseRelease ?? null;
   const installInputsDigest = examplesRes.data?.installInputsDigest ?? null;
 
@@ -837,12 +888,8 @@ export function BenchmarksPage({
       );
       return;
     }
-    const activeExampleId =
-      step >= 3
-        ? primaryExampleId.trim() || undefined
-        : step === 2 || intakeRun !== null
-          ? exampleId.trim() || undefined
-          : undefined;
+    // Step 2 contains editable text, including invalid input before validation.
+    const activeExampleId = step >= 3 ? primaryExampleId.trim() || undefined : undefined;
     const activeGenId = (genSummary?.genId || genMeta?.genId || '').trim() || undefined;
     const nextState: PersistedWizardState = {
       step,
@@ -852,19 +899,7 @@ export function BenchmarksPage({
       ...(genRun !== null ? { genRunId: String(genRun) } : {}),
     };
     writeWizardState(nextState, window.history ?? null, getSafeSessionStorage(), window.location.href, wizardScope);
-  }, [
-    step,
-    exampleId,
-    primaryExampleId,
-    intakeRun,
-    genRun,
-    genSummary,
-    genMeta,
-    wizardScope,
-    embedded,
-    batch,
-    pairedIds.length,
-  ]);
+  }, [step, primaryExampleId, intakeRun, genRun, genSummary, genMeta, wizardScope, embedded, batch, pairedIds.length]);
 
   const resetWizard = useCallback(() => {
     if (!embedded && typeof window !== 'undefined' && window.location) {
@@ -878,7 +913,7 @@ export function BenchmarksPage({
     setPicks([]);
     setRecentlyRegistered([]);
     setManualSessionId('');
-    setExampleId(`ex-${Date.now().toString(36)}`);
+    setExampleId(newExampleId());
     setIntakeBusy(false);
     setIntakeError(null);
     setIntakeRun(null);
@@ -955,7 +990,7 @@ export function BenchmarksPage({
     setPastedExport('');
     setUploadReviewed(false);
     setUploadFile(file);
-    if (file && !selectExample) setExampleId(slugify(file.name.replace(/\.[^.]+$/, '')));
+    if (file && !selectExample) setExampleId(newExampleId(existingIds));
   };
 
   const selectExistingExample = (ex: BenchmarkExample) => {
@@ -978,9 +1013,8 @@ export function BenchmarksPage({
     const next = allowMany ? picks.filter((pick) => sessionKey(pick) !== key) : [];
     if (!allowMany || next.length === picks.length) {
       next.push({
-        sourceKind: session.sourceKind,
-        sessionId: session.sessionId.trim(),
-        exampleId: availableExampleId(slugify(session.sessionId), [...existingIds, ...next.map((p) => p.exampleId)]),
+        ...snapshotFields(session),
+        exampleId: newExampleId([...existingIds, ...next.map((p) => p.exampleId)]),
         label,
         status: 'ready',
       });
@@ -1048,11 +1082,14 @@ export function BenchmarksPage({
             break;
           }
           if (e instanceof IntakeRejected && pick.status !== 'unconfirmed') {
-            const error = !selectExample
-              ? e.message
-              : e.status === 403 || e.status === 404
-                ? 'Session unavailable. Choose a session you can read or upload an export.'
-                : 'Couldn’t register this session. Check the example ID and work type, then retry.';
+            const error =
+              e.status === 409
+                ? 'The session or example changed. Select the source again and review its current version.'
+                : !selectExample
+                  ? e.message
+                  : e.status === 403 || e.status === 404
+                    ? 'Session unavailable. Choose a session you can read or upload an export.'
+                    : 'Couldn’t register this session. Check the example ID and work type, then retry.';
             next[index] = { ...pick, status: 'failed', error };
             continue;
           }
@@ -1094,13 +1131,12 @@ export function BenchmarksPage({
     setIntakeResult(null);
     // Single and manually entered Studio sessions need the same request identity
     // as batches. Only retry a lost submission with its original parameters.
-    if (batch || (selectExample && sourceMode === 'workspace')) {
+    if (sourceMode === 'workspace' && reviewedSession && (batch || selectExample)) {
       const rows: WorkspacePick[] = batch
         ? picks
         : [
             {
-              sourceKind: selectedSession?.sourceKind ?? manualSessionKind,
-              sessionId: selectedSession?.sessionId ?? manualSessionId.trim(),
+              ...reviewedSession,
               exampleId: exampleId.trim(),
               label,
               status: 'ready',
@@ -1150,9 +1186,9 @@ export function BenchmarksPage({
         )
           throw new Error(body?.error ?? `HTTP ${r.status}`);
         setIntakeRun(body.run);
-      } else {
+      } else if (reviewedSession) {
         const run = await ingestSession(
-          selectedSession ?? { sourceKind: manualSessionKind, sessionId: manualSessionId },
+          reviewedSession,
           {
             exampleId: exampleId.trim(),
             label,
@@ -1204,8 +1240,15 @@ export function BenchmarksPage({
       setIntakeRun(null);
       if (!selectExample) reload();
       if (status.state === 'TERMINATED' && status.result === 'SUCCESS') {
-        const resolvedId = status.intakeSummary?.exampleId || exampleId.trim();
-        if (exampleIdIssue(resolvedId, [])) {
+        const resumed = initialPlan.intakeRunId === String(status.run);
+        const expected = resumed ? '' : exampleId.trim();
+        const resolvedId = status.intakeSummary?.exampleId || expected;
+        if (
+          status.job !== 'intake' ||
+          status.run !== intakeRun ||
+          (expected && resolvedId !== expected) ||
+          exampleIdIssue(resolvedId, [])
+        ) {
           setIntakeError('Intake finished with an invalid example ID. Check recent runs before retrying.');
           return;
         }
@@ -1220,7 +1263,17 @@ export function BenchmarksPage({
         );
       }
     },
-    [exampleId, reload, batch, picks, advanceBatch, selectExample, continueWithExamples]
+    [
+      exampleId,
+      reload,
+      batch,
+      picks,
+      advanceBatch,
+      selectExample,
+      continueWithExamples,
+      initialPlan.intakeRunId,
+      intakeRun,
+    ]
   );
 
   const metricErrors = useMemo(() => metrics.map((row, idx) => metricDraftRowError(row, idx, metrics)), [metrics]);
@@ -1233,10 +1286,8 @@ export function BenchmarksPage({
   const hasMetricError = metricErrors.some(Boolean) || Boolean(metricsPayloadError);
 
   const askAssistantForMetrics = useCallback(() => {
-    const sourceContext =
-      sourceMode === 'upload'
-        ? `uploaded ${uploadKind} file (${uploadFile?.name ?? 'session'})`
-        : `workspace session ${selectedSession?.sessionId ?? (manualSessionId || 'selected')} (${selectedSession?.sourceKind ?? manualSessionKind})`;
+    if (metadataIssue || singleIssue) return;
+    const sourceContext = sourceMode === 'upload' ? `uploaded ${uploadKind} file` : 'a workspace session';
     const prompt = [
       batch
         ? `Suggest 1-5 named benchmark metrics for ${picks.length} workspace sessions. Outcomes in selection order: ${picks.map((p) => p.label).join(', ')}.`
@@ -1250,20 +1301,7 @@ export function BenchmarksPage({
     if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
       window.dispatchEvent(new CustomEvent(CAP_OPEN_ASSISTANT_EVENT, { detail: { prompt } }));
     }
-  }, [
-    sourceMode,
-    uploadKind,
-    uploadFile,
-    selectedSession,
-    batch,
-    picks,
-    manualSessionId,
-    manualSessionKind,
-    exampleId,
-    label,
-    workType,
-    suiteGoal,
-  ]);
+  }, [sourceMode, uploadKind, metadataIssue, singleIssue, batch, picks, exampleId, label, workType, suiteGoal]);
 
   const startGenerate = async () => {
     if (!previewState.data || !costConfirmed || hasMetricError) return;
@@ -1463,7 +1501,7 @@ export function BenchmarksPage({
     sourceMode === 'upload'
       ? Boolean(exportData) && !fileError && (!selectExample || uploadReviewed)
       : sourceMode === 'workspace'
-        ? Boolean(selectedSession || manualSessionValid)
+        ? Boolean(!metadataIssue && reviewedSession && validSession(reviewedSession) && picks.every(validSession))
         : false;
 
   const intakeButtonText = () => {
@@ -1984,7 +2022,7 @@ export function BenchmarksPage({
                       disabled={!exportData || !!fileError}
                       onClick={() => {
                         if (selectExample) {
-                          setExampleId(availableExampleId(`ex-${Date.now().toString(36)}`, existingIds));
+                          setExampleId(newExampleId(existingIds));
                           setIntakeError(null);
                           setUploadReviewed(false);
                         }
@@ -2162,7 +2200,7 @@ export function BenchmarksPage({
                                   {escapeInvisibleChars(s.sessionId)}
                                   {!valid && (
                                     <span id={`invalid-session-${index}`} className="block text-destructive">
-                                      Invalid session ID
+                                      Session ID or revision unavailable
                                     </span>
                                   )}
                                 </TableCell>
@@ -2247,12 +2285,10 @@ export function BenchmarksPage({
                           setPicks([]);
                           setIntakeError(null);
                           setManualSessionId(e.target.value);
-                          if (e.target.value.trim())
-                            setExampleId(availableExampleId(slugify(e.target.value.trim()), existingIds));
                         }}
                       />
                       {manualSessionId.trim() &&
-                        !validSession({ sourceKind: manualSessionKind, sessionId: manualSessionId }) && (
+                        !validSessionId({ sourceKind: manualSessionKind, sessionId: manualSessionId }) && (
                           <span role="alert" className="text-destructive">
                             Use 1–160 letters, numbers or . _ : / -
                           </span>
@@ -2263,6 +2299,9 @@ export function BenchmarksPage({
                       disabled={!manualSessionValid}
                       onClick={() => {
                         setManualSource(manualSessionKind);
+                        setExampleId(newExampleId(existingIds));
+                        setManualSnapshot(undefined);
+                        setIntakeError(null);
                         setStep(2);
                       }}
                     >
@@ -2384,7 +2423,13 @@ export function BenchmarksPage({
                   ) : (
                     <strong className="text-foreground">
                       {selectedSession?.sourceKind ?? manualSessionKind} ·{' '}
-                      <code>{selectedSession?.sessionId ?? (manualSessionId || 'none')}</code>
+                      <code>{reviewedSession?.sessionId ?? (manualSessionId || 'none')}</code>
+                      {' · '}
+                      {reviewedSession
+                        ? snapshotLabel(reviewedSession)
+                        : intakeError
+                          ? 'Unavailable'
+                          : 'Checking session…'}
                     </strong>
                   )}{' '}
                   · Recorded uploader (OBO): <strong className="text-foreground">{kit.user ?? 'signed-in user'}</strong>
@@ -2509,7 +2554,13 @@ export function BenchmarksPage({
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <Button type="button" variant="outline" size="sm" onClick={askAssistantForMetrics}>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={metadataIssue || !!singleIssue}
+                          onClick={askAssistantForMetrics}
+                        >
                           <Sparkles className="size-3.5 mr-1.5" />
                           Ask assistant to suggest metrics
                         </Button>
@@ -2768,6 +2819,7 @@ export function BenchmarksPage({
                   </div>
                 )}
 
+                {metadataIssue && <Failed error="Remove private session IDs from the work type, goal and notes." />}
                 {intakeError && <Failed error={intakeError} />}
                 {selectExample && intakeActive && (
                   <p role="status" className="text-sm">

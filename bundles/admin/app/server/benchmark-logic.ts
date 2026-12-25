@@ -7,6 +7,7 @@ import { STAGING_ID_RE } from './input-edits';
 import { redactSecrets } from './redact';
 import { canonicalCostPreviewPayload, type PriceEntry } from '../shared/cost-preview';
 import { canonicalJsonStringify } from '../shared/study-types';
+import { referencesSession } from '../shared/benchmark-types';
 import {
   MAX_METRIC_DESCRIPTION_CHARS,
   MAX_METRICS_JSON_BYTES,
@@ -170,6 +171,7 @@ export interface ValidatedIngest {
   exampleId: string;
   sourceKind: WorkspaceSourceKind;
   sourceSessionId: string;
+  sourceRevision: string;
   label: BenchmarkLabel;
   workType: string;
   suiteGoal: string;
@@ -195,6 +197,13 @@ export function validateIngestInput(
   if (typeof body.sourceSessionId !== 'string' || !SESSION_ID_RE.test(body.sourceSessionId.trim())) {
     return { ok: false, status: 400, error: 'sourceSessionId is required and must be a plain session identifier' };
   }
+  if (typeof body.sourceRevision !== 'string' || !SHA256_RE.test(body.sourceRevision)) {
+    return {
+      ok: false,
+      status: 400,
+      error: 'Refresh the app or update the CLI, then select and review the session again.',
+    };
+  }
   if (typeof body.label !== 'string' || !LABELS.includes(body.label as BenchmarkLabel)) {
     return { ok: false, status: 400, error: 'label must be good, bad, or partly' };
   }
@@ -202,19 +211,32 @@ export function validateIngestInput(
   if (workType && !WORK_TYPE_RE.test(workType)) {
     return { ok: false, status: 400, error: 'workType contains disallowed characters' };
   }
+  const sourceSessionId = body.sourceSessionId.trim();
+  const suiteGoal = scrubIntakeMetadata(body.suiteGoal, 500);
+  const notes = scrubIntakeMetadata(body.notes, 2000);
+  if ([body.exampleId, workType, suiteGoal, notes].some((field) => referencesSession(field, sourceSessionId))) {
+    return { ok: false, status: 400, error: 'Keep the private session ID out of the example ID and metadata.' };
+  }
   return {
     ok: true,
     value: {
       ...(intakeRequestId ? { intakeRequestId: intakeRequestId.toLowerCase() } : {}),
       exampleId: body.exampleId,
       sourceKind: body.sourceKind as WorkspaceSourceKind,
-      sourceSessionId: body.sourceSessionId.trim(),
+      sourceSessionId,
+      sourceRevision: body.sourceRevision,
       label: body.label as BenchmarkLabel,
       workType,
-      suiteGoal: scrubIntakeMetadata(body.suiteGoal, 500),
-      notes: scrubIntakeMetadata(body.notes, 2000),
+      suiteGoal,
+      notes,
     },
   };
+}
+
+// The existing scrubbed Job parameter carries an opaque lookup and revision.
+// '~' is outside the session ID alphabet. Keep raw IDs and transcripts out of Job history.
+export function workspaceSessionReference(input: ValidatedIngest): string {
+  return 'v1~' + createHash('sha256').update(input.sourceSessionId).digest('hex') + '~' + input.sourceRevision;
 }
 
 // Bind retries to the exact Job inputs, including the verified caller in created_by.

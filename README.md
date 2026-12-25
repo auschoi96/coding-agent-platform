@@ -45,6 +45,8 @@ The standard release includes the runtime, task graders and adopter guides. Refe
 `tests/` and development benchmarks under `evals/kit-tests/` point to the source checkout at the commit in `COMMIT`.
 [Choose a starting point](docs/adoption-paths.md) for on-demand SQL without installation, evaluations or management.
 
+[Use Studio and Evals from a terminal](docs/terminal.md) to check access, design a benchmark, follow a run and inspect its results. A workspace operator can also install the API without the web frontend.
+
 **You don't need this part to get started:** [`docs/start-here.md`](docs/start-here.md) has what you need. The sections below are the
 detail for people who want it: what the install creates and runs, the scope of what's built, and the components. They are exact, and
 the pages above point here.

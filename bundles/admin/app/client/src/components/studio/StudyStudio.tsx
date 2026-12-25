@@ -20,8 +20,10 @@ import {
 import { useInRouterContext, useSearchParams } from 'react-router';
 import { Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
-import { AUTH_FAILURE_EVENT, KitContext } from '@/lib/kit';
-import { ChatSetup } from '@/lib/studio-setup';
+import { AUTH_FAILURE_EVENT, KitContext, useJson } from '@/lib/kit';
+import { changesReusedWork, reusedSuite, reviewedTaskDigest } from '../../../../shared/installed-study';
+import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
+import { ChatSetup, setupSuiteUrl } from '@/lib/studio-setup';
 import { resolveEvalsHubView } from '@/lib/navigation';
 import {
   StudyApiError,
@@ -96,7 +98,7 @@ import { SuiteLibrary, SelectedSuite } from './SuiteLibrary';
 import type { ReviewedSuite } from '../../../../shared/studio-suites';
 import { StudioActivity } from './StudioActivity';
 import { studioText } from '@/lib/studio-language';
-import { prepareMissingTests, type AcceptedOperation } from '@/lib/studio-operations';
+import { prepareMissingTests, StudioDestinationConflictError, type AcceptedOperation } from '@/lib/studio-operations';
 import { StudioInterview } from './StudioInterview';
 import { CriteriaSummary } from './StudioProposalSummary';
 import { useStudyProposalHandoff } from '@/lib/study-proposal-handoff';
@@ -252,6 +254,49 @@ function toServerError(e: unknown): StudyServerError {
   };
 }
 
+function ManualStudyLock({
+  study,
+  valid,
+  busy,
+  onSeal,
+}: {
+  study: StudySpecRevision;
+  valid: boolean;
+  busy: boolean;
+  onSeal: (digest: string) => void;
+}) {
+  const kit = useContext(KitContext);
+  const listing = useJson<BenchmarkSuitesResponse>(valid ? setupSuiteUrl(study, kit?.target) : null, 120_000);
+  const digest = !listing.error && !listing.loading && reviewedTaskDigest(study.claims_matrix, listing.data);
+  return (
+    <>
+      {valid &&
+        (listing.loading ? (
+          <span role="status">Checking the installed benchmark…</span>
+        ) : digest ? (
+          <span className="text-xs text-muted-foreground">Verified test version · {digest.slice(0, 12)}</span>
+        ) : (
+          <span role="status" className="text-sm">
+            Check that every listed case is installed with matching proof.{' '}
+            <Button size="sm" variant="outline" disabled={busy} onClick={listing.reload}>
+              Check again
+            </Button>
+          </span>
+        ))}
+      <Button
+        type="button"
+        size="sm"
+        data-testid="seal-study-lock-btn"
+        disabled={!valid || busy || !digest}
+        onClick={() => digest && onSeal(digest)}
+      >
+        <Lock className="mr-1.5 size-3.5" aria-hidden="true" />
+        Seal Study Lock (Step 7)
+      </Button>
+    </>
+  );
+}
+
 export function StudyStudio(props: StudyStudioProps) {
   return useInRouterContext() ? <RoutedStudio {...props} /> : <StudioContent {...props} />;
 }
@@ -380,7 +425,7 @@ function StudioContent({
     key: string;
     starting?: boolean;
     operation?: AcceptedOperation;
-    unconfirmed?: boolean;
+    issue?: 'unconfirmed' | 'destinationConflict';
   }>();
   const handoff = useStudyProposalHandoff();
   const [handledStart, setHandledStart] = useState('');
@@ -734,8 +779,12 @@ function StudioContent({
       .then((operation) => {
         if (!signal.aborted) setPreparation(operation ? { key, operation } : undefined);
       })
-      .catch(() => {
-        if (!signal.aborted) setPreparation({ key, unconfirmed: true });
+      .catch((error: unknown) => {
+        if (!signal.aborted)
+          setPreparation({
+            key,
+            issue: error instanceof StudioDestinationConflictError ? 'destinationConflict' : 'unconfirmed',
+          });
       });
   }
 
@@ -911,6 +960,30 @@ function StudioContent({
     source: 'editor' | 'proposal' = 'editor'
   ) => {
     if (!activeStudy || proposalReview.conflict || (pendingCardEdit && source === 'editor')) return;
+    const inherited = reusedSuite(activeStudy);
+    if (inherited && changesReusedWork(activeStudy, patch)) {
+      const matrix = patch.claims_matrix ?? activeStudy.claims_matrix;
+      if (
+        !kit?.target ||
+        !matrix ||
+        !window.confirm(
+          'These cases or checks changed. Save them for a new suite under this study ID? The original suite stays installed. New cases need separate verification.'
+        )
+      )
+        return;
+      patch = {
+        ...patch,
+        claims_matrix: {
+          rows: matrix.rows.map((row) => {
+            const copy = { ...row };
+            delete copy.proof_status;
+            return copy;
+          }),
+          reused_suite: inherited,
+          suite_name: `envs/${kit.target}/suites/${activeStudy.study_id}.yaml`,
+        },
+      };
+    }
     const expectedRevision = proposalReview.stagedExpectedRevision ?? activeStudy.revision_num;
     setBusy(true);
     setServerError(null);
@@ -930,7 +1003,8 @@ function StudioContent({
           (canonical.status !== 'draft' ||
             canonical.value_card_digest ||
             canonical.study_lock_digest ||
-            canonicalJsonStringify(canonical.claims_matrix) !== canonicalJsonStringify(activeStudy.claims_matrix) ||
+            canonicalJsonStringify(canonical.claims_matrix) !==
+              canonicalJsonStringify(patch.claims_matrix ?? activeStudy.claims_matrix) ||
             canonicalJsonStringify(canonical.arms_plan) !== canonicalJsonStringify(activeStudy.arms_plan) ||
             canonicalJsonStringify(canonical.environment) !== canonicalJsonStringify(activeStudy.environment) ||
             canonicalJsonStringify(canonical.value_card) !== canonicalJsonStringify(patch.value_card) ||
@@ -1081,18 +1155,28 @@ function StudioContent({
     }
   }
 
-  const handleSealStudy = async (reviewedPlan?: StudyArmsPlan) => {
+  const handleSealStudy = async (reviewedPlan: StudyArmsPlan | undefined, suiteDigest: string) => {
     if (!activeStudy || (chatDirty && !reviewedPlan)) return;
     setBusy(true);
     setServerError(null);
     try {
       const res = await sealStudyLock(activeStudy.study_id, {
         expected_revision: activeStudy.revision_num,
+        expected_suite_digest: suiteDigest,
         metrics: draftMetrics,
         claims_matrix: draftMatrix,
         environment: draftEnvironment,
         arms_plan: sanitizeArmsPlanForServer(reviewedPlan ?? draftArmsPlan),
       });
+      if (
+        res.study.study_id !== activeStudy.study_id ||
+        res.study.revision_num !== activeStudy.revision_num + 1 ||
+        res.study.status !== 'study_locked' ||
+        res.study.claims_matrix?.sealed_suite_digest !== suiteDigest
+      ) {
+        setServerError({ error: 'Could not confirm the locked test version. Reopen the study before continuing.' });
+        return;
+      }
       replaceStudyInList(res.study);
       setActiveStep(proposalReview.handleSaveSuccess(res.study).step);
     } catch (e) {
@@ -1278,7 +1362,7 @@ function StudioContent({
         setActiveStep(5);
         setMode('manual');
       }}
-      onSeal={current.status === 'card_locked' ? (plan) => void handleSealStudy(plan) : undefined}
+      onSeal={current.status === 'card_locked' ? (plan, digest) => void handleSealStudy(plan, digest) : undefined}
     />
   );
   const runPanels = current && (
@@ -1411,9 +1495,10 @@ function StudioContent({
                 starting={pending?.starting}
                 initialPreparation={pending?.operation}
                 onReceivedPreparation={() => setPreparation(undefined)}
-                unconfirmed={pending?.unconfirmed}
+                destinationConflict={pending?.issue === 'destinationConflict'}
+                unconfirmed={pending?.issue === 'unconfirmed'}
                 disabled={!visibleChat || busy || hasUnsavedEdits || !!proposalReview.conflict}
-                onSeal={(plan) => void handleSealStudy(plan)}
+                onSeal={(plan, digest) => void handleSealStudy(plan, digest)}
               />
             </SetupView>
           );
@@ -1839,7 +1924,7 @@ function StudioContent({
                   },
                 });
               }}
-              onSeal={(plan) => void handleSealStudy(plan)}
+              onSeal={(plan, digest) => void handleSealStudy(plan, digest)}
             />
           )}
           <details open={!guidedSetup && !guidedRun} className="group/interview">
@@ -3190,16 +3275,13 @@ function StudioContent({
                 >
                   Save Arms Draft
                 </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  data-testid="seal-study-lock-btn"
-                  disabled={!canEdit || busy || chatDirty || !step7Validation.ok}
-                  onClick={() => void handleSealStudy()}
-                >
-                  <Lock className="mr-1.5 size-3.5" aria-hidden="true" />
-                  Seal Study Lock (Step 7)
-                </Button>
+                <ManualStudyLock
+                  key={JSON.stringify([activeStudy.study_id, activeStudy.revision_num, draftMatrix.suite_name])}
+                  study={{ ...activeStudy, claims_matrix: draftMatrix }}
+                  valid={canEdit && activeStudy.status === 'card_locked' && step7Validation.ok}
+                  busy={busy || chatDirty}
+                  onSeal={(digest) => void handleSealStudy(undefined, digest)}
+                />
                 {chatDirty && (
                   <span role="status" className="text-xs text-muted-foreground">
                     Finish the open conversation or discard the proposed change before saving a manual setup.

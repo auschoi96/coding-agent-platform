@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { sha256Utf8Hex } from '@app/shared/metric-lock';
 import path from 'node:path';
 import type { ReactNode } from 'react';
 import { act } from 'react';
@@ -584,6 +585,29 @@ function installFetchMock(opts: MockServerOptions = {}) {
     }
     calls.push({ method, url, body });
 
+    if (url.startsWith('/api/cc/benchmarks/suites?studySuite=sql-migration')) {
+      const matrix = store.get('sql-migration-study')?.claims_matrix;
+      const tasks = (matrix?.rows ?? []).map(({ task_slug }) => ({
+        taskSlug: task_slug,
+        taskRelPath: 'tasks/demo/' + task_slug,
+        taskChecksum: '4'.repeat(64),
+        proofStatus: 'proven',
+        oraclePassed: true,
+        nopFailed: true,
+      }));
+      return jsonResponse({
+        installInputsDigest: '9'.repeat(64),
+        customTasks: tasks,
+        suites: [
+          {
+            suitePath: matrix?.suite_name,
+            isEditable: true,
+            tasks: tasks.map((t) => t.taskRelPath),
+            unprovenTasks: [],
+          },
+        ],
+      });
+    }
     if (url === '/api/cc/context') {
       return jsonResponse({
         catalog: 'prod_cat',
@@ -796,6 +820,7 @@ function installFetchMock(opts: MockServerOptions = {}) {
       const updated: StudySpecRevision = {
         ...prev,
         ...payload,
+        claims_matrix: { ...payload.claims_matrix!, sealed_suite_digest: sha256Utf8Hex('4'.repeat(64)) },
         revision_num: prev.revision_num + 1,
         status: 'study_locked',
         current_step: 8,
@@ -1171,14 +1196,15 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     await clickNode(findByTestId(app.container, 'step7-add-arm-btn'));
     await flushMicrotasks(4);
     await setInputValue(findByTestId(app.container, 'step7-arm-skills-0'), 'skills/sql-migration/v2');
+    await flushMicrotasks(8);
     const sealBtn = findByTestId(app.container, 'seal-study-lock-btn');
     expect(sealBtn).toBeTruthy();
     expect(isButtonDisabled(sealBtn!)).toBe(false);
     await clickNode(sealBtn);
     await flushMicrotasks(6);
     expect(
-      mock.calls.some((c) => c.method === 'POST' && c.url === '/api/cc/studies/sql-migration-study/lock-study')
-    ).toBe(true);
+      mock.calls.find((c) => c.method === 'POST' && c.url === '/api/cc/studies/sql-migration-study/lock-study')?.body
+    ).toMatchObject({ expected_suite_digest: sha256Utf8Hex('4'.repeat(64)) });
 
     app.unmount();
   });
@@ -1533,6 +1559,24 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     const clientCorpus = walk(clientDir)
       .map((f) => fs.readFileSync(f, 'utf8'))
       .join('\n');
+    // These APIs have production callers in the independently packaged CLI.
+    // Check the specific calls so a removed caller still breaks route parity.
+    const terminalRoot = path.resolve(appRoot, '../../../clients/harnessops/src/harnessops');
+    const terminalRoutes = new Map([
+      ['GET /api/cc/cli/version', { file: 'transport.py', call: 'self._json("/api/cc/cli/version"' }],
+      [
+        'GET /api/cc/benchmarks/adoption-proof/:run',
+        { file: 'install.py', call: 'client.get(f"{_BENCH}/adoption-proof/{run}",params=dict(task))' },
+      ],
+      [
+        'GET /api/cc/studies/:id/results',
+        { file: 'read.py', call: 'client.get(f"{_STUDIES}/{_study_id(study_id)}/results"' },
+      ],
+      [
+        'GET /api/cc/draft/changes/:changeId/runs/:run',
+        { file: 'install.py', call: 'client.get(f"{_API}/draft/changes/{change_id}/runs/{selected}"' },
+      ],
+    ]);
 
     const registeredRoutes: Array<{ key: string; fileLine: string }> = [];
     for (const file of walk(serverDir)) {
@@ -1562,6 +1606,11 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
 
     const isRouteCalledInClient = (routeKey: string): boolean => {
       if (hasDynamicChangeSetAction && dynamicChangeSetActionRoutes.has(routeKey)) return true;
+      const terminal = terminalRoutes.get(routeKey);
+      if (terminal) {
+        const source = fs.readFileSync(path.join(terminalRoot, terminal.file), 'utf8');
+        return source.replace(/\s/g, '').includes(terminal.call);
+      }
       const routePath = routeKey.split(' ')[1];
       const pattern = routePath
         .split('/')
@@ -1595,6 +1644,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
       expect(entry.owner.trim().length).toBeGreaterThan(0);
     }
 
+    for (const route of terminalRoutes.keys()) expect(registeredKeys.has(route)).toBe(true);
     expect(unexpectedUnwired).toEqual([]);
 
     // Audit Row 12 sanity check: Assistant read tools (`createStudyAssistantTools`) are wired in server/assistant/tools.ts
@@ -2315,6 +2365,9 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
 
   it('Part 5 [Lossless Step 4]: staging a Step 4 proposal fills draftMetrics in Studio and explicit Save persists the proposed metrics with all lossless fields intact', async () => {
     const baseStudy = makeStudy({ study_id: 'study-step4', revision_num: 1, current_step: 4 });
+    // This proposal edits the study's own tasks. A different suite path
+    // denotes an inherited benchmark and requires separate confirmation.
+    baseStudy.claims_matrix!.suite_name = 'envs/prod/suites/study-step4.yaml';
     const proposedMetrics = [
       {
         schema_version: 1 as const,
@@ -2396,6 +2449,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
 
   it('Part 5 [Lossless Step 5]: staging a Step 5 proposal fills draftMatrix in Studio and explicit Save persists claims_covered[], report_only_metrics[], and proof_status', async () => {
     const baseStudy = makeStudy({ study_id: 'study-step5', revision_num: 1, current_step: 5 });
+    baseStudy.claims_matrix!.suite_name = 'envs/prod/suites/study-step5.yaml';
     const proposedMatrix = {
       suite_name: 'envs/prod/suites/sql-migration-v2.yaml',
       rows: [

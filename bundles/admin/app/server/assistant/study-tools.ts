@@ -62,6 +62,7 @@ import { inspectWheelZipBounded, MAX_ZIP_ARCHIVE_BYTES } from './bounded-zip';
 import type { SignDraftProposalInput } from './draft-confirm';
 import { compileStudyDesign, compileRemainingDesign, STUDY_DESIGN_GUIDE } from './study-design';
 import { getStudyTemplateAsset, STEP_4_GUIDE, STUDY_TEMPLATE_IDS } from './study-templates';
+import { reviewStudyQuality } from '../../shared/study-quality';
 import {
   compileStudyTaskFiles,
   studyTaskDraftSchema,
@@ -1153,6 +1154,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
                   persisted: false,
                   checkCount: proposal.design.metrics.length,
                   taskCount: proposal.design.claims_matrix.rows.length,
+                  review: reviewStudyQuality(proposal.design),
                 }
               : proposal
           );

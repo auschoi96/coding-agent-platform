@@ -23,6 +23,7 @@ import {
 } from '@/lib/trust-check-actions';
 import type { ConfirmActionResponse, PrepareActionResponse } from '../../../shared/action-types';
 import type { StudySpecRevision } from '../../../shared/study-types';
+import { matchesStudyInstallation } from '../../../shared/study-launch-validation';
 
 export type TrustCheckLaunchKind = 'known_answer' | 'calibration';
 
@@ -105,6 +106,7 @@ function verifyCheck(study: StudySpecRevision, prepared: PrepareActionResponse, 
   if (
     !prepared?.confirm_token ||
     card?.studio_once !== true ||
+    !matchesStudyInstallation(study, card) ||
     !binding ||
     binding.study_id !== study.study_id ||
     binding.study_revision !== study.revision_num ||

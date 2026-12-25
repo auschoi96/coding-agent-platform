@@ -19,13 +19,20 @@ import type {
 import { STUDY_ID_RE, STUDY_TASK_SLUG_RE, studyTaskDraftMetrics, type StudySpecRevision } from '../shared/study-types';
 import { ActionRefused, resolveCurrentUserObo } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
+import { extractCallerUserId } from './assistant/routes';
 import { ObservationDraftError, taskPlanContext, TaskHookError, unobservableDraft } from './assistant/study-task-files';
 import { readProposalSnapshot } from './assistant/study-tools';
 import { makeDefaultOboVolumeReader, Refused, type TaskVolumeReader } from './benchmarks';
 import { mapWithConcurrency } from './changes';
 import { PLAIN_CATALOG_RE, runSqlStatement, type AsUser, type SqlRunner } from './install-record';
 import type { KitEnv } from './kit';
-import { computeValueCardDigest } from './studies';
+import {
+  checkStudioDestination,
+  computeValueCardDigest,
+  StudioDestinationConflict,
+  StudyRefused,
+  withStudyWriteLock,
+} from './studies';
 import {
   digest,
   eventsOf,
@@ -36,7 +43,11 @@ import {
   StudioJournal,
 } from './studio-journal';
 import { isLegacyStudioTask } from './studio-preparation';
-import { makeDefaultTaskVolumePutter, MAX_STAGED_TASKS_PER_USER } from './tasks-staging';
+import {
+  type listBenchmarkSuitesAndTasks,
+  makeDefaultTaskVolumePutter,
+  MAX_STAGED_TASKS_PER_USER,
+} from './tasks-staging';
 import { STAGING_ID_RE, SHA256_RE } from './input-edits';
 
 interface AuthorizedStudy {
@@ -64,6 +75,7 @@ export interface StudioOperationContext extends AuthorizedStudy {
 }
 
 export interface StudioOperationsDeps {
+  installedSuites?: typeof listBenchmarkSuitesAndTasks;
   discover?: (context: AuthorizedStudy) => Promise<{
     candidates: NonNullable<StudioExperienceResponse['savedDrafts']>;
     incomplete: boolean;
@@ -126,19 +138,29 @@ function normalize(study: StudySpecRevision, input: StudioOperationCommand): Stu
   if (input.kind === 'prepare') {
     const reason = offlineBlocker(study);
     if (reason) throw new JournalError(409, reason);
+    if (input.batch && input.batch.criteriaDigest !== study.value_card_digest) throw stale();
+    if (input.batch && (study.subject.byo_runtime || study.subject.subject_kind === 'byo_agent_runtime'))
+      throw new JournalError(409, 'This runtime needs its own verified tests.');
   }
+  const { rows } = study.claims_matrix;
   const command: StudioOperationCommand =
     input.kind === 'prove'
       ? { kind: 'prove', tasks: [...input.tasks].sort((a, b) => a.taskSlug.localeCompare(b.taskSlug)) }
       : {
           kind: 'prepare',
+          ...(input.batch && {
+            batch: {
+              ...input.batch,
+              ...(input.batch.retryTaskSlugs && { retryTaskSlugs: [...input.batch.retryTaskSlugs].sort() }),
+            },
+          }),
           ...(input.refreshTaskNames && { refreshTaskNames: true }),
           ...(input.reuse && { reuse: [...input.reuse].sort((a, b) => a.taskSlug.localeCompare(b.taskSlug)) }),
           ...(input.replaceUnconfirmed && { replaceUnconfirmed: true }),
           ...(input.replaceUnobservable && { replaceUnobservable: input.replaceUnobservable }),
           taskSlugs: [
             ...(input.taskSlugs ??
-              study.claims_matrix.rows
+              rows
                 .filter((r) => r.origin === 'uploaded' && !r.proof_status && studyTaskDraftMetrics(r, study.metrics))
                 .map((r) => r.task_slug)),
           ].sort(),
@@ -146,6 +168,12 @@ function normalize(study: StudySpecRevision, input: StudioOperationCommand): Stu
   const names = slugsOf(command);
   if (!names.length || names.length > MAX_STAGED_TASKS_PER_USER || new Set(names).size !== names.length)
     throw new JournalError(400, 'Choose distinct tasks from this study.');
+  if (
+    command.kind === 'prepare' &&
+    command.batch &&
+    names.some((name) => rows.filter((row) => row.task_slug === name).length !== 1)
+  )
+    throw stale();
   if (command.kind === 'prepare' && command.reuse) {
     const refs = command.reuse;
     if (
@@ -176,6 +204,7 @@ export function registerStudioOperations(
   env: KitEnv & { warehouse: string },
   deps: StudioOperationsDeps
 ) {
+  const now = deps.now ?? Date.now;
   const reader =
     deps.taskVolumeReader ??
     makeDefaultOboVolumeReader(env.workspaceUrl, env.catalog, undefined, { requireComplete: true });
@@ -270,7 +299,7 @@ export function registerStudioOperations(
       root,
       scope,
       study,
-      deps.now ?? Date.now
+      now
     );
     await journal.load();
     async function checkCurrent() {
@@ -289,6 +318,10 @@ export function registerStudioOperations(
       if (res.destroyed) return;
       if (error instanceof ObservationDraftError) {
         res.status(422).json({ error: error.message, reason: 'unobservable' });
+        return;
+      }
+      if (error instanceof StudioDestinationConflict) {
+        res.status(409).json({ error: error.message, code: 'STUDIO_DESTINATION_CONFLICT' });
         return;
       }
       const status =
@@ -426,10 +459,16 @@ export function registerStudioOperations(
       if (copy.taskChecksum !== checksum || !STAGING_ID_RE.test(copy.stagingId) || !SHA256_RE.test(checksum))
         throw conflict();
       await Promise.all([currentPackage(ctx, proof), checkCorrection(ctx, original, copy)]);
-      await checkCurrent();
-      await journal.load();
-      if ((await journal.priorProofUploads()).has(copy.stagingId)) throw conflict();
-      return journal.attachCorrection(proof, copy);
+      return withStudyWriteLock(
+        ctx.study.study_id,
+        async () => {
+          await checkCurrent();
+          await journal.load();
+          if ((await journal.priorProofUploads()).has(copy.stagingId)) throw conflict();
+          return journal.attachCorrection(proof, copy);
+        },
+        'claim'
+      );
     })
   );
 
@@ -443,6 +482,7 @@ export function registerStudioOperations(
         !operations.some((op) => op.command === 'prove' || op.status === 'running') &&
         (await legacyTasks(context)).size > 0;
       const unstartedDrafts = journal.unstartedDrafts();
+      const resumableProofs = journal.resumableProofs();
       const replaceableDrafts = journal.replaceableDrafts();
       const pendingUploads = journal.pendingUploads();
       // Only look for unattached drafts before preparation starts. Polling
@@ -466,6 +506,7 @@ export function registerStudioOperations(
         ...(pendingUploads.length && { pendingUploads }),
         ...recovery,
         ...(unstartedDrafts.length && { unstartedDrafts }),
+        ...(resumableProofs.length && { resumableProofs }),
         pendingRuns: [...new Set(operations.flatMap((op) => op.pendingRuns))],
         ...(refreshTaskNames && { refreshTaskNames: true }),
       };
@@ -628,8 +669,19 @@ export function registerStudioOperations(
       const input = operationRequest.safeParse(req.body);
       if (!input.success)
         throw new JournalError(400, 'Specify the current study revision and the tasks to prepare or verify.');
+      const batch = input.data.command.kind === 'prepare' ? input.data.command.batch : undefined;
+      if (batch) {
+        if (req.header('Prefer') !== 'respond-async' || req.header('X-CAP-Checkpoint') !== '1')
+          throw new JournalError(400, 'Use asynchronous preparation with checkpoints for a batch.');
+        if (!req.header('x-forwarded-access-token')?.trim() || !extractCallerUserId(req))
+          throw new JournalError(401, 'Sign in to authorize this preparation.');
+      }
       const context = await authorize(req, input.data.revision);
       const { actor, study, journal, checkCurrent } = context;
+      // The assistant limits turns by the forwarded identity. Bind it to the
+      // human returned by OBO SQL before claiming any unattended work.
+      if (batch && extractCallerUserId(req) !== actor.toLowerCase())
+        throw new JournalError(403, 'The signed-in user does not match the study owner.');
       const command = normalize(study, input.data.command);
       const { resumeFrom } = input.data;
       const checkpoint = command.kind === 'prepare' && !command.refreshTaskNames;
@@ -639,6 +691,24 @@ export function registerStudioOperations(
       const checkNames = async () => {
         if (command.kind === 'prepare' && req.header('X-CAP-Checkpoint') !== '1')
           throw new JournalError(409, 'Reload Studio to use the current preparation protocol.');
+        // A destination may have changed while drafting or while a proof was
+        // paused. Check every saved package, even for a single-case retry.
+        // claim() handles exact replays before invoking this callback.
+        const checkDestination = async (selected: string[], legacyRepo = false) => {
+          const planned = [...previousTasks.map((task) => task.taskSlug), ...selected];
+          try {
+            await asUser(req, () =>
+              checkStudioDestination(study, planned, env, sql, deps.installedSuites, undefined, legacyRepo)
+            );
+          } catch (error) {
+            if (error instanceof StudioDestinationConflict) throw error;
+            if (error instanceof StudyRefused) throw new JournalError(error.status, error.message);
+            throw error;
+          }
+          await checkCurrent();
+        };
+        if (command.kind === 'prepare')
+          await checkDestination(command.reuse?.map((task) => task.taskSlug) ?? slugsOf(command));
         if (command.kind === 'prepare' && command.reuse) {
           const preview = deps.preview;
           if (!preview || !checkpoint) throw conflict();
@@ -701,20 +771,34 @@ export function registerStudioOperations(
             throw new JournalError(409, 'Could not rule out prior verification. Review this upload’s run history.');
           await checkCurrent();
         }
-        if (command.kind === 'prove') await reconcileDispatches(context, true);
+        if (command.kind === 'prove') {
+          await checkDestination(slugsOf(command), !!resumingLegacy);
+          await reconcileDispatches(context, true);
+        }
+        if (batch) await checkCurrent();
       };
-      if (!(await journal.claim(command, resumeFrom, checkNames, checkpoint))) {
+      // A save may have won since authorize(). Serialize the final revision
+      // check and create-only claim with saves, never the actual execution.
+      const claimed = await withStudyWriteLock(
+        study.study_id,
+        async () => {
+          await checkCurrent();
+          return journal.claim(command, resumeFrom, checkNames, checkpoint);
+        },
+        'claim'
+      );
+      if (!claimed) {
         const operation = journal.operations().find((o) => o.operationId === operationId);
         if (!operation) throw conflict();
         return { operation, replayed: true };
       }
       if (command.kind === 'prepare' && command.reuse)
         return { operation: journal.operation(operationId), replayed: false };
-      // A fresh browser request supplies current caller authorization for
-      // each case. Keep the original selection in the create-only claim.
-      const chunk = checkpoint && command.kind === 'prepare' && (command.taskSlugs?.length ?? 0) > 1;
+      // Only this POST's explicit approval can authorize the whole selection.
+      // Ordinary asynchronous browser requests still stop after one case.
+      const chunk = !batch && checkpoint && command.kind === 'prepare' && (command.taskSlugs?.length ?? 0) > 1;
       const dispatch =
-        command.kind !== 'prepare'
+        command.kind !== 'prepare' || batch
           ? command
           : command.refreshTaskNames
             ? { ...command, taskSlugs: slugsOf(command).filter((slug) => legacy.has(slug)) }
@@ -725,8 +809,37 @@ export function registerStudioOperations(
       const executeClaim = async (): Promise<StudioOperationResponse> => {
         const controller = new AbortController();
         active.set(operationId, controller);
+        const deadline = batch ? Date.parse(batch.expiresAt) : undefined;
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        // Bound in-flight turns as well as future dispatches. A slow worker
+        // must stop before a fresh caller can take over an expired lease.
+        const limitTurn = () => {
+          if (deadline === undefined) return;
+          const lease = journal.operation(operationId).leaseExpiresAt;
+          if (!lease) throw conflict();
+          clearTimeout(timer);
+          timer = setTimeout(() => controller.abort(), Math.min(deadline, Date.parse(lease)) - now());
+        };
+        const checkLive = () => {
+          controller.signal.throwIfAborted();
+          if (
+            deadline !== undefined &&
+            (now() >= deadline ||
+              !req.header('x-forwarded-access-token')?.trim() ||
+              extractCallerUserId(req) !== actor.toLowerCase())
+          )
+            throw conflict();
+        };
+        const checkExecution = async () => {
+          checkLive();
+          await checkCurrent();
+          await journal.checkRunning(operationId);
+          checkLive();
+        };
         let outcome: 'ready' | 'paused' | 'submitted' | 'failed' | 'reconcile' = 'reconcile';
         try {
+          checkLive();
+          limitTurn();
           const result = await deps.execute({
             req,
             actor,
@@ -738,33 +851,32 @@ export function registerStudioOperations(
             resumeLegacyProof: command.kind === 'prove' && legacy.size > 0,
             blockedDrafts: journal.blockedDrafts(),
             signal: controller.signal,
-            checkCurrent: async () => {
-              controller.signal.throwIfAborted();
-              await checkCurrent();
-              const previous = journal.operation(operationId).version;
-              await journal.load();
-              const current = journal.operation(operationId);
-              if (current.version !== previous || current.status !== 'running') throw conflict();
-            },
+            checkCurrent: checkExecution,
             emit: async (progress) => {
-              if (progress.phase === 'preparing' || progress.phase === 'repairing' || progress.phase === 'proving') {
-                controller.signal.throwIfAborted();
+              const draft = progress.phase === 'preparing' || progress.phase === 'repairing';
+              if (draft || progress.phase === 'proving') {
+                checkLive();
                 await checkCurrent();
-                controller.signal.throwIfAborted();
+                checkLive();
               }
               await journal.progress(operationId, progress);
+              limitTurn();
+              // A slow create can outlive the approval or race a cancellation
+              // on another instance. Recheck before releasing the model or PUT.
+              if (batch && (draft || progress.phase === 'staging')) await checkExecution();
               // Once the proof intent is visible, a newer revision will refuse
               // to attach the same package. Fence the handoff in both orders.
               if (progress.phase === 'proving') {
                 try {
-                  await checkCurrent();
+                  await checkExecution();
                 } catch (error) {
                   // No Jobs request has begun. Record that distinction while
                   // the current caller can still write the journal.
                   await journal.progress(operationId, {
                     phase: 'failed',
                     taskSlug: progress.taskSlug,
-                    category: 'authorization',
+                    ...(!controller.signal.aborted &&
+                      journal.operation(operationId).status !== 'cancelled' && { category: 'authorization' as const }),
                   });
                   throw error;
                 }
@@ -784,6 +896,7 @@ export function registerStudioOperations(
           // The outcome of a dispatched action is unknown, even on disconnect.
           // Never copy an upstream response, caller input or credentials to the journal.
         } finally {
+          clearTimeout(timer);
           active.delete(operationId);
         }
         const last = journal.operation(operationId);

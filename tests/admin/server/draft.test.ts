@@ -30,6 +30,7 @@ vi.mock('@databricks/appkit', () => ({
 
 import {
   DRAFT_JOB_NAME,
+  canonicalManifestDigest,
   MAX_SCIM_PRINCIPALS,
   type DraftRoutesDeps,
   escapeScimFilterValue,
@@ -62,6 +63,7 @@ const INPUTS_SHA = 'b'.repeat(64);
 const DRAFT_JOB_ID = 777;
 
 import { StagedTaskStore } from '@app/server/tasks-staging';
+import { StagedSkillStore } from '@app/server/skills-staging';
 
 type RouteHandler = (req: Request, res: Response) => unknown;
 
@@ -103,17 +105,18 @@ function makeApp(asUserImpl?: <T>(req: Request, fn: () => Promise<T>) => Promise
     };
     let statusCode = 200;
     let jsonBody: Record<string, unknown> = {};
-    const resStub = {
-      status(code: number) {
-        statusCode = code;
-        return this;
-      },
-      json(payload: Record<string, unknown>) {
-        jsonBody = payload;
-        return this;
-      },
+    const partial: Partial<Response> = {};
+    const resStub = partial as Response;
+    partial.setHeader = () => resStub;
+    partial.status = (code: number) => {
+      statusCode = code;
+      return resStub;
     };
-    await handler(reqStub as Request, resStub as Response);
+    partial.json = (payload: Record<string, unknown>) => {
+      jsonBody = payload;
+      return resStub;
+    };
+    await handler(reqStub as Request, resStub);
     return { status: statusCode, body: jsonBody };
   }
 
@@ -166,6 +169,7 @@ function mockDatabricks(
     gateRunError?: Error;
     jobs?: Array<{ job_id: number; settings: { name: string } }>;
     runNowError?: Error;
+    runList?: Record<string, unknown>;
     runGet?: Record<string, unknown>;
     runOutput?: Record<string, unknown>;
   } = {}
@@ -223,6 +227,7 @@ function mockDatabricks(
       runNowCalls.push({ payload: (req.payload ?? {}) as Record<string, unknown>, asUser: isUser });
       return Promise.resolve({ run_id: 9001 });
     }
+    if (req.path === '/api/2.2/jobs/runs/list') return Promise.resolve(opts.runList ?? {});
     if (req.path === '/api/2.2/jobs/runs/get') {
       return Promise.resolve(
         opts.runGet ?? {
@@ -628,6 +633,150 @@ describe('Strict OBO gating, identity forcing, and Job lookup', () => {
     expect(r2.status).toBe(409);
     expect(String(r2.body.nextAction)).toMatch(/duplicate/i);
     expect(m2.runNowCalls).toHaveLength(0);
+  });
+});
+
+const scopedRoute = '/api/cc/draft/changes/:changeId/runs/:run';
+const studioChange = 'chg-batch-' + 'c'.repeat(48);
+
+describe('observing a Studio installation', () => {
+  const user = 'admin@example.invalid';
+  const params = { changeId: studioChange, run: '9001' };
+  const batch = { by: user, action: 'draft_benchmark_task', change_id: studioChange };
+  const parameters = (values = batch) => Object.entries(values).map(([name, value]) => ({ name, value, default: '' }));
+  const job = {
+    job_id: DRAFT_JOB_ID,
+    run_id: 9001,
+    status: { state: 'TERMINATED', termination_details: { code: 'SUCCESS' } },
+    job_parameters: parameters(),
+    tasks: [{ run_id: 9002, task_key: 'draft_change' }],
+  };
+  const step = {
+    step: 'draft',
+    ok: true,
+    action: 'draft_benchmark_task',
+    source: 'uploaded_task_batch',
+    id: studioChange,
+    env: 'prod',
+    proof_status: 'proven',
+    solvability_checked: true,
+    change_url: '/change-sets/' + studioChange,
+    files: ['private details'],
+  };
+  const output = { logs: JSON.stringify(step) };
+
+  it('requires a derived change ID, a valid run and OBO access before consulting Jobs', async () => {
+    const { jobsApiCalls } = mockDatabricks({ user: null });
+    const { invoke } = makeApp();
+    for (const invalid of [
+      { run: '9001' },
+      { ...params, changeId: 'unrelated' },
+      { ...params, run: '0' },
+      { ...params, run: '9007199254740992' },
+      { ...params, run: '001' },
+    ]) {
+      expect((await invoke('GET', scopedRoute, { params: invalid })).status).toBe(400);
+    }
+    expect(apiMock).not.toHaveBeenCalled();
+    for (const run of ['9001', 'active']) {
+      expect((await invoke('GET', scopedRoute, { params: { ...params, run } })).status).toBe(403);
+    }
+    expect(jobsApiCalls).toEqual([]);
+  });
+
+  it.each([
+    ['matching batch', batch, 200],
+    ['skill with matching change', { ...batch, action: 'draft_skill_version' }, 409],
+    ['unrelated skill', { ...batch, action: 'draft_skill_version', change_id: 'skill-change' }, 409],
+    ['another batch', { ...batch, change_id: 'another-batch' }, 409],
+    ['another caller', { ...batch, by: 'other@example.invalid' }, 409],
+  ] as const)('never runs cleanup or consumes cleanup receipts for a %s', async (_name, values, expected) => {
+    const stagedSkillStore = new StagedSkillStore();
+    const stagedTaskStore = new StagedTaskStore();
+    const cleanup = {
+      runId: '9001',
+      userId: user,
+      stagingId: 'stg-' + '8'.repeat(24),
+      stagingUserHash: '1'.repeat(16),
+      catalog: ENV.catalog,
+      files: [{ relPath: 'SKILL.md', bytes: 8, content: 'retained', sha256: INPUTS_SHA }],
+    };
+    stagedSkillStore.registerRunCleanup(cleanup);
+    stagedTaskStore.registerRunCleanup(cleanup);
+    const mock = mockDatabricks({ runGet: { ...job, job_parameters: parameters(values) }, runOutput: output });
+    const { invoke } = makeApp(undefined, { stagedSkillStore, stagedTaskStore });
+    const result = await invoke('GET', scopedRoute, { params });
+    expect(result.status).toBe(expected);
+    expect(mock.wasGetOutputCalled()).toBe(expected === 200);
+    expect(JSON.stringify(result.body)).not.toContain('private');
+    if (expected === 200) {
+      expect(result.body).toEqual({
+        run: 9001,
+        state: 'TERMINATED',
+        result: 'SUCCESS',
+        changeId: studioChange,
+        changeUrl: step.change_url,
+      });
+    }
+    expect(apiMock.mock.calls.some(([r]) => r.method === 'DELETE')).toBe(false);
+    expect(stagedSkillStore.takeRunCleanup('9001', user)).toEqual(cleanup);
+    expect(stagedTaskStore.takeRunCleanup('9001', user)).toEqual([cleanup]);
+  });
+
+  it.each([
+    { job_id: 222 },
+    { run_id: 123 },
+    { next_page_token: 'more' },
+    { job_parameters: parameters().slice(1) },
+    { job_parameters: parameters().map((p) => (p.name === 'by' ? { ...p, default: 'other' } : p)) },
+    { job_parameters: [...parameters(), { name: 'change_id', value: 'another' }] },
+    { tasks: [...job.tasks, ...job.tasks] },
+    { tasks: [{ run_id: 9002, task_key: 'other_task' }] },
+  ])('rejects unbound or ambiguous Jobs metadata before reading output %#', async (patch) => {
+    const mock = mockDatabricks({ runGet: { ...job, ...patch }, runOutput: output });
+    expect((await makeApp().invoke('GET', scopedRoute, { params })).status).toBe(409);
+    expect(mock.wasGetOutputCalled()).toBe(false);
+  });
+
+  it.each([
+    { ...output, logs_truncated: true },
+    { ...output, error: 'private error' },
+    { logs: JSON.stringify({ ...step, id: 'other' }) },
+    { logs: JSON.stringify({ ...step, change_url: '/change-sets/other' }) },
+    { logs: JSON.stringify({ ...step, proof_status: 'mixed' }) },
+    { logs: output.logs + '\n' + JSON.stringify({ step: 'refused' }) },
+  ])('does not release a mismatched or incomplete Job result %#', async (runOutput) => {
+    mockDatabricks({ runGet: job, runOutput });
+    const result = await makeApp().invoke('GET', scopedRoute, { params });
+    expect(result.status).toBe(409);
+    expect(JSON.stringify(result.body)).not.toContain('private');
+  });
+
+  it('finds one queued change, checks the exact run and never reads queued output', async () => {
+    const queued = { ...job, status: { state: 'QUEUED' }, tasks: [] };
+    const other = { ...queued, job_parameters: parameters({ ...batch, change_id: 'other' }) };
+    const mock = mockDatabricks({ runGet: queued, runList: { runs: [other, queued] } });
+    const result = await makeApp().invoke('GET', scopedRoute, { params: { ...params, run: 'active' } });
+    expect(result.status).toBe(200);
+    expect(result.body).toEqual({ run: 9001, changeId: studioChange, state: 'QUEUED', result: null, changeUrl: null });
+    expect(mock.wasGetOutputCalled()).toBe(false);
+    expect(mock.jobsApiCalls.every((c) => !c.asUser)).toBe(true);
+    expect(apiMock.mock.calls.find(([r]) => r.path.endsWith('/runs/list'))?.[0].query).toEqual({
+      job_id: String(DRAFT_JOB_ID),
+      active_only: 'true',
+      expand_tasks: 'true',
+      limit: '25',
+    });
+  });
+
+  it('distinguishes a complete empty lookup from unavailable, ambiguous and stale results', async () => {
+    const read = () => makeApp().invoke('GET', scopedRoute, { params: { ...params, run: 'active' } });
+    mockDatabricks({ runList: { runs: [] } });
+    expect((await read()).body).toEqual({ changeId: studioChange, run: null, state: 'absent' });
+    for (const runList of [{ runs: [job, job] }, { runs: [], has_more: true }, { runs: [{}] }, { runs: [job] }]) {
+      mockDatabricks({ runList, runGet: { ...job, run_id: 2 } });
+      expect((await read()).status).toBe(409);
+    }
   });
 });
 
@@ -1423,6 +1572,295 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
         },
       };
     }
+
+    function studioBatch(count = 25, workType = 'forecast') {
+      const quick = setupQuickMocks();
+      const stagedTaskStore = new StagedTaskStore();
+      const manifestDigests: string[] = [];
+      const tasks = Array.from({ length: count }, (_, i) => {
+        const suffix = String(i + 1);
+        const stagingId = 'stg-' + suffix.padStart(24, '0');
+        const taskRepo = 'studio-forecast-study';
+        const taskSlug = 'check-region-' + suffix.padStart(2, '0');
+        const filesManifest = {
+          'task.toml': suffix.padStart(64, 'a'),
+          'instruction.md': suffix.padStart(64, 'b'),
+          'tests/metrics.json': suffix.padStart(64, 'c'),
+          'tests/verify.sh': suffix.padStart(64, 'd'),
+          'solution/solve.sh': suffix.padStart(64, 'e'),
+          'solution/weak.sh': suffix.padStart(64, 'f'),
+        };
+        manifestDigests.push(canonicalManifestDigest(filesManifest));
+        stagedTaskStore.put({
+          stagingId,
+          userId: 'alice@example.com',
+          stagingUserHash: '2'.repeat(16),
+          catalog: ENV.catalog,
+          target: ENV.target,
+          suggestedRepo: taskRepo,
+          suggestedSlug: taskSlug,
+          taskName: taskRepo + '/' + taskSlug,
+          taskChecksum: suffix.padStart(64, '0'),
+          files: Object.entries(filesManifest).map(([relPath, sha256]) => ({ relPath, bytes: 20, sha256 })),
+          filesManifest,
+          totalBytes: 120,
+          hasMetricsJson: true,
+          usesFromSessionTemplate: false,
+          volumePrefix: '/synthetic/' + stagingId,
+        });
+        return {
+          stagingId,
+          taskRepo,
+          taskSlug,
+          overwriteTask: false,
+          workType,
+          suiteName: 'forecast',
+          proofId: 'proof-' + 'b'.repeat(20) + '-' + suffix.padStart(32, '0'),
+        };
+      });
+      const headers = { 'content-type': 'application/json', 'x-forwarded-email': 'alice@example.com' };
+      const { invoke } = makeApp(undefined, {
+        stagedTaskStore,
+        taskVolumeReader: {
+          listDir: (path) => Promise.resolve([{ path: path + '/task.toml', name: 'task.toml', isDirectory: false }]),
+          getFile: () => Promise.resolve(null),
+        },
+      });
+      return {
+        ...quick,
+        tasks,
+        manifestDigests,
+        preview: () =>
+          invoke('POST', '/api/cc/draft/quick-preview', {
+            headers: { ...headers, 'x-cc-action': 'draft-quick-preview' },
+            body: {
+              kind: 'draft_benchmark_task',
+              changeId: studioChange,
+              tasks,
+              note: 'Add proven tasks for study forecast-study revision 7',
+            },
+          }),
+        confirm: (proposalToken: unknown) =>
+          invoke('POST', '/api/cc/draft/quick-confirm', {
+            headers: { ...headers, 'x-cc-action': 'draft-quick-confirm' },
+            body: { proposalToken },
+          }),
+      };
+    }
+
+    it('signs, verifies and dispatches 25 proven Studio cases as one reviewed draft', async () => {
+      const batch = studioBatch();
+      const preview = await batch.preview();
+      expect(preview.status, String(preview.body.error)).toBe(200);
+      expect(preview.body.params).toMatchObject({ mode: 'import_task', batchTaskCount: 25 });
+      expect(preview.body.diffLines).toHaveLength(50);
+      expect(batch.runNowCalls).toHaveLength(0);
+      const confirmation = await batch.confirm(preview.body.proposalToken);
+      expect(confirmation.status).toBe(202);
+      expect((await batch.confirm(preview.body.proposalToken)).status).toBe(409);
+      expect(batch.runNowCalls).toHaveLength(1);
+      const params = batch.runNowCalls[0].job_parameters as Record<string, string>;
+      expect(Buffer.byteLength(params.edits_json)).toBe(8571);
+      expect(Buffer.byteLength(JSON.stringify(batch.runNowCalls[0]))).toBeLessThanOrEqual(10_000);
+      expect(Buffer.byteLength(JSON.stringify(params))).toBe(9708);
+      const batchEdits = JSON.parse(params.edits_json) as { tasks: Record<string, unknown>[] };
+      expect(batchEdits.tasks).toHaveLength(25);
+      for (const [i, item] of batchEdits.tasks.entries()) {
+        expect(item).toMatchObject({
+          task_slug: batch.tasks[i].taskSlug,
+          staging_id: batch.tasks[i].stagingId,
+          proof_id: batch.tasks[i].proofId,
+        });
+        expect(item.manifest_digest).toBe(batch.manifestDigests[i]);
+        expect(item).not.toHaveProperty('files_manifest');
+      }
+      // Send the exact dispatched argument through the worker's parser, offline.
+      const parsed = execFileSync(
+        process.env.CAP_HARBOR_PYTHON || 'python3',
+        [
+          '-B',
+          '-c',
+          'import sys, json\nfrom cap_harbor.draft_change import _parse_draft_benchmark_task_payload as parse\n' +
+            'print(json.dumps([item["proof_id"] for item in parse(sys.stdin.read())["tasks"]]))',
+        ],
+        {
+          input: params.edits_json,
+          encoding: 'utf8',
+          env: { ...process.env, PYTHONPATH: path.resolve(process.cwd(), '../../../evals/harbor') },
+        }
+      );
+      expect(JSON.parse(parsed)).toEqual(batch.tasks.map((t) => t.proofId));
+    });
+
+    it('refuses over-budget Jobs arguments during preview even when the edits alone fit', async () => {
+      // 8,871 bytes of edits. Escaping the JSON and including the actor, note,
+      // release and installed digest takes the Job parameters over 10,000 bytes.
+      const batch = studioBatch(25, 'x'.repeat(20));
+      const preview = await batch.preview();
+      expect(preview.status).toBe(400);
+      expect(preview.body.error).toContain('10000');
+      expect(preview.body).not.toHaveProperty('proposalToken');
+      expect(batch.runNowCalls).toHaveLength(0);
+      expect(apiMock.mock.calls.some(([r]) => r.path.includes('/jobs/'))).toBe(false);
+    });
+
+    it('refuses oversized and duplicate batches before producing a proposal', async () => {
+      for (const count of [25, 26]) {
+        const batch = studioBatch(count);
+        if (count === 25) batch.tasks[24].proofId = batch.tasks[0].proofId;
+        const result = await batch.preview();
+        expect(result.status).toBe(400);
+        expect(result.body).not.toHaveProperty('proposalToken');
+        expect(batch.runNowCalls).toHaveLength(0);
+      }
+    });
+
+    it('checks the measured Jobs argument size again with the current OBO actor at confirmation', async () => {
+      const batch = studioBatch();
+      const preview = await batch.preview();
+      expect(preview.status).toBe(200);
+      const previous = apiMock.getMockImplementation()!;
+      apiMock.mockImplementation((req, asUser) =>
+        req.path === '/api/2.0/sql/statements' ? Promise.resolve(sqlOk([['雪'.repeat(128)]])) : previous(req, asUser)
+      );
+      const result = await batch.confirm(preview.body.proposalToken);
+      expect(result.status).toBe(400);
+      expect(result.body.error).toContain('10000');
+      expect(apiMock.mock.calls.some(([r]) => r.path.includes('/jobs/'))).toBe(false);
+    });
+
+    it('rejects malformed and oversized direct benchmark edits before SQL, discovery or dispatch', async () => {
+      const { createDraftLauncher } = await import('@app/server/draft');
+      const launcher = createDraftLauncher(ENV);
+      for (const editsJson of ['{bad', '{"mode":"import_task","tasks":[]}', 'x'.repeat(65537)]) {
+        await expect(
+          launcher.launchDraftBenchmarkTask({} as Request, (_req, fn) => fn(), {
+            changeId: studioChange,
+            editsJson,
+            note: '',
+          })
+        ).rejects.toMatchObject({ status: 400 });
+      }
+      expect(apiMock).not.toHaveBeenCalled();
+    });
+
+    it('coalesces fresh signed confirmations after Jobs queued a proven batch and the reply was lost', async () => {
+      const quick = setupQuickMocks();
+      const fallback = apiMock.getMockImplementation()!;
+      let actor = 'alice@example.com';
+      let release = RELEASE_SHA;
+      const queued = new Map<string, number>();
+      const keys: string[] = [];
+      apiMock.mockImplementation((req, isUser) => {
+        if (req.path === '/api/2.0/sql/statements' && JSON.stringify(req.payload).includes('current_user()')) {
+          expect(isUser).toBe(true);
+          return Promise.resolve(sqlOk([[actor]]));
+        }
+        if (req.path === '/api/2.0/workspace/export' && release !== RELEASE_SHA) {
+          expect(isUser).toBe(true);
+          return Promise.resolve(
+            b64Json({ release, status: 'finished', environment: ENV.target, inputs_digest: INPUTS_SHA })
+          );
+        }
+        if (req.path !== '/api/2.2/jobs/run-now') return fallback(req, isUser);
+        const { idempotency_token: key, job_parameters: params } = req.payload as {
+          idempotency_token: string;
+          job_parameters: Record<string, string>;
+        };
+        expect(isUser).toBe(false);
+        expect(key).toMatch(/^[a-f0-9]{64}$/);
+        expect(params).toMatchObject({ by: actor, action: 'draft_benchmark_task' });
+        expect(params).not.toHaveProperty('idempotency_token');
+        keys.push(key);
+        if (!queued.has(key)) queued.set(key, 9001 + queued.size);
+        if (keys.length === 1) return Promise.reject(new Error('Response lost after queuing'));
+        return Promise.resolve({ run_id: queued.get(key) });
+      });
+      const tasks = ['north', 'south'].map((name, i) => ({
+        stagingId: 'stg-' + String(i + 1).repeat(24),
+        taskRepo: 'studio-forecast-study',
+        taskSlug: name,
+        proofId: 'proof-' + 'f'.repeat(20) + '-' + String(i + 1).repeat(32),
+        overwriteTask: false,
+        suiteName: 'forecast',
+        workType: 'Review ' + name,
+      }));
+      const request = async (batch = tasks, changeId = studioChange, fileDigest = INPUTS_SHA) => {
+        // Each attempt has a new app process, staging cache and signed preview.
+        const stagedTaskStore = new StagedTaskStore();
+        for (const item of batch) {
+          stagedTaskStore.put({
+            stagingId: item.stagingId,
+            userId: actor,
+            stagingUserHash: '2'.repeat(16),
+            catalog: ENV.catalog,
+            target: ENV.target,
+            suggestedRepo: item.taskRepo,
+            suggestedSlug: item.taskSlug,
+            taskName: item.taskRepo + '/' + item.taskSlug,
+            taskChecksum: fileDigest,
+            files: [{ relPath: 'task.toml', bytes: 20, sha256: fileDigest }],
+            filesManifest: { 'task.toml': fileDigest },
+            totalBytes: 20,
+            hasMetricsJson: false,
+            usesFromSessionTemplate: false,
+            volumePrefix: '/synthetic/' + item.stagingId,
+          });
+        }
+        const { invoke } = makeApp(undefined, {
+          stagedTaskStore,
+          taskVolumeReader: {
+            listDir: (path) => Promise.resolve([{ path: path + '/task.toml', name: 'task.toml', isDirectory: false }]),
+            getFile: () => Promise.resolve(null),
+          },
+        });
+        const headers = { 'content-type': 'application/json', 'x-forwarded-email': actor };
+        const preview = await invoke('POST', '/api/cc/draft/quick-preview', {
+          headers: { ...headers, 'x-cc-action': 'draft-quick-preview' },
+          body: {
+            kind: 'draft_benchmark_task',
+            changeId,
+            tasks: batch,
+            note: 'Add proven tasks for study forecast-study revision 7',
+          },
+        });
+        expect(preview.status).toBe(200);
+        return invoke('POST', '/api/cc/draft/quick-confirm', {
+          headers: { ...headers, 'x-cc-action': 'draft-quick-confirm' },
+          body: { proposalToken: preview.body.proposalToken, idempotency_token: 'ignore-me', by: 'ignore-me' },
+        });
+      };
+      expect((await request()).status).toBe(502);
+      expect(queued.size).toBe(1);
+      // Model two clients racing before the queued run is visible to runs/list.
+      for (const batch of [tasks, [...tasks].reverse()]) {
+        const retry = await request(batch);
+        expect(retry.status).toBe(202);
+        expect(retry.body).toMatchObject({ runId: 9001, changeId: studioChange });
+        expect(retry.body).not.toHaveProperty('idempotency_token');
+      }
+      expect(new Set(keys).size).toBe(1);
+      expect(queued.size).toBe(1);
+      for (const changed of [
+        { workType: 'Different' },
+        { proofId: 'new-proof' },
+        { stagingId: 'stg-' + '9'.repeat(24) },
+        { suiteName: 'new-suite' },
+      ]) {
+        expect((await request([{ ...tasks[0], ...changed }, tasks[1]])).status).toBe(202);
+      }
+      expect((await request(tasks, 'chg-batch-' + 'e'.repeat(48))).status).toBe(202);
+      expect((await request(tasks, studioChange, RELEASE_SHA)).status).toBe(202);
+      quick.setDigest('d'.repeat(64));
+      expect((await request()).status).toBe(202);
+      quick.setDigest(INPUTS_SHA);
+      actor = 'other@example.invalid';
+      expect((await request()).status).toBe(202);
+      actor = 'alice@example.com';
+      release = '1'.repeat(64);
+      expect((await request()).status).toBe(202);
+      expect(queued.size).toBe(10);
+    });
 
     it('enforces CSRF, caller identity, OBO-before-SCIM, and SCIM existence on quick-preview', async () => {
       const mock = setupQuickMocks({ scimUsers: ['bob@example.com'] });

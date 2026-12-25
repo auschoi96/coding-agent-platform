@@ -3,6 +3,7 @@
 All fixtures in this file are 100% hand-built synthetic examples (zero content from cap_traces or real user sessions).
 """
 
+import hashlib
 import inspect
 import json
 import re
@@ -1112,6 +1113,31 @@ def test_cap_benchmark_retention_job_is_standalone_daily_and_always_unpaused():
 
 # ---- S6a: --ingest mode, stale _staging sweep, and per-Job permissions ----
 
+_REVIEWER = "reviewer@example.invalid"
+
+
+def _hash(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _turn_json(turn):
+    timestamp = si._parse_dt(turn.get("time"))
+    micros = (timestamp - datetime(1970, 1, 1, tzinfo=timezone.utc)) // timedelta(microseconds=1) if timestamp else None
+    fields = ("client_session_id", "request_id", "time_us", "coding_agent", "agent_version",
+              "destination_model", "prompt", "reply", "tool_calls", "tool_results")
+    record = {name: turn.get(name) for name in fields}
+    record["time_us"] = micros
+    return json.dumps(record, ensure_ascii=False, separators=(",", ":"))
+
+
+def _selection(kind, sid, records):
+    # Model the authorized SQL projection, independent of the worker's verifier.
+    data = [_turn_json(row) if kind == "agent_turns" else json.dumps(row["inputs"]) for row in records]
+    digests = "".join(sorted(map(_hash, data)))
+    revision = _hash("v1|" + kind + "|" + _hash(_REVIEWER) + "|" + digests)
+    return "v1~" + _hash(sid) + "~" + revision
+
+
 class _FakeIngestSpark:
     """In-memory Spark fake supporting agent_turns, session_review, and benchmark_examples SELECT/INSERT.
 
@@ -1140,14 +1166,15 @@ class _FakeIngestSpark:
     def sql(self, query: str, args: dict | None = None):
         params = dict(args or {})
         self.queries.append((query, params))
-        sid = params.get("sid")
+        key = params.get("session_key")
         if "FROM cat.cap_traces.agent_turns" in query:
-            assert "WHERE client_session_id = :sid" in query
-            matched = [_FakeRow(t) for t in self.turns if t.get("client_session_id") == sid]
+            assert f"SELECT {si.SESSION_TURN_JSON} AS snapshot" in query
+            assert "WHERE sha2(client_session_id, 256) = :session_key" in query
+            matched = [_FakeRow({"snapshot": _turn_json(t)}) for t in self.turns if _hash(t["client_session_id"]) == key]
             return type("Res", (), {"collect": lambda _s: matched})()
         if "FROM cat.cap_evals.session_review" in query:
-            assert "WHERE get_json_object(inputs, '$.session_id') = :sid" in query
-            matched = [_FakeRow({"inputs": json.dumps(r["inputs"])}) for r in self.reviews if r["inputs"].get("session_id") == sid]
+            assert "WHERE sha2(get_json_object(inputs, '$.session_id'), 256) = :session_key" in query
+            matched = [_FakeRow({"snapshot": json.dumps(r["inputs"])}) for r in self.reviews if _hash(r["inputs"]["session_id"]) == key]
             return type("Res", (), {"collect": lambda _s: matched[:1]})()
         if query.startswith(f"SELECT 1 FROM {self.examples_table} "):
             assert "WHERE example_id = :example_id AND active = true" in query
@@ -1320,14 +1347,15 @@ def test_ingest_example_agent_turns_and_session_review_query_only_named_session(
         "--example-id=ex-turns",
         "--source-kind=agent_turns",
         "--label=good",
-        "--source-session-id=sess-target",
+        "--source-session-id=" + _selection("agent_turns", "sess-target", turns[:1]),
+        "--created-by=" + _REVIEWER,
         "--turns-view=cat.cap_traces.agent_turns",
     ])
     s1 = json.loads(capsys.readouterr().out)
     assert s1["example_id"] == "ex-turns" and s1["step_count"] == 2
     assert unrelated.exists(), "A workspace import must not delete someone else's staged upload"
     query, params = next(q for q in spark.queries if "FROM cat.cap_traces.agent_turns" in q[0])
-    assert "ORDER BY time, request_id" in query and params == {"sid": "sess-target"}
+    assert "ORDER BY time, request_id" in query and params == {"session_key": _hash("sess-target")}
     assert spark.conf_calls == [("spark.sql.session.timeZone", "UTC")]
     stored = (vol / "ex-turns" / "trajectory.json").read_text(encoding="utf-8")
     assert "UNRELATED SECRET PROMPT" not in stored
@@ -1338,7 +1366,8 @@ def test_ingest_example_agent_turns_and_session_review_query_only_named_session(
         example_id="ex-review",
         source_kind="session_review",
         label="partly",
-        source_session_id="rev-42",
+        source_session_id=_selection("session_review", "rev-42", reviews),
+        created_by=_REVIEWER,
         spark=spark,
         table=spark.examples_table,
         staging_volume=inbox,
@@ -1351,19 +1380,108 @@ def test_ingest_example_agent_turns_and_session_review_query_only_named_session(
         ("agent_turns", "sess-target"), ("session_review", "rev-42"),
     ]
     query, params = next(q for q in spark.queries if "FROM cat.cap_evals.session_review" in q[0])
-    assert params == {"sid": "rev-42"}
+    assert params == {"session_key": _hash("rev-42")}
     assert "ORDER BY try_cast(get_json_object(inputs, '$.last_request_at') AS TIMESTAMP) DESC NULLS LAST" in query
     assert "try_cast(get_json_object(inputs, '$.queued_at') AS TIMESTAMP) DESC NULLS LAST, sha2(inputs, 256) ASC LIMIT 1" in query
 
     # Missing session does NOT echo raw session_id into error message; invalid table / empty sid refused.
     secret_sid = "sensitive-sid-999"
     with pytest.raises(ValueError) as exc_info:
-        si.ingest_example(vol, example_id="ex-miss", source_kind="agent_turns", label="good", source_session_id=secret_sid, spark=spark, turns_view="cat.cap_traces.agent_turns")
+        si.ingest_example(vol, example_id="ex-miss", source_kind="agent_turns", label="good",
+                          source_session_id=_selection("agent_turns", secret_sid, turns[:1]), created_by=_REVIEWER,
+                          spark=spark, turns_view="cat.cap_traces.agent_turns")
     assert secret_sid not in str(exc_info.value)
     with pytest.raises(ValueError, match="plain three-part identifier"):
         si.ingest_example(vol, example_id="ex-bad-tbl", source_kind="agent_turns", label="good", source_session_id="x", spark=spark, turns_view="a.b; DROP")
     with pytest.raises(ValueError, match="source_session_id"):
         si.ingest_example(vol, example_id="ex-no-sid", source_kind="agent_turns", label="good", source_session_id="", spark=spark, turns_view="cat.cap_traces.agent_turns")
+
+
+@pytest.mark.parametrize("relative", [
+    "docs/quickstart.md", ".agents/skills/kit-admin/evals.md", ".agents/skills/kit-admin/evals-reference.md",
+])
+def test_workspace_intake_guidance_requires_fresh_review_on_upgrade(relative):
+    text = (REPO_ROOT / relative).read_text()
+    assert "source_session_id=<session_id>" not in text
+    assert "Pick from workspace" in text and "random example ID" in text
+    assert "bare" in text and "source_session_id" in text and "rolling upgrade" in text.lower()
+    assert "select again" in text or "select the session again" in text or "fresh selection" in text
+
+
+def test_turn_projection_matches_the_authorized_sql_exactly():
+    source = (REPO_ROOT / "bundles/admin/app/server/benchmarks.ts").read_text()
+    projection = source.split("export const SESSION_TURN_JSON =", 1)[1].split(";", 1)[0]
+    assert "".join(re.findall(r'"([^"]+)"', projection)) == si.SESSION_TURN_JSON
+    for field in ("client_session_id", "request_id", "coding_agent", "agent_version", "destination_model",
+                  "prompt", "reply", "tool_calls", "tool_results"):
+        assert f"'{field}', {field}" in si.SESSION_TURN_JSON
+    assert "'time_us', unix_micros(time)" in si.SESSION_TURN_JSON
+
+
+@pytest.mark.parametrize("kind", ["agent_turns", "session_review"])
+@pytest.mark.parametrize("drift", ["added", "replace", "missing", "actor", "legacy", "corrupt", "unreadable"])
+def test_workspace_consent_refuses_drift_before_any_write(tmp_path, monkeypatch, kind, drift):
+    sid = "synthetic:private/session"
+    turn = {"client_session_id": sid, "request_id": "r1", "time": "2026-11-28T12:00:00.000001Z",
+            "coding_agent": "codex", "prompt": "Reviewed", "reply": "Done", "tool_results": []}
+    snapshot = {"inputs": {"session_id": sid, "transcript": [turn], "last_request_at": turn["time"]}}
+    reference = _selection(kind, sid, [turn] if kind == "agent_turns" else [snapshot])
+    assert sid not in reference
+    spark = _FakeIngestSpark(turns=[turn], reviews=[snapshot])
+    caller = _REVIEWER
+    if drift == "added":
+        # A late turn may even sort before the reviewed last request.
+        extra = {**turn, "request_id": "r0", "prompt": "private-new-content"}
+        spark.turns.insert(0, extra)
+        spark.reviews.insert(0, {"inputs": {**snapshot["inputs"], "transcript": [extra, turn]}})
+    elif drift == "replace":
+        # Exactly the same session ID, request ID, timestamp, count, harness and model.
+        turn["tool_results"] = [{"id": "tool", "response": "private-new-content"}]
+    elif drift == "missing":
+        spark.turns.clear()
+        spark.reviews.clear()
+    elif drift == "actor":
+        caller = "other@example.invalid"
+    elif drift == "legacy":
+        reference = sid
+    elif drift == "corrupt":
+        reference = reference[:-1]
+    else:
+        original = spark.sql
+
+        def unavailable(query, args):
+            if " AS snapshot " in query:
+                raise RuntimeError(f"private-new-content {sid}")
+            return original(query, args)
+
+        spark.sql = unavailable
+    monkeypatch.setattr(si, "save_example", lambda *a, **kw: pytest.fail("drift reached storage"))
+    with pytest.raises(ValueError) as error:
+        si.ingest_example(tmp_path, example_id="blocked", source_kind=kind, label="good", created_by=caller,
+                          source_session_id=reference, spark=spark, table=spark.examples_table,
+                          turns_view="cat.cap_traces.agent_turns", session_review_table="cat.cap_evals.session_review")
+    assert sid not in str(error.value) and "private-new-content" not in str(error.value)
+    assert not spark.examples and not list(tmp_path.iterdir())
+    assert all(query.startswith("SELECT ") for query, _ in spark.queries)
+
+
+def test_worker_converts_only_the_single_read_it_verified(tmp_path):
+    sid = "synthetic-session"
+    turns = [
+        {"client_session_id": sid, "request_id": "r1", "time": "2026-11-28T12:00:00.123456Z", "prompt": "First ✓"},
+        {"client_session_id": sid, "request_id": "r2", "time": "2026-11-28T12:00:01Z", "reply": "Done."},
+    ]
+    spark = _FakeIngestSpark(turns=turns)
+    # The warehouse aggregate must not depend on partition order.
+    reference = _selection("agent_turns", sid, list(reversed(turns)))
+    si.ingest_example(tmp_path, example_id="accepted", source_kind="agent_turns", label="good", created_by=_REVIEWER,
+                      source_session_id=reference, spark=spark, table=spark.examples_table,
+                      turns_view="cat.cap_traces.agent_turns")
+    assert len([q for q, _ in spark.queries if "agent_turns" in q]) == 1
+    assert spark.examples[0]["source_session_id"] == sid
+    steps = json.loads((tmp_path / "accepted/trajectory.json").read_bytes())["steps"]
+    assert [step["message"] for step in steps] == ["First ✓", "Done."]
+    assert ".123456" in steps[0]["timestamp"]
 
 
 def test_ingest_staging_symlink_regular_file_and_size_limit_refused(tmp_path):

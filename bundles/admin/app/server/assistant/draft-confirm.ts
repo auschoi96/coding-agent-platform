@@ -8,6 +8,7 @@
 // - Constant-time HMAC verification via crypto.timingSafeEqual.
 
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { z } from 'zod';
 import {
   ASSISTANT_DRAFT_ACTIONS,
   SKILL_UC_PUBLISH_NOTICE,
@@ -18,7 +19,16 @@ import {
   type PreviousSkillVersionDiff,
   type SkillOverlayFilePreview,
 } from '../../shared/assistant-types';
-import { MAX_EDITS_BYTES, MAX_SKILL_FILE_BYTES, MAX_SKILL_TOTAL_BYTES, SHA256_RE, sha256Hex } from '../input-edits';
+import { BENCHMARK_SAFE_ID_RE, MAX_BATCH_IMPORT_TASKS } from '../../shared/benchmark-types';
+import {
+  MAX_EDITS_BYTES,
+  MAX_SKILL_FILE_BYTES,
+  MAX_SKILL_TOTAL_BYTES,
+  SHA256_RE,
+  STAGING_ID_RE,
+  parseJsonStrict,
+  sha256Hex,
+} from '../input-edits';
 
 export const DRAFT_PROPOSAL_TTL_MS = 10 * 60 * 1000;
 export const DRAFT_EXPIRED_ERROR = 'Draft confirmation expired — ask the assistant to propose it again';
@@ -31,6 +41,98 @@ export const DRAFT_FALLBACK_ACK_REQUIRED_ERROR =
 
 export const VALID_ACTIONS: ReadonlySet<string> = new Set<AssistantDraftAction>(ASSISTANT_DRAFT_ACTIONS);
 const VALID_EDIT_OPS: ReadonlySet<string> = new Set<InputEditOpName>(['add', 'set', 'delete', 'add_unique', 'remove']);
+
+// The worker's 64 KiB parser limit is larger than the Jobs argument budget.
+// Measure the object we send, including the escaping of the nested JSON string.
+export const BENCHMARK_JOB_BYTES = 10_000;
+export function benchmarkJobParameters(
+  changeId: string,
+  editsJson: string,
+  note: string,
+  by: string,
+  baseRelease: string,
+  installedDigest: string
+) {
+  const params = {
+    action: 'draft_benchmark_task',
+    change_id: changeId,
+    base_release: baseRelease,
+    installed_digest: installedDigest,
+    edits_json: editsJson,
+    note,
+    by,
+  };
+  return Buffer.byteLength(JSON.stringify(params), 'utf8') <= BENCHMARK_JOB_BYTES ? params : null;
+}
+
+// Only a proven compact import batch can exceed the ordinary edit limit.
+// Validate the actual bytes on both sides of the signature. A display label
+// or a caller-supplied count alone cannot select this exception.
+const taskId = z.string().regex(BENCHMARK_SAFE_ID_RE);
+const compactBatch = z.strictObject({
+  mode: z.literal('import_task'),
+  staging_user_hash: z.string().regex(/^[a-f0-9]{16,64}$/),
+  tasks: z
+    .array(
+      z.strictObject({
+        staging_id: z.string().regex(STAGING_ID_RE),
+        task_repo: taskId,
+        task_slug: taskId,
+        proof_id: taskId,
+        manifest_digest: z.string().regex(SHA256_RE),
+        overwrite_task: z.literal(false),
+        suite_name: taskId,
+        work_type: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/),
+      })
+    )
+    .min(1)
+    .max(MAX_BATCH_IMPORT_TASKS),
+});
+
+export function isCompactBenchmarkBatch(value: unknown, params?: Record<string, unknown>): boolean {
+  const batch = compactBatch.safeParse(value);
+  if (!batch.success) return false;
+  const { tasks } = batch.data;
+  const count = tasks.length;
+  if (
+    params &&
+    (params.mode !== 'import_task' ||
+      params.batchTaskCount !== count ||
+      params.taskRepo !== tasks[0].task_repo ||
+      params.taskSlug !== tasks[0].task_slug ||
+      params.suiteName !== tasks[0].suite_name)
+  )
+    return false;
+  return (
+    tasks.every((t) => t.task_repo === tasks[0].task_repo && t.suite_name === tasks[0].suite_name) &&
+    new Set(tasks.map((t) => t.task_slug)).size === count &&
+    new Set(tasks.map((t) => t.staging_id)).size === count &&
+    new Set(tasks.map((t) => t.proof_id)).size === count
+  );
+}
+
+function fitsDraftEdits(action: AssistantDraftAction, editsJson: string, params: Record<string, unknown>) {
+  const bytes = Buffer.byteLength(editsJson, 'utf8');
+  if (action !== 'draft_benchmark_task') return bytes <= MAX_EDITS_BYTES;
+  if (bytes > BENCHMARK_JOB_BYTES) return false;
+  try {
+    const parsed = parseJsonStrict(editsJson, 'editsJson');
+    if (!isPlainObject(parsed) || (parsed.mode !== 'import_task' && parsed.mode !== 'remove_task')) return false;
+    if (bytes > MAX_EDITS_BYTES) return isCompactBenchmarkBatch(parsed, params);
+    if ('tasks' in parsed || 'batchTaskCount' in params) {
+      return (
+        parsed.mode === 'import_task' &&
+        Array.isArray(parsed.tasks) &&
+        parsed.tasks.length > 0 &&
+        parsed.tasks.length <= MAX_BATCH_IMPORT_TASKS &&
+        parsed.tasks.length === params.batchTaskCount
+      );
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 function isInputEditAction(action: AssistantDraftAction): boolean {
   return (
@@ -272,7 +374,7 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
 
   if (raw.editsJson !== undefined) {
     if (typeof raw.editsJson !== 'string' || !raw.editsJson.trim()) return null;
-    if (Buffer.byteLength(raw.editsJson, 'utf8') > MAX_EDITS_BYTES) return null;
+    if (!fitsDraftEdits(action, raw.editsJson, raw.params)) return null;
     editsJson = raw.editsJson;
   }
   if (raw.installedDigest !== undefined) {
@@ -345,6 +447,18 @@ function parseSignedPayload(raw: unknown): SignedPayload | null {
     if (requiresInstalledDigest(action) && !installedDigest) {
       return null;
     }
+    if (
+      action === 'draft_benchmark_task' &&
+      !benchmarkJobParameters(
+        raw.changeId,
+        editsJson,
+        typeof raw.params.note === 'string' ? raw.params.note : '',
+        raw.userId,
+        baseRelease,
+        installedDigest
+      )
+    )
+      return null;
     if (kitYamlHasComments === undefined) {
       return null;
     }
@@ -425,7 +539,8 @@ export class DraftConfirmStore {
       if (typeof input.editsJson !== 'string' || !input.editsJson.trim()) {
         throw new Error(`editsJson is required to sign a ${input.action} proposal`);
       }
-      if (Buffer.byteLength(input.editsJson, 'utf8') > MAX_EDITS_BYTES) {
+      if (!fitsDraftEdits(input.action, input.editsJson, input.params)) {
+        if (input.action === 'draft_benchmark_task') throw new Error('Invalid or oversized benchmark task editsJson');
         throw new Error(`editsJson exceeds maximum size of ${MAX_EDITS_BYTES} bytes`);
       }
       if (typeof input.baseRelease !== 'string' || !SHA256_RE.test(input.baseRelease)) {
@@ -440,6 +555,18 @@ export class DraftConfirmStore {
       if (input.installedDigest !== '' && !SHA256_RE.test(input.installedDigest)) {
         throw new Error(`installedDigest must be a 64-char SHA-256 or empty string for ${input.action}`);
       }
+      if (
+        input.action === 'draft_benchmark_task' &&
+        !benchmarkJobParameters(
+          input.changeId,
+          input.editsJson,
+          typeof input.params.note === 'string' ? input.params.note : '',
+          input.userId,
+          input.baseRelease,
+          input.installedDigest
+        )
+      )
+        throw new Error(`Benchmark Job parameters exceed ${BENCHMARK_JOB_BYTES} bytes`);
       if (!Array.isArray(input.diffLines) || input.diffLines.length === 0) {
         throw new Error(`non-empty diffLines are required to sign a ${input.action} proposal`);
       }

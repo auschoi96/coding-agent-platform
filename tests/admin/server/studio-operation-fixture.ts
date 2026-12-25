@@ -13,9 +13,12 @@ import type {
   StudioExperienceResponse,
   StudioOperation,
   StudioOperationCommand,
+  StudioOperationEventsResponse,
   StudioOperationProgress,
   StudioOperationResponse,
+  StudioPreparationBatch,
 } from '@app/shared/studio-operations';
+import type { StudySpecRevision } from '@app/shared/study-types';
 
 export const user = 'owner@example.invalid';
 export const env = {
@@ -30,6 +33,31 @@ export const env = {
 export const id = 'example-study';
 export const secret = 'untrusted upstream message';
 export const prepare = { revision: 4, command: { kind: 'prepare' } };
+export const background = { checkpoint: true, background: true };
+export function prepareBatch(
+  study: StudySpecRevision,
+  taskSlugs: string[],
+  now: number,
+  resume?: StudioOperation,
+  changes?: Partial<StudioPreparationBatch>
+) {
+  const batch: StudioPreparationBatch = {
+    criteriaDigest: study.value_card_digest!,
+    maxDrafts: taskSlugs.length,
+    maxRepairs: 0,
+    expiresAt: new Date(now + 30 * 60_000).toISOString(),
+    acceptUnknownCost: true,
+    continueAfterDisconnect: true,
+    ...(resume && { resumeVersion: resume.version }),
+    ...changes,
+  };
+  return {
+    revision: study.revision_num,
+    checkpoint: 1 as const,
+    command: { kind: 'prepare' as const, taskSlugs, batch },
+    ...(resume && { resumeFrom: resume.operationId }),
+  };
+}
 export function resumePreparation(operation: StudioOperation, taskSlugs = operation.remainingTaskSlugs) {
   if (!taskSlugs?.length) throw new Error('Expected an explicit preparation selection.');
   return { revision: operation.revision, command: { kind: 'prepare', taskSlugs }, resumeFrom: operation.operationId };
@@ -52,6 +80,8 @@ type Options = {
   disconnected?: boolean;
   background?: boolean;
   checkpoint?: boolean;
+  forwardedUser?: string;
+  delegated?: boolean;
 };
 export function latch() {
   let release!: () => void;
@@ -89,7 +119,9 @@ export function fixture(defaultCheckpoint = false) {
     goal: 'Calculate the account total.',
     lose: 0,
     badDigest: false,
+    byo: false,
     unresolvedRule: false,
+    suite: 'envs/prod/suites/' + id + '.yaml',
   };
   const files = new Map<string, Buffer>();
   const directories = new Set<string>();
@@ -109,6 +141,19 @@ export function fixture(defaultCheckpoint = false) {
   const findStudioProof = vi.fn<NonNullable<StudioOperationsDeps['findStudioProof']>>().mockResolvedValue(null);
   const deps: StudioOperationsDeps = {
     findStudioProof,
+    installedSuites: ({ studioInventory }) => {
+      access();
+      return Promise.resolve({
+        studioInventory,
+        activeEvalSuite: 'suites/calibrated.yaml',
+        installInputsDigest: 'c'.repeat(64),
+        installRelease: 'd'.repeat(64),
+        suites: [],
+        customTasks: [],
+        problem: null,
+        proofQueryError: null,
+      });
+    },
     now: () => state.now,
     execute: (arg) => {
       if (context.getStore()) throw new Error('execute must control its own OBO context');
@@ -159,14 +204,14 @@ export function fixture(defaultCheckpoint = false) {
         '5',
         user,
         '',
-        '{}',
+        state.byo ? '{"subject_kind":"byo_agent_runtime"}' : '{}',
         '',
         JSON.stringify(card),
         state.badDigest ? '' : computeValueCardDigest(card),
         '',
         '',
         JSON.stringify(metrics),
-        JSON.stringify(claims_matrix),
+        JSON.stringify({ ...claims_matrix, suite_name: state.suite || null }),
         JSON.stringify(environment),
         '',
         '',
@@ -224,7 +269,11 @@ export function fixture(defaultCheckpoint = false) {
       deps
     );
     return async function dispatch<T = StudioOperationResponse>(url: string, body?: unknown, options: Options = {}) {
-      const headers: Record<string, string> = { 'x-cap-request': options.csrf ?? '1' };
+      const headers: Record<string, string> = {
+        'x-cap-request': options.csrf ?? '1',
+        'x-forwarded-email': options.forwardedUser ?? user,
+        ...(options.delegated !== false && { 'x-forwarded-access-token': 'synthetic-obo-header' }),
+      };
       if (options.background) headers.prefer = 'respond-async';
       if (body !== undefined && (options.checkpoint ?? defaultCheckpoint)) headers['x-cap-checkpoint'] = '1';
       const req: Partial<Request> = {
@@ -259,6 +308,20 @@ export function fixture(defaultCheckpoint = false) {
     };
   }
   const dispatch = register();
+  async function runBatch(request: ReturnType<typeof prepareBatch>) {
+    const accepted = await register()('operations', request, background);
+    expect(accepted.code).toBe(202);
+    const op = accepted.body.operation.operationId;
+    return vi.waitFor(
+      async () => {
+        const page = await register()<StudioOperationEventsResponse>('operations/:op/events', undefined, { op });
+        expect(page.code).toBe(200);
+        expect(page.body.operation.status).not.toBe('running');
+        return page.body.operation;
+      },
+      { interval: 10, timeout: 3000 }
+    );
+  }
   // Write pre-checkpoint history directly. New POSTs must always use the current protocol.
   async function seedOperation(
     progress: StudioOperationProgress[],
@@ -298,6 +361,7 @@ export function fixture(defaultCheckpoint = false) {
   }
   return {
     register,
+    runBatch,
     deps,
     seedOperation,
     state,

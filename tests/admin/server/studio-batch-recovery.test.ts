@@ -7,7 +7,12 @@ import { stagingUserHashOf } from '@app/server/skills-staging';
 import { computeValueCardDigest } from '@app/server/studies';
 import { digest } from '@app/server/studio-journal';
 import { studioPreparation } from '@app/server/studio-preparation';
-import { studioProofId, type CheckFailedStudioProof, type ProveForStudio } from '@app/server/studio-proof';
+import {
+  ProofNotStarted,
+  studioProofId,
+  type CheckFailedStudioProof,
+  type ProveForStudio,
+} from '@app/server/studio-proof';
 import {
   generateTaskStagingId,
   type makeDefaultTaskVolumePutter,
@@ -25,7 +30,7 @@ import type {
   StudioTaskReference,
 } from '@app/shared/studio-operations';
 import { STUDY_SPECS_EXPLICIT_COLUMNS } from '@app/shared/study-types';
-import { env, fixture, id, latch, prepare, ref, user } from './studio-operation-fixture';
+import { background, env, fixture, id, latch, prepare, prepareBatch, ref, user } from './studio-operation-fixture';
 
 const slugs = Array.from({ length: 14 }, (_, i) => 'case-' + String(i + 1).padStart(2, '0'));
 const checkpoint = { checkpoint: true };
@@ -132,6 +137,7 @@ async function setup(cases = slugs) {
   return {
     ...f,
     view,
+    study,
     proposal,
     draft,
     drafted,
@@ -197,6 +203,302 @@ it('records the full selection before acknowledging a background request and pau
       ]);
     });
     expect(drafted()).toEqual([slugs[0]]);
+  } finally {
+    finish.release();
+  }
+});
+
+it('runs a single reviewed 14-case selection sequentially with both clients closed and stops before proof', async () => {
+  const f = await setup();
+  const request = prepareBatch(f.study, [...slugs].reverse(), f.state.now);
+  const release = latch();
+  const fifth = latch();
+  let inFlight = 0;
+  let peak = 0;
+  f.draft.mockImplementation(async (_req, _studyId, _revision, slug) => {
+    peak = Math.max(peak, ++inFlight);
+    if (slug === slugs[4]) {
+      fifth.release();
+      await release.wait;
+    }
+    inFlight--;
+    return f.proposal(slug);
+  });
+  try {
+    const accepted = await f.register()('operations', request, background);
+    expect(accepted).toMatchObject({
+      code: 202,
+      body: {
+        replayed: false,
+        operation: {
+          status: 'running',
+          version: 1,
+          tasks: [],
+          remainingTaskSlugs: slugs,
+          batch: { ...request.command.batch, taskSlugs: slugs, draftIntents: 0, repairIntents: 0 },
+        },
+      },
+    });
+    await fifth.wait;
+    expect(f.drafted()).toEqual(slugs.slice(0, 5));
+    expect(f.staged.size).toBe(4 * f.proposal(slugs[0]).files.length);
+    release.release();
+    // No GET, continuation POST or other source of authority after acceptance.
+    await vi.waitFor(() => expect(f.files.size).toBe(44), { timeout: 4000 });
+    const [op] = (await f.view()).operations;
+    expect(op).toMatchObject({
+      operationId: accepted.body.operation.operationId,
+      status: 'ready',
+      version: 44,
+      remainingTaskSlugs: [],
+      batch: { taskSlugs: slugs, draftIntents: 14, repairIntents: 0 },
+    });
+    expect(op.tasks.map((t) => t.taskSlug)).toEqual(slugs);
+    expect(new Set(op.tasks.map((t) => t.stagingId)).size).toBe(14);
+    expect(f.drafted()).toEqual(slugs);
+    expect(peak).toBe(1);
+    expect(new Set(f.draft.mock.calls.map(([req]) => req)).size).toBe(1);
+    const read = f.register();
+    const page = (after: string) =>
+      read<StudioOperationEventsResponse>('operations/:op/events', undefined, { op: op.operationId, after });
+    expect((await page('0')).body).toMatchObject({ nextCursor: 32, hasMore: true });
+    expect((await page('32')).body).toMatchObject({ nextCursor: 44, hasMore: false });
+    const replay = await read('operations', prepareBatch(f.study, slugs, f.state.now), background);
+    expect(replay).toEqual({ code: 200, body: { operation: op, replayed: true } });
+    expect(f.calls).toEqual([op.operationId]);
+    expect(f.submitProof).not.toHaveBeenCalled();
+    for (const bytes of f.files.values()) {
+      expect(bytes.toString()).not.toMatch(/synthetic-obo-header|owner@example|instruction\.md|test_sum|total\.txt/);
+    }
+  } finally {
+    release.release();
+  }
+});
+
+it('fits a full governed import with one repair per case and refuses a larger batch before any charge', async () => {
+  const names = Array.from({ length: 26 }, (_, i) => 'case-' + String(i + 1).padStart(2, '0'));
+  const f = await setup(names);
+  expect((await f.register()('operations', prepareBatch(f.study, names, f.state.now), background)).code).toBe(400);
+  expect(f.drafted()).toEqual([]);
+  expect(f.files.size).toBe(0);
+  const selected = names.slice(0, 25);
+  f.draft.mockImplementation((_req, _studyId, _revision, slug, _signal, repair) =>
+    repair
+      ? Promise.resolve(f.proposal(slug))
+      : Promise.reject(Object.assign(new Error('invalid'), { repairableDraft: true }))
+  );
+  const op = await f.runBatch(prepareBatch(f.study, selected, f.state.now, undefined, { maxRepairs: 25 }));
+  expect(op).toMatchObject({ status: 'ready', version: 102, batch: { draftIntents: 25, repairIntents: 25 } });
+  expect(f.drafted()).toEqual(selected.flatMap((name) => [name, name]));
+  expect(op.tasks.map((task) => task.taskSlug)).toEqual(selected);
+  expect(f.submitProof).not.toHaveBeenCalled();
+});
+
+it('loses the client and worker after five receipts, then admits one fresh authorization for the other nine', async () => {
+  const f = await setup();
+  const request = prepareBatch(f.study, slugs, f.state.now);
+  const failed = slugs[7];
+  f.draft.mockImplementation((_req, _id, _revision, slug) => {
+    const proposal = f.proposal(slug);
+    if (slug === failed)
+      proposal.files.find((file) => file.path === solvePath)!.content = '#!/bin/bash\necho 4 > total.txt\n';
+    return Promise.resolve(proposal);
+  });
+  const saved = latch();
+  const stalled = latch();
+  const put = f.deps.putVolumeFile!;
+  f.deps.putVolumeFile = async (...args) => {
+    await put(...args);
+    if (f.files.size === 16) {
+      saved.release();
+      await stalled.wait;
+    }
+  };
+  try {
+    const accepted = await f.register()('operations', request, { ...background, disconnected: true });
+    expect(accepted).toEqual({ code: 202, body: undefined });
+    await saved.wait;
+    expect(f.drafted()).toEqual(slugs.slice(0, 5));
+    const fresh = f.register();
+    const post = (input: ReturnType<typeof prepareBatch>) => fresh('operations', input, background);
+    const [running] = (await f.view()).operations;
+    const remaining = slugs.slice(5);
+    expect(running).toMatchObject({ status: 'running', version: 16, remainingTaskSlugs: remaining });
+    expect((await post(prepareBatch(f.study, remaining, f.state.now, running))).code).toBe(409);
+    f.state.now += leaseMs + 1;
+    const [expired] = (await f.view()).operations;
+    expect(expired).toMatchObject({ status: 'reconcile', tasks: running.tasks, remainingTaskSlugs: remaining });
+    expect((await post(request)).body).toEqual({ replayed: true, operation: expired });
+    const resume = prepareBatch(f.study, remaining, f.state.now, expired);
+    expect((await post(prepareBatch(f.study, slugs, f.state.now, expired))).code).toBe(409);
+    expect((await post(prepareBatch(f.study, remaining, f.state.now))).code).toBe(409);
+    expect((await post(prepareBatch(f.study, remaining, f.state.now, expired, { resumeVersion: 15 }))).code).toBe(409);
+    // The resume must re-read all five actual packages, including the last one.
+    const path = savedPath(expired.tasks[4].stagingId, 'solution/solve.sh');
+    const bytes = f.staged.get(path)!;
+    f.staged.set(path, Buffer.from('unexpected edit'));
+    expect((await post(resume)).code).toBe(409);
+    f.staged.set(path, bytes);
+    const uploads = new Map(f.staged);
+    expect(f.files.size).toBe(16);
+    expect(f.draft).toHaveBeenCalledTimes(5);
+
+    const responses = await Promise.all([post(resume), f.register()('operations', resume, background)]);
+    expect(responses.map((r) => r.code).sort()).toEqual([200, 202]);
+    expect(responses.map((r) => r.body.replayed).sort()).toEqual([false, true]);
+    expect(new Set(responses.map((r) => r.body.operation.operationId)).size).toBe(1);
+    // Even if the old process returns after takeover, it must not dispatch.
+    stalled.release();
+    await vi.waitFor(() => expect(f.files.size).toBe(45), { timeout: 4000 });
+    const [finished, earlier] = (await f.view()).operations;
+    expect(earlier).toEqual(expired);
+    expect(finished).toMatchObject({
+      status: 'ready',
+      remainingTaskSlugs: [],
+      batch: { taskSlugs: remaining, draftIntents: 9, resumeVersion: expired.version },
+    });
+    const tasks = [...earlier.tasks, ...finished.tasks];
+    expect(tasks.map((t) => t.taskSlug)).toEqual(slugs);
+    expect((await post(resume)).body).toEqual({ replayed: true, operation: finished });
+    expect(f.drafted()).toEqual(slugs);
+    expect(f.draft.mock.calls[4][0]).not.toBe(f.draft.mock.calls[5][0]);
+    expect(new Set(f.draft.mock.calls.map(([req]) => req)).size).toBe(2);
+    for (const [key, value] of uploads) expect(f.staged.get(key)).toEqual(value);
+    expect(f.submitProof).not.toHaveBeenCalled();
+
+    // Proof and correction each require their own explicit request. Keep all
+    // thirteen successful proofs, including the cases saved before restart.
+    const first = (await fresh('operations', prove(tasks))).body.operation;
+    expect(first.status).toBe('submitted');
+    const proof = first.tasks.find((t) => t.taskSlug === failed)!;
+    f.checkFailedStudioProof.mockImplementation((_req, receipt) => Promise.resolve(isDeepStrictEqual(receipt, proof)));
+    const correction = await f.register()('corrections', { revision: first.revision, proof, edits: [fix] });
+    expect(correction.body.operation).toMatchObject({ status: 'ready', corrects: proof });
+    const [copy] = correction.body.operation.tasks;
+    expect(copy.taskChecksum).not.toBe(proof.taskChecksum);
+    expect(f.submitProof).toHaveBeenCalledTimes(14);
+    const corrected = await f.register()('operations', prove([copy]));
+    expect(corrected.body.operation).toMatchObject({ status: 'submitted', tasks: [copy] });
+    expect(f.submitProof).toHaveBeenCalledTimes(15);
+    expect(f.drafted()).toEqual(slugs);
+    expect((await f.view()).operations[2]).toEqual(first);
+  } finally {
+    stalled.release();
+  }
+});
+
+it('stops a 14-case batch when delegated access expires and reauthorizes only unsaved cases', async () => {
+  const f = await setup();
+  f.draft.mockImplementation((_req, _studyId, _revision, slug) =>
+    slug === slugs[5]
+      ? Promise.reject(Object.assign(new Error('Sign in to continue.'), { status: 401 }))
+      : Promise.resolve(f.proposal(slug))
+  );
+  const request = prepareBatch(f.study, slugs, f.state.now);
+  const stopped = await f.runBatch(request);
+  expect(stopped).toMatchObject({
+    status: 'failed',
+    batch: { draftIntents: 6 },
+    remainingTaskSlugs: slugs.slice(5),
+    failures: [{ taskSlug: slugs[5], category: 'authorization' }],
+  });
+  expect(stopped.tasks.map((task) => task.taskSlug)).toEqual(slugs.slice(0, 5));
+  const writes = f.files.size;
+  const post = f.register();
+  const resume = prepareBatch(f.study, slugs.slice(5), f.state.now, stopped);
+  expect((await post('operations', request, background)).body.replayed).toBe(true);
+  expect((await post('operations', resume, { ...background, delegated: false })).code).toBe(401);
+  f.state.allowed = false;
+  expect((await post('operations', resume, background)).code).toBe(403);
+  f.state.allowed = true;
+  expect((await f.view()).unstartedDrafts).toEqual(slugs.slice(6));
+  expect(f.drafted()).toEqual(slugs.slice(0, 6));
+  expect(f.files.size).toBe(writes);
+  f.draft.mockImplementation((_req, _studyId, _revision, slug) => Promise.resolve(f.proposal(slug)));
+  const finished = await f.runBatch(resume);
+  expect(finished.status).toBe('ready');
+  expect([...stopped.tasks, ...finished.tasks].map((t) => t.taskSlug)).toEqual(slugs);
+  expect(f.drafted()).toEqual([...slugs.slice(0, 6), ...slugs.slice(5)]);
+  expect(f.draft.mock.calls[5][0]).not.toBe(f.draft.mock.calls[6][0]);
+  expect(f.submitProof).not.toHaveBeenCalled();
+});
+
+it.each(['preparing', 'repairing', 'staging'])(
+  'honors cross-process cancellation while saving %s intent',
+  async (phase) => {
+    const names = slugs.slice(0, 2);
+    const f = await setup(names);
+    const saved = latch();
+    const release = latch();
+    const put = f.deps.putVolumeFile!;
+    const version = phase === 'preparing' ? 2 : 3;
+    f.deps.putVolumeFile = async (...args) => {
+      await put(...args);
+      if (f.files.size === version) {
+        saved.release();
+        await release.wait;
+      }
+    };
+    if (phase === 'repairing')
+      f.draft.mockRejectedValueOnce(Object.assign(new Error('not valid'), { repairableDraft: true }));
+    const request = prepareBatch(f.study, names, f.state.now, undefined, { maxRepairs: 1 });
+    try {
+      const { operation } = (await f.register()('operations', request, background)).body;
+      await saved.wait;
+      const other = f.register();
+      const [running] = (await f.view()).operations;
+      expect(running.latestEvent.phase).toBe(phase);
+      const cancel = (version: number) =>
+        other('operations/:op/cancel', { revision: operation.revision, version }, { op: operation.operationId });
+      expect((await cancel(version - 1)).code).toBe(409);
+      const cancelled = (await cancel(version)).body.operation;
+      expect(cancelled.status).toBe('cancelled');
+      release.release();
+      await Promise.allSettled([f.execute.mock.results[0].value]);
+      expect((await f.view()).operations).toEqual([cancelled]);
+      expect((await other('operations', request, background)).body).toEqual({ operation: cancelled, replayed: true });
+      expect(f.drafted()).toEqual(phase === 'preparing' ? [] : [names[0]]);
+      expect(f.put).not.toHaveBeenCalled();
+    } finally {
+      release.release();
+    }
+  }
+);
+
+it('keeps a late, checksum-verified receipt after cancellation without dispatching the next case', async () => {
+  const names = slugs.slice(0, 2);
+  const f = await setup(names);
+  const sent = latch();
+  const finish = latch();
+  const upload = f.put.getMockImplementation()!;
+  f.put.mockImplementation(async (...args) => {
+    await upload(...args);
+    if (f.staged.size === f.proposal(names[0]).files.length) {
+      sent.release();
+      await finish.wait;
+    }
+  });
+  try {
+    await f.register()('operations', prepareBatch(f.study, names, f.state.now), background);
+    await sent.wait;
+    const [running] = (await f.view()).operations;
+    const cancelled = await f.register()(
+      'operations/:op/cancel',
+      { revision: running.revision, version: running.version },
+      { op: running.operationId }
+    );
+    expect(cancelled.body.operation.status).toBe('cancelled');
+    finish.release();
+    await vi.waitFor(() => expect(f.files.size).toBe(5));
+    const [saved] = (await f.view()).operations;
+    expect(saved).toMatchObject({
+      status: 'cancelled',
+      tasks: [{ taskSlug: names[0] }],
+      remainingTaskSlugs: [names[1]],
+    });
+    const stale = prepareBatch(f.study, [names[1]], f.state.now, cancelled.body.operation);
+    expect((await f.register()('operations', stale, background)).code).toBe(409);
+    expect(f.drafted()).toEqual([names[0]]);
   } finally {
     finish.release();
   }
@@ -397,6 +699,153 @@ it('acknowledges an explicitly approved proof batch before the first Job result 
   expect(submitProof).toHaveBeenCalledTimes(2);
 });
 
+async function cancelDuringProof(f: Awaited<ReturnType<typeof setup>>, selected: StudioTaskReference[], lost = false) {
+  const sent = latch();
+  const release = latch();
+  const submit = f.submitProof.getMockImplementation()!;
+  f.submitProof.mockImplementationOnce(async (req, input) => {
+    sent.release();
+    await release.wait;
+    if (lost) throw new Error('No receipt');
+    return submit(req, input);
+  });
+  const pending = f.register()('operations', prove(selected));
+  try {
+    await sent.wait;
+    const [running] = (await f.view()).operations;
+    const stop = await f.register()(
+      'operations/:op/cancel',
+      { revision: running.revision, version: running.version },
+      { op: running.operationId }
+    );
+    expect(stop.body.operation).toMatchObject({ status: 'cancelled', tasks: [] });
+    expect(stop.body.operation.latestEvent).toMatchObject({
+      phase: 'cancelled',
+      category: 'uncertain',
+      ...selected[0],
+    });
+    const duplicate = { ...prove([selected[0]]), resumeFrom: running.operationId };
+    expect((await f.register()('operations', duplicate)).code).toBe(409);
+    expect(f.submitProof).toHaveBeenCalledTimes(1);
+  } finally {
+    release.release();
+  }
+  return (await pending).body.operation;
+}
+
+it.each([1, 5])(
+  'separates the untouched part of a cancelled %i-case selection from new proofs after a late receipt',
+  async (count) => {
+    const f = await setup();
+    const { tasks } = await f.runBatch(prepareBatch(f.study, slugs, f.state.now));
+    const cancelled = await cancelDuringProof(f, tasks.slice(0, count));
+    expect(cancelled).toMatchObject({ status: 'cancelled', tasks: [tasks[0]], pendingRuns: [101] });
+    expect(cancelled.latestEvent).toMatchObject({ phase: 'submitted', ...tasks[0] });
+    expect(cancelled.latestEvent.category).toBeUndefined();
+    const restored = await f.view();
+    expect(restored.operations[0]).toEqual(cancelled);
+    expect(restored.resumableProofs ?? []).toEqual(tasks.slice(1, count));
+    const fresh = tasks.slice(count);
+    const resumeFrom = cancelled.operationId;
+    const send = (body: object) => f.register()('operations', body);
+    expect((await send({ ...prove(fresh), resumeFrom })).code).toBe(409);
+    expect((await send({ ...prove(tasks.slice(1)), resumeFrom })).code).toBe(409);
+    expect((await send(prove([tasks[0], fresh[0]]))).code).toBe(409);
+    expect(f.submitProof).toHaveBeenCalledTimes(1);
+    if (count > 1) {
+      const resume = { ...prove(tasks.slice(1, count)), resumeFrom };
+      expect((await send(prove(tasks.slice(1, count)))).code).toBe(409);
+      expect((await send(resume)).body.operation.status).toBe('submitted');
+      expect((await send(resume)).body.replayed).toBe(true);
+      expect((await f.view()).resumableProofs).toBeUndefined();
+    }
+    const next = await send(prove(fresh));
+    expect(next.body.operation).toMatchObject({ status: 'submitted', tasks: fresh });
+    expect((await send(prove(fresh))).body.replayed).toBe(true);
+    expect(f.submitProof.mock.calls.map(([, task]) => task.stagingId)).toEqual(tasks.map((task) => task.stagingId));
+  }
+);
+
+it.each(['same', 'other'])(
+  'resumes a proof cancelled on the %s server between intent and Jobs submission',
+  async (server) => {
+    const f = await setup([slugs[0]]);
+    const { tasks } = await f.step(select(f.state.slugs));
+    const entered = latch();
+    const release = latch();
+    const sql = f.deps.oboRunSql!;
+    let waiting = true;
+    f.deps.oboRunSql = async (statement, params) => {
+      const latest = [...f.files.values()].pop();
+      if (waiting && latest?.toString().includes('"phase":"proving"')) {
+        waiting = false;
+        entered.release();
+        await release.wait;
+      }
+      return sql(statement, params);
+    };
+    const dispatch = f.register();
+    const pending = dispatch('operations', prove(tasks));
+    try {
+      await entered.wait;
+      const [intent] = (await f.view()).operations;
+      expect(intent.latestEvent.phase).toBe('proving');
+      const stop = server === 'same' ? dispatch : f.register();
+      const result = await stop(
+        'operations/:op/cancel',
+        { revision: 4, version: intent.version },
+        { op: intent.operationId }
+      );
+      expect(result.body.operation.latestEvent.category).toBe('uncertain');
+    } finally {
+      release.release();
+    }
+    const stopped = (await pending).body.operation;
+    expect(stopped).toMatchObject({
+      status: 'cancelled',
+      latestEvent: { phase: 'failed', taskSlug: slugs[0] },
+      tasks: [],
+    });
+    expect(f.submitProof).not.toHaveBeenCalled();
+    expect((await f.view()).resumableProofs).toEqual(tasks);
+    expect(f.findStudioProof).not.toHaveBeenCalled();
+    const restart = f.register();
+    expect((await restart('operations', prove(tasks))).body.replayed).toBe(true);
+    const retry = { ...prove(tasks), resumeFrom: stopped.operationId };
+    expect((await restart('operations', retry)).body.operation.status).toBe('submitted');
+    expect((await f.register()('operations', retry)).body.replayed).toBe(true);
+    expect(f.submitProof).toHaveBeenCalledOnce();
+    expect((await f.view()).resumableProofs).toBeUndefined();
+  }
+);
+
+it('does not reissue a cancelled dispatch with no receipt when fresh cases are approved', async () => {
+  const f = await setup(slugs.slice(0, 3));
+  const { tasks } = await f.runBatch(prepareBatch(f.study, f.state.slugs, f.state.now));
+  const cancelled = await cancelDuringProof(f, [tasks[0]], true);
+  expect(cancelled).toMatchObject({ status: 'cancelled', tasks: [] });
+  const events = await f.register()<StudioOperationEventsResponse>('operations/:op/events', undefined, {
+    op: cancelled.operationId,
+  });
+  expect(events.body.events[2]).toEqual(cancelled.latestEvent);
+  expect((await f.view()).resumableProofs).toBeUndefined();
+  expect((await f.register()('operations', prove([tasks[0]]))).body.replayed).toBe(true);
+  expect((await f.register()('operations', prove(tasks))).code).toBe(409);
+  const fresh = await f.register()('operations', prove(tasks.slice(1)));
+  expect(fresh.body.operation.status).toBe('submitted');
+  expect(f.submitProof.mock.calls.map(([, task]) => task.taskSlug)).toEqual(f.state.slugs);
+  const before = f.files.size;
+  f.findStudioProof.mockResolvedValue({
+    taskSlug: tasks[0].taskSlug,
+    proofId: 'proof-' + 'f'.repeat(20) + '-' + '6'.repeat(32),
+    run: 919,
+  });
+  const recovered = (await f.view()).operations[1];
+  expect(recovered).toMatchObject({ status: 'cancelled', tasks: [{ ...tasks[0], run: 919 }] });
+  expect(f.files.size).toBe(before);
+  expect(f.submitProof).toHaveBeenCalledTimes(3);
+});
+
 it('rejects changed proof inputs and never resubmits a proof whose response was lost', async () => {
   const { register, step, submitProof, view, draft } = await setup([slugs[0]]);
   const { tasks } = await step(select([slugs[0]]));
@@ -422,6 +871,106 @@ const packageFiles = (proposal: StudyTaskFilesProposal) =>
   normalizeUploadedTaskFiles(proposal.files.map(({ path, content }) => ({ path, bytes: Buffer.from(content) })));
 const savedPath = (stagingId: string, path: string, actor = user) =>
   taskStagingVolumePath(env.catalog, stagingUserHashOf(actor), stagingId, path);
+
+it.each(['complete', 'partial', 'altered'])(
+  'reconciles a lost PUT acknowledgment against the %s package',
+  async (state) => {
+    const names = slugs.slice(0, 2);
+    const f = await setup(names);
+    const total = f.proposal(names[0]).files.length;
+    const upload = f.put.getMockImplementation()!;
+    f.put.mockImplementation(async (...args) => {
+      await upload(...args);
+      if (f.staged.size === (state === 'partial' ? 1 : total)) {
+        if (state === 'altered') f.staged.set(args[0], Buffer.from('unverified replacement'));
+        throw new Error('PUT response lost');
+      }
+    });
+    const op = await f.runBatch(prepareBatch(f.study, names, f.state.now));
+    expect(f.put).toHaveBeenCalledTimes(f.staged.size);
+    if (state === 'complete') {
+      expect(op.status).toBe('ready');
+      expect(op.tasks.map((t) => t.taskSlug)).toEqual(names);
+      expect(f.staged.size).toBe(total * 2);
+      expect(f.drafted()).toEqual(names);
+      return;
+    }
+    expect(op).toMatchObject({ status: 'failed', failures: [{ taskSlug: names[0], category: 'staging' }], tasks: [] });
+    const pending = (await f.view()).pendingUploads!;
+    expect(pending).toHaveLength(1);
+    const resume = prepareBatch(f.study, names, f.state.now, op);
+    expect((await f.register()('operations', resume, background)).code).toBe(409);
+    expect((await f.post({ ...attach(pending, [names[0]]), resumeFrom: op.operationId })).code).toBe(409);
+    expect(f.drafted()).toEqual([names[0]]);
+    expect(f.submitProof).not.toHaveBeenCalled();
+  }
+);
+
+it('reattaches the exact completed upload after a lost journal receipt and resumes just its sibling', async () => {
+  const names = slugs.slice(0, 2);
+  const f = await setup(names);
+  const put = f.deps.putVolumeFile!;
+  let lost = false;
+  f.deps.putVolumeFile = async (...args) => {
+    if (!lost && args[0].endsWith('/0004.json')) {
+      lost = true;
+      throw new Error('Process stopped before writing the receipt');
+    }
+    await put(...args);
+  };
+  const interrupted = await f.runBatch(prepareBatch(f.study, names, f.state.now));
+  expect(interrupted).toMatchObject({ status: 'reconcile', tasks: [], remainingTaskSlugs: names });
+  const pending = (await f.view()).pendingUploads!;
+  const original = pending[0];
+  const retry = prepareBatch(f.study, names, f.state.now, interrupted);
+  expect((await f.register()('operations', retry, background)).code).toBe(409);
+  const saved = new Map(f.staged);
+  const path = savedPath(original.stagingId, 'solution/solve.sh');
+  const reuse = { ...attach(pending, [names[0]]), resumeFrom: interrupted.operationId };
+  f.staged.set(path, Buffer.from('changed after upload'));
+  expect((await f.post(reuse)).code).toBe(409);
+  f.staged.set(path, saved.get(path)!);
+  const attached = (await f.post(reuse)).body.operation;
+  expect(attached).toMatchObject({ status: 'ready', tasks: [original] });
+  expect((await f.view()).pendingUploads).toBeUndefined();
+  expect(f.drafted()).toEqual([names[0]]);
+  const rest = await f.runBatch(prepareBatch(f.study, [names[1]], f.state.now, attached));
+  expect(rest).toMatchObject({ status: 'ready', tasks: [{ taskSlug: names[1] }] });
+  expect(f.drafted()).toEqual(names);
+  for (const [key, value] of saved) expect(f.staged.get(key)).toEqual(value);
+});
+
+it('rejects a changed batch receipt, criteria or intent order even with a recomputed operation ID', async () => {
+  const names = slugs.slice(0, 2);
+  const f = await setup(names);
+  const request = prepareBatch(f.study, names, f.state.now);
+  const saved = await f.runBatch(request);
+  const [path, bytes] = [...f.files.entries()][f.files.size - 1];
+  for (const change of ['receipt', 'criteria', 'order', 'repair', 'selection']) {
+    const snapshot = JSON.parse(bytes.toString()) as {
+      scope: string;
+      records: Array<{
+        operationId: string;
+        command: typeof request.command;
+        log: { change: { taskSlug?: string; phase: string; taskChecksum?: string } }[];
+      }>;
+    };
+    const { command, log } = snapshot.records[0];
+    if (change === 'receipt') log[3].change.taskChecksum = 'f'.repeat(64);
+    if (change === 'criteria') command.batch.criteriaDigest = '0'.repeat(64);
+    if (change === 'order') log[1].change.taskSlug = names[1];
+    if (change === 'repair') log[2].change = { phase: 'repairing', taskSlug: names[0] };
+    if (change === 'selection') command.batch.maxDrafts++;
+    snapshot.records[0].operationId = digest({ scope: snapshot.scope, command });
+    f.files.set(path, Buffer.from(JSON.stringify(snapshot)));
+    expect((await f.register()('experience')).code, change).toBe(503);
+    expect((await f.register()('operations', request, background)).code, change).toBe(503);
+  }
+  f.files.set(path, bytes);
+  expect((await f.view()).operations).toEqual([saved]);
+  expect(f.drafted()).toEqual(names);
+  expect(f.submitProof).not.toHaveBeenCalled();
+});
 
 async function savedCases(names = slugs.slice(0, 2)) {
   const f = await setup();
@@ -491,6 +1040,96 @@ const alternate = {
   path: solvePath,
   content: '#!/bin/bash\necho $((8 - 3)) > total.txt\n',
 };
+
+it.each(['cancelled', 'failed'] as const)(
+  'checks a new corrected package and a fresh sibling after a %s selection with no outstanding inputs',
+  async (status) => {
+    const names = slugs.slice(0, 2);
+    const f = await setup(names);
+    const { tasks } = await f.runBatch(prepareBatch(f.study, names, f.state.now));
+    const [original, sibling] = tasks;
+    const closed =
+      status === 'cancelled'
+        ? await cancelDuringProof(f, [original])
+        : await f.seedOperation(
+            [
+              { phase: 'proving', taskSlug: original.taskSlug },
+              { phase: 'submitted', ...original, run: 900, proofId: 'proof-' + 'f'.repeat(20) + '-' + '9'.repeat(32) },
+            ],
+            'failed',
+            { command: { kind: 'prove', tasks: [original] } }
+          );
+    const [proof] = closed.tasks;
+    expect(closed.status).toBe(status);
+    expect((await f.view()).resumableProofs).toBeUndefined();
+    f.checkFailedStudioProof.mockImplementation((_req, receipt) => Promise.resolve(isDeepStrictEqual(receipt, proof)));
+    const change = await f.register()('corrections', { revision: closed.revision, proof, edits: [alternate] });
+    const [copy] = change.body.operation.tasks;
+    expect(copy.taskChecksum).not.toBe(original.taskChecksum);
+    expect((await f.view()).resumableProofs).toBeUndefined();
+    f.submitProof.mockClear();
+    const send = (body: object) => f.register()('operations', body);
+    expect((await send({ ...prove([sibling]), resumeFrom: closed.operationId })).code).toBe(409);
+    expect((await send(prove([{ ...copy, taskChecksum: original.taskChecksum }]))).code).toBe(409);
+    f.checkFailedStudioProof.mockResolvedValueOnce(false);
+    expect((await send(prove([copy]))).code).toBe(409);
+    expect(f.submitProof).not.toHaveBeenCalled();
+    const corrected = (await send(prove([copy]))).body.operation;
+    expect(corrected).toMatchObject({ status: 'submitted', tasks: [copy] });
+    expect((await send(prove([copy]))).body.replayed).toBe(true);
+    expect((await send(prove([copy, sibling]))).code).toBe(409);
+    expect((await send(prove([sibling]))).body.operation.status).toBe('submitted');
+    expect(f.submitProof.mock.calls.map(([, t]) => t.stagingId)).toEqual([copy.stagingId, sibling.stagingId]);
+  }
+);
+
+it.each(['refused', 'uncertain'])(
+  'resumes untouched cases after proving only a correction with a %s sibling',
+  async (outcome) => {
+    const names = slugs.slice(0, 6);
+    const f = await setup(names);
+    const { tasks } = await f.runBatch(prepareBatch(f.study, names, f.state.now));
+    const [passed, failed, stopped, fourth, fifth, outside] = tasks;
+    const send = (selected: StudioTaskReference[], resumeFrom?: string) =>
+      f.register()('operations', { ...prove(selected), resumeFrom });
+    const submit = f.submitProof.getMockImplementation()!;
+    f.submitProof
+      .mockImplementationOnce(submit)
+      .mockImplementationOnce(submit)
+      .mockRejectedValueOnce(outcome === 'refused' ? new ProofNotStarted(403) : new Error('Lost Jobs response'));
+    const first = (await send(tasks.slice(0, 5))).body.operation;
+    expect(first.tasks.map((t) => t.taskSlug)).toEqual([passed.taskSlug, failed.taskSlug]);
+    expect(first.status).toBe(outcome === 'refused' ? 'failed' : 'reconcile');
+    const proof = first.tasks[1];
+    f.checkFailedStudioProof.mockImplementation((_req, receipt) => Promise.resolve(isDeepStrictEqual(receipt, proof)));
+    const change = await f.register()('corrections', { revision: first.revision, proof, edits: [alternate] });
+    const [copy] = change.body.operation.tasks;
+    const corrected = (await send([copy], first.operationId)).body.operation;
+    expect(corrected.status).toBe('submitted');
+    expect(corrected.tasks).toMatchObject([copy]);
+    const remaining = outcome === 'refused' ? [stopped, fourth, fifth] : [fourth, fifth];
+    expect((await f.view()).resumableProofs).toEqual(remaining);
+    const before = f.files.size;
+    expect((await send(remaining, first.operationId)).code).toBe(409);
+    expect((await send(remaining)).code).toBe(409);
+    for (const bad of [passed, failed, copy, outside, { ...fourth, taskChecksum: '0'.repeat(64) }])
+      expect((await send([bad, fifth], corrected.operationId)).code).toBe(409);
+    if (outcome === 'uncertain') expect((await send([stopped, fifth], corrected.operationId)).code).toBe(409);
+    expect(f.files.size).toBe(before);
+    expect(f.submitProof.mock.calls.map(([, task]) => task.stagingId)).toEqual(
+      [passed, failed, stopped, copy].map((task) => task.stagingId)
+    );
+    const next = raceWinner(
+      await Promise.all([send(remaining, corrected.operationId), send(remaining, corrected.operationId)])
+    );
+    expect(next.tasks.map((task) => task.taskSlug)).toEqual(remaining.map((task) => task.taskSlug));
+    expect((await send(remaining, corrected.operationId)).body.replayed).toBe(true);
+    const final = await f.view();
+    expect(final.resumableProofs).toBeUndefined();
+    expect(final.operations.find((o) => o.operationId === first.operationId)?.tasks).toEqual(first.tasks);
+    expect(f.submitProof).toHaveBeenCalledTimes(4 + remaining.length);
+  }
+);
 
 async function failedBatch(names = [slugs[0]]) {
   const f = await setup(names);
@@ -1014,7 +1653,10 @@ async function savedObservation(names = [slugs[0]]) {
       row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('value_card_json')] = JSON.stringify(design.value_card);
       row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('value_card_digest')] = computeValueCardDigest(design.value_card);
       row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('metrics_json')] = JSON.stringify(design.metrics);
-      row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('claims_matrix_json')] = JSON.stringify(design.claims_matrix);
+      row[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('claims_matrix_json')] = JSON.stringify({
+        ...design.claims_matrix,
+        suite_name: f.state.suite,
+      });
     }
     return rows;
   };

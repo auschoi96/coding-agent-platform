@@ -6,6 +6,7 @@
 import { useCallback, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { incompleteLaunch, useStudySubmission, useStudyIdentity, withLaunchLock } from './study-submission';
 import { canonicalJsonStringify } from '../../../shared/study-types';
+import { matchesStudyInstallation } from '../../../shared/study-launch-validation';
 import { AppActionError } from '@/lib/actions';
 import {
   confirmStep9Measurement,
@@ -168,6 +169,7 @@ export function useStudyLaunch({
       if (
         studioOnce &&
         (prepared.card.studio_once !== true ||
+          !matchesStudyInstallation(study, prepared.card) ||
           prepared.card.action_name !== 'launch_eval_run' ||
           !prepared.confirm_token ||
           prepared.card.suite !== expectedContext.suite ||
@@ -198,7 +200,7 @@ export function useStudyLaunch({
       if (reqIdRef.current !== reqId || scopeKeyRef.current !== capturedScopeKey) return;
       setState({ kind: 'error', ...toLaunchError(err) });
     }
-  }, [contextResult, scopeKey, setState, receipt, studioOnce]);
+  }, [contextResult, scopeKey, setState, receipt, studioOnce, study]);
 
   const setAckUnknownCost = useCallback(
     (ack: boolean) => {

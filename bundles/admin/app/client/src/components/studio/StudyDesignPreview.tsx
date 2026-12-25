@@ -2,6 +2,7 @@ import { escapeInvisibleChars } from '@/lib/assistant';
 import type { StudioReadiness, StudyScope } from '../../../../shared/studio-readiness';
 import { isBaselineCard } from '../../../../shared/study-types';
 import { setupDescription } from '../../../../shared/studio-provision';
+import { reviewStudyQuality } from '../../../../shared/study-quality';
 import type { StudyClaimSpec, StudyDesign, StudyMetricTemplateSpec } from '../../../../shared/study-types';
 import { LookupCounts, LookupGuidance, LookupReference } from './LookupReview';
 
@@ -91,6 +92,7 @@ function Defaults({ design }: { design: StudyDesign }) {
 export function StudyDesignPreview({ design, readiness }: { design: StudyDesign; readiness?: StudioReadiness }) {
   const { purpose_brief: brief, value_card: card, claims_matrix: matrix, metrics, arms_plan: plan } = design;
   const goal = escapeInvisibleChars(brief.summary);
+  const quality = reviewStudyQuality(design);
   const tasks = matrix.rows;
   const lookups = tasks.flatMap(({ task_slug, lookup }) => (lookup ? [{ task_slug, lookup }] : []));
   const required = metrics.filter((metric) => metric.kind === 'gating');
@@ -133,6 +135,19 @@ export function StudyDesignPreview({ design, readiness }: { design: StudyDesign;
         {' · '}
         {scopes.size === 1 ? scope(card.claims[0]) : 'Scope varies by check'}
       </p>
+      {quality.notes.length > 0 && (
+        <aside
+          className="space-y-1 rounded-lg border border-warning-line bg-warning-subtle p-3"
+          aria-label="Design review"
+        >
+          <h4 className="font-medium">Before you decide</h4>
+          <ul className="ml-4 list-disc space-y-1">
+            {quality.notes.map((note) => (
+              <li key={note}>{escapeInvisibleChars(note)}</li>
+            ))}
+          </ul>
+        </aside>
+      )}
       {lookups.length > 0 && (
         <section className="space-y-2 rounded-lg border border-border bg-card px-3 py-2">
           <h4 className="font-semibold">
