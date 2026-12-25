@@ -671,7 +671,7 @@ describe('StudyStepRail & Step 7 Seal Study Lock — digest badges & two-stage l
       /disabled=""[^>]*data-testid="seal-study-lock-btn"|data-testid="seal-study-lock-btn"[^>]*disabled=""/
     );
 
-    // Stage 1 (card_locked) with valid Step 4, 5, 7 artifacts -> Step 7 seal enabled
+    // Even complete drafts must await the installed version before sealing.
     const cardLockedReady = makeStudy({
       status: 'card_locked',
       current_step: 7,
@@ -697,7 +697,7 @@ describe('StudyStepRail & Step 7 Seal Study Lock — digest badges & two-stage l
       />
     );
     expect(step7ReadyHtml).toContain('data-testid="seal-study-lock-btn"');
-    expect(step7ReadyHtml).not.toMatch(
+    expect(step7ReadyHtml).toMatch(
       /disabled=""[^>]*data-testid="seal-study-lock-btn"|data-testid="seal-study-lock-btn"[^>]*disabled=""/
     );
 

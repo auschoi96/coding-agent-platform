@@ -1,5 +1,83 @@
+import { MAX_BATCH_IMPORT_TASKS } from '../../../shared/benchmark-types';
 import type { Tone } from './format';
-import type { ChangeStatus, RunResult } from './types';
+import type { ChangeDetail, ChangeSetFilesResponse, ChangeSetFileView, ChangeStatus, RunResult } from './types';
+
+// Mirror the Studio-only limits in server/changes.ts. Ordinary summaries
+// may already be clipped at 500. The content preview remains capped at 50.
+export const MAX_STUDIO_MANIFEST_FILES = MAX_BATCH_IMPORT_TASKS * (12 + 12 + 1) + 2;
+const PREVIEW_FILES = 50;
+const sha = /^[0-9a-f]{64}$/;
+export const isStudioBatch = (id: string) => /^chg-batch-[0-9a-f]{48}$/.test(id);
+
+function validPreview(entry: ChangeSetFileView, index: number) {
+  if (entry.integrityMismatch !== false || entry.binary !== false) return false;
+  if (index >= PREVIEW_FILES) return entry.verified === false && entry.truncated === true && entry.content === null;
+  // A file within the first 50 can be verified but omitted under the byte caps.
+  return (
+    entry.verified === true &&
+    (entry.truncated === true
+      ? entry.content === null
+      : entry.truncated === false && !entry.refusedReason && typeof entry.content === 'string')
+  );
+}
+
+/** Compare the caller's independent /files read with the Studio commitment.
+ * Keep the preview and diagnostic text out of state and errors. */
+export async function verifyStudioManifest(detail: ChangeDetail, signal: AbortSignal): Promise<void> {
+  const { id, files, manifestDigest } = detail.change;
+  const invalid = 'Could not verify the complete installation manifest. Refresh and review the change again.';
+  if (
+    !isStudioBatch(id) ||
+    !Array.isArray(files) ||
+    !files.length ||
+    files.length > MAX_STUDIO_MANIFEST_FILES ||
+    typeof manifestDigest !== 'string' ||
+    !sha.test(manifestDigest)
+  )
+    throw new Error(invalid);
+  try {
+    signal.throwIfAborted();
+    const response = await fetch('/api/cc/changes/' + encodeURIComponent(id) + '/files', { cache: 'no-store', signal });
+    if (!response.ok) throw new Error(invalid);
+    const doc = (await response.json()) as ChangeSetFilesResponse;
+    signal.throwIfAborted();
+    const previewCapped = files.length > PREVIEW_FILES;
+    if (
+      doc.changeId !== id ||
+      !Array.isArray(doc.files) ||
+      doc.files.length !== files.length ||
+      doc.truncatedFileList !== previewCapped
+    )
+      throw new Error(invalid);
+    const remaining = new Set(files);
+    const entries = doc.files.map((entry, index) => {
+      const { path, op, mode, sha256 } = entry;
+      if (
+        !remaining.delete(path) ||
+        (op !== 'add' && !(op === 'modify' && /^evals\/harbor\/envs\/[^/]+\/suites\//.test(path))) ||
+        (mode !== '100644' && mode !== '100755') ||
+        typeof sha256 !== 'string' ||
+        !sha.test(sha256) ||
+        !validPreview(entry, index)
+      )
+        throw new Error(invalid);
+      return [path, op, mode, sha256];
+    });
+    entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(entries)));
+    signal.throwIfAborted();
+    if (Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('') !== manifestDigest)
+      throw new Error(invalid);
+    if (detail.plan?.result === 'SUCCESS') {
+      const flags = new Set(entries.map(([path, op]) => op + ' ' + path));
+      if (detail.plan.flags.some((line) => !flags.delete(line.split(' [', 1)[0])) || flags.size)
+        throw new Error(invalid);
+    }
+  } catch {
+    signal.throwIfAborted();
+    throw new Error(invalid);
+  }
+}
 
 // How a change set's status reads, on the list and its own page (M7, Kit §7 plain words).
 export const STATUS: Record<ChangeStatus, { label: string; tone: Tone }> = {

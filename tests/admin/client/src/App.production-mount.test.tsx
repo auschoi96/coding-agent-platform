@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { sha256Utf8Hex } from '@app/shared/metric-lock';
 import path from 'node:path';
 import type { ReactNode } from 'react';
 import { act } from 'react';
@@ -584,6 +585,29 @@ function installFetchMock(opts: MockServerOptions = {}) {
     }
     calls.push({ method, url, body });
 
+    if (url.startsWith('/api/cc/benchmarks/suites?studySuite=sql-migration')) {
+      const matrix = store.get('sql-migration-study')?.claims_matrix;
+      const tasks = (matrix?.rows ?? []).map(({ task_slug }) => ({
+        taskSlug: task_slug,
+        taskRelPath: 'tasks/demo/' + task_slug,
+        taskChecksum: '4'.repeat(64),
+        proofStatus: 'proven',
+        oraclePassed: true,
+        nopFailed: true,
+      }));
+      return jsonResponse({
+        installInputsDigest: '9'.repeat(64),
+        customTasks: tasks,
+        suites: [
+          {
+            suitePath: matrix?.suite_name,
+            isEditable: true,
+            tasks: tasks.map((t) => t.taskRelPath),
+            unprovenTasks: [],
+          },
+        ],
+      });
+    }
     if (url === '/api/cc/context') {
       return jsonResponse({
         catalog: 'prod_cat',
@@ -796,6 +820,7 @@ function installFetchMock(opts: MockServerOptions = {}) {
       const updated: StudySpecRevision = {
         ...prev,
         ...payload,
+        claims_matrix: { ...payload.claims_matrix!, sealed_suite_digest: sha256Utf8Hex('4'.repeat(64)) },
         revision_num: prev.revision_num + 1,
         status: 'study_locked',
         current_step: 8,
@@ -1171,14 +1196,15 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
     await clickNode(findByTestId(app.container, 'step7-add-arm-btn'));
     await flushMicrotasks(4);
     await setInputValue(findByTestId(app.container, 'step7-arm-skills-0'), 'skills/sql-migration/v2');
+    await flushMicrotasks(8);
     const sealBtn = findByTestId(app.container, 'seal-study-lock-btn');
     expect(sealBtn).toBeTruthy();
     expect(isButtonDisabled(sealBtn!)).toBe(false);
     await clickNode(sealBtn);
     await flushMicrotasks(6);
     expect(
-      mock.calls.some((c) => c.method === 'POST' && c.url === '/api/cc/studies/sql-migration-study/lock-study')
-    ).toBe(true);
+      mock.calls.find((c) => c.method === 'POST' && c.url === '/api/cc/studies/sql-migration-study/lock-study')?.body
+    ).toMatchObject({ expected_suite_digest: sha256Utf8Hex('4'.repeat(64)) });
 
     app.unmount();
   });
@@ -2335,6 +2361,9 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
 
   it('Part 5 [Lossless Step 4]: staging a Step 4 proposal fills draftMetrics in Studio and explicit Save persists the proposed metrics with all lossless fields intact', async () => {
     const baseStudy = makeStudy({ study_id: 'study-step4', revision_num: 1, current_step: 4 });
+    // This proposal edits the study's own tasks. A different suite path
+    // denotes an inherited benchmark and requires separate confirmation.
+    baseStudy.claims_matrix!.suite_name = 'envs/prod/suites/study-step4.yaml';
     const proposedMetrics = [
       {
         schema_version: 1 as const,
@@ -2416,6 +2445,7 @@ describe('App production-mount harness — Value Study Studio (real <App />, fet
 
   it('Part 5 [Lossless Step 5]: staging a Step 5 proposal fills draftMatrix in Studio and explicit Save persists claims_covered[], report_only_metrics[], and proof_status', async () => {
     const baseStudy = makeStudy({ study_id: 'study-step5', revision_num: 1, current_step: 5 });
+    baseStudy.claims_matrix!.suite_name = 'envs/prod/suites/study-step5.yaml';
     const proposedMatrix = {
       suite_name: 'envs/prod/suites/sql-migration-v2.yaml',
       rows: [

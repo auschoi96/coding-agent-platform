@@ -22,7 +22,7 @@ import {
   computeHarborTaskChecksum,
   MAX_TASK_FILES,
   parseInputsManifestEntries,
-  parseProofReceiptJson,
+  verifiedStudioProof,
   parseTaskNameFromToml,
   TASK_SAFE_ID_RE,
   validateTaskRelPath,
@@ -131,6 +131,12 @@ async function installed({ apiCall, kitFolder, target, catalog }: InstallReader)
   )
     throw new Error();
   return { release: record.release, inputs: record.inputs_digest };
+}
+
+export async function assertCurrentInstallation(input: InstallReader, expected: { inputs: string; release: string }) {
+  const current = await installed(input);
+  if (current.inputs !== expected.inputs || current.release !== expected.release)
+    throw new Error('The installation changed.');
 }
 
 async function snapshot({ catalog, target, readVolumeFileBytesObo }: InstallReader, inputs: string) {
@@ -329,34 +335,11 @@ async function proofCount({ index, read }: Snapshot, env: string, tasks: string[
   const withReceipt = tasks.filter((t) => index.has(env + 'proofs/' + t + '.json'));
   if (withReceipt.length > (definitions ? MAX_SUITE_TASKS : MAX_BATCH_IMPORT_TASKS)) return null;
   async function proofId(task: string) {
-    const [taskRepo, taskSlug] = task.split('/');
     const prefix = 'evals/harbor/tasks/' + task + '/';
     const tree = taskFiles(index, task);
-    if (
-      !['task.toml', 'instruction.md', 'environment/Dockerfile', 'tests/test.sh', 'solution/solve.sh'].every((f) =>
-        tree.has(f)
-      )
-    )
-      return null;
     const raw = await read(env + 'proofs/' + task + '.json', 4096);
-    const doc = parseJsonStrict(raw, 'proof');
-    const receipt = parseProofReceiptJson(raw, { taskRepo, taskSlug });
-    if (
-      !receipt ||
-      !object(doc) ||
-      doc.task_checksum !== computeHarborTaskChecksum(tree) ||
-      !z.iso.datetime().safeParse(receipt.provenAt).success ||
-      Date.parse(receipt.provenAt) > Date.now()
-    )
-      return null;
     const toml = definitions?.get(task) ?? (await read(prefix + 'task.toml', 64 * 1024));
-    const metadata = toml.split(/^[ \t]*\[metadata\][ \t]*(?:#.*)?$/m);
-    if (parseTaskNameFromToml(toml) !== task || metadata.length !== 2) return null;
-    const stamps = metadata[1]
-      .split(/^[ \t]*\[/m, 1)[0]
-      .split(/\r?\n/)
-      .filter((l) => /^\s*proof_status\s*=/.test(l));
-    return stamps.length === 1 && stamps[0].trim() === 'proof_status = "proven"' ? receipt.proofId : null;
+    return verifiedStudioProof(task, tree, toml, raw)?.proofId ?? null;
   }
   const proofs = await mapWithConcurrency(withReceipt, 4, (task) => proofId(task).catch(() => undefined));
   if (proofs.includes(undefined)) return null;

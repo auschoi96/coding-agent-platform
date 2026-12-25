@@ -699,6 +699,100 @@ it('acknowledges an explicitly approved proof batch before the first Job result 
   expect(submitProof).toHaveBeenCalledTimes(2);
 });
 
+async function cancelDuringProof(f: Awaited<ReturnType<typeof setup>>, selected: StudioTaskReference[], lost = false) {
+  const sent = latch();
+  const release = latch();
+  const submit = f.submitProof.getMockImplementation()!;
+  f.submitProof.mockImplementationOnce(async (req, input) => {
+    sent.release();
+    await release.wait;
+    if (lost) throw new Error('No receipt');
+    return submit(req, input);
+  });
+  const pending = f.register()('operations', prove(selected));
+  try {
+    await sent.wait;
+    const [running] = (await f.view()).operations;
+    const stop = await f.register()(
+      'operations/:op/cancel',
+      { revision: running.revision, version: running.version },
+      { op: running.operationId }
+    );
+    expect(stop.body.operation).toMatchObject({ status: 'cancelled', tasks: [] });
+    expect(stop.body.operation.latestEvent).toMatchObject({
+      phase: 'cancelled',
+      category: 'uncertain',
+      ...selected[0],
+    });
+    const duplicate = { ...prove([selected[0]]), resumeFrom: running.operationId };
+    expect((await f.register()('operations', duplicate)).code).toBe(409);
+    expect(f.submitProof).toHaveBeenCalledTimes(1);
+  } finally {
+    release.release();
+  }
+  return (await pending).body.operation;
+}
+
+it.each([1, 5])(
+  'separates the untouched part of a cancelled %i-case selection from new proofs after a late receipt',
+  async (count) => {
+    const f = await setup();
+    const { tasks } = await f.runBatch(prepareBatch(f.study, slugs, f.state.now));
+    const cancelled = await cancelDuringProof(f, tasks.slice(0, count));
+    expect(cancelled).toMatchObject({ status: 'cancelled', tasks: [tasks[0]], pendingRuns: [101] });
+    expect(cancelled.latestEvent).toMatchObject({ phase: 'submitted', ...tasks[0] });
+    expect(cancelled.latestEvent.category).toBeUndefined();
+    const restored = await f.view();
+    expect(restored.operations[0]).toEqual(cancelled);
+    expect(restored.resumableProofs ?? []).toEqual(tasks.slice(1, count));
+    const fresh = tasks.slice(count);
+    const resumeFrom = cancelled.operationId;
+    const send = (body: object) => f.register()('operations', body);
+    expect((await send({ ...prove(fresh), resumeFrom })).code).toBe(409);
+    expect((await send({ ...prove(tasks.slice(1)), resumeFrom })).code).toBe(409);
+    expect((await send(prove([tasks[0], fresh[0]]))).code).toBe(409);
+    expect(f.submitProof).toHaveBeenCalledTimes(1);
+    if (count > 1) {
+      const resume = { ...prove(tasks.slice(1, count)), resumeFrom };
+      expect((await send(prove(tasks.slice(1, count)))).code).toBe(409);
+      expect((await send(resume)).body.operation.status).toBe('submitted');
+      expect((await send(resume)).body.replayed).toBe(true);
+      expect((await f.view()).resumableProofs).toBeUndefined();
+    }
+    const next = await send(prove(fresh));
+    expect(next.body.operation).toMatchObject({ status: 'submitted', tasks: fresh });
+    expect((await send(prove(fresh))).body.replayed).toBe(true);
+    expect(f.submitProof.mock.calls.map(([, task]) => task.stagingId)).toEqual(tasks.map((task) => task.stagingId));
+  }
+);
+
+it('does not reissue a cancelled dispatch with no receipt when fresh cases are approved', async () => {
+  const f = await setup(slugs.slice(0, 3));
+  const { tasks } = await f.runBatch(prepareBatch(f.study, f.state.slugs, f.state.now));
+  const cancelled = await cancelDuringProof(f, [tasks[0]], true);
+  expect(cancelled).toMatchObject({ status: 'cancelled', tasks: [] });
+  const events = await f.register()<StudioOperationEventsResponse>('operations/:op/events', undefined, {
+    op: cancelled.operationId,
+  });
+  expect(events.body.events[2]).toEqual(cancelled.latestEvent);
+  expect((await f.view()).resumableProofs).toBeUndefined();
+  expect((await f.register()('operations', prove([tasks[0]]))).body.replayed).toBe(true);
+  expect((await f.register()('operations', prove(tasks))).code).toBe(409);
+  const fresh = await f.register()('operations', prove(tasks.slice(1)));
+  expect(fresh.body.operation.status).toBe('submitted');
+  expect(f.submitProof.mock.calls.map(([, task]) => task.taskSlug)).toEqual(f.state.slugs);
+  const before = f.files.size;
+  f.findStudioProof.mockResolvedValue({
+    taskSlug: tasks[0].taskSlug,
+    proofId: 'proof-' + 'f'.repeat(20) + '-' + '6'.repeat(32),
+    run: 919,
+  });
+  const recovered = (await f.view()).operations[1];
+  expect(recovered).toMatchObject({ status: 'cancelled', tasks: [{ ...tasks[0], run: 919 }] });
+  expect(f.files.size).toBe(before);
+  expect(f.submitProof).toHaveBeenCalledTimes(3);
+});
+
 it('rejects changed proof inputs and never resubmits a proof whose response was lost', async () => {
   const { register, step, submitProof, view, draft } = await setup([slugs[0]]);
   const { tasks } = await step(select([slugs[0]]));
@@ -893,6 +987,48 @@ const alternate = {
   path: solvePath,
   content: '#!/bin/bash\necho $((8 - 3)) > total.txt\n',
 };
+
+it.each(['cancelled', 'failed'] as const)(
+  'checks a new corrected package and a fresh sibling after a %s selection with no outstanding inputs',
+  async (status) => {
+    const names = slugs.slice(0, 2);
+    const f = await setup(names);
+    const { tasks } = await f.runBatch(prepareBatch(f.study, names, f.state.now));
+    const [original, sibling] = tasks;
+    const closed =
+      status === 'cancelled'
+        ? await cancelDuringProof(f, [original])
+        : await f.seedOperation(
+            [
+              { phase: 'proving', taskSlug: original.taskSlug },
+              { phase: 'submitted', ...original, run: 900, proofId: 'proof-' + 'f'.repeat(20) + '-' + '9'.repeat(32) },
+            ],
+            'failed',
+            { command: { kind: 'prove', tasks: [original] } }
+          );
+    const [proof] = closed.tasks;
+    expect(closed.status).toBe(status);
+    expect((await f.view()).resumableProofs).toBeUndefined();
+    f.checkFailedStudioProof.mockImplementation((_req, receipt) => Promise.resolve(isDeepStrictEqual(receipt, proof)));
+    const change = await f.register()('corrections', { revision: closed.revision, proof, edits: [alternate] });
+    const [copy] = change.body.operation.tasks;
+    expect(copy.taskChecksum).not.toBe(original.taskChecksum);
+    expect((await f.view()).resumableProofs).toBeUndefined();
+    f.submitProof.mockClear();
+    const send = (body: object) => f.register()('operations', body);
+    expect((await send({ ...prove([sibling]), resumeFrom: closed.operationId })).code).toBe(409);
+    expect((await send(prove([{ ...copy, taskChecksum: original.taskChecksum }]))).code).toBe(409);
+    f.checkFailedStudioProof.mockResolvedValueOnce(false);
+    expect((await send(prove([copy]))).code).toBe(409);
+    expect(f.submitProof).not.toHaveBeenCalled();
+    const corrected = (await send(prove([copy]))).body.operation;
+    expect(corrected).toMatchObject({ status: 'submitted', tasks: [copy] });
+    expect((await send(prove([copy]))).body.replayed).toBe(true);
+    expect((await send(prove([copy, sibling]))).code).toBe(409);
+    expect((await send(prove([sibling]))).body.operation.status).toBe('submitted');
+    expect(f.submitProof.mock.calls.map(([, t]) => t.stagingId)).toEqual([copy.stagingId, sibling.stagingId]);
+  }
+);
 
 it.each(['refused', 'uncertain'])(
   'resumes untouched cases after proving only a correction with a %s sibling',

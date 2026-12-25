@@ -36,6 +36,7 @@ class Workspace:
         self.posts = []
         self.ready = True
         self.quality = {"notes": ["Inspect the close date."]}
+        self.digest = "a" * 64
 
     def get(self, path, params=None):
         if path.endswith("/readiness"):
@@ -66,6 +67,7 @@ class Workspace:
             detail["benchmark"] = (
                 {
                     "state": "ready",
+                    "suiteDigest": self.digest,
                     "installed": [
                         r["task_slug"] for r in self.study["claims_matrix"]["rows"]
                     ],
@@ -106,6 +108,11 @@ class Workspace:
             }
             if "subject" in body:
                 self.study["subject"] = body["subject"]
+            if path.endswith("/lock-study"):
+                self.study["claims_matrix"] = {
+                    **self.study["claims_matrix"],
+                    "sealed_suite_digest": self.digest,
+                }
         return {"study": self.study}
 
 
@@ -139,6 +146,7 @@ def test_fresh_copy_preserves_the_verifiable_design_and_never_dispatches(monkeyp
     args.study_id = "pilot-copy"
     assert lock(args, client)["revision"] == 3
     assert seal(args, client)["state"] == "study_locked"
+    assert client.posts[-1][1]["expected_suite_digest"] == client.digest
     assert client.posts[-1][1]["arms_plan"] == PLAN
     assert [p.split("/")[-1] for p, _ in client.posts] == [
         "studies",
@@ -148,6 +156,31 @@ def test_fresh_copy_preserves_the_verifiable_design_and_never_dispatches(monkeyp
     ]
     assert all("original/" not in p for p, _ in client.posts)
     assert json.loads(source)["arms_plan"] == client.study["arms_plan"]
+
+
+def test_seal_is_bound_to_the_previous_review_even_if_a_replacement_is_proven(
+    monkeypatch,
+):
+    client = Workspace()
+    client.study["status"] = "card_locked"
+    reviewed = client.digest
+
+    def replace():
+        client.digest = "b" * 64
+        return "seal plan"
+
+    monkeypatch.setattr("builtins.input", replace)
+    with pytest.raises(CliError, match="locked benchmark version"):
+        seal(settings(), client)
+    assert (
+        len(client.posts) == 1
+        and client.posts[0][1]["expected_suite_digest"] == reviewed
+    )
+    client.study["status"] = "card_locked"
+    client.digest = None
+    with pytest.raises(CliError, match="installed task version"):
+        seal(settings(), client)
+    assert len(client.posts) == 1
 
 
 def test_review_does_not_confirm_access_or_publish(monkeypatch):

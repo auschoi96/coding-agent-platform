@@ -52,6 +52,57 @@ function snapshot(
 }
 
 describe('Verified suite listing', () => {
+  it('requires the governed proof for Studio even when an earlier oracle and nop match the task', async () => {
+    const before = '[task]\nname = "custom/t0"\n[metadata]\nsource_kind = "study-plan"\n';
+    const files: Record<string, string> = {
+      'task.toml': before + 'proof_status = "proven"\n',
+      'environment/Dockerfile': 'synthetic',
+      'instruction.md': 'synthetic',
+      'tests/test.sh': 'synthetic',
+      'solution/solve.sh': 'synthetic',
+    };
+    const task = (toml: string) =>
+      computeHarborTaskChecksum(
+        new Map(Object.entries({ ...files, 'task.toml': toml }).map(([name, text]) => [name, sha256Hex(text)]))
+      );
+    const adopted = task(files['task.toml']);
+    const input = {
+      ['evals/harbor/' + suite]: 'tasks:\n  - path: tasks/custom/t0\n',
+      ...Object.fromEntries(
+        Object.entries(files).map(([name, text]) => ['evals/harbor/tasks/custom/t0/' + name, text])
+      ),
+    };
+    const proof_id = 'proof-1';
+    const read = async (proof?: string) => {
+      const { options } = snapshot({ ...input, ...(proof ? { [receipt]: proof } : {}) });
+      options.runSql.mockImplementation((sql) =>
+        Promise.resolve(sql === TASK_PROOF_STATUS_SQL ? [['custom/t0', adopted, '1', '1', '', '']] : [])
+      );
+      const library = await listBenchmarkSuitesAndTasks(options);
+      expect(library.customTasks[0].proofStatus).toBe('proven');
+      options.runSql.mockClear();
+      const selected = await listBenchmarkSuitesAndTasks({ ...options, studySuite: 'checks' });
+      expect(options.runSql.mock.calls.some(([sql]) => sql === TASK_PROOF_STATUS_SQL)).toBe(false);
+      return selected.customTasks[0];
+    };
+    const valid = {
+      schema_version: 1,
+      task_repo: 'custom',
+      task_slug: 't0',
+      proof_id,
+      task_checksum: adopted,
+      oracle_passed: true,
+      nop_failed: true,
+      proven_at: '2025-01-01T00:00:00Z',
+    };
+    expect((await read()).proofStatus).toBe('not_proven');
+    expect((await read(JSON.stringify({ ...valid, task_checksum: task(before) }))).proofStatus).toBe('not_proven');
+    const current = await read(JSON.stringify(valid));
+    expect(current.proofStatus).toBe('proven');
+    expect(current.studioAdoptionDigest).toBe(sha256Hex(JSON.stringify([proof_id, task(before), adopted])));
+    expect(JSON.stringify(current)).not.toContain(proof_id);
+  });
+
   it.each([null, '', 'invalid', undefined])(
     'reports an unverified installation for digest %s',
     async (inputs_digest) => {

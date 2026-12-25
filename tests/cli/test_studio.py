@@ -121,6 +121,55 @@ def saved():
     }
 
 
+def copied_source():
+    source = saved()
+    source.update(
+        study_id="earlier",
+        status="study_locked",
+        current_step=8,
+        assistant_session_id="sess-original",
+        value_card_digest="a" * 64,
+        study_lock_digest="b" * 64,
+    )
+    source["subject"].update(example_ids=["trace-4"], example_source="summary")
+    source["claims_matrix"].update(suite_name="envs/prod/suites/earlier.yaml", sealed_suite_digest="c" * 64)
+    source["claims_matrix"]["rows"][0]["proof_status"] = {
+        "good": True,
+        "weak": True,
+        "nop": True,
+        "integrity": True,
+    }
+    return source
+
+
+def fresh_copy(source=None):
+    # POST /studies with reuse_from revalidates the recipe, resets source
+    # consent, removes every proof and starts without an assistant session.
+    copy = deepcopy(source or copied_source())
+    copy.update(
+        study_id=ID,
+        revision_num=1,
+        status="draft",
+        current_step=1,
+        owner_user=USER,
+        assistant_session_id=None,
+        value_card_digest=None,
+        card_locked_by=None,
+        card_locked_at=None,
+        study_lock_digest=None,
+        study_locked_by=None,
+        study_locked_at=None,
+        created_at="2026-12-25 01:00:00",
+    )
+    copy["subject"]["redaction_checked"] = False
+    matrix = copy["claims_matrix"]
+    matrix["reused_suite"] = matrix["suite_name"]
+    del matrix["sealed_suite_digest"]
+    for row in matrix["rows"]:
+        row.pop("proof_status", None)
+    return copy
+
+
 def revised(study):
     card = deepcopy(study["value_card"])
     card["claims"][0]["claim_text"] = "Each order ID appears exactly once."
@@ -155,6 +204,7 @@ class Service:
     def __init__(self, *proposals, study=None):
         self.proposals = iter(proposals)
         self.study = study
+        self.source = None
         self.history = (
             pair(0, GOAL, "Here is the last saved reply.") if study and study["assistant_session_id"] else []
         )
@@ -175,6 +225,8 @@ class Service:
 
     def get(self, path, params=None):
         self.gets.append(path)
+        if self.source is not None and path == f"{STUDIES}/earlier":
+            return {"study": deepcopy(self.source), "canEdit": self.can_edit}
         if path == "/api/cc/context":
             return {"user": USER, "workspaceId": self.workspace_id, "target": "prod", "catalog": "synthetic"}
         if path == f"{STUDIES}/{ID}/readiness":
@@ -219,7 +271,11 @@ class Service:
 
     def post(self, path, payload, *, headers=None):
         self.posts.append((path, deepcopy(payload)))
-        if path == STUDIES:
+        if path == STUDIES and "reuse_from" in payload:
+            assert self.study is None and self.source is not None
+            assert payload == {"study_id": ID, "reuse_from": {"study_id": "earlier", "revision_num": 8}}
+            self.study = fresh_copy(self.source)
+        elif path == STUDIES:
             assert self.study is None
             design = deepcopy(payload.get("design", {}))
             if design:
@@ -1335,11 +1391,11 @@ def test_replaced_session_with_same_last_message_refuses_preflight(run):
     ],
 )
 def test_case_edit_of_copied_setup_proposes_a_fresh_suite(run, capsys, stamped, edit):
-    study = saved()
+    study = fresh_copy()
     original = "envs/prod/suites/earlier.yaml"
-    study["claims_matrix"]["suite_name"] = original
-    if stamped:
-        study["claims_matrix"]["reused_suite"] = original
+    if not stamped:
+        del study["claims_matrix"]["reused_suite"]
+    subject = deepcopy(study["subject"])
     client = Service(study=study)
     result = run(
         client,
@@ -1347,15 +1403,309 @@ def test_case_edit_of_copied_setup_proposes_a_fresh_suite(run, capsys, stamped, 
         ID,
         lines=[
             edit,
+            f"review source {ID} r1",
             "/save",
-            f"save {ID} r8",
+            f"save {ID} r2",
         ],
     )
-    assert result["state"] == "saved"
-    [(path, patch)] = client.posts
+    assert result == {"state": "saved", "studyId": ID, "revision": 3}
+    [(path, review), (save_path, patch)] = client.posts
+    assert path == save_path == f"{STUDIES}/{ID}/revisions"
+    assert review == {"expected_revision": 1, "subject": {**subject, "redaction_checked": True}}
+    assert patch["expected_revision"] == 2 and "subject" not in patch
+    assert "assistant_session_id" not in patch and not client.streams
     assert patch["claims_matrix"]["suite_name"] == f"envs/prod/suites/{ID}.yaml"
     assert patch["claims_matrix"]["reused_suite"] == original
     assert "new suite path" in capsys.readouterr().err
+
+
+def test_real_cli_reuse_then_review_and_edit_without_chat_or_lock(monkeypatch):
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    client = Service()
+    client.source = copied_source()
+    source = deepcopy(client.source)
+    stdout, stderr = Terminal(), Terminal()
+    monkeypatch.setattr(sys, "stdout", stdout)
+    monkeypatch.setattr(sys, "stderr", stderr)
+    monkeypatch.setattr(cli, "Client", lambda **_: client)
+    monkeypatch.setattr(sys, "stdin", Terminal(f"create {ID}\n"))
+    assert cli.main(["--profile", "synthetic", "eval", "reuse", "earlier", "--as", ID]) == 0
+    assert client.study == fresh_copy()
+    stderr.truncate(0)
+    stderr.seek(0)
+    monkeypatch.setattr(
+        sys,
+        "stdin",
+        Terminal(
+            "/edit pass C1 Each order has one row.\n"
+            f"review source {ID} r1\n"
+            "/edit check C1 Compare with an independent export.\n"
+            f"/save\nsave {ID} r2\n"
+        ),
+    )
+    assert cli.main(["--profile", "synthetic", "studio", "resume", ID]) == 0
+    assert [p for p, _ in client.posts] == [STUDIES, *[f"{STUDIES}/{ID}/revisions"] * 2]
+    assert client.posts[1][1] == {"expected_revision": 1, "subject": source["subject"]}
+    patch = client.posts[2][1]
+    assert set(patch) == {
+        "expected_revision",
+        "current_step",
+        "purpose_brief",
+        "metrics",
+        "value_card",
+        "claims_matrix",
+    }
+    assert patch["expected_revision"] == 2 and patch["current_step"] == 3
+    claim = patch["value_card"]["claims"][0]
+    assert claim["claim_text"] == patch["metrics"][0]["description"] == "Each order has one row."
+    assert patch["purpose_brief"]["pillars"][0]["description"] == claim["claim_text"]
+    assert claim["ground_truth_ref"] == "Compare with an independent export."
+    assert patch["claims_matrix"]["suite_name"] == SUITE
+    assert patch["claims_matrix"]["reused_suite"] == source["claims_matrix"]["suite_name"]
+    assert "sealed_suite_digest" not in patch["claims_matrix"]
+    assert "proof_status" not in patch["claims_matrix"]["rows"][0]
+    assert client.study["status"] == "draft" and client.study["revision_num"] == 3
+    assert client.study["assistant_session_id"] is None and client.source == source
+    assert not client.streams and not any("/assistant/" in p for p in client.gets)
+    output = stderr.getvalue()
+    assert output.count(f"review source {ID} r1") == 1
+    assert output.index("trace-4") < output.index("Source review saved") < output.index("Unsaved proposal")
+    assert "sess-original" not in output and "Lock the criteria" not in output
+
+
+@pytest.mark.parametrize(
+    "lines",
+    [
+        ["/quit"],
+        ["/show", "/history", "/save"],
+        ["/edit pass C9 No match."],
+        ["/edit pass C1 " + RULE],
+        ["/edit check C1"],
+        ["reviewed source", "yes", "send"],
+        ["/paste", "/review-source", "/end", "send"],
+    ],
+)
+def test_no_source_consent_on_open_invalid_edit_or_chat_text(run, lines):
+    client = Service(study=fresh_copy())
+    assert run(client, "resume", ID, lines=lines)["state"] == "closed"
+    assert not client.posts and not client.streams and client.study == fresh_copy()
+
+
+@pytest.mark.parametrize(
+    "answer", ["", "yes", "save", "review source earlier r1", f"review source {ID} r2", None]
+)
+def test_review_decline_or_wrong_revision_does_not_stage_or_save(run, answer, capsys):
+    client = Service(study=fresh_copy())
+    result = run(
+        client, "resume", ID, lines=["/edit pass C1 Review each ID.", *([] if answer is None else [answer])]
+    )
+    assert result["state"] == "declined" and client.study == fresh_copy()
+    assert not client.posts and not client.streams and "Unsaved proposal" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("command", ["/review-source", "/edit check C1 Compare to a signed report."])
+def test_source_consent_saves_only_the_subject_and_never_implies_saving_an_edit(run, command):
+    client = Service(study=fresh_copy())
+    run(client, "resume", ID, lines=[command, f"review source {ID} r1", "/quit"])
+    expected = fresh_copy()
+    expected["revision_num"] = 2
+    expected["subject"]["redaction_checked"] = True
+    assert client.study == expected and not client.streams
+    assert client.posts == [
+        (f"{STUDIES}/{ID}/revisions", {"subject": expected["subject"], "expected_revision": 1})
+    ]
+    result = run(client, "resume", ID, lines=["/edit pass C1 Preserve unique IDs.", "/save", f"save {ID} r2"])
+    assert result["revision"] == 3 and len(client.posts) == 2
+
+
+def test_original_revision_cannot_confirm_the_edit_after_source_review(run):
+    client = Service(study=fresh_copy())
+    result = run(
+        client,
+        "resume",
+        ID,
+        lines=["/edit check C1 Use a separate ledger.", f"review source {ID} r1", "/save", f"save {ID} r1"],
+    )
+    assert result["state"] == "declined"
+    assert client.study["revision_num"] == 2 and client.study["subject"]["redaction_checked"] is True
+    assert client.study["value_card"] == fresh_copy()["value_card"]
+    assert len(client.posts) == 1 and not client.streams
+
+
+def test_linked_source_review_preserves_session_and_uses_readback_revision(run):
+    client = Service(study={**fresh_copy(), "assistant_session_id": "sess-example"})
+    post = client.post
+
+    def timestamp(path, payload):
+        result = post(path, payload)
+        client.study["created_at"] = "2026-12-25 01:05:00"
+        result["study"]["created_at"] = "2026-12-25T01:05:00.000Z"
+        return result
+
+    client.post = timestamp
+    result = run(
+        client,
+        "resume",
+        ID,
+        lines=[
+            "/review-source",
+            f"review source {ID} r1",
+            "/review-source",
+            "/edit fail C1 Two rows for one order.",
+            "/save",
+            f"save {ID} r2",
+        ],
+    )
+    assert result["revision"] == 3 and len(client.posts) == 2
+    assert client.study["assistant_session_id"] == "sess-example" and not client.streams
+    assert all("assistant_session_id" not in payload for _, payload in client.posts)
+
+
+def test_optional_chat_after_source_review_starts_from_the_verified_revision(run):
+    client = Service(revised({**fresh_copy(), "revision_num": 2}), study=fresh_copy())
+    run(
+        client,
+        "resume",
+        ID,
+        lines=[
+            "/review-source",
+            f"review source {ID} r1",
+            "Clarify the pass condition.",
+            "send",
+            "/save",
+            f"save {ID} r2",
+        ],
+    )
+    (request,) = client.streams
+    assert request == {
+        "message": "Clarify the pass condition.",
+        "pageContext": {"pathname": "/evals", "studio": {"studyId": ID, "step": 3, "revision": 2}},
+    }
+    assert "assistant_session_id" not in client.posts[0][1]
+    assert client.posts[1][1]["assistant_session_id"] == "sess-example"
+    assert client.posts[1][1]["expected_revision"] == 2
+
+
+@pytest.mark.parametrize("mode", ["owner", "read_only", "noninteractive", "json"])
+def test_unlinked_copy_requires_an_interactive_owner(run, mode, capsys):
+    client = Service(study=fresh_copy())
+    if mode == "owner":
+        client.study["owner_user"] = "other@example.org"
+    if mode == "read_only":
+        client.can_edit = False
+    flags = {"noninteractive": ["--non-interactive"], "json": ["--format", "json"]}.get(mode, [])
+    result = run(client, "resume", ID, *flags, lines=["/review-source", f"review source {ID} r1"])
+    assert result["revision"] == 1 and not client.posts and not client.streams
+    assert "trace-4" not in capsys.readouterr().err + json.dumps(result)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"subject_ref": "password=private-marker"},
+        {"example_ids": ["token=private-marker"]},
+        {"example_ids": ["example", "example"]},
+        {"redaction_checked": 0},
+        {"unknown": "private-marker"},
+    ],
+)
+def test_unsafe_or_noncanonical_subject_is_never_confirmed(run, changes, capsys):
+    client = Service(study=fresh_copy())
+    client.study["subject"].update(changes)
+    with pytest.raises(CliError) as caught:
+        run(client, "resume", ID, lines=["/review-source", f"review source {ID} r1"])
+    assert not client.posts and not client.streams
+    assert "private-marker" not in capsys.readouterr().err + str(caught.value)
+
+
+@pytest.mark.parametrize("mode", ["stale", "owner", "session", "access", "subject", "history"])
+def test_recheck_source_identity_after_consent_before_post(run, mode, monkeypatch):
+    client = Service(
+        study={**fresh_copy(), "assistant_session_id": "sess-example" if mode == "history" else None}
+    )
+    answers = iter(["/edit pass C1 New wording.", f"review source {ID} r1"])
+
+    def answer():
+        line = next(answers)
+        if line.startswith("review source"):
+            if mode == "stale":
+                client.study["revision_num"] += 1
+            elif mode == "owner":
+                client.study["owner_user"] = "other@example.org"
+            elif mode == "session":
+                client.study["assistant_session_id"] = "new-session"
+            elif mode == "access":
+                client.can_edit = False
+            elif mode == "subject":
+                client.study["subject"]["example_ids"] = ["new-example"]
+            else:
+                client.history += pair(3, "Another message.", "Another reply.")
+        return line
+
+    monkeypatch.setattr("builtins.input", answer)
+    with pytest.raises(CliError, match="changed"):
+        run(client, "resume", ID)
+    assert not client.posts and not client.streams
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "session",
+        "missing_link",
+        "owner",
+        "revision",
+        "lock",
+        "subject",
+        "cases",
+        "lost",
+        "unconfirmed",
+        "readback",
+    ],
+)
+def test_do_not_retry_or_edit_on_unverified_source_review(run, mode, capsys):
+    client = Service(study=fresh_copy())
+    post = client.post
+
+    def inconsistent(path, payload):
+        data = post(path, payload)
+        row = data["study"]
+        if mode == "session":
+            row["assistant_session_id"] = "other"
+        elif mode == "missing_link":
+            del row["assistant_session_id"]
+        elif mode == "owner":
+            row["owner_user"] = "other@example.org"
+        elif mode == "revision":
+            row["revision_num"] = 3
+        elif mode == "lock":
+            row["status"] = "card_locked"
+        elif mode == "subject":
+            row["subject"]["example_ids"] = []
+        elif mode == "cases":
+            row["claims_matrix"]["rows"][0]["prompt_goal"] = "Another case"
+        elif mode == "lost":
+            raise CliError("private-marker")
+        elif mode == "unconfirmed":
+            row["subject"]["redaction_checked"] = 1
+        elif mode == "readback":
+            client.study["assistant_session_id"] = "newly-linked"
+        return data
+
+    client.post = inconsistent
+    with pytest.raises(CliError, match="studio resume") as caught:
+        run(
+            client,
+            "resume",
+            ID,
+            lines=["/edit pass C1 Updated.", f"review source {ID} r1", "/save", f"save {ID} r2"],
+        )
+    assert len(client.posts) == 1 and not client.streams
+    output = capsys.readouterr().err + str(caught.value)
+    assert "private-marker" not in output and "Unsaved proposal" not in output
 
 
 def test_legacy_copy_setup_only_retains_source_without_inventing_stamp(run):

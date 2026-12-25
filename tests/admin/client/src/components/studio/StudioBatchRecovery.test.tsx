@@ -630,6 +630,60 @@ it('reviews a correction, resumes only the original five and waits for another c
   await verify(2);
 });
 
+it('checks a cancelled proof without another POST and accepts a recovered receipt on the same version', async () => {
+  const one = { ...study, claims_matrix: { ...study.claims_matrix!, rows: study.claims_matrix!.rows.slice(0, 1) } };
+  const stopped: StudioOperation = {
+    ...running[1],
+    command: 'prove',
+    status: 'cancelled',
+    version: 3,
+    leaseExpiresAt: null,
+    latestEvent: { ...running[1].latestEvent, version: 3, phase: 'cancelled', category: 'uncertain', ...refs[0] },
+  };
+  publish(stopped, { ...saved[0], status: 'ready', remainingTaskSlugs: undefined });
+  activity.study = one;
+  const proof = { ...refs[0], run: 15, proofId: 'proof-' + 'f'.repeat(20) + '-' + '8'.repeat(32) };
+  const originalFetch = globalThis.fetch;
+  vi.stubGlobal('fetch', (path: string, init?: RequestInit) => {
+    if (!init?.method && path.startsWith('/api/cc/benchmarks/runs/15?')) {
+      return Promise.resolve(
+        Response.json({
+          job: 'generate',
+          run: proof.run,
+          state: 'TERMINATED',
+          result: 'SUCCESS',
+          studioVerified: true,
+          generateSummary: { taskSlug: proof.taskSlug, genId: proof.proofId, status: 'passed', proofPassed: true },
+        })
+      );
+    }
+    return originalFetch(path, init);
+  });
+  await act(async () => {
+    app = mountReact(
+      <MemoryRouter>
+        <AgentSetup study={one} disabled={false} onSeal={vi.fn()} />
+      </MemoryRouter>,
+      dom.container
+    );
+    await Promise.resolve();
+  });
+  expect(find('proof-selection')?.textContent).toContain('Waiting for a verification receipt for case-01');
+  expect(find('suite-prepare')!.getAttribute('disabled')).not.toBeNull();
+  await expectIdle(0);
+  const button = find('check-proof-receipts')!;
+  const key = Object.keys(button).find((k) => k.startsWith('__reactProps$'))!;
+  const check = Object.getOwnPropertyDescriptor(button, key)!.value as { onClick: () => void };
+  activity.operations[0] = { ...stopped, tasks: [proof], pendingRuns: [proof.run] };
+  await act(async () => {
+    check.onClick();
+    await Promise.resolve();
+  });
+  expect(find('check-proof-receipts')).toBeUndefined();
+  expect(dom.container.textContent).toContain('1 of 1 tests verified');
+  await expectIdle(0);
+});
+
 it('keeps only the approved batch moving at a lower cadence while hidden', async () => {
   await prepare();
   const reads = read.mock.calls.length;

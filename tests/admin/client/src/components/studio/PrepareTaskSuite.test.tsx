@@ -1,9 +1,11 @@
+import { createHash } from 'node:crypto';
 import { act } from 'react';
 import { MemoryRouter } from 'react-router';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { PrepareTaskSuite } from '@/components/studio/PrepareTaskSuite';
 import { AgentSetup } from '@/components/studio/AgentSetup';
 import { taskReadiness } from '@/components/studio/GuidedSetup';
+import { sha256Utf8Hex } from '@app/shared/metric-lock';
 import { ChatSetup } from '@/lib/studio-setup';
 import { prepareMissingTests, proveBatch } from '@/lib/studio-operations';
 import { sanitizeArmsPlanForServer } from '@/lib/studies';
@@ -157,6 +159,20 @@ const working = vi.fn();
 let dom: ReturnType<typeof installTestDom>;
 let app: ReturnType<typeof mountReact>;
 let changeId: string;
+const reviewPath = () => '/api/cc/change-sets/' + changeId + '?studioReview=1';
+const manifestPath = () => '/api/cc/changes/' + changeId + '/files';
+const previewText = 'private preview';
+const previewHash = createHash('sha256').update(previewText).digest('hex');
+const manifestPaths = [
+  'evals/harbor/' + suitePath,
+  ...drafts.flatMap((d) => [
+    'evals/harbor/envs/prod/proofs/' + repo + '/' + d.taskSlug + '.json',
+    ...d.files.map((f) => 'evals/harbor/tasks/' + repo + '/' + d.taskSlug + '/' + f.path),
+  ]),
+].sort();
+const manifestDigest = createHash('sha256')
+  .update(JSON.stringify(manifestPaths.map((path) => [path, 'add', '100644', previewHash])))
+  .digest('hex');
 let respond: (path: string, value: Record<string, unknown>) => unknown;
 const posts: Array<{
   path: string;
@@ -341,7 +357,26 @@ beforeEach(async () => {
     }
     if (path === confirm) return reply({ changeId, runId: 72, url: null });
     if (path === '/api/cc/change-sets/' + changeId + '/plan') return reply({ run: 73 });
-    if (path === '/api/cc/change-sets/' + changeId)
+    if (path === manifestPath())
+      return reply({
+        changeId,
+        truncatedFileList: false,
+        totalBytes: manifestPaths.length * previewText.length,
+        files: manifestPaths.map((path) => ({
+          path,
+          op: 'add',
+          mode: '100644',
+          sha256: previewHash,
+          binary: false,
+          integrityMismatch: false,
+          verified: true,
+          truncated: false,
+          refusedReason: null,
+          sizeBytes: previewText.length,
+          content: previewText,
+        })),
+      });
+    if (path === reviewPath())
       return reply({
         user: kit.user,
         jobRelease: release,
@@ -352,13 +387,8 @@ beforeEach(async () => {
           upgrade: false,
           base: { release, inputs: digest },
           tree: { release, inputs: 'e'.repeat(64) },
-          files: [
-            'evals/harbor/' + suitePath,
-            ...drafts.flatMap((d) => [
-              'evals/harbor/envs/prod/proofs/' + repo + '/' + d.taskSlug + '.json',
-              ...d.files.map((f) => 'evals/harbor/tasks/' + repo + '/' + d.taskSlug + '/' + f.path),
-            ]),
-          ],
+          files: manifestPaths,
+          manifestDigest,
         },
         active: [],
         approvals: [],
@@ -408,7 +438,7 @@ function enterDomain(value: string) {
   act(() => field.onChange({ target: { value } }));
 }
 function setupReview() {
-  const onSeal = vi.fn<(plan: StudyArmsPlan) => void>();
+  const onSeal = vi.fn<(plan: StudyArmsPlan, suiteDigest: string) => void>();
   respond = (path, value) =>
     path.startsWith(api + 'suites')
       ? {
@@ -471,7 +501,10 @@ it('asks once and locks only the normalized top-level domain from the reviewed p
   expect(dom.container.textContent).not.toContain('domain access remains unknown');
   expect(onSeal).not.toHaveBeenCalled();
   await click('guided-seal');
-  expect(onSeal).toHaveBeenCalledExactlyOnceWith({ ...ontologyPlan, ontology_domain: 'Retail Sales' });
+  expect(onSeal).toHaveBeenCalledExactlyOnceWith(
+    { ...ontologyPlan, ontology_domain: 'Retail Sales' },
+    sha256Utf8Hex(digest)
+  );
   expect(ontologyPlan).not.toHaveProperty('ontology_domain');
   expect(writes()).toEqual([]);
 });
@@ -568,15 +601,18 @@ it('keeps the reviewed Astra MCP comparison through sealing, calibration and mea
   expect(dom.container.textContent).toContain('Current model · openai/' + service + ' · High reasoning');
   expect(onSeal).not.toHaveBeenCalled();
   await click('guided-seal');
-  expect(onSeal).toHaveBeenCalledExactlyOnceWith({
-    job_key: 'cap_harbor_codex',
-    current_model: 'openai/' + service,
-    reasoning_effort: 'high',
-    shipped_components: 'none',
-    attempts: 2,
-    n_concurrent: 2,
-    arms: [{ name: 'with-tool', mcp_servers: target }],
-  });
+  expect(onSeal).toHaveBeenCalledExactlyOnceWith(
+    {
+      job_key: 'cap_harbor_codex',
+      current_model: 'openai/' + service,
+      reasoning_effort: 'high',
+      shipped_components: 'none',
+      attempts: 2,
+      n_concurrent: 2,
+      arms: [{ name: 'with-tool', mcp_servers: target }],
+    },
+    sha256Utf8Hex(digest)
+  );
   const arms_plan: StudyArmsPlan = validateArmsPlan(sanitizeArmsPlanForServer(onSeal.mock.calls[0][0]), kit.catalog);
   expect(studioSetupError(saved, arms_plan)).toBeNull();
   expect(arms_plan).toStrictEqual(onSeal.mock.calls[0][0]);
@@ -2013,6 +2049,15 @@ async function startDraft() {
   });
 }
 
+async function waitForPlan() {
+  await act(async () => {
+    await vi.waitFor(() => expect(writes()).toEqual([preview, confirm, '/api/cc/change-sets/' + changeId + '/plan']), {
+      interval: 5,
+    });
+  });
+  expect(calls.includes(manifestPath())).toBe(true);
+}
+
 it.each(['foreground', 'background'])('continues a confirmed draft once in the %s', async (mode) => {
   let complete = false;
   respond = (path, value) =>
@@ -2025,7 +2070,7 @@ it.each(['foreground', 'background'])('continues a confirmed draft once in the %
   expect(writes()).toEqual([preview, confirm]);
   if (mode === 'foreground') await visibility(false);
   else await advance(backgroundMs - 60_000);
-  expect(writes()).toEqual([preview, confirm, '/api/cc/change-sets/' + changeId + '/plan']);
+  await waitForPlan();
   await visibility(false);
   await advance(backgroundMs);
   expect(calls.filter((p) => p === draftStatusPath)).toHaveLength(2);
@@ -2037,7 +2082,7 @@ it.each(['foreground', 'background'])('continues a confirmed draft once in the %
 it('retains the single plan receipt after a 90s detail GET followed by a 40s plan POST', async () => {
   respond = (path, value) => {
     const detail = '/api/cc/change-sets/' + changeId;
-    const delay = path === detail ? 90_000 : path === detail + '/plan' ? 40_000 : 0;
+    const delay = path === reviewPath() ? 90_000 : path === detail + '/plan' ? 40_000 : 0;
     if (!delay) return value;
     return new Promise<Response>((resolve) => setTimeout(() => resolve(Response.json(value)), delay));
   };
@@ -2045,7 +2090,7 @@ it('retains the single plan receipt after a 90s detail GET followed by a 40s pla
   const plan = '/api/cc/change-sets/' + changeId + '/plan';
   expect(writes()).toEqual([preview, confirm]);
   await advance(90_000);
-  expect(writes()).toEqual([preview, confirm, plan]);
+  await waitForPlan();
   await advance(40_000);
   expect(find('adopt')?.getAttribute('data-plan-run')).toBe('73');
   expect(find('suite-check-draft')).toBeUndefined();
@@ -2057,7 +2102,7 @@ it.each(['stalled', 'exhausted', 'stalled plan detail'])('rechecks only the exis
   let late: (() => void) | undefined;
   let complete = false;
   respond = (path, value) => {
-    const stalledDetail = mode === 'stalled plan detail' && path === '/api/cc/change-sets/' + changeId;
+    const stalledDetail = mode === 'stalled plan detail' && path === reviewPath();
     if (!late && (stalledDetail || (mode === 'stalled' && path === draftStatusPath)))
       return new Promise<Response>((resolve) => {
         late = () => resolve(Response.json(value));
@@ -2405,7 +2450,7 @@ it('watches a long confirmation without resubmitting proof on a stale read', asy
 it('submits only the remaining saved case through the coordinator after interruption', async () => {
   const previous = { ...submitted, status: 'failed', tasks: recovered.slice(0, 1) };
   respond = (path, value) => {
-    if (path === experience) return { study, operations: [previous, saved] };
+    if (path === experience) return { study, operations: [previous, saved], resumableProofs: prepared.slice(1) };
     if (path === operations) return { operation: { ...submitted, tasks: recovered.slice(1) } };
     return value;
   };
@@ -2422,6 +2467,23 @@ it('submits only the remaining saved case through the coordinator after interrup
   });
   expect(posts[0].headers.get('X-CAP-Request')).toBe('1');
   expect(posts[1].body.tasks).toMatchObject(recovered.map(({ proofId }) => ({ proofId })));
+});
+
+it('reviews the fresh case separately after cancellation retained the only requested proof', async () => {
+  const previous = { ...submitted, status: 'cancelled', tasks: recovered.slice(0, 1) };
+  respond = (path, value) => {
+    if (path === experience) return { study, operations: [previous, saved] };
+    if (path === operations)
+      return { operation: { ...submitted, operationId: 'e'.repeat(64), tasks: recovered.slice(1) } };
+    return value;
+  };
+  await settle(() => app.rerender(view(drafts, study, false, previous.tasks)));
+  expect(writes()).toEqual([]);
+  expect(dom.container.textContent).toContain('1 of 2 tests verified');
+  expect(find('suite-prepare')?.textContent).toBe('Verify remaining tests');
+  await click('suite-prepare', true);
+  expect(posts.filter((post) => post.path === operations)).toHaveLength(1);
+  expect(posts[0].body).toEqual({ revision: 7, command: { kind: 'prove', tasks: prepared.slice(1) } });
 });
 
 it('reconciles a lost response without another dispatch even when the journal initially lags', async () => {
@@ -2620,7 +2682,7 @@ it.each(['draft', 'changed files', 'lost plan'])(
     await click();
     respond = (path, value) => {
       if (mode === 'draft' && path === '/api/cc/draft/runs/72') return { ...value, changeId: 'different' };
-      if (mode === 'changed files' && path === '/api/cc/change-sets/' + changeId) {
+      if (mode === 'changed files' && path === reviewPath()) {
         const change = value.change as { files: string[] };
         return { ...value, change: { ...change, files: change.files.filter((p) => !p.endsWith('weak.sh')) } };
       }
@@ -2648,7 +2710,7 @@ it.each([true, false])(
       // A lost response was recovered only in memory before the draft consumed the uploads.
       if (path === experience) return { study, operations: [{ ...submitted, status: 'reconcile', tasks: [] }, saved] };
       if (path.startsWith(operations + '/')) return Response.json({}, { status: 404 });
-      if (path === '/api/cc/change-sets/' + changeId) {
+      if (path === reviewPath()) {
         const detail = value.change as { files: string[] };
         return {
           ...value,
@@ -2661,28 +2723,29 @@ it.each([true, false])(
       }
       return value;
     };
-    await act(async () => {
-      app.rerender(
-        <MemoryRouter>
-          <AgentSetup study={study} disabled={false} onSeal={vi.fn()} />
-        </MemoryRouter>
+    // The manifest and study hashes finish asynchronously after the last GET.
+    const recovery = vi.spyOn(await import('@/components/studio/StudioTaskAdoption'), 'recoverInstallation');
+    try {
+      await settle(() =>
+        app.rerender(
+          <MemoryRouter>
+            <AgentSetup study={study} disabled={false} onSeal={vi.fn()} />
+          </MemoryRouter>
+        )
       );
-      await Promise.resolve();
-    });
-    await vi.waitFor(
-      async () => {
-        await act(async () => {
-          await Promise.resolve();
+      await act(async () => {
+        await vi.waitFor(() => expect(recovery.mock.settledResults[0]?.type).toBe(matches ? 'fulfilled' : 'rejected'), {
+          interval: 5,
         });
-        expect(
-          matches
-            ? find('adopt')?.textContent === changeId
-            : dom.container.textContent?.includes('No new verification was requested')
-        ).toBe(true);
-      },
-      { interval: 10 }
-    );
-    expect(calls.includes('/api/cc/change-sets/' + changeId)).toBe(true);
+      });
+    } finally {
+      recovery.mockRestore();
+    }
+    if (matches) expect(find('adopt')?.textContent).toBe(changeId);
+    else expect(dom.container.textContent).toContain('No new verification was requested');
+    expect(calls.includes(reviewPath())).toBe(true);
+    expect(calls.includes(manifestPath())).toBe(matches);
+    expect(dom.container.textContent).not.toContain(previewText);
     expect(writes()).toEqual([]);
   }
 );

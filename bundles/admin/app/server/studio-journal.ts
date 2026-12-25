@@ -160,13 +160,29 @@ function replacementOf(command: StudioOperationCommand) {
 const repairKey = (command: StudioOperationCommand, slug: string) =>
   slug + ':' + (replacementOf(command)?.stagingId ?? '');
 
-export function eventsOf(entry: Entry): StudioOperationEvent[] {
-  return entry.log.map(({ at, change }, index) => ({
+function eventAt(entry: Entry, index: number): StudioOperationEvent {
+  const { at, change } = entry.log[index];
+  const prior = entry.log[index - 1]?.change;
+  // A stop can win between proof intent and receipt. Preserve the exact
+  // package on the stop event so it can't be mistaken for fresh work. A
+  // later receipt supersedes this hint. Never change the persisted history.
+  const inFlight =
+    entry.command.kind === 'prove' &&
+    (change.phase === 'cancelled' || change.phase === 'reconcile') &&
+    prior?.phase === 'proving'
+      ? entry.command.tasks.find((t) => t.taskSlug === prior.taskSlug)
+      : undefined;
+  return {
     operationId: entry.operationId,
     version: index + 1,
     at,
     ...change,
-  }));
+    ...(inFlight && { ...taskRef(inFlight), category: 'uncertain' }),
+  };
+}
+
+export function eventsOf(entry: Entry): StudioOperationEvent[] {
+  return entry.log.map((_, i) => eventAt(entry, i));
 }
 
 function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioOperation {
@@ -275,7 +291,7 @@ function summarize(entry: Entry, study: StudySpecRevision, now: number): StudioO
       entry.command.replaceUnconfirmed && { replacedDraft: slugsOf(entry.command)[0] }),
     ...(replacing && { replacingUnobservable: replacing.taskSlug }),
     ...(retryReplacement && { canRetryReplacement: true }),
-    latestEvent: { operationId: entry.operationId, version: log.length, at: latest.at, ...latest.change },
+    latestEvent: eventAt(entry, log.length - 1),
   };
 }
 

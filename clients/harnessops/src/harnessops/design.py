@@ -217,7 +217,7 @@ def lock(args, client):
     }
 
 
-def benchmark(client, sid):
+def _reviewed_benchmark(client, sid):
     detail = client.get(path_for(sid), params={"benchmark": 1})
     study = checked_study(detail, sid)
     snapshot = detail.get("benchmark", {})
@@ -250,7 +250,12 @@ def benchmark(client, sid):
         or (state == "missing") != (not installed)
     ):
         raise CliError("Could not match this suite to the reviewed design.")
-    return study, set(installed)
+    return study, set(installed), snapshot.get("suiteDigest")
+
+
+def benchmark(client, sid):
+    study, installed, _ = _reviewed_benchmark(client, sid)
+    return study, installed
 
 
 def _readers(client, study):
@@ -305,10 +310,14 @@ def access(args, client):
 
 def seal(args, client):
     root = path_for(args.study_id)
-    study, installed = benchmark(client, args.study_id)
+    study, installed, digest = _reviewed_benchmark(client, args.study_id)
     if len(installed) != len(study["claims_matrix"]["rows"]):
         raise CliError(
             "Prepare, prove and install the remaining cases before sealing the measurement."
+        )
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        raise CliError(
+            "Could not verify the installed task version. Refresh the benchmark before sealing."
         )
     data = (study.get("purpose_brief") or {}).get("execution", {}).get("kind") == "data"
     plan = design_file(args.setup) if args.setup else study.get("arms_plan")
@@ -358,6 +367,7 @@ def seal(args, client):
             **_brief(study),
             "setup": plan,
             "provenCases": len(installed),
+            "suiteDigest": digest,
             **(
                 {
                     "access": "Tool discovery only. Use --domain to check a specific domain as the trial identity."
@@ -372,11 +382,21 @@ def seal(args, client):
         return pause
     result = client.post(
         root + "/lock-study",
-        {"expected_revision": study["revision_num"], "arms_plan": plan},
+        {
+            "expected_revision": study["revision_num"],
+            "expected_suite_digest": digest,
+            "arms_plan": plan,
+        },
     )
     receipt = _receipt(
         client, result, args.study_id, study["revision_num"] + 1, "study_locked"
     )
+    if (result["study"].get("claims_matrix") or {}).get(
+        "sealed_suite_digest"
+    ) != digest:
+        raise CliError(
+            "Could not confirm the locked benchmark version. Check the saved study before continuing."
+        )
     return {
         **receipt,
         "next": "Review temporary reader access."

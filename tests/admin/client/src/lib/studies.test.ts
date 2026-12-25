@@ -521,6 +521,7 @@ describe('client/src/lib/studies — guided setup & reuse helpers', () => {
     expect(() => validateArmsPlan(saveBody.arms_plan)).not.toThrow();
 
     await sealStudyLock('sdk-v2-study', {
+      expected_suite_digest: 'f'.repeat(64),
       metrics: [],
       claims_matrix: { suite_name: 'envs/prod/suites/s.yaml', rows: [] },
       environment: { mode: 'default_ubuntu', allowed_cli_executables: [] },

@@ -2,12 +2,19 @@
 
 import json
 import re
+from copy import deepcopy
 
 from .errors import CliError
 from .intake import check_text
-from .review import checked_study, review, study_id
+from .review import checked_study, interactive, review, study_id
 from .studio_chat import Conversation
-from .studio_design import FIELDS, Draft, same
+from .studio_design import (
+    FIELDS,
+    Draft,
+    SourceReviewRequired,
+    needs_source_review,
+    same,
+)
 from .studio_setup import bind_setup
 
 STUDIES = "/api/cc/studies"
@@ -21,8 +28,116 @@ def recheck_study(client, study: dict) -> None:
     latest = checked_study(
         client.get(f"{STUDIES}/{target}"), target, study["revision_num"]
     )
-    if not same(latest, study):
+    if not same(latest, study) or latest.get("owner_user", "").lower() != client.user:
         raise CliError(_STALE)
+
+
+def _reviewable_subject(subject) -> bool:
+    if not isinstance(subject, dict) or set(subject) - {
+        "example_ids",
+        "example_source",
+        "subject_kind",
+        "subject_ref",
+        "redaction_checked",
+        "byo_runtime",
+    }:
+        return False
+    ids = subject.get("example_ids")
+    ref = subject.get("subject_ref")
+    return (
+        subject.get("redaction_checked", False) is False
+        and ("subject_kind" not in subject or isinstance(subject["subject_kind"], str))
+        and ("byo_runtime" not in subject or isinstance(subject["byo_runtime"], dict))
+        and isinstance(ids, list)
+        and all(isinstance(v, str) and v and v == v.strip() for v in ids)
+        and len(ids) == len(set(ids))
+        and (
+            "example_source" not in subject
+            or (bool(ids) and subject["example_source"] == "summary")
+        )
+        and (ref is None or (isinstance(ref, str) and ref == ref.strip()))
+        and bool(ref or ids)
+    )
+
+
+def review_source(
+    args, client, study: dict, conversation: Conversation | None
+) -> dict | None:
+    """Confirm only the existing subject. Reload the saved revision before editing."""
+    study = deepcopy(study)
+    target = study_id(study["study_id"])
+    revision = study["revision_num"]
+    subject = study.get("subject")
+    if (
+        not interactive(args)
+        or type(revision) is not int
+        or revision < 1
+        or study.get("status") != "draft"
+        or any(
+            study.get(k) is not None
+            for k in (
+                "value_card_digest",
+                "card_locked_by",
+                "card_locked_at",
+                "study_lock_digest",
+                "study_locked_by",
+                "study_locked_at",
+            )
+        )
+        or not isinstance(study.get("owner_user"), str)
+        or study["owner_user"].lower() != client.user
+        or "assistant_session_id" not in study
+        or study["assistant_session_id"]
+        != (conversation.session_id if conversation else None)
+        or not _reviewable_subject(subject)
+    ):
+        raise CliError(
+            "Could not verify the existing source for this draft. Reopen the study."
+        )
+    details = {"study_id": target, "expected_revision": revision, "subject": subject}
+    check_text(json.dumps(details, ensure_ascii=False, allow_nan=False))
+    decision = review(
+        args,
+        "Confirm this source and the listed examples are authorized and redacted. "
+        "Save only the source review. Edits, locks and paid turns remain separate.",
+        details,
+        f"review source {target} r{revision}",
+    )
+    if decision:
+        return None
+
+    if conversation:
+        conversation.recheck(client)
+    recheck_study(client, study)
+    path = f"{STUDIES}/{target}"
+    reviewed = {**subject, "redaction_checked": True}
+    # SQL formats created_at differently from the append receipt. All other
+    # fields, including a null conversation link, must survive unchanged.
+    expected = {**study, "revision_num": revision + 1, "subject": deepcopy(reviewed)}
+    expected.pop("created_at", None)
+
+    def matches(row):
+        return isinstance(row, dict) and same(
+            {k: v for k, v in row.items() if k != "created_at"}, expected
+        )
+
+    uncertain = f"Could not verify the source review. Check studio resume {target} before editing."
+    receipt = _post(
+        client,
+        path + "/revisions",
+        {"expected_revision": revision, "subject": reviewed},
+        study,
+        target,
+    )
+    if not matches(receipt):
+        raise CliError(uncertain)
+    try:
+        saved = checked_study(client.get(path), target, revision + 1)
+    except CliError:
+        raise CliError(uncertain) from None
+    if not matches(saved) or saved["owner_user"].lower() != client.user:
+        raise CliError(uncertain)
+    return saved
 
 
 def _diff(path, before, after):
@@ -54,6 +169,7 @@ def _matches_receipt(row, study, payload, draft, client) -> bool:
         or row["revision_num"] != draft.revision + 1
         or not isinstance(row.get("owner_user"), str)
         or row["owner_user"].lower() != client.user
+        or "assistant_session_id" not in row
         or row.get("status") != (study["status"] if study else "draft")
     ):
         return False
@@ -173,7 +289,7 @@ def check_revision_work(client, study):
     if not activity["pendingRuns"] and not any(
         op["tasks"]
         or op["command"] == "prove"
-        or op["status"] in ("paused", "reconcile")
+        or op["status"] == "reconcile"
         for op in operations
     ):
         return
@@ -200,6 +316,8 @@ def check_revision_work(client, study):
 def save_draft(
     args, client, study: dict | None, draft: Draft, conversation: Conversation | None
 ) -> dict:
+    if needs_source_review(study):
+        raise SourceReviewRequired()
     target = study_id(draft.study_id)
     check_text(target)
     path = STUDIES
@@ -264,7 +382,20 @@ def save_draft(
         if not same(bind_setup(client, study, draft).changes, draft.changes):
             raise CliError(_STALE)
         check_revision_work(client, study)
-    uncertain = f"Could not verify the save. Check studio resume {target} before repeating the action."
+    row = _post(client, path, payload, study, target)
+    if not _matches_receipt(row, study, payload, draft, client):
+        raise CliError(
+            f"Could not verify the save. Check studio resume {target} before repeating the action."
+        )
+    return {
+        "state": "saved" if study else "created",
+        "studyId": target,
+        "revision": draft.revision + 1,
+    }
+
+
+def _post(client, path, payload, study, target):
+    """Submit a single reviewed write without retrying an uncertain outcome."""
     try:
         response = client.post(path, payload)
     except CliError as error:
@@ -276,11 +407,7 @@ def save_draft(
             ) from None
         if getattr(error, "status", None) in (400, 401, 403, 429):
             raise
-        raise CliError(uncertain) from None
-    if not _matches_receipt(response.get("study"), study, payload, draft, client):
-        raise CliError(uncertain)
-    return {
-        "state": "saved" if study else "created",
-        "studyId": target,
-        "revision": draft.revision + 1,
-    }
+        raise CliError(
+            f"Could not verify the save. Check studio resume {target} before repeating the action."
+        ) from None
+    return response.get("study") if isinstance(response, dict) else None

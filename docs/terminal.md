@@ -37,7 +37,7 @@ harnessops --profile team studio resume inventory-pilot
 
 Choose one starting command. Each new message can incur model charges. Studio shows what it will send. Use `/show`, `/case NAME`, `/edit pass C1 TEXT` or `/edit fail C1 TEXT` to inspect and revise the proposal. Use `/save` to review and save it. Use `/help` for the remaining commands. Opening a saved study performs no paid work. Attachments stay local until you review sending the extracted text. Shared text may appear in workspace traces. Keep answer keys and restricted data out of chat.
 
-For a saved draft with cases but no environment or setup, use `/setup` to review compatible workspace settings without a model call. Work that needs a custom runtime still needs a compatible environment. When you edit cases or checks copied from a previously installed suite, review the new suite path before saving. Verify and install those changes separately.
+For a saved draft with cases but no environment or setup, use `/setup` to review compatible workspace settings without a model call. Work that needs a custom runtime still needs a compatible environment. On a fresh copy, use `/review-source` to confirm that the source is authorized and redacted. Your first edit can also prompt for this review. It saves a separate revision and leaves the criteria editable. If you change copied cases or checks, review the new suite path before saving. Verify and install those changes separately.
 
 To start from examples, use `eval sessions` for permitted workspace sessions and `eval examples` for registered examples. Direct trace selection requires transcript access, which is separate from access to reviewed sessions. Here are two alternative ways to register one example.
 
@@ -61,7 +61,7 @@ harnessops --profile team eval cases inventory-pilot
 harnessops --profile team eval prove inventory-pilot
 ```
 
-Locking preserves the success criteria. For an installed suite the client checks the installed proof and metric definitions. For a new suite the preparation review covers the exact missing cases, draft and repair limits, expiry and possible charges. The CLI can authorize up to 25 cases at once. The default window is 55 minutes. You can choose a shorter window with `--minutes` or disable automatic repair with `--no-repair`.
+Locking preserves the success criteria. For an installed suite the client checks the installed proof and metric definitions. Each task needs a governed proof receipt for its exact files. Earlier trial scores alone cannot clear that check. For a new suite the preparation review covers the exact missing cases, draft and repair limits, expiry and possible charges. The CLI can authorize up to 25 cases at once. The default window is 55 minutes. You can choose a shorter window with `--minutes` or disable automatic repair with `--no-repair`.
 
 After acceptance you can disconnect. The workspace app uses the current delegated authorization and records progress after each case. A restart or lost authorization can interrupt drafting. Reopen the study, check status and explicitly authorize the remaining work. The workspace retains saved files and receipts. It stores no reusable user credential for the batch. Closing a watch leaves submitted work running. Use `eval cancel STUDY_ID` to stop new dispatches during preparation or proof submission. Work already sent may still incur charges.
 

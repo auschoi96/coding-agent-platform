@@ -244,6 +244,7 @@ export function sealStudyLock(
   studyId: string,
   payload: {
     expected_revision?: number;
+    expected_suite_digest: string;
     metrics: StudyMetricTemplateSpec[];
     claims_matrix: StudyClaimsMatrix;
     environment: StudyEnvironmentSpec;

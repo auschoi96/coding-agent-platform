@@ -41,6 +41,8 @@ export interface ChangeSummary extends ChangeRef {
   draftedAt?: string | null;
   verdictId?: string | null;
   files?: string[];
+  /** Complete sorted [path, op, mode, sha256] commitment for explicit Studio batch reviews only. */
+  manifestDigest?: string;
   planFlags?: string[];
 }
 

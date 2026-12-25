@@ -39,10 +39,56 @@ export function changesReusedWork(
 }
 
 type InstalledStudyTasks =
-  | { state: 'missing' | 'partial' | 'ready'; installed: Set<string> }
+  | { state: 'ready'; installed: Set<string>; suiteDigest: string }
+  | { state: 'missing' | 'partial'; installed: Set<string> }
   | { state: 'unavailable' | 'manual' | 'different' | 'unproven' };
 
 const digest = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
+
+// The approved task set is the sorted, distinct Harbor checksums. Even
+// manual collector cases need a complete, unambiguous set at review time.
+// Collector scoring and lookup contracts are checked again on the server.
+export function reviewedTaskDigest(matrix: StudySpecRevision['claims_matrix'], data: BenchmarkSuitesResponse | null) {
+  if (
+    !matrix?.suite_name ||
+    !matrix.rows.length ||
+    !Array.isArray(data?.customTasks) ||
+    !Array.isArray(data.suites) ||
+    data.problem ||
+    data.proofQueryError ||
+    !digest(data.installInputsDigest)
+  )
+    return null;
+  const matches = data.suites.filter((s) => s.suitePath === matrix.suite_name);
+  const suite = matches[0];
+  if (
+    matches.length !== 1 ||
+    suite.isEditable !== true ||
+    !Array.isArray(suite.tasks) ||
+    suite.tasks.length !== matrix.rows.length ||
+    !Array.isArray(suite.unprovenTasks) ||
+    suite.unprovenTasks.length
+  )
+    return null;
+  const tasks = new Map(data.customTasks.map((t) => [t.taskRelPath, t]));
+  const needed = new Set(matrix.rows.map((r) => r.task_slug));
+  const checksums = new Set<string>();
+  if (tasks.size !== data.customTasks.length) return null;
+  for (const member of suite.tasks) {
+    const task = tasks.get(member);
+    if (
+      !task ||
+      !needed.delete(task.taskSlug) ||
+      task.proofStatus !== 'proven' ||
+      task.oraclePassed !== true ||
+      task.nopFailed !== true ||
+      !digest(task.taskChecksum)
+    )
+      return null;
+    checksums.add(task.taskChecksum);
+  }
+  return needed.size ? null : sha256Utf8Hex([...checksums].sort().join('\n'));
+}
 
 // The initial review, paid preparation and subsequent staging rechecks must
 // agree on which cases are installed. A partial suite still needs full proof
@@ -103,5 +149,7 @@ export function installedStudyTasks(
     if (!matchesInstalledMetrics(row, study.metrics, task.studioMetricsDigest)) return { state: 'different' };
     installed.add(task.taskSlug);
   }
-  return { state: installed.size === planned.size ? 'ready' : 'partial', installed };
+  if (installed.size !== planned.size) return { state: 'partial', installed };
+  const suiteDigest = reviewedTaskDigest(matrix, data);
+  return suiteDigest ? { state: 'ready', installed, suiteDigest } : { state: 'unavailable' };
 }

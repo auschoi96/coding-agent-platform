@@ -11,8 +11,16 @@ from .errors import CliError, safe_text
 from .intake import MAX_CHAT_MESSAGE_BYTES, check_text, read_document
 from .review import checked_study, interactive, render_decision, review, study_id
 from .studio_chat import DISABLED, Conversation, load_conversation, send_turn, studio_enabled, suite_reference
-from .studio_design import FIELDS, Draft, accept_proposal, manual_edit, visible_design
-from .studio_save import STUDIES, recheck_study, save_draft
+from .studio_design import (
+    FIELDS,
+    Draft,
+    SourceReviewRequired,
+    accept_proposal,
+    manual_edit,
+    needs_source_review,
+    visible_design,
+)
+from .studio_save import STUDIES, recheck_study, review_source, save_draft
 from .studio_setup import bind_setup, local_setup
 from .transport import Client
 
@@ -21,6 +29,7 @@ _HELP = """Type a goal, correction or question. Each paid turn needs a separate 
   /show                  Review the current design and evidence
   /case NAME             Inspect one case and its required checks
   /history               Read the verified conversation
+  /review-source         Review the saved subject and examples without locking criteria
   /edit goal TEXT        Change the goal locally
   /edit pass C1 TEXT     Revise a pass condition and its linked descriptions
   /edit fail C1 TEXT     Describe a mistake the check must catch
@@ -173,7 +182,9 @@ def _show(study, draft, case=None) -> None:
         )
         for row in rows:
             _case(row)
-    if not draft and view.get("status") == "draft" and card and not rows:
+    if not draft and needs_source_review(study):
+        _say("Use /review-source or start with /edit. Source review saves a separate draft revision.")
+    elif not draft and view.get("status") == "draft" and card and not rows:
         _say(f"Review the criteria with eval lock {study['study_id']}, then resume to draft checks and cases.")
     if not draft and view.get("status") == "card_locked" and not rows:
         _say("Ask Studio to propose cases." if metrics else "Ask Studio to propose checks and cases together.")
@@ -294,10 +305,12 @@ class _Interview:
         study = checked_study(detail, target, summary["revision"])
         if study["status"] != summary["status"] or study.get("current_step") != summary["currentStep"]:
             raise CliError("The study changed while opening it. Resume the latest revision.")
-        if study.get("assistant_session_id"):
-            if not isinstance(study.get("owner_user"), str) or study["owner_user"].lower() != self.client.user:
-                _say("This profile cannot resume the private conversation. Showing status only.")
-                return summary
+        if not isinstance(study.get("owner_user"), str) or study["owner_user"].lower() != self.client.user:
+            _say("This profile cannot resume the owner's draft or private conversation. Showing status only.")
+            return summary
+        if "assistant_session_id" not in study or not isinstance(study.get("subject"), dict):
+            raise CliError("The saved study is incomplete. Check its source and conversation before editing.")
+        if study["assistant_session_id"] is not None:
             try:
                 self.conversation = load_conversation(self.client, study["assistant_session_id"])
             except CliError:
@@ -350,6 +363,9 @@ class _Interview:
             _say("Use /undo to restore the previous proposal.")
 
     def ask(self, message: str) -> dict | None:
+        if needs_source_review(self.study):
+            _say("Use /review-source before sending this draft to Studio, or /edit to work locally.")
+            return None
         try:
             payload = self.payload(message)
         except CliError as error:
@@ -382,11 +398,28 @@ class _Interview:
             _say("The previous proposal remains unsaved and unchanged.")
         return None
 
+    def confirm_source(self) -> dict | None:
+        if not needs_source_review(self.study) or self.draft:
+            _say("Source review is available for an unchecked saved draft without pending edits.")
+            return None
+        saved = review_source(self.args, self.client, self.study, self.conversation)
+        if not saved:
+            return {"state": "declined", "action": "Review source"}
+        self.study = saved
+        self.step = _resume_step(saved)
+        self.previous = None
+        _say(
+            f"Source review saved · {saved['study_id']} · revision {saved['revision_num']}. Criteria remain editable."
+        )
+        return None
+
     def command(self, message: str) -> dict | None:
         if message == "/save":
             if self.draft:
                 return save_draft(self.args, self.client, self.study, self.draft, self.conversation)
             _say("There is no unsaved proposal. Describe an edit or use /help.")
+        elif message == "/review-source":
+            return self.confirm_source()
         elif message == "/setup" or message.startswith("/setup --domain "):
             if not self.study or self.draft:
                 _say("Open a saved study and finish reviewing any pending proposal first.")
@@ -423,8 +456,15 @@ class _Interview:
                 self.step = int(number)
                 _say("Discussing " + FIELDS[self.step].replace("_", " ") + ".")
         elif message.startswith("/edit "):
+            instruction = message[6:].strip()
             try:
-                self.stage(manual_edit(self.study, self.draft, message[6:].strip()))
+                self.stage(manual_edit(self.study, self.draft, instruction))
+            except SourceReviewRequired:
+                decision = self.confirm_source()
+                if decision:
+                    return decision
+                # Rebuild the local proposal against the new, verified revision.
+                self.stage(manual_edit(self.study, self.draft, instruction))
             except CliError as error:
                 _say(str(error))
         else:

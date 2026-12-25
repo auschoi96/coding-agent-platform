@@ -274,6 +274,8 @@ export type TaskProofStatus = 'proven' | 'not_proven';
 export type SuiteGroup = 'general' | 'targeted' | 'shipped';
 
 export interface CustomTaskEntry {
+  /** Binds an adopted task to the exact pre-adoption bytes and proof without exposing the proof ID. */
+  studioAdoptionDigest?: string;
   /** Test-backed declarations for Studio. The installed grader and proof have their own checksums. */
   studioMetricsDigest?: string | null;
   taskRepo: string;

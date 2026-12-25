@@ -433,6 +433,23 @@ export function proofSelection(
   tasks: readonly StudioTaskReference[]
 ) {
   const previous = data.operations.find((op) => op.command === 'prove');
+  const waiting = new Set<string>();
+  for (const op of data.operations) {
+    const event = op.latestEvent;
+    if (op.command !== 'prove' || !['cancelled', 'reconcile'].includes(op.status) || event?.category !== 'uncertain')
+      continue;
+    const current = event.taskSlug && prepared.get(event.taskSlug);
+    if (
+      !current ||
+      event.operationId !== op.operationId ||
+      event.version !== op.version ||
+      current.ref.stagingId !== event.stagingId ||
+      current.ref.taskChecksum !== event.taskChecksum
+    )
+      throw new Error(uncertain);
+    // The Jobs lookup can recover the receipt without rewriting the event.
+    if (!submitted.has(current.ref.taskSlug)) waiting.add(current.ref.taskSlug);
+  }
   const outstanding = data.resumableProofs === undefined ? [] : data.resumableProofs;
   if (!Array.isArray(outstanding)) throw new Error(uncertain);
   const resumable = new Set<string>();
@@ -447,21 +464,25 @@ export function proofSelection(
       !sameStudioTask(current.ref, ref) ||
       Object.keys(ref).length !== 3 ||
       submitted.has(ref.taskSlug) ||
+      waiting.has(ref.taskSlug) ||
       resumable.has(ref.taskSlug)
     )
       throw new Error(uncertain);
     resumable.add(ref.taskSlug);
   }
   const pending = tasks.filter((t) => !submitted.has(t.taskSlug));
-  const corrected = pending.filter((t) => prepared.get(t.taskSlug)?.op.corrects);
-  const selected = corrected.length ? corrected : pending.filter((t) => !resumable.size || resumable.has(t.taskSlug));
+  const eligible = pending.filter((t) => !waiting.has(t.taskSlug));
+  const corrected = eligible.filter((t) => prepared.get(t.taskSlug)?.op.corrects);
+  const selected = corrected.length ? corrected : eligible.filter((t) => !resumable.size || resumable.has(t.taskSlug));
   const deferred = pending.filter((t) => !selected.includes(t));
-  if (deferred.length && !selected.length) throw new Error(uncertain);
-  const resumeFrom =
-    previous && (['cancelled', 'failed'].includes(previous.status) || selected.some((t) => resumable.has(t.taskSlug)))
-      ? previous.operationId
-      : undefined;
-  return { selected, deferred, resumeFrom, previous };
+  if (deferred.length && !selected.length && eligible.length) throw new Error(uncertain);
+  // Even a cancelled operation may already have all its receipts. A new
+  // package is independent unless it corrects an open interrupted selection.
+  const continuing =
+    selected.some((t) => resumable.has(t.taskSlug)) ||
+    (resumable.size > 0 && corrected.length > 0 && (previous?.status === 'failed' || previous?.status === 'cancelled'));
+  const resumeFrom = continuing ? previous?.operationId : undefined;
+  return { selected, deferred, waiting, resumeFrom, previous };
 }
 
 // The suite validates the entire benchmark, including the cases held for a
@@ -492,6 +513,7 @@ export async function proveBatch(
   )
     throw new Error(uncertain);
   const { selected: remaining, deferred, resumeFrom, previous } = proofSelection(data, { submitted, prepared }, tasks);
+  if (deferred.length && !remaining.length) throw new Error(uncertain);
   for (const task of tasks) {
     if (
       task.proofReview &&

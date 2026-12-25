@@ -15,6 +15,7 @@
 
 import { createHash, randomBytes } from 'node:crypto';
 import { inflateRawSync } from 'node:zlib';
+import { z } from 'zod';
 import { getExecutionContext } from '@databricks/appkit';
 import type { Application, NextFunction, Request, Response } from 'express';
 import type {
@@ -56,6 +57,7 @@ import {
   STAGING_ID_RE,
   STAGING_USER_HASH_RE,
   SUITE_NAME_RE,
+  parseJsonStrict,
   parsePlainKitYaml,
   sha256Hex,
 } from './input-edits';
@@ -1474,6 +1476,45 @@ export function parseProofReceiptJson(
   };
 }
 
+// A historical oracle or nop score alone does not prove the current upload.
+// Use this same check in the selected-suite picker, at seal and at launch.
+export function verifiedStudioProof(key: string, files: Map<string, string>, toml: string, proof: string | undefined) {
+  if (
+    !proof ||
+    files.size > MAX_TASK_FILES ||
+    parseTaskNameFromToml(toml) !== key ||
+    !['task.toml', 'instruction.md', 'environment/Dockerfile', 'tests/test.sh', 'solution/solve.sh'].every((f) =>
+      files.has(f)
+    )
+  )
+    return null;
+  const metadata = toml.split(/^[ \t]*\[metadata\][ \t]*(?:#.*)?$/m);
+  if (metadata.length !== 2) return null;
+  const stamps = metadata[1]
+    .split(/^[ \t]*\[/m, 1)[0]
+    .split(/\r?\n/)
+    .filter((l) => /^\s*proof_status\s*=/.test(l));
+  if (stamps.length !== 1 || stamps[0].trim() !== 'proof_status = "proven"') return null;
+  const [taskRepo, taskSlug] = key.split('/');
+  const receipt = parseProofReceiptJson(proof, { taskRepo, taskSlug });
+  if (!receipt || !z.iso.datetime().safeParse(receipt.provenAt).success || Date.parse(receipt.provenAt) > Date.now())
+    return null;
+  const raw = parseJsonStrict(proof, 'proof');
+  if (!isObj(raw) || raw.task_checksum !== computeHarborTaskChecksum(files)) return null;
+  // The governed adopter inserts one stamp in generated task.toml before
+  // recording its new checksum. Reconstruct the reviewed input for the journal.
+  const marker = '\nproof_status = "proven"\n';
+  let adoptionDigest: string | undefined;
+  if (toml.split(marker).length === 2) {
+    const original = new Map(files);
+    original.set('task.toml', sha256Hex(toml.replace(marker, '\n')));
+    adoptionDigest = sha256Hex(
+      JSON.stringify([receipt.proofId, computeHarborTaskChecksum(original), receipt.taskChecksum])
+    );
+  }
+  return { ...receipt, adoptionDigest };
+}
+
 export const TASK_PROOF_STATUS_SQL =
   'SELECT task_name, task_checksum, ' +
   "max(CASE WHEN harness = 'oracle' AND reward >= 1.0 THEN 1 ELSE 0 END) AS oracle_passed, " +
@@ -1854,7 +1895,9 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   let proofQueryError: string | null = null;
   const proofMap = new Map<string, ProofStatusRow>();
   const proofPromise = (async () => {
-    if (taskKeys.length === 0) return;
+    // A Studio selection needs an exact installed receipt. Avoid a costly
+    // history scan that cannot establish eligibility for this action.
+    if (selection || taskKeys.length === 0) return;
     try {
       const rows = await opts.runSql(TASK_PROOF_STATUS_SQL, { catalog: opts.catalog });
       for (const r of rows) {
@@ -1885,6 +1928,10 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   const activeEvalSuite = parseActiveEvalSuiteFromKitYaml(texts.get(kitRel) ?? '');
   const suiteContents = await mapWithConcurrency(customSuitePaths, SUITE_READ_CONCURRENCY, async (relSuite) => {
     const profileTxt = texts.get(profilePath(relSuite));
+    if (selection && profileTxt) {
+      const { canaries } = parsePlainKitYaml(profileTxt);
+      if (canaries !== undefined && !(Array.isArray(canaries) && !canaries.length)) unverifiableInputs();
+    }
     const profile = profileTxt ? parseSuiteProfileYaml(profileTxt) : null;
     const yaml = texts.get('evals/harbor/' + relSuite) ?? '';
     const tasks = members ? [...members] : installedSuiteTasks(yaml, false);
@@ -1953,10 +2000,12 @@ export async function listBenchmarkSuitesAndTasks(opts: {
 
   const customTasks: CustomTaskEntry[] = [];
   const customTaskByRel = new Map<string, CustomTaskEntry>();
+  const proofIds = new Set<string>();
   for (const key of taskKeys) {
     const bucket = taskFilesByKey.get(key)!;
     const taskRelPath = `tasks/${bucket.taskRepo}/${bucket.taskSlug}`;
-    const taskName = parseTaskNameFromToml(texts.get(`evals/harbor/${taskRelPath}/task.toml`) ?? '');
+    const toml = texts.get(`evals/harbor/${taskRelPath}/task.toml`) ?? '';
+    const taskName = parseTaskNameFromToml(toml);
     const metrics = texts.get(`evals/harbor/${taskRelPath}/tests/metrics.json`);
     taskMetricsByRel.set(taskRelPath, metrics ? parseMetricsJsonDeclarations(metrics) : []);
     taskHasContinuousByRel.set(taskRelPath, hasContinuousMetricInMetricsJson(metrics));
@@ -1969,9 +2018,13 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     const receiptMatched = Boolean(
       receipt && receipt.taskChecksum === taskChecksum && receipt.oraclePassed && receipt.nopFailed
     );
-    const oraclePassed = (proof?.oraclePassed ?? false) || receiptMatched;
-    const nopFailed = (proof?.nopFailed ?? false) || receiptMatched;
+    const verified = selection && index ? verifiedStudioProof(key, bucket.files, toml, receiptText) : null;
+    if (verified && proofIds.has(verified.proofId)) unverifiableInputs();
+    if (verified) proofIds.add(verified.proofId);
+    const oraclePassed = selection ? Boolean(verified) : (proof?.oraclePassed ?? false) || receiptMatched;
+    const nopFailed = selection ? Boolean(verified) : (proof?.nopFailed ?? false) || receiptMatched;
     const entry: CustomTaskEntry = {
+      ...(verified?.adoptionDigest && { studioAdoptionDigest: verified.adoptionDigest }),
       studioMetricsDigest: index && taskName === key ? installedMetrics(metrics) : null,
       taskRepo: bucket.taskRepo,
       taskSlug: bucket.taskSlug,

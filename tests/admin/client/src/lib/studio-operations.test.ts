@@ -132,6 +132,71 @@ it('preserves an explicit corrected-copy-only request ahead of the untouched gro
   });
 });
 
+it.each(['cancelled', 'failed'])(
+  'starts thirteen fresh proofs after the only %s input has a receipt',
+  async (status) => {
+    const tasks = Array.from({ length: 14 }, (_, index) => ({
+      taskSlug: 'case-' + String(index + 1).padStart(2, '0'),
+      stagingId: 'stg-' + (index + 1).toString(16).repeat(24),
+      taskChecksum: (index + 1).toString(16).repeat(64),
+    }));
+    const prior = { ...stopped, status, tasks: [receipt(tasks[0], 1)] };
+    const remaining = tasks.slice(1);
+    const proofs = remaining.map((item, i) => ({
+      ...item,
+      run: 102 + i,
+      proofId: 'proof-' + 'e'.repeat(20) + '-' + (i + 2).toString(16).repeat(32),
+    }));
+    request
+      .mockReset()
+      .mockResolvedValueOnce(snapshot(prior, { ...original, tasks }))
+      .mockResolvedValueOnce(Response.json({ operation: { ...confirmed, tasks: proofs }, replayed: false }));
+    expect(await proveBatch(study, tasks, new AbortController().signal)).toEqual([...prior.tasks, ...proofs]);
+    expect(payload(0)).toEqual({ revision: 2, command: { kind: 'prove', tasks: remaining } });
+    expect(writes()).toHaveLength(1);
+  }
+);
+
+it.each(['cancelled', 'failed'])('treats a new corrected copy as fresh after a closed %s selection', async (status) => {
+  request
+    .mockReset()
+    .mockResolvedValueOnce(
+      Response.json({ study, operations: [correction, { ...stopped, status }, original], resumableProofs: [] })
+    )
+    .mockResolvedValueOnce(Response.json({ operation: latest, replayed: false }));
+  expect(await proveBatch(study, [copy], new AbortController().signal)).toEqual(latest.tasks);
+  expect(payload(0)).toEqual({ revision: 2, command: { kind: 'prove', tasks: [copy] } });
+});
+
+it('keeps a cancelled dispatch out of fresh proof until a matching receipt appears', async () => {
+  const cancelled = {
+    ...stopped,
+    status: 'cancelled',
+    tasks: [],
+    latestEvent: {
+      phase: 'cancelled',
+      category: 'uncertain',
+      operationId: stopped.operationId,
+      version: stopped.version,
+      ...cases[0],
+    },
+  };
+  const fresh = cases.slice(1);
+  const next = { ...confirmed, tasks: fresh.map((item, i) => receipt(item, i + 1)) };
+  request
+    .mockReset()
+    .mockResolvedValueOnce(snapshot(cancelled, original))
+    .mockResolvedValueOnce(Response.json({ operation: next, replayed: false }))
+    .mockResolvedValueOnce(snapshot(next, cancelled, original))
+    .mockResolvedValueOnce(snapshot(next, { ...cancelled, tasks: [receipt(cases[0], 0)] }, original));
+  const signal = new AbortController().signal;
+  expect(await proveBatch(study, cases, signal)).toEqual(next.tasks);
+  expect(payload(0)).toEqual({ revision: 2, command: { kind: 'prove', tasks: fresh } });
+  await expect(proveBatch(study, [cases[0]], signal)).rejects.toThrow('Check saved activity');
+  expect(await proveBatch(study, [cases[0]], signal)).toEqual([receipt(cases[0], 0)]);
+  expect(writes()).toHaveLength(1);
+});
+
 it.each(['running', 'reconcile'])('makes no new request with a %s proof', async (status) => {
   request.mockReset().mockResolvedValueOnce(
     Response.json({

@@ -20,7 +20,7 @@ interface Props {
   resume?: { runId?: string };
   onLock?: () => void;
   onReviewCases?: () => void;
-  onSeal?: (plan: StudyArmsPlan) => void;
+  onSeal?: (plan: StudyArmsPlan, suiteDigest: string) => void;
   onApproved?: () => void;
 }
 
@@ -323,7 +323,12 @@ function Seal({ study, disabled, onSeal, profile }: Props & { profile: Profile }
         {plan.attempts === 1 ? 'attempt' : 'attempts'} × 2 readers · {count * plan.attempts * 2} planned trials. Sealing
         fixes the cases and run settings. Access approval and launch are separate steps.
       </p>
-      <LockButton disabled={disabled} profile={profile} action={() => onSeal?.(plan)}>
+      <LockButton
+        key={check.suiteDigest}
+        disabled={disabled}
+        profile={profile}
+        action={() => onSeal?.(plan, check.suiteDigest)}
+      >
         Seal comparison plan
       </LockButton>
     </div>

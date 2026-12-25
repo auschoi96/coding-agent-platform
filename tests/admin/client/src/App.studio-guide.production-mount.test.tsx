@@ -2,6 +2,7 @@ import path from 'node:path';
 import type { ReactNode } from 'react';
 import { assessStudioReadiness, unavailableStudioInventory } from '@app/shared/studio-readiness';
 import { plannedMetrics } from '@app/shared/studio-metrics';
+import { sha256Utf8Hex } from '@app/shared/metric-lock';
 import { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '@/App';
@@ -917,6 +918,8 @@ function installGuideMockServer(
           return Promise.resolve(jsonResponse({ error: metricsCheck.errors.join(' ') }, 400));
         }
         const claimsMatrix = validateClaimsMatrix(body?.claims_matrix);
+        if (body?.expected_suite_digest !== sha256Utf8Hex('a'.repeat(64))) throw new Error('Wrong reviewed tasks.');
+        claimsMatrix.sealed_suite_digest = body.expected_suite_digest;
         const armsPlan = validateArmsPlan(body?.arms_plan);
         const lockDigest = computeStudyLockDigest({
           value_card_digest: cur.value_card_digest ?? CARD_DIGEST,

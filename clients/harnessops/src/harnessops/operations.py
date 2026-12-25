@@ -440,6 +440,31 @@ def _proof_selection(snapshot, prepared, submitted, args):
     if previous and previous["status"] not in ("submitted", "failed", "cancelled"):
         raise CliError(_UNCERTAIN)
     pending = [name for name in prepared if name not in submitted]
+    # Cancellation can race a Job dispatch. An exact receipt discovered by
+    # the server on this read takes precedence over the earlier stop event.
+    waiting = set()
+    for op in snapshot["operations"]:
+        if op["command"] != "prove" or op["status"] not in ("cancelled", "reconcile"):
+            continue
+        event = op.get("latestEvent", {})
+        _require(isinstance(event, dict))
+        if event.get("category") != "uncertain":
+            continue
+        ref = _reference(event)
+        name = ref["taskSlug"]
+        _require(
+            event.get("operationId") == op["operationId"]
+            and event.get("version") == op["version"]
+            and ref == prepared.get(name)
+        )
+        if name in pending:
+            waiting.add(name)
+    if waiting and (
+        waiting.intersection(args.only or []) or waiting.issuperset(pending)
+    ):
+        raise CliError(
+            "A proof may already have started. Check eval cases for the missing receipt."
+        )
     outstanding = snapshot.get("resumableProofs", [])
     _require(isinstance(outstanding, list))
     resumable = set()
@@ -450,6 +475,7 @@ def _proof_selection(snapshot, prepared, submitted, args):
             previous
             and raw == ref == prepared.get(name)
             and name in pending
+            and name not in waiting
             and name not in resumable
         )
         resumable.add(name)
@@ -458,12 +484,15 @@ def _proof_selection(snapshot, prepared, submitted, args):
         for op in snapshot["operations"]
         if op["command"] == "prepare" and op.get("corrects")
         for ref in op["tasks"]
-        if ref == prepared.get(ref["taskSlug"]) and ref["taskSlug"] in pending
+        if ref == prepared.get(ref["taskSlug"])
+        and ref["taskSlug"] in pending
+        and ref["taskSlug"] not in waiting
     }
     eligible = [
         name
         for name in pending
-        if not resumable or name in resumable or name in corrected
+        if name not in waiting
+        and (not resumable or name in resumable or name in corrected)
     ]
     if args.only and any(n in pending and n not in eligible for n in args.only):
         raise CliError(
@@ -474,12 +503,17 @@ def _proof_selection(snapshot, prepared, submitted, args):
     if corrected and not args.only:
         eligible = [name for name in eligible if name in corrected]
     names = _selected(eligible, args)
-    resume = None
-    if previous and (
-        previous["status"] in ("failed", "cancelled") or resumable.intersection(names)
-    ):
-        resume = previous
-    return [prepared[n] for n in names], resume, [n for n in pending if n not in names]
+    # A cancelled request can already have every receipt. Only an open
+    # selection needs its ID, including an explicitly reviewed correction
+    # while an interrupted selection still has untouched siblings.
+    continuing = bool(resumable.intersection(names)) or (
+        bool(resumable)
+        and previous["status"] in ("failed", "cancelled")
+        and corrected.issuperset(names)
+    )
+    resume = previous if continuing else None
+    deferred = [n for n in pending if n not in names and n not in waiting]
+    return [prepared[n] for n in names], resume, deferred, sorted(waiting)
 
 
 def prove(args, client):
@@ -495,7 +529,9 @@ def prove(args, client):
             raise CliError(
                 f"Finish preparing {len(missing)} remaining cases before submitting any proof. Use eval prepare."
             )
-    tasks, resume, deferred = _proof_selection(snapshot, prepared, submitted, args)
+    tasks, resume, deferred, waiting = _proof_selection(
+        snapshot, prepared, submitted, args
+    )
     if any(_review_task(client, snapshot, ref).get("unobservable") for ref in tasks):
         raise CliError(
             "A case has no observable result. Correct the case before proof."
@@ -506,6 +542,7 @@ def prove(args, client):
         {
             **_approval(study),
             "cases": tasks,
+            **({"awaitingProofReceipts": waiting} if waiting else {}),
             **(
                 {
                     "deferredCases": deferred,

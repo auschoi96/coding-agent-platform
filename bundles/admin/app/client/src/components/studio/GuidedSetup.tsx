@@ -25,7 +25,7 @@ interface Props {
   busy: boolean;
   hasEdits: boolean;
   onEdit: (step: number) => void;
-  onSeal: (plan: StudyArmsPlan) => void;
+  onSeal: (plan: StudyArmsPlan, suiteDigest: string) => void;
   prepare?: boolean;
   onPrepared?: () => void;
   onAttach: (ids: string[]) => void;
@@ -465,7 +465,11 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach, p
       )}
       <div className="flex flex-wrap gap-2">
         {canSeal && (
-          <Button data-testid="guided-seal" disabled={disabled || !plan} onClick={() => plan && onSeal(plan)}>
+          <Button
+            data-testid="guided-seal"
+            disabled={disabled || !plan}
+            onClick={() => plan && check.state === 'ready' && onSeal(plan, check.suiteDigest)}
+          >
             Lock test plan
           </Button>
         )}

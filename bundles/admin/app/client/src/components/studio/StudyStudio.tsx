@@ -20,9 +20,10 @@ import {
 import { useInRouterContext, useSearchParams } from 'react-router';
 import { Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
-import { AUTH_FAILURE_EVENT, KitContext } from '@/lib/kit';
-import { changesReusedWork, reusedSuite } from '../../../../shared/installed-study';
-import { ChatSetup } from '@/lib/studio-setup';
+import { AUTH_FAILURE_EVENT, KitContext, useJson } from '@/lib/kit';
+import { changesReusedWork, reusedSuite, reviewedTaskDigest } from '../../../../shared/installed-study';
+import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
+import { ChatSetup, setupSuiteUrl } from '@/lib/studio-setup';
 import { resolveEvalsHubView } from '@/lib/navigation';
 import {
   StudyApiError,
@@ -251,6 +252,49 @@ function toServerError(e: unknown): StudyServerError {
     error: e instanceof Error ? e.message : String(e),
     nextAction: 'Verify Phase 0 Study Studio tables are deployed and retry.',
   };
+}
+
+function ManualStudyLock({
+  study,
+  valid,
+  busy,
+  onSeal,
+}: {
+  study: StudySpecRevision;
+  valid: boolean;
+  busy: boolean;
+  onSeal: (digest: string) => void;
+}) {
+  const kit = useContext(KitContext);
+  const listing = useJson<BenchmarkSuitesResponse>(valid ? setupSuiteUrl(study, kit?.target) : null, 120_000);
+  const digest = !listing.error && !listing.loading && reviewedTaskDigest(study.claims_matrix, listing.data);
+  return (
+    <>
+      {valid &&
+        (listing.loading ? (
+          <span role="status">Checking the installed benchmark…</span>
+        ) : digest ? (
+          <span className="text-xs text-muted-foreground">Verified test version · {digest.slice(0, 12)}</span>
+        ) : (
+          <span role="status" className="text-sm">
+            Check that every listed case is installed with matching proof.{' '}
+            <Button size="sm" variant="outline" disabled={busy} onClick={listing.reload}>
+              Check again
+            </Button>
+          </span>
+        ))}
+      <Button
+        type="button"
+        size="sm"
+        data-testid="seal-study-lock-btn"
+        disabled={!valid || busy || !digest}
+        onClick={() => digest && onSeal(digest)}
+      >
+        <Lock className="mr-1.5 size-3.5" aria-hidden="true" />
+        Seal Study Lock (Step 7)
+      </Button>
+    </>
+  );
 }
 
 export function StudyStudio(props: StudyStudioProps) {
@@ -1107,18 +1151,28 @@ function StudioContent({
     }
   }
 
-  const handleSealStudy = async (reviewedPlan?: StudyArmsPlan) => {
+  const handleSealStudy = async (reviewedPlan: StudyArmsPlan | undefined, suiteDigest: string) => {
     if (!activeStudy || (chatDirty && !reviewedPlan)) return;
     setBusy(true);
     setServerError(null);
     try {
       const res = await sealStudyLock(activeStudy.study_id, {
         expected_revision: activeStudy.revision_num,
+        expected_suite_digest: suiteDigest,
         metrics: draftMetrics,
         claims_matrix: draftMatrix,
         environment: draftEnvironment,
         arms_plan: sanitizeArmsPlanForServer(reviewedPlan ?? draftArmsPlan),
       });
+      if (
+        res.study.study_id !== activeStudy.study_id ||
+        res.study.revision_num !== activeStudy.revision_num + 1 ||
+        res.study.status !== 'study_locked' ||
+        res.study.claims_matrix?.sealed_suite_digest !== suiteDigest
+      ) {
+        setServerError({ error: 'Could not confirm the locked test version. Reopen the study before continuing.' });
+        return;
+      }
       replaceStudyInList(res.study);
       setActiveStep(proposalReview.handleSaveSuccess(res.study).step);
     } catch (e) {
@@ -1304,7 +1358,7 @@ function StudioContent({
         setActiveStep(5);
         setMode('manual');
       }}
-      onSeal={current.status === 'card_locked' ? (plan) => void handleSealStudy(plan) : undefined}
+      onSeal={current.status === 'card_locked' ? (plan, digest) => void handleSealStudy(plan, digest) : undefined}
     />
   );
   const runPanels = current && (
@@ -1439,7 +1493,7 @@ function StudioContent({
                 onReceivedPreparation={() => setPreparation(undefined)}
                 unconfirmed={pending?.unconfirmed}
                 disabled={!visibleChat || busy || hasUnsavedEdits || !!proposalReview.conflict}
-                onSeal={(plan) => void handleSealStudy(plan)}
+                onSeal={(plan, digest) => void handleSealStudy(plan, digest)}
               />
             </SetupView>
           );
@@ -1865,7 +1919,7 @@ function StudioContent({
                   },
                 });
               }}
-              onSeal={(plan) => void handleSealStudy(plan)}
+              onSeal={(plan, digest) => void handleSealStudy(plan, digest)}
             />
           )}
           <details open={!guidedSetup && !guidedRun} className="group/interview">
@@ -3216,16 +3270,13 @@ function StudioContent({
                 >
                   Save Arms Draft
                 </Button>
-                <Button
-                  type="button"
-                  size="sm"
-                  data-testid="seal-study-lock-btn"
-                  disabled={!canEdit || busy || chatDirty || !step7Validation.ok}
-                  onClick={() => void handleSealStudy()}
-                >
-                  <Lock className="mr-1.5 size-3.5" aria-hidden="true" />
-                  Seal Study Lock (Step 7)
-                </Button>
+                <ManualStudyLock
+                  key={JSON.stringify([activeStudy.study_id, activeStudy.revision_num, draftMatrix.suite_name])}
+                  study={{ ...activeStudy, claims_matrix: draftMatrix }}
+                  valid={canEdit && activeStudy.status === 'card_locked' && step7Validation.ok}
+                  busy={busy || chatDirty}
+                  onSeal={(digest) => void handleSealStudy(undefined, digest)}
+                />
                 {chatDirty && (
                   <span role="status" className="text-xs text-muted-foreground">
                     Finish the open conversation or discard the proposed change before saving a manual setup.

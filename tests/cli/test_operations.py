@@ -387,6 +387,52 @@ def test_explicit_subset_keeps_the_latest_proof_id_and_excludes_other_work(
     }
 
 
+@pytest.mark.parametrize("status", ["cancelled", "failed"])
+def test_finished_subset_leaves_thirteen_fresh_proofs_without_resume(
+    monkeypatch, status
+):
+    saved = op(1, "prepare", "ready", [ref(n) for n in range(1, 15)])
+    stopped = op(2, "prove", status, [ref(1, proof=True)])
+    app = App(stopped, saved)
+    remaining = [ref(n) for n in range(2, 15)]
+    assert (
+        prove(parse("prove", "sample", "--preview"), app)["review"]["cases"]
+        == remaining
+    )
+    with pytest.raises(CliError, match="unsubmitted"):
+        prove(parse("prove", "sample", "--case", NAMES[0]), app)
+    assert not app.posts
+    monkeypatch.setattr("builtins.input", lambda: "prove 13 cases")
+    prove(parse("prove", "sample"), app)
+    assert app.posts[0][1] == {
+        "revision": 3,
+        "command": {"kind": "prove", "tasks": remaining},
+    }
+
+
+@pytest.mark.parametrize("status", ["cancelled", "failed"])
+def test_new_correction_and_unrequested_sibling_are_fresh_after_a_closed_subset(
+    monkeypatch, status
+):
+    app = interrupted_subset()
+    app.log["operations"][1]["status"] = status
+    app.log["resumableProofs"] = []
+    monkeypatch.setattr("builtins.input", lambda: "prove 1 cases")
+    prove(parse("prove", "sample", "--case", NAMES[1]), app)
+    assert app.posts[0][1] == {
+        "revision": 3,
+        "command": {"kind": "prove", "tasks": [ref(2, copy=True)]},
+    }
+    app.log["operations"].insert(
+        0, op(4, "prove", status, [ref(2, copy=True, proof=True)])
+    )
+    prove(parse("prove", "sample", "--case", NAMES[5]), app)
+    assert app.posts[1][1] == {
+        "revision": 3,
+        "command": {"kind": "prove", "tasks": [ref(6)]},
+    }
+
+
 @pytest.mark.parametrize(
     "outstanding",
     [None, [ref(1)], [ref(3), ref(3)], [ref(3, copy=True)], [ref(4, proof=True)]],
@@ -406,6 +452,41 @@ def test_unresolved_submission_stays_read_only(status):
     with pytest.raises(CliError):
         prove(parse("prove", "sample", "--preview"), app)
     assert not app.posts
+
+
+def test_cancellation_with_missing_receipt_holds_only_its_exact_package(monkeypatch):
+    saved = op(1, "prepare", "ready", [ref(n) for n in range(1, 15)])
+    cancelled = op(2, "prove", "cancelled", [])
+    cancelled["latestEvent"] = {
+        "phase": "cancelled",
+        "category": "uncertain",
+        "operationId": cancelled["operationId"],
+        "version": cancelled["version"],
+        **ref(1),
+    }
+    app = App(cancelled, saved)
+    with pytest.raises(CliError, match="missing receipt"):
+        prove(parse("prove", "sample", "--case", NAMES[0]), app)
+    preview = parse("prove", "sample", "--preview")
+    review = prove(preview, app)["review"]
+    assert review["awaitingProofReceipts"] == NAMES[:1]
+    assert review["cases"] == [ref(n) for n in range(2, 15)]
+    assert not app.posts
+    monkeypatch.setattr("builtins.input", lambda: "prove 13 cases")
+    prove(parse("prove", "sample"), app)
+    assert app.posts[0][1] == {
+        "revision": 3,
+        "command": {"kind": "prove", "tasks": review["cases"]},
+    }
+    app.log["operations"].insert(
+        0, op(3, "prove", "submitted", [ref(n, proof=True) for n in range(2, 15)])
+    )
+    with pytest.raises(CliError, match="missing receipt"):
+        prove(preview, app)
+    cancelled["tasks"] = [ref(1, proof=True)]
+    with pytest.raises(CliError, match="unsubmitted"):
+        prove(preview, app)
+    assert len(app.posts) == 1
 
 
 def test_nonce_poll_cannot_dispatch_and_cancel_is_versioned(monkeypatch):

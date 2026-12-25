@@ -1,8 +1,16 @@
 import { useEffect, useRef, useState } from 'react';
+import { BENCHMARK_SAFE_ID_RE, MAX_BATCH_IMPORT_TASKS } from '../../../../shared/benchmark-types';
 import { legacyStudioTaskRepo, studioTaskRepo } from '../../../../shared/studio-task-repo';
 import { Button } from '@databricks/appkit-ui/react';
 import { extractActionError } from '@/lib/actions';
-import { extractEvalRunIdFromNote, short, shouldKeepRunVisible } from '@/lib/changes';
+import {
+  extractEvalRunIdFromNote,
+  isStudioBatch,
+  MAX_STUDIO_MANIFEST_FILES,
+  short,
+  shouldKeepRunVisible,
+  verifyStudioManifest,
+} from '@/lib/changes';
 import { useKit } from '@/lib/kit';
 import { withStudioReadDeadline } from '@/lib/studio-operations';
 import type { ChangeDetail, PlanView, RunResult } from '@/lib/types';
@@ -21,14 +29,33 @@ type Job = { mode: 'plan' | 'apply'; run: number };
 const sha = /^[a-f0-9]{64}$/;
 const validRun = (n: number | undefined): n is number => Number.isSafeInteger(n) && Number(n) > 0;
 
-function taskFiles(paths: string[] | undefined, target: string) {
-  // changeOf caps the manifest at 500. Don't infer scope from a possibly partial list.
-  if (!paths?.length || paths.length >= 500 || new Set(paths).size !== paths.length) return false;
+function validSelection(slugs: string[]) {
+  return (
+    slugs.length > 0 &&
+    slugs.length <= MAX_BATCH_IMPORT_TASKS &&
+    new Set(slugs).size === slugs.length &&
+    slugs.every((slug) => typeof slug === 'string' && BENCHMARK_SAFE_ID_RE.test(slug))
+  );
+}
+
+function taskFiles(paths: string[], target: string, scoped: boolean) {
+  // Ordinary summaries can be clipped even when they contain exactly 500 paths.
+  if (!paths.length || (scoped ? paths.length > MAX_STUDIO_MANIFEST_FILES : paths.length >= 500)) return false;
+  const unique = new Set(paths);
+  if (unique.size !== paths.length) return false;
   const tasks = new Set<string>();
   const receipts: string[] = [];
+  const suites = new Set<string>();
   const root = 'evals/harbor/envs/' + target + '/';
   for (const path of paths) {
-    if (path.split('/').some((part) => !/^[\w.][\w.-]*$/.test(part) || part === '.' || part === '..')) return false;
+    if (
+      typeof path !== 'string' ||
+      path.length > 512 ||
+      path
+        .split('/')
+        .some((part) => !/^[\w.][\w.-]*$/.test(part) || part === '.' || part === '..' || part.toLowerCase() === '.git')
+    )
+      return false;
     const task = /^evals\/harbor\/tasks\/([^/]+\/[^/]+)\//.exec(path);
     if (task) {
       tasks.add(task[1]);
@@ -36,20 +63,51 @@ function taskFiles(paths: string[] | undefined, target: string) {
     }
     if (!path.startsWith(root)) return false;
     const rel = path.slice(root.length);
-    if (/^suites\/[a-z0-9][a-z0-9_-]*(?:\.profile)?\.yaml$/.test(rel)) continue;
+    if (/^suites\/[a-z0-9][a-z0-9_-]*(?:\.profile)?\.yaml$/.test(rel)) {
+      suites.add(rel);
+      continue;
+    }
     const proof = /^proofs\/([^/]+\/[^/]+)\.json$/.exec(rel);
     if (!proof) return false;
     receipts.push(proof[1]);
   }
-  return tasks.size > 0 && receipts.every((key) => tasks.has(key));
+  if (!tasks.size || !receipts.every((key) => tasks.has(key))) return false;
+  if (!scoped) return true;
+  const suite = [...suites].find((path) => !path.endsWith('.profile.yaml'));
+  return (
+    !!suite &&
+    [...suites].every((path) => path === suite || path === suite.replace(/\.yaml$/, '.profile.yaml')) &&
+    tasks.size <= MAX_BATCH_IMPORT_TASKS &&
+    receipts.length === tasks.size &&
+    [...tasks].every((name) => unique.has('evals/harbor/tasks/' + name + '/task.toml'))
+  );
 }
 
-async function readDetail(id: string, target: string, signal: AbortSignal) {
-  const response = await fetch('/api/cc/change-sets/' + encodeURIComponent(id), { cache: 'no-store', signal });
-  const data: unknown = await response.json();
+function readDetail(id: string, target: string, viewer: string | null, signal: AbortSignal) {
+  return withStudioReadDeadline(signal, (readSignal) => fetchDetail(id, target, viewer, readSignal));
+}
+
+async function fetchDetail(id: string, target: string, viewer: string | null, signal: AbortSignal) {
+  const scoped = isStudioBatch(id);
+  const path = '/api/cc/change-sets/' + encodeURIComponent(id) + (scoped ? '?studioReview=1' : '');
+  let response: Response;
+  let data: unknown;
+  try {
+    response = await fetch(path, { cache: 'no-store', signal });
+    if (scoped && !response.ok) throw new Error();
+    data = await response.json();
+  } catch (error) {
+    signal.throwIfAborted();
+    if (scoped) throw new Error('Could not read the complete installation. Check the change in Change sets.');
+    throw error;
+  }
+  signal.throwIfAborted();
   if (!response.ok) throw new Error(extractActionError(data, 'Could not read the change set.').error);
   const detail = data as ChangeDetail;
+  if (!detail?.change?.tree || !detail.change.base) throw new Error('Missing change details.');
   const { change, jobRelease, record, user } = detail;
+  if (scoped && (!user || user !== viewer || (change.author != null && change.author !== user)))
+    throw new Error('Could not verify this installation for the signed-in account. Review the tests again.');
   if (
     change.id !== id ||
     !user ||
@@ -64,7 +122,7 @@ async function readDetail(id: string, target: string, signal: AbortSignal) {
     !sha.test(change.tree.inputs) ||
     change.tree.inputs === change.base.inputs ||
     !Array.isArray(change.files) ||
-    !taskFiles(change.files, target) ||
+    !taskFiles(change.files, target, scoped) ||
     !Array.isArray(detail.active) ||
     !Array.isArray(detail.approvals) ||
     !detail.can
@@ -99,6 +157,7 @@ async function readDetail(id: string, target: string, signal: AbortSignal) {
   ) {
     throw new Error('The installed inputs no longer match this change. Check the install record before continuing.');
   }
+  if (scoped) await verifyStudioManifest(detail, signal);
   return detail;
 }
 
@@ -146,11 +205,12 @@ function blocked(d: ChangeDetail): string | null {
   }
   // The bound plan reports one operation per changed input, including batches larger than the file preview limit.
   const paths = plan.flags.map((line) => /^(?:add|modify) (\S+)(?: |$)/.exec(line)?.[1]);
+  const inputs = new Set(change.files);
   if (
     !change.files ||
     paths.length !== change.files.length ||
     new Set(paths).size !== paths.length ||
-    paths.some((path) => !path || !change.files?.includes(path))
+    paths.some((path) => !path || !inputs.has(path))
   ) {
     return 'The plan must match every draft file and contain only additions or modifications.';
   }
@@ -184,8 +244,10 @@ function blocked(d: ChangeDetail): string | null {
 }
 
 function draftBinding(d: ChangeDetail) {
-  const { base, tree, files, note, verdictId } = d.change;
-  return JSON.stringify([d.user, base, tree, files, note, verdictId]);
+  const { id, base, tree, files, note, verdictId, author, manifestDigest } = d.change;
+  // Only scoped reads have independently verified the commitment over every path and its metadata.
+  const inputs = isStudioBatch(id) ? manifestDigest : files;
+  return JSON.stringify([d.user, id, base, tree, inputs, note, verdictId, author]);
 }
 
 function binding(d: ChangeDetail) {
@@ -206,11 +268,15 @@ export async function planPreparedSuite(options: {
   taskFiles: string[];
 }): Promise<PreparedPlan> {
   const { changeId, target, user, suite, repo, slugs, installedDigest, baseRelease, signal } = options;
+  if (!validSelection(slugs) || options.taskFiles.some((path) => !slugs.includes(path.split('/')[0])))
+    throw new Error('Check the selected tests and suite before planning.');
   // End the read deadline before dispatch so it cannot discard the plan receipt.
-  const d = await withStudioReadDeadline(signal, (readSignal) => readDetail(changeId, target, readSignal));
+  const d = await readDetail(changeId, target, user, signal);
   signal.throwIfAborted();
   const { change } = d;
   const suiteFile = 'evals/harbor/envs/' + target + '/suites/' + suite;
+  const files = new Set(change.files);
+  files.delete(suiteFile + '.profile.yaml');
   const required = new Set([suiteFile + '.yaml']);
   for (const path of options.taskFiles) required.add('evals/harbor/tasks/' + repo + '/' + path);
   for (const slug of slugs) {
@@ -228,8 +294,8 @@ export async function planPreparedSuite(options: {
     d.lastApply ||
     d.approvals.length ||
     d.can.plan !== null ||
-    [...required].some((path) => !change.files?.includes(path)) ||
-    change.files?.some((path) => !required.has(path) && path !== suiteFile + '.profile.yaml')
+    files.size !== required.size ||
+    [...required].some((path) => !files.has(path))
   )
     throw new Error('The saved changes do not match the tests you reviewed. Planning stopped.');
   const { run } = await postChangeAction(changeId, 'plan', {});
@@ -250,27 +316,26 @@ export async function recoverInstallation(options: {
   signal: AbortSignal;
 }) {
   const { changeId, target, user, studyId, revision, suitePath, slugs, signal } = options;
-  const data = await readDetail(changeId, target, signal);
+  if (!validSelection(slugs)) throw new Error('Cannot verify this installation.');
+  const data = await readDetail(changeId, target, user, signal);
   signal.throwIfAborted();
   const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(studyId));
+  signal.throwIfAborted();
   const studyHash = Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, '0')).join('');
   const prefix = 'evals/harbor/';
   const suite = prefix + suitePath;
   const files = new Set(data.change.files);
   const oldRepo = legacyStudioTaskRepo(studyHash);
-  const repo =
-    slugs.length && slugs.every((slug) => files.has(prefix + 'tasks/' + oldRepo + '/' + slug + '/task.toml'))
-      ? oldRepo
-      : studioTaskRepo(studyId, studyHash);
+  const repo = slugs.every((slug) => files.has(prefix + 'tasks/' + oldRepo + '/' + slug + '/task.toml'))
+    ? oldRepo
+    : studioTaskRepo(studyId, studyHash);
   const note = 'Add proven tasks for study ' + studyId + ' revision ' + revision;
   // The draft job prefixes the authenticated author. Legacy drafts kept the literal note.
   if (
     data.user !== user ||
     (data.change.note !== note && data.change.note !== 'by ' + user + ': ' + note) ||
     !suite.startsWith(prefix + 'envs/' + target + '/suites/') ||
-    !files.has(suite) ||
-    !slugs.length ||
-    new Set(slugs).size !== slugs.length
+    !files.has(suite)
   )
     throw new Error('Cannot verify this installation.');
   files.delete(suite);
@@ -296,6 +361,7 @@ export function StudioTaskAdoption(props: Props) {
       key={JSON.stringify([user, target, props.changeId, props.preparedPlan?.run])}
       {...props}
       target={target}
+      user={user}
     />
   );
 }
@@ -304,10 +370,11 @@ function Adoption({
   changeId,
   onApplied,
   target,
+  user,
   preparedPlan,
   recoveredDraft,
   disabled = false,
-}: Props & { target: string }) {
+}: Props & { target: string; user: string | null }) {
   const [detail, setDetail] = useState<ChangeDetail | null>(null);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState('');
@@ -334,7 +401,7 @@ function Adoption({
     let timer: ReturnType<typeof setTimeout>;
     async function load(attempt = 0) {
       try {
-        const next = await readDetail(changeId, target, signal);
+        const next = await readDetail(changeId, target, user, signal);
         if (signal.aborted) return;
         if (expectedDraft && draftBinding(next) !== expectedDraft)
           throw new Error('The saved changes or signed-in account changed. Review the tests again.');
@@ -388,7 +455,7 @@ function Adoption({
       request.abort();
       clearTimeout(timer);
     };
-  }, [changeId, target, refresh, job, expectedDraft, preparedPlan]);
+  }, [changeId, target, user, refresh, job, expectedDraft, preparedPlan]);
 
   const plan = detail?.plan;
   const approved = detail?.change.status === 'approved';
@@ -410,7 +477,7 @@ function Adoption({
     setBusy('Checking the change…');
     let writing: 'approve' | 'apply' | 'plan' | null = null;
     try {
-      const fresh = await readDetail(changeId, target, signal);
+      const fresh = await readDetail(changeId, target, user, signal);
       if (signal.aborted) return;
       if (binding(fresh) !== binding(detail) || fresh.active.length || fresh.change.status !== detail.change.status) {
         throw new Error('The reviewed change moved. Refresh and review the new plan.');
@@ -441,7 +508,7 @@ function Adoption({
           uncertain.current = 'approve';
           writing = null;
           setBusy('Verifying your approval…');
-          const after = await readDetail(changeId, target, signal);
+          const after = await readDetail(changeId, target, user, signal);
           if (signal.aborted) return;
           const approval = approvalFor(after);
           if (

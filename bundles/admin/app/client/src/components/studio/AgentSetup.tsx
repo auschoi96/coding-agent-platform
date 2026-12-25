@@ -35,7 +35,7 @@ import {
   type StudioTaskReference,
 } from '../../../../shared/studio-operations';
 import { studyTaskDraftMetrics, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
-import { taskReadiness } from './GuidedSetup';
+import { installedStudyTasks } from '../../../../shared/installed-study';
 import { OntologyDomainField } from './Step7ArmsEditor';
 import { StudioTaskAdoption, recoverInstallation } from './StudioTaskAdoption';
 import { PrepareTaskSuite, TaskFilePreview } from './PrepareTaskSuite';
@@ -49,7 +49,7 @@ interface Props {
   suggestedPlan?: StudyArmsPlan;
   inventory?: StudioInventory;
   onReviewCases?: () => void;
-  onSeal: (plan: StudyArmsPlan) => void;
+  onSeal: (plan: StudyArmsPlan, suiteDigest: string) => void;
   starting?: boolean;
   initialPreparation?: AcceptedOperation;
   onReceivedPreparation?: () => void;
@@ -62,11 +62,19 @@ export function AgentSetup(props: Props) {
   const { opened } = useStudioVisibility(!!props.starting || !!props.initialPreparation?.selection);
   const listing = useJson<BenchmarkSuitesResponse>(opened ? setupSuiteUrl(study, target) : null, 120_000);
   if (!opened) return null;
-  const state = taskReadiness(study, listing.data);
+  const check = installedStudyTasks(study, listing.data);
+  const state = check.state;
   const matrix = study.claims_matrix!;
   if (listing.loading && !listing.data) return <p role="status">Checking the saved benchmark…</p>;
-  if (!listing.error && listing.data && state === 'ready')
-    return <Configuration {...props} disabled={disabled || listing.loading} />;
+  if (!listing.error && listing.data && check.state === 'ready')
+    return (
+      <Configuration
+        {...props}
+        key={check.suiteDigest}
+        disabled={disabled || listing.loading}
+        onSeal={(plan) => props.onSeal(plan, check.suiteDigest)}
+      />
+    );
   if (!listing.error && listing.data && (state === 'partial' || state === 'missing')) {
     const suite = listing.data.suites.find((s) => s.suitePath === matrix.suite_name);
     const installed = new Set(
@@ -101,7 +109,9 @@ export function AgentSetup(props: Props) {
   );
 }
 
-function Configuration({ study, ...props }: Props) {
+type ReviewedProps = Omit<Props, 'onSeal'> & { onSeal: (plan: StudyArmsPlan) => void };
+
+function Configuration({ study, ...props }: ReviewedProps) {
   const context = useContext(ChatSetup);
   const scope = study.study_id + '@' + study.revision_num;
   const chat = context?.scope === scope ? context : null;
@@ -147,7 +157,7 @@ function SetupReview({
   suggestedPlan,
   inventory,
   chatPlan,
-}: Props & { chatPlan?: StudyArmsPlan }) {
+}: ReviewedProps & { chatPlan?: StudyArmsPlan }) {
   const { catalog } = useKit();
   const setup = useGuidedPlan(study, catalog);
   const workspace = useJson<ConfigView | null>('/api/cc/config');
@@ -352,7 +362,7 @@ function SetupLock({
   disabled,
   validate,
   onSeal,
-}: Pick<Props, 'disabled' | 'onSeal'> & { plan: StudyArmsPlan; validate: (plan: StudyArmsPlan) => boolean }) {
+}: Pick<ReviewedProps, 'disabled' | 'onSeal'> & { plan: StudyArmsPlan; validate: (plan: StudyArmsPlan) => boolean }) {
   const [edit, setEdit] = useState<StudyArmsPlan>();
   const reviewed = edit ?? plan;
   const invalid = !!edit && !validate(edit);
@@ -1164,7 +1174,7 @@ function ReviewedTests({
   const blocked = affected.length > 0;
   const split = !!review.deferred.length;
   const selected = review.selected.map((t) => t.taskSlug);
-  const later = review.deferred.map((t) => t.taskSlug);
+  const later = review.deferred.map((t) => t.taskSlug).filter((name) => !review.waiting.has(name));
   const suite = (
     <PrepareTaskSuite
       study={study}
@@ -1194,7 +1204,7 @@ function ReviewedTests({
         requestingGroup.current = busy && split;
         if (completed) onActivity();
       }}
-      disabled={disabled || blocked}
+      disabled={disabled || blocked || (split && !selected.length)}
       onApplied={onApplied}
     />
   );
@@ -1202,9 +1212,26 @@ function ReviewedTests({
     return (
       <>
         <p className="break-words text-sm" role="status" data-testid="proof-selection">
-          This verification covers only {selected.join(', ')}. Review {later.join(', ')} separately after this request.
-          Each verification uses compute.
+          {!!selected.length && (
+            <>
+              This verification covers only {selected.join(', ')}.{' '}
+              {!!later.length && <>Review {later.join(', ')} separately after this request. </>}
+              Each verification uses compute.{' '}
+            </>
+          )}
+          {!!review.waiting.size && <>Waiting for a verification receipt for {[...review.waiting].join(', ')}.</>}
         </p>
+        {!selected.length && (
+          <Button
+            type="button"
+            variant="outline"
+            disabled={disabled}
+            onClick={() => onActivity()}
+            data-testid="check-proof-receipts"
+          >
+            Check saved requests
+          </Button>
+        )}
         {suite}
       </>
     );

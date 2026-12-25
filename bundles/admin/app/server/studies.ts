@@ -20,7 +20,8 @@ import { changesReusedWork, installedStudyTasks, reusedSuite } from '../shared/i
 import { reviewStudyQuality } from '../shared/study-quality';
 import { listBenchmarkSuitesAndTasks } from './tasks-staging';
 import { lookupPlanError, lookupSpec } from './assistant/study-lookup';
-import { verifyInstalledLookups } from './assistant/studio-discovery';
+import { assertCurrentInstallation, verifyInstalledLookups } from './assistant/studio-discovery';
+import { sameStudioTask } from '../shared/studio-operations';
 import { parseStudioExecution, studioSetupError } from '../shared/studio-readiness';
 import { studyResultsResponseV1 } from '../shared/study-results';
 import { READOUT_UNAVAILABLE } from '../shared/study-results-readout';
@@ -1443,6 +1444,13 @@ export function registerStudyRoutes(
     return rowToStudyRevision(rows[0]);
   }
 
+  function installationReader(req: Request): Parameters<typeof verifyInstalledLookups>[0] {
+    return {
+      ...env,
+      apiCall: (method, path, query, body) => asUser(req, () => databricksRequest(method, path, query, body)),
+      readVolumeFileBytesObo: (path, limit) => asUser(req, () => readVolumeStreamBounded(path, limit)),
+    };
+  }
   function installedForRevision(req: Request, path: string | null | undefined) {
     const prefix = 'envs/' + env.target + '/suites/';
     const name = path?.slice(prefix.length, -5);
@@ -1519,12 +1527,7 @@ export function registerStudyRoutes(
           409,
           'Use eval recover ' + id + '. ' + advice
         );
-      if (
-        !operations.some(
-          (op) => op.tasks.length || op.command === 'prove' || op.status === 'paused' || op.status === 'reconcile'
-        )
-      )
-        return;
+      if (!operations.some((op) => op.tasks.length || op.command === 'prove' || op.status === 'reconcile')) return;
 
       // Submitted Job IDs remain in the journal even after installation.
       // Only a complete, proven installation can release that revision.
@@ -1536,7 +1539,35 @@ export function registerStudyRoutes(
           advice
         );
       const listing = await installedForRevision(req, path);
-      if (installedStudyTasks(study, listing).state !== 'ready') throw blocked();
+      if (
+        !listing?.installInputsDigest ||
+        !listing.installRelease ||
+        installedStudyTasks(study, listing).state !== 'ready'
+      )
+        throw blocked();
+      // A different proven package under the same slug does not release
+      // the original journal. Bind the latest staging reference, the actual
+      // proof ID and the checksum after the governed adoption stamp.
+      const current = journal.previousTasks();
+      if (!current.length) throw blocked();
+      const members = listing.suites.find((s) => s.suitePath === path)?.tasks;
+      for (const item of current) {
+        const proof = operations
+          .filter((op) => op.command === 'prove')
+          .flatMap((op) => op.tasks)
+          .find((t) => t.taskSlug === item.taskSlug);
+        const adopted = listing.customTasks.find(
+          (task) => task.taskSlug === item.taskSlug && members?.includes(task.taskRelPath)
+        );
+        if (
+          !proof ||
+          !('proofId' in proof) ||
+          !sameStudioTask(item, proof) ||
+          !adopted ||
+          adopted.studioAdoptionDigest !== journalDigest([proof.proofId, item.taskChecksum, adopted.taskChecksum])
+        )
+          throw blocked();
+      }
       if (
         next.claims_matrix &&
         next.claims_matrix.suite_name === path &&
@@ -1547,6 +1578,10 @@ export function registerStudyRoutes(
       // A correction or a new claim can arrive during the installation lookup.
       await journal.load();
       if (journalDigest(journal.operations()) !== journalDigest(operations)) throw blocked();
+      await assertCurrentInstallation(installationReader(req), {
+        inputs: listing.installInputsDigest,
+        release: listing.installRelease,
+      });
     } catch (error) {
       if (error instanceof StudyRefused) throw error;
       throw new StudyRefused(
@@ -1828,24 +1863,12 @@ export function registerStudyRoutes(
             })
           );
           const check = installedStudyTasks(latest, listing);
-          // Match Harbor's digest over the selected suite only. The broker
-          // checks the profile, scoring contract and proofs again at launch.
-          const selected = listing.suites.find((item) => item.suitePath === suite);
-          const members = new Set(selected?.tasks);
-          const checksums = listing.customTasks
-            .filter((task) => members.has(task.taskRelPath))
-            .map((task) => task.taskChecksum);
           benchmark = {
             state: check.state,
             installed: 'installed' in check ? [...check.installed] : [],
             inputsDigest: listing.installInputsDigest,
             release: listing.installRelease,
-            ...(check.state === 'ready' &&
-              checksums.length === members.size && {
-                suiteDigest: createHash('sha256')
-                  .update([...new Set(checksums)].sort().join('\n'))
-                  .digest('hex'),
-              }),
+            ...(check.state === 'ready' && { suiteDigest: check.suiteDigest }),
           };
         }
       }
@@ -2299,17 +2322,16 @@ export function registerStudyRoutes(
             'The saved plan contains lookup cases. Review a revised plan before removing all of them.'
           );
         }
+        const installer = installationReader(req);
+        let verified;
         try {
-          const verified = await verifyInstalledLookups(
-            {
-              ...env,
-              apiCall: (method, path, query, body) => asUser(req, () => databricksRequest(method, path, query, body)),
-              readVolumeFileBytesObo: (path, limit) => asUser(req, () => readVolumeStreamBounded(path, limit)),
-            },
+          verified = await verifyInstalledLookups(
+            installer,
             claimsMatrix,
             Boolean(armsPlan.arms[0]?.mcp_tools),
             metricsCheck.value,
-            environment.allowed_cli_executables
+            environment.allowed_cli_executables,
+            true
           );
           if (!verified) throw new Error();
           claimsMatrix.sealed_suite_digest = verified.suiteDigest;
@@ -2331,6 +2353,13 @@ export function registerStudyRoutes(
             'I could not match the installed cases to the reviewed scoring rules. Check the suite version, metrics and lookup rules before locking.',
             409,
             'In Manual setup, check each case’s required and report-only metrics. Recompile and prove changed task files before installing them.'
+          );
+        }
+        if (body.expected_suite_digest !== verified.suiteDigest) {
+          throw new StudyRefused(
+            'The installed tests changed or their reviewed version is missing.',
+            409,
+            'Reopen the benchmark and review the current cases before locking. No measurement was started.'
           );
         }
         const image = armsPlan.arms[0]?.runtime_image;
@@ -2370,6 +2399,14 @@ export function registerStudyRoutes(
           created_at: ts,
         };
         await checkRevisionWork(req, latest, sealedRev);
+        try {
+          await assertCurrentInstallation(installer, verified);
+        } catch {
+          throw new StudyRefused(
+            'Could not confirm the same installed tests. Review the benchmark again before locking.',
+            409
+          );
+        }
         return { study: await appendRevision(oboRunSql, sealedRev) };
       });
     })

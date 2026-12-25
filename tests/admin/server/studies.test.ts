@@ -1,4 +1,6 @@
 import { compileStudyDesign } from '@app/server/assistant/study-design';
+import { computeHarborTaskChecksum } from '@app/server/tasks-staging';
+import { proofId as fixtureProof } from './studio-operation-fixture';
 import * as studioDiscovery from '@app/server/assistant/studio-discovery';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
@@ -218,10 +220,37 @@ function installManualCase(metrics: unknown, suite: string, slug: string) {
   const task = 'tasks/custom/' + slug;
   const files = new Map([
     ['evals/harbor/' + suite, 'tasks:\n- path: ' + task + '\n'],
-    ['evals/harbor/' + task + '/task.toml', '[task]\nname = "custom/' + slug + '"\n'],
+    [
+      'evals/harbor/' + task + '/task.toml',
+      '[task]\nname = "custom/' + slug + '"\n[metadata]\nproof_status = "proven"\n',
+    ],
+    ...['instruction.md', 'environment/Dockerfile', 'tests/test.sh', 'solution/solve.sh'].map(
+      (path) => ['evals/harbor/' + task + '/' + path, 'fixture'] as const
+    ),
     ['evals/harbor/' + task + '/tests/metrics.json', result.value.metricsJsonText],
     ['evals/harbor/' + task + '/tests/collectors.json', result.value.collectorsJsonText],
   ]);
+  const prefix = 'evals/harbor/' + task + '/';
+  const task_checksum = computeHarborTaskChecksum(
+    new Map(
+      [...files]
+        .filter(([name]) => name.startsWith(prefix))
+        .map(([name, content]) => [name.slice(prefix.length), hash(content)])
+    )
+  );
+  files.set(
+    'evals/harbor/envs/prod/proofs/custom/' + slug + '.json',
+    JSON.stringify({
+      schema_version: 1,
+      task_repo: 'custom',
+      task_slug: slug,
+      task_checksum,
+      proof_id: fixtureProof,
+      oracle_passed: true,
+      nop_failed: true,
+      proven_at: '2025-01-01T00:00:00Z',
+    })
+  );
   const manifest = [...files.keys()]
     .sort()
     .map((name) => '100644 ' + hash(files.get(name)!) + ' ' + name + '\n')
@@ -237,6 +266,7 @@ function installManualCase(metrics: unknown, suite: string, slug: string) {
     if (!path.startsWith(root)) throw new Error('Unexpected volume path');
     return Promise.resolve(Buffer.from(files.get(path.slice(root.length))!));
   });
+  return hash(task_checksum);
 }
 
 function makeValidArms(): StudyArmsPlan {
@@ -375,6 +405,9 @@ describe('Study saves and revision-bound packages', () => {
           taskName: repo + '/one',
           taskRelPath: member,
           taskChecksum: 'b'.repeat(64),
+          studioAdoptionDigest: createHash('sha256')
+            .update(JSON.stringify([fixtureProof, ref('one').taskChecksum, 'b'.repeat(64)]))
+            .digest('hex'),
           proofStatus: 'proven',
           oraclePassed: true,
           nopFailed: true,
@@ -405,13 +438,14 @@ describe('Study saves and revision-bound packages', () => {
     const seal = () =>
       api.dispatch('POST', '/api/cc/studies/' + journalId + '/lock-study', {
         headers,
-        body: { expected_revision: 4, arms_plan: setup },
+        body: { expected_revision: 4, expected_suite_digest: 'd'.repeat(64), arms_plan: setup },
       });
     return { ...f, operate, install, installedSuites, save, writes, study, listing, seal };
   }
 
   it('rejects a direct seal of a detached copy pointing at the original files, even without a journal', async () => {
     const f = await revisionFixture({ fork: true });
+    vi.spyOn(studioDiscovery, 'assertCurrentInstallation').mockResolvedValue(undefined);
     vi.spyOn(studioDiscovery, 'verifyInstalledLookups').mockResolvedValue({
       inputs: 'c'.repeat(64),
       release: 'a'.repeat(64),
@@ -468,8 +502,27 @@ describe('Study saves and revision-bound packages', () => {
     expect((await f.save({ purpose_brief: { summary: 'Revised purpose' } })).status).toBe(409);
     expect(f.writes).toEqual([]);
     f.install();
+    const expectedAdoption = f.listing.customTasks[0].studioAdoptionDigest;
+    for (const [proof, source, checksum] of [
+      [fixtureProof, '0'.repeat(64), 'b'.repeat(64)],
+      ['proof-other', ref('one').taskChecksum, 'b'.repeat(64)],
+      [fixtureProof, ref('one').taskChecksum, 'd'.repeat(64)],
+    ]) {
+      f.listing.customTasks[0].studioAdoptionDigest = createHash('sha256')
+        .update(JSON.stringify([proof, source, checksum]))
+        .digest('hex');
+      expect((await f.save()).status).toBe(409);
+    }
+    f.listing.customTasks[0].studioAdoptionDigest = expectedAdoption;
+    const stillInstalled = vi
+      .spyOn(studioDiscovery, 'assertCurrentInstallation')
+      .mockRejectedValueOnce(new Error('installation changed'))
+      .mockResolvedValue(undefined);
     const changed = { ...f.study.metrics![0], description: 'A newly defined calculation.' };
     expect((await f.save({ metrics: [changed] })).status).toBe(409);
+    expect((await f.save()).status).toBe(503);
+    expect(stillInstalled).toHaveBeenCalledTimes(1);
+    expect(f.writes).toHaveLength(0);
     expect((await f.save()).status).toBe(200);
     expect(f.writes).toHaveLength(1);
     expect(f.writes[0]).toMatchObject({ revision_num: '5', status: 'card_locked' });
@@ -781,7 +834,11 @@ describe('Isolated candidate study plans', () => {
   });
 
   it('seals only after OBO checks and a separate SP lookup of the exact accelerated image', async () => {
-    installManualCase(makeValidMetrics(), makeValidMatrix().suite_name!, makeValidMatrix().rows[0].task_slug);
+    const expected_suite_digest = installManualCase(
+      makeValidMetrics(),
+      makeValidMatrix().suite_name!,
+      makeValidMatrix().rows[0].task_slug
+    );
     const card = makeValidCard();
     const row: Record<string, string> = {
       study_id: 'sample',
@@ -835,7 +892,13 @@ describe('Isolated candidate study plans', () => {
       });
       return dispatch('POST', '/api/cc/studies/sample/lock-study', {
         headers: { 'content-type': 'application/json', 'x-cap-request': '1' },
-        body: { metrics: makeValidMetrics(), claims_matrix: makeValidMatrix(), environment, arms_plan: plan },
+        body: {
+          expected_suite_digest,
+          metrics: makeValidMetrics(),
+          claims_matrix: makeValidMatrix(),
+          environment,
+          arms_plan: plan,
+        },
       });
     };
     expect((await seal(registry)).status).toBe(403);
@@ -866,7 +929,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       const matrix = makeValidMatrix();
       const row = matrix.rows[0];
       if (linked) row.required_metrics = ['schema_gates'];
-      installManualCase(metrics, matrix.suite_name!, row.task_slug);
+      const expected_suite_digest = installManualCase(metrics, matrix.suite_name!, row.task_slug);
       const card = makeValidCard();
       const record: Record<string, string> = {
         study_id: 'sample',
@@ -890,10 +953,16 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
           return Promise.resolve([STUDY_SPECS_EXPLICIT_COLUMNS.map((key) => record[key] ?? '')]);
         },
       });
-      const seal = () =>
+      const seal = (reviewed: string | null = expected_suite_digest) =>
         dispatch('POST', '/api/cc/studies/sample/lock-study', {
           headers: { 'content-type': 'application/json', 'x-cap-request': '1' },
-          body: { metrics, claims_matrix: matrix, environment: makeValidEnv(), arms_plan: makeValidArms() },
+          body: {
+            expected_suite_digest: reviewed ?? undefined,
+            metrics,
+            claims_matrix: matrix,
+            environment: makeValidEnv(),
+            arms_plan: makeValidArms(),
+          },
         });
       for (const rule of ['schema_gates >= 1', 'schema_gates <= 0.5', 'all required checks pass']) {
         row.gating_reward_rule = rule;
@@ -906,6 +975,11 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       }
       row.gating_reward_rule = 'schema_gates >= 0.5';
       expect(matchesInstalledScoring(row, metrics, metricsJsonText, collectorsJsonText)).toBe(true);
+      expect((await seal(null)).status).toBe(409);
+      expect((await seal('a'.repeat(64))).status).toBe(409);
+      vi.spyOn(studioDiscovery, 'assertCurrentInstallation').mockRejectedValueOnce(new Error('changed during review'));
+      expect((await seal()).status).toBe(409);
+      expect(writes).toHaveLength(0);
       expect((await seal()).status).toBe(200);
       expect(writes).toHaveLength(1);
       const saved = JSON.parse(writes[0].claims_matrix_json) as StudyClaimsMatrix;
@@ -1755,7 +1829,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     } finally {
       installed.mockRestore();
     }
-    installManualCase(metrics, matrix.suite_name!, matrix.rows[0].task_slug);
+    const expected_suite_digest = installManualCase(metrics, matrix.suite_name!, matrix.rows[0].task_slug);
     const changedThreshold = await dispatch('POST', '/api/cc/studies/sdk-value-study/lock-study', {
       headers: csrfHeaders,
       body: {
@@ -1769,7 +1843,7 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     expect(storedRows).toHaveLength(2);
     const lockedStudyRes = await dispatch('POST', '/api/cc/studies/sdk-value-study/lock-study', {
       headers: csrfHeaders,
-      body: { metrics, claims_matrix: matrix, environment, arms_plan: armsPlan },
+      body: { expected_suite_digest, metrics, claims_matrix: matrix, environment, arms_plan: armsPlan },
     });
     expect(lockedStudyRes.status).toBe(200);
     expect(storedRows).toHaveLength(3);
@@ -2514,11 +2588,15 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       },
       arms_plan: canonicalArms,
     };
-    installManualCase(sealBody.metrics, sealBody.claims_matrix.suite_name, sealBody.claims_matrix.rows[0].task_slug);
+    const expected_suite_digest = installManualCase(
+      sealBody.metrics,
+      sealBody.claims_matrix.suite_name,
+      sealBody.claims_matrix.rows[0].task_slug
+    );
     const seal = (arms_plan: StudyArmsPlan) =>
       app.dispatch('POST', '/api/cc/studies/byo-study-1/lock-study', {
         headers: csrfHeaders,
-        body: { ...sealBody, arms_plan },
+        body: { ...sealBody, arms_plan, expected_suite_digest },
       });
     for (const arms of [
       canonicalArms.arms.slice(0, 2),

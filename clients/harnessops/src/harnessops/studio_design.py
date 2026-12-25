@@ -32,6 +32,23 @@ _TEXT_FIELDS = {
 _NO_CHANGE = "The proposal leaves the saved design unchanged."
 
 
+class SourceReviewRequired(CliError):
+    """An otherwise valid local edit needs an explicit review of the saved source."""
+
+    def __init__(self):
+        super().__init__(
+            "Review the existing subject and examples with /review-source first."
+        )
+
+
+def needs_source_review(study: dict | None) -> bool:
+    return (
+        study is not None
+        and study.get("status") == "draft"
+        and (study.get("subject") or {}).get("redaction_checked") is not True
+    )
+
+
 def same(a, b) -> bool:
     # Python equality treats true and 1 as identical. They are different on the wire.
     return json.dumps(a, sort_keys=True, allow_nan=False) == json.dumps(
@@ -181,7 +198,7 @@ def _structure(card: dict) -> dict:
     }
 
 
-def _linked_changes(study: dict, card: dict, *, new=False) -> dict:
+def _linked_changes(study: dict, card: dict) -> dict:
     """Mirror client/src/lib/studio-criteria.ts for a linked wording-only revision."""
     before, metrics, brief = (
         study["value_card"],
@@ -195,7 +212,6 @@ def _linked_changes(study: dict, card: dict, *, new=False) -> dict:
         and brief
         and study.get("claims_matrix")
         and subject.get("subject_kind") == "workflow"
-        and (new or subject.get("redaction_checked") is True)
         and not subject.get("byo_runtime")
         and same(_structure(before), _structure(card))
         and (
@@ -286,6 +302,8 @@ def _criteria_changes(study: dict, card: dict) -> dict:
 
 
 def _step(proposal: dict, study: dict, step: int) -> Draft:
+    if needs_source_review(study):
+        raise SourceReviewRequired()
     key = FIELDS.get(step)
     _require(
         key
@@ -433,9 +451,7 @@ def _edit(view: dict, instruction: str, new: bool) -> tuple[int, dict]:
         matches = [c for c in card["claims"] if c["claim_id"] == identifier]
         _require(len(matches) == 1, "Use the criterion ID shown by /show.")
         matches[0][_TEXT_FIELDS[command]] = value
-    return 3, _linked_changes(view, card, new=True) if new else _criteria_changes(
-        view, card
-    )
+    return 3, _linked_changes(view, card) if new else _criteria_changes(view, card)
 
 
 def manual_edit(study: dict | None, draft: Draft | None, instruction: str) -> Draft:
@@ -473,6 +489,10 @@ def manual_edit(study: dict | None, draft: Draft | None, instruction: str) -> Dr
             "Save or discard the proposed change before editing another section.",
         )
         _require(any(not same(study[k], v) for k, v in fields.items()), _NO_CHANGE)
+        # Validate the edit and its links first. An invalid edit must never
+        # prompt for a write. Rebuild it against the confirmed revision.
+        if needs_source_review(study):
+            raise SourceReviewRequired()
         return Draft(study["study_id"], study["revision_num"], step, fields)
     except (KeyError, AttributeError, IndexError, TypeError, ValueError):
         raise CliError(
