@@ -1,5 +1,5 @@
 import { READER_ARM, STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from './studio-arm-pins';
-import type { StudyArmsPlan, StudySpecRevision } from './study-types';
+import { STUDY_ID_RE, type StudyArmsPlan, type StudySpecRevision } from './study-types';
 
 // This is the entire client projection. Workspace identity IDs, credential
 // names, probe queries, and protected objects stay out of the browser and chat.
@@ -40,6 +40,8 @@ export interface ReaderReview {
   needed?: [ReaderGrant[], ReaderGrant[]];
   handoff?: string;
   registration?: { workspace: string; warehouse: string; model: string; suite: string };
+  /** Installed kit configuration only. Group existence and effective access require separate checks. */
+  modelPolicy?: 'enabled' | 'not_enabled' | 'unverified';
   issue?:
     | 'reader'
     | 'warehouse'
@@ -51,6 +53,19 @@ export interface ReaderReview {
     | 'cleanup'
     | 'timeout'
     | 'handoff';
+}
+
+export function readerModelPolicyNotice(policy: ReaderReview['modelPolicy']) {
+  if (policy === 'enabled')
+    return 'The kit’s reader model opt-in is enabled. The dedicated account group and effective permissions still need verification.';
+  if (policy === 'not_enabled')
+    return 'This model is disabled or not configured for readers. Ask an admin to review the kit’s reader opt-in and kill switch.';
+  return 'Studio couldn’t verify the reader model opt-in. Ask an admin to check the installed kit settings.';
+}
+
+export function readerRequestCommand(studyId?: string) {
+  const id = studyId && STUDY_ID_RE.test(studyId) ? studyId : 'STUDY_ID';
+  return 'harnessops --profile PROFILE eval access ' + id + ' --prepare-readers';
 }
 
 export const READER_PERMISSIONS = [

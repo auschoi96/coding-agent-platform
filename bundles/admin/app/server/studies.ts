@@ -12,8 +12,9 @@
 import { createHash } from 'node:crypto';
 import { getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
+import { z } from 'zod';
 import type { SkillOverlayFilePreview } from '../shared/assistant-types';
-import { defaultStudioEnvironment, hasStudioArmPins, studioArmPinError } from '../shared/studio-arm-pins';
+import { defaultStudioEnvironment, hasStudioArmPins, READER_PIN, studioArmPinError } from '../shared/studio-arm-pins';
 import { assertRegistryImage } from './assistant/studio-registry';
 import { launchPreview } from './terminal-launch';
 import {
@@ -92,9 +93,16 @@ import {
   MAX_EVAL_CANDIDATE_ARMS,
   MAX_EVAL_CONCURRENT,
 } from '../shared/action-types';
-import { ActionRefused, resolveCurrentUserObo, validatePrepareRequest, verifyApproverObo } from './actions/broker';
+import {
+  ActionRefused,
+  APP_ACTIONS_TABLE,
+  resolveCurrentUserObo,
+  validatePrepareRequest,
+  verifyApproverObo,
+} from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
 import { makeDefaultOboVolumeReader, putVolumeFileAsUser, type TaskVolumeReader } from './benchmarks';
+import { parseJsonStrict, parsePlainKitYaml } from './input-edits';
 import {
   classifyDatabricksError,
   databricksRequest,
@@ -110,8 +118,10 @@ import { readStudyEvidence } from './study-readout';
 import {
   matchingReaderPlan,
   readerApproval,
+  readerProfile,
   reviewReaders,
   readerSource,
+  type ReaderEnv,
   type ReaderSource,
   type ReadReaderFile,
 } from './studio-readers';
@@ -195,9 +205,149 @@ const VALID_ORIGIN_SET = new Set<string>(STUDY_TASK_ORIGINS);
 const ALLOWED_JOB_KEY_SET = new Set<string>(['cap_harbor_regression', 'cap_harbor_codex']);
 const SAFE_CLI_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
 const SAFE_ARM_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,39}$/;
+// Reserve the controller's full approval window before the requested access duration.
+const REGISTRATION_MARGIN_MINUTES = 10;
+const REGISTRATION_WINDOW_SECONDS = 150;
+const REGISTRATION_MARKER_LIMIT = 1024;
+const registrationId = z.union([z.int().positive(), z.string().regex(/^[1-9][0-9]{0,18}$/)]).transform(String);
+const principalId = z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/);
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
   return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+async function readerRegistrationRequest(env: ReaderEnv, studyId: string, input: unknown) {
+  const invalid = () => new StudyRefused('Review the reader registration request in terminal Studio.', 400);
+  if (
+    !isPlainObject(input) ||
+    Object.keys(input).length !== 4 ||
+    typeof input.run !== 'string' ||
+    !/^[1-9][0-9]{0,18}$/.test(input.run) ||
+    typeof input.revision !== 'number' ||
+    !Number.isSafeInteger(input.revision) ||
+    input.revision <= 0 ||
+    typeof input.profileDigest !== 'string' ||
+    !READER_PIN.test(input.profileDigest) ||
+    !isPlainObject(input.profile)
+  )
+    throw invalid();
+  try {
+    // Validate exactly the bytes the controller would store, without writing an enrollment.
+    const bytes = Buffer.from(canonicalJsonStringify(input.profile), 'utf8');
+    const { profile, pair, root } = await readerProfile(env, studyId, (_path, limit) => {
+      if (bytes.length > limit) throw invalid();
+      return Promise.resolve(bytes);
+    });
+    if (
+      pair !== input.profileDigest ||
+      profile.readers.some(
+        (side) =>
+          !('application_id' in side) ||
+          side.label !== side.label.trim() ||
+          ['users', 'account users', 'admins'].includes(side.label.toLowerCase())
+      )
+    )
+      throw invalid();
+    return { run: input.run, revision: input.revision, profileDigest: pair, profile, root };
+  } catch {
+    // Schema errors can include private object names and principal IDs.
+    throw invalid();
+  }
+}
+
+function registrationStudy(row: string[], revision: number, suite: string, model: string) {
+  // The display decoder defaults unknown statuses to draft and malformed JSON to null.
+  // Require the unmodified stored values and unambiguous study fields for registration.
+  const changed = () => new StudyRefused('Refresh the current unsealed data comparison before submitting.', 409);
+  if (
+    row[1] !== String(revision) ||
+    (row[2] !== 'draft' && row[2] !== 'card_locked') ||
+    (row[16] !== null && row[16] !== '')
+  )
+    throw changed();
+  try {
+    for (const raw of [row[7], row[8], row[13], row[15]]) {
+      if (raw && !isPlainObject(parseJsonStrict(raw, 'saved comparison'))) throw changed();
+    }
+  } catch {
+    throw changed();
+  }
+  const study = rowToStudyRevision(row);
+  const claims = study.value_card?.claims;
+  const plan = study.arms_plan;
+  const job = study.purpose_brief?.execution?.harness === 'codex' ? 'cap_harbor_codex' : 'cap_harbor_regression';
+  if (
+    study.claims_matrix?.suite_name !== suite ||
+    (study.value_card &&
+      (!Array.isArray(claims) ||
+        !claims.length ||
+        claims.some((c) => !['better', 'safe'].includes(c?.pre_registered_claim)))) ||
+    (plan &&
+      (plan.baseline_only || plan.job_key !== job || (plan.current_model != null && plan.current_model !== model)))
+  )
+    throw changed();
+  return study;
+}
+
+function verifyRegistrationKit(env: KitEnv, kitYaml: Uint8Array) {
+  const kit = parsePlainKitYaml(new TextDecoder('utf-8', { fatal: true }).decode(kitYaml));
+  const ci = principalId.parse(kit.ci_client_id);
+  const evaluation = principalId.parse(kit.eval_client_id);
+  const trial = principalId.parse(kit.trial_client_id);
+  if (new Set([ci, evaluation, trial]).size !== 3 || evaluation !== env.evalAppId || kit.kit_folder !== env.kitFolder)
+    throw new Error();
+}
+
+// Only the operator Job can open this window. Read the protected file and the
+// deployed resource ID as the signed-in user. Neither identifies the approver.
+async function readRegistrationMarker(
+  env: KitEnv & { warehouse: string },
+  api: ApiCall,
+  read: ReadReaderFile,
+  root: string,
+  run: string,
+  nowIso: () => string
+) {
+  const exported = await api('GET', '/api/2.0/workspace/export', {
+    path: env.kitFolder + '/.bundle/cap-evals/' + env.target + '/state/resources.json',
+    format: 'SOURCE',
+  });
+  const { content } = z.object({ content: z.string().min(1) }).parse(exported);
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const resources = parseJsonStrict(decoder.decode(Buffer.from(content, 'base64')), 'deployed resources');
+  const { state } = z
+    .object({
+      state: z.object({
+        'resources.jobs.cap_studio_reader_register': z.object({ __id__: registrationId }),
+        'resources.jobs.cap_studio_reader_access': z.object({ __id__: registrationId }).optional(),
+      }),
+    })
+    .parse(resources);
+  const job = state['resources.jobs.cap_studio_reader_register'].__id__;
+  if (job === state['resources.jobs.cap_studio_reader_access']?.__id__) throw new Error();
+
+  const bytes = Buffer.from(await read(root + '/registration-open/' + run + '.json', REGISTRATION_MARKER_LIMIT));
+  if (bytes.length > REGISTRATION_MARKER_LIMIT) throw new Error();
+  const { opened_at } = z
+    .object({ opened_at: z.int().nonnegative() })
+    .parse(parseJsonStrict(decoder.decode(bytes), 'registration window'));
+  const expires_at = opened_at + REGISTRATION_WINDOW_SECONDS;
+  // Reconstruct every other field from trusted values. Byte equality also
+  // rejects extra fields, coercions, duplicate keys and noncanonical encoding.
+  const expected = canonicalJsonStringify({
+    version: 1,
+    workspace_id: env.workspaceId,
+    catalog: env.catalog,
+    env: env.target,
+    warehouse_id: env.warehouse,
+    job,
+    run,
+    opened_at,
+    expires_at,
+  });
+  const now = Date.parse(nowIso()) / 1000;
+  if (!(opened_at <= now && now < expires_at) || !bytes.equals(Buffer.from(expected, 'utf8'))) throw new Error();
+  return bytes;
 }
 
 /**
@@ -1470,11 +1620,7 @@ export function registerStudyRoutes(
     }
   };
 
-  async function fetchLatestRevision(
-    oboRunSql: SqlRunner,
-    studyId: string,
-    includeDrafts: boolean
-  ): Promise<StudySpecRevision | null> {
+  async function fetchLatestRow(oboRunSql: SqlRunner, studyId: string, includeDrafts: boolean) {
     const sourceTable = includeDrafts ? specsTable : lockedView;
     const rows = await oboRunSql(
       `SELECT ${EXPLICIT_COLS_SQL}
@@ -1487,7 +1633,12 @@ export function registerStudyRoutes(
     if (rows.length > 1 && rows[0][1] === rows[1][1]) {
       throw new StudyRefused('Ambiguous latest study revision.', 409);
     }
-    return rowToStudyRevision(rows[0]);
+    return rows[0];
+  }
+
+  async function fetchLatestRevision(oboRunSql: SqlRunner, studyId: string, includeDrafts: boolean) {
+    const row = await fetchLatestRow(oboRunSql, studyId, includeDrafts);
+    return row && rowToStudyRevision(row);
   }
 
   function installationReader(req: Request): Parameters<typeof verifyInstalledLookups>[0] {
@@ -1718,6 +1869,124 @@ export function registerStudyRoutes(
       deps.readerModelEnabled
     );
 
+  const putReaderDecision = (req: Request, volumePath: string, body: Buffer) =>
+    asUser(req, async () => {
+      const authenticate =
+        deps.getAuthenticate?.() ?? ((headers: Headers) => getExecutionContext().client.config.authenticate(headers));
+      await (deps.putVolumeFile ?? putVolumeFileAsUser)({
+        workspaceUrl: env.workspaceUrl,
+        catalog: env.catalog,
+        volumePath,
+        body,
+        authenticate,
+        overwrite: false,
+        principalKind: 'user',
+        orgId: env.workspaceId,
+      });
+    });
+
+  // A terminal operator submits a decision for one already-started run. The
+  // registration Job independently verifies its run and the Delta author.
+  async function submitReaderRegistration(req: Request, studyId: string) {
+    const sql = oboSqlFor(req);
+    const { user } = await verifyStudyAccess(sql, env, 'require-approver');
+    const owner = createHash('sha256').update(user, 'utf8').digest('hex');
+    // The general identity helper trims its result. Bind the packet to the exact SQL identity.
+    const admins = await sql("SELECT is_member('admins') WHERE sha2(current_user(), 256) = :owner", { owner });
+    const admin: unknown = admins[0]?.[0];
+    if (admins.length !== 1 || !(admin === true || (typeof admin === 'string' && admin.toLowerCase() === 'true')))
+      throw new StudyRefused('Reader registration requires a signed-in workspace administrator.', 403);
+
+    const { run, revision, profileDigest, profile, root } = await readerRegistrationRequest(env, studyId, req.body);
+    const row = await fetchLatestRow(sql, studyId, true);
+    if (!row || row[0] !== studyId || row[4] !== user)
+      throw new StudyRefused('Only the study owner can submit a reader registration.', 403);
+    const study = registrationStudy(row, revision, profile.suite, profile.model);
+    const api = installationReader(req).apiCall;
+    // Reuse the exact kit.yaml bytes authenticated by the model policy's INPUTS
+    // manifest. A failed or incomplete policy read cannot supply identity pins.
+    let kitYaml: Uint8Array | undefined;
+    const files = readerSource(env, api, async (name, limit) => {
+      const bytes = await asUser(req, () => (deps.readReaderFile ?? readVolumeStreamBounded)(name, limit));
+      if (name.endsWith('/config/' + env.target + '/kit.yaml')) kitYaml = bytes;
+      return bytes;
+    });
+    const review = await reviewReaders(env, study, files, Date.parse(nowIso()));
+    if (
+      review.state !== 'missing' ||
+      review.modelPolicy !== 'enabled' ||
+      review.registration?.model !== profile.model ||
+      !kitYaml
+    )
+      throw new StudyRefused('Check the live data comparison, reader status and installed model policy.', 409);
+
+    const path = '/Volumes/' + env.catalog + '/cap_evals/study_config/reader-registration-' + run + '.json';
+    const missing = await files.read(path, 65536).then(
+      () => false,
+      (e: unknown) => e instanceof VolumeReadError && e.kind === 'missing_file'
+    );
+    if (!missing) throw new StudyRefused('This run is already in use or could not be checked.', 409);
+    const now = Date.parse(nowIso()) / 1000;
+    if (
+      !Number.isFinite(now) ||
+      profile.expires_at <= now + (profile.minutes + REGISTRATION_MARGIN_MINUTES) * 60 ||
+      profile.expires_at > now + 86400
+    )
+      throw new StudyRefused('Review the reader deadline and access duration in terminal Studio.', 400);
+
+    const packet = Buffer.from(canonicalJsonStringify({ version: 1, run, revision, owner, profile }), 'utf8');
+    const digest = createHash('sha256').update(packet).digest('hex');
+    const readMarker = () => readRegistrationMarker(env, api, files.read, root, run, nowIso);
+    let marker: Buffer;
+    try {
+      verifyRegistrationKit(env, kitYaml);
+      marker = await readMarker();
+    } catch {
+      throw new StudyRefused('Could not verify an open registration window. Check the run in terminal Studio.', 409);
+    }
+    try {
+      await sql(
+        `INSERT INTO IDENTIFIER(:table)
+         (action_id, clicked_at, clicked_by, action_name, target_resource, params_sha256, params_summary, confirm_token_id, status)
+         SELECT :digest, current_timestamp(), current_user(), 'register_studio_readers', 'studio-reader-registration',
+                :digest, 'one reader registration', :digest, 'approved'
+         WHERE NOT EXISTS (SELECT 1 FROM IDENTIFIER(:table) WHERE action_name = 'register_studio_readers' AND action_id = :digest)`,
+        { table: env.catalog + '.' + APP_ACTIONS_TABLE, digest }
+      );
+      if (!marker.equals(await readMarker())) throw new Error();
+      await putReaderDecision(req, path, packet);
+    } catch {
+      throw new StudyRefused('Could not confirm the request was recorded. Check the run in terminal Studio.', 409);
+    }
+    return { state: 'recorded', studyId, revision, run, profileDigest };
+  }
+
+  app.post('/api/cc/studies/:id/reader-registration', (req, res) =>
+    send(res, 200, async () => {
+      res.setHeader('Cache-Control', 'private, no-store');
+      try {
+        checkCsrfAndJson(req);
+        requireReadyCatalog();
+        const id = req.params.id;
+        if (typeof id !== 'string' || !STUDY_ID_RE.test(id)) throw new StudyRefused('Invalid study ID.', 400);
+        return await withStudyWriteLock(id, () => submitReaderRegistration(req, id));
+      } catch (error) {
+        if (error instanceof StudyRefused) throw error;
+        const status =
+          error instanceof ActionRefused
+            ? error.status
+            : classifyDatabricksError(error) === 'permission_denied'
+              ? 403
+              : 502;
+        throw new StudyRefused(
+          'Could not verify the reader registration request.',
+          status,
+          'Check your sign-in, workspace admin and kit approver roles in terminal Studio.'
+        );
+      }
+    })
+  );
+
   // The only write is the human's decision in study_config. Admin enrollment,
   // trial credentials and actual grants are never writable by this surface.
   async function readerAccess(req: Request, approving: boolean) {
@@ -1770,20 +2039,7 @@ export function registerStudyRoutes(
          WHERE NOT EXISTS (SELECT 1 FROM IDENTIFIER(:table) WHERE action_name = 'approve_reader_access' AND action_id = :digest)`,
         { table: env.catalog + '.cap_obs.app_actions_v1', digest }
       );
-      await asUser(req, async () => {
-        const authenticate =
-          deps.getAuthenticate?.() ?? ((headers: Headers) => getExecutionContext().client.config.authenticate(headers));
-        await (deps.putVolumeFile ?? putVolumeFileAsUser)({
-          workspaceUrl: env.workspaceUrl,
-          catalog: env.catalog,
-          volumePath: approval.path,
-          body: approval.body,
-          authenticate,
-          overwrite: false,
-          principalKind: 'user',
-          orgId: env.workspaceId,
-        });
-      });
+      await putReaderDecision(req, approval.path, approval.body);
     } catch {
       throw new StudyRefused(
         'I could not confirm the approval was saved. Refresh the access review before trying again.',
@@ -2052,13 +2308,18 @@ export function registerStudyRoutes(
             : null;
           if (matrix) for (const row of matrix.rows) delete row.proof_status;
           if (matrix?.suite_name) matrix.reused_suite = matrix.suite_name;
+          // A reader pair and its approval belong to the original study. Reuse the
+          // benchmark without carrying any part of that execution plan forward.
+          const plan = source.arms_plan;
+          const hasReader =
+            Array.isArray(plan?.arms) && plan.arms.some((arm) => isPlainObject(arm) && 'reader_pair' in arm);
           const recipe = {
             purpose_brief: source.purpose_brief ? validatePurposeBrief(source.purpose_brief) : null,
             value_card: card?.value ?? null,
             metrics: metrics?.value ?? null,
             claims_matrix: matrix,
             environment,
-            arms_plan: source.arms_plan ? validateArmsPlan(source.arms_plan, env.catalog) : null,
+            arms_plan: plan && !hasReader ? validateArmsPlan(plan, env.catalog) : null,
           };
           assertCleanG2AndG6(recipe, denylist);
           Object.assign(rev1, recipe);

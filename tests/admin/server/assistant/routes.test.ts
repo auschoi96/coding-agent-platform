@@ -9,6 +9,7 @@ import { parseErrorFromResponse } from '@databricks/sdk-experimental/dist/apierr
 import { getStudyTemplateAsset } from '@app/server/assistant/study-templates';
 import { benchmarkPatterns, benchmarkPrompt } from '@app/shared/benchmark-patterns';
 import { unavailableStudioInventory } from '@app/shared/studio-readiness';
+import * as studioReaders from '@app/server/studio-readers';
 import { createDefaultReadDenylistObo } from '@app/server/studies';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
@@ -4488,6 +4489,91 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
 describe('Studio checks the current workspace before making promises', () => {
   const scope = { workspaceId: '123456' };
   const headers = { 'x-forwarded-email': 'reader@example.com' };
+  it('shows the reader policy and private handoff without exposing the operator review to the assistant', async () => {
+    const row: Record<string, string> = {
+      study_id: 'delivery',
+      revision_num: '3',
+      status: 'draft',
+      current_step: '3',
+      owner_user: studioOwner,
+      subject_json: JSON.stringify({ subject_kind: 'workflow', example_ids: [] }),
+      purpose_brief_json: JSON.stringify({
+        summary: 'Compare delivery totals.',
+        execution: { kind: 'data', verification: 'live_workspace', harness: 'codex' },
+      }),
+    };
+    const review = vi.spyOn(studioReaders, 'reviewReaders').mockResolvedValue({
+      studyId: 'delivery',
+      revision: 3,
+      state: 'missing',
+      modelPolicy: 'not_enabled',
+      registration: {
+        workspace: 'private-workspace',
+        warehouse: 'private-id',
+        model: 'private-model',
+        suite: 'private-suite',
+      },
+      pair: 'private-pair',
+      needed: [['warehouse'], ['model']],
+      readers: [
+        { label: 'private-left', mode: 'existing', catalog: 'private-source', objects: 1 },
+        { label: 'private-right', mode: 'existing', catalog: 'private-target', objects: 2 },
+      ],
+    });
+    const prompts: string[] = [];
+    try {
+      const app = makeTestApp(
+        {
+          getOboToken: () => Promise.resolve('synthetic'),
+          loadPrices: () => Promise.resolve({}),
+          readDenylistObo: () => Promise.resolve([]),
+          discoverAssets: () => Promise.resolve(unavailableStudioInventory()),
+          runSql: (sql, params) => {
+            if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
+            if (sql === 'SELECT current_user()') return Promise.resolve([[studioOwner]]);
+            if (params?.tbl === 'cap_cat.cap_evals.study_specs_v1')
+              return Promise.resolve([STUDY_SPECS_EXPLICIT_COLUMNS.map((k) => row[k] ?? '')]);
+            return Promise.resolve([]);
+          },
+          queryFn: ({ prompt, options }) => {
+            prompts.push(prompt);
+            expect(options.systemPrompt).toContain('two isolated readers up front');
+            expect(options.systemPrompt).toContain('enabled means configuration only');
+            expect(options.systemPrompt).toContain('unverified means Studio could not check the policy');
+            expect(options.systemPrompt).toContain('be denied the other side and protected references');
+            expect(options.systemPrompt).toContain('actual evidence for separation, retrieval on both sides');
+            async function* stream(): AsyncGenerator<SDKMessage> {
+              yield await Promise.resolve(makeSuccessResult({}, 'Review the reader request.'));
+            }
+            return stream();
+          },
+        },
+        scope
+      );
+      const result = await app.invoke('GET', '/api/cc/studies/:id/readiness', { params: { id: 'delivery' }, headers });
+      expect(result.status).toBe(200);
+      expect(result.body).toMatchObject({
+        readiness: { canPrepare: false, inventory: { readers: { state: 'missing', modelPolicy: 'not_enabled' } } },
+      });
+      for (const message of ['Compare the original and modeled data.', 'Which readers do we need?']) {
+        const response = await app.invoke('POST', '/api/cc/assistant/chat', {
+          headers,
+          body: { message, pageContext: { pathname: '/evals', studio: { studyId: 'delivery', revision: 3, step: 3 } } },
+        });
+        expect(response.sseEvents.slice(-1)[0]?.type).toBe('done');
+      }
+      expect(review).toHaveBeenCalledTimes(3);
+      expect(prompts).toHaveLength(2);
+      for (const text of [JSON.stringify(result.body), ...prompts]) {
+        expect(text).toContain('"readers":{"state":"missing","modelPolicy":"not_enabled"}');
+        expect(text).toContain('harnessops --profile PROFILE eval access STUDY_ID --prepare-readers');
+        expect(text).not.toMatch(/private-|"registration":|"needed":|"pair":/);
+      }
+    } finally {
+      review.mockRestore();
+    }
+  });
+
   it('keeps a selected suite with an attachment in a read-only discussion and refuses drift before model work', async () => {
     const studySuite = {
       suiteName: 'backlog',
@@ -4533,6 +4619,8 @@ describe('Studio checks the current workspace before making promises', () => {
           expect(options.systemPrompt).toContain('one setup at a time');
           expect(options.systemPrompt).toContain('separately reviewed study');
           expect(options.systemPrompt).toContain('registers the reader pair');
+          expect(options.systemPrompt).toContain('/readers in terminal Studio');
+          expect(options.systemPrompt).toContain('Download access request for an admin');
           expect(options.systemPrompt).toContain('approves temporary access separately from launch');
           expect(options.systemPrompt).not.toContain('Studio cannot run it yet');
           async function* stream(): AsyncGenerator<SDKMessage> {
@@ -4691,6 +4779,8 @@ describe('Studio checks the current workspace before making promises', () => {
           expect(prompt).toContain('studio-inventory');
           expect(prompt).not.toContain('private-provider-error');
           expect(options.systemPrompt).toContain('Never ask for private answers');
+          expect(options.systemPrompt).toContain('harnessops --profile PROFILE eval access STUDY_ID --prepare-readers');
+          expect(options.systemPrompt).toContain('Neither path activates access');
           async function* stream(): AsyncGenerator<SDKMessage> {
             const submit = tools.find((t) => t.name === 'propose_study_step')!;
             const proposal = getStudyTemplateAsset('data_comparison_v1')!.body;

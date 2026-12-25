@@ -9,8 +9,8 @@ question when describing coverage.
 ## What the study owner does
 
 1. Save the comparison in Studio. A saved design can still be edited. If there is no registration,
-   choose **Download access request for an admin**. It contains the workspace and study settings.
-   It cannot authorize a run. Keep it inside your organization.
+   use `/readers` in terminal Studio to prepare an existing pair, or choose **Download access request for an admin**
+   for the workspace and study settings. A request cannot authorize a run. Keep it inside your organization.
 2. After the administrator registers the pair, choose **Refresh access**. Check which side has the
    original data, which has the modeled data, the approved object counts, the model, the warehouse
    and the access window. Verify the data snapshot and the business rules with the data owner.
@@ -24,6 +24,60 @@ question when describing coverage.
    and the final cleanup status. A failed access check is a setup failure. The study must have evidence
    for both readers before it can report a comparison. A second measurement requires a new approval
    on a new study. Your first result and installed benchmark stay in place.
+
+## Prepare an existing pair from terminal Studio
+
+An administrator who owns the draft and is a direct kit approver can complete this flow. Use the same
+named workspace profile throughout. Meet with the data owner to identify the current and modeled catalogs,
+the dedicated service principal for each and the exact three-part names of the protected grading objects.
+Keep service identities, object lists and protected values out of chat. Only the private operator prompts
+need names. No step needs a credential pasted into Studio.
+
+```bash
+harnessops --profile team eval access orders --prepare-readers
+```
+
+You can also resume the saved study with `harnessops --profile team studio resume orders` and
+enter `/readers`. Studio checks workspace metadata without starting a model, issuing business queries
+or changing privileges. Check all listed objects. Metadata visibility can be incomplete. An inherited
+schema grant can also change which objects are readable later. Review future-object access and any
+function permissions with the data owner. A visible inventory alone cannot establish isolation.
+
+The review shows a two-reader scope, the requested duration, an expiration within 24 hours and a digest.
+Confirming **Save request** creates only a private file on your computer. If Studio reports that the model
+is unavailable for readers, complete the dedicated group and model setup below before registration.
+
+Replace `REQUEST.json` with the private file path shown by Studio. An authorized administrator can
+review and submit that exact request with the following command.
+
+```bash
+harnessops --profile team eval access orders --register-readers REQUEST.json
+harnessops --profile team eval access orders
+```
+
+After confirmation, the terminal starts a single model-free registration run of
+`cap-studio-reader-register` under the operator's Job permissions. This on-demand Job has no
+schedule or trigger. Registration uses compute and runs separately from activation and cleanup.
+The signed-in administrator records the decision through the app. The controller checks the audit
+commit's author, current study, approved identities and model policy before creating the protected
+profile. This operation cannot replace an existing profile. It creates no reader credential and
+adds no access. The app and the assistant cannot start this operator run.
+
+The terminal waits for the operator Job to open a 150-second window. Studio checks the Job's
+protected receipt twice during submission. The operator Job removes that receipt when it receives
+the request or the window closes. The terminal reports **registered** only after the Job succeeds
+and Studio returns **available** for the same revision and profile digest.
+If a response is lost, check the Job and reader state before
+trying again. If the run ended without registration, use `/readers` to review a fresh request.
+An expired request, changed policy or uncertain run needs fresh review. Keep the private
+file until the registration is verified, then remove the local copy according to your organization's policy.
+Only the later, separately authorized measurement can activate temporary access.
+
+If the study changes during registration, check the current suite and model under **Reader access**.
+An expired or mismatched profile cannot authorize another run. Use `eval reuse STUDY_ID --as NEW_ID`
+to copy the design into a fresh draft and review it with `studio resume NEW_ID`. Register the correct
+readers for the new ID. The previous study and its registration stay intact. A copy retains no reader
+assignment or access approval.
 
 ## What the administrator registers
 

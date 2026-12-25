@@ -13,11 +13,12 @@ import {
   suggestInstalledSetup,
 } from './studio-provision';
 import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from './studio-arm-pins';
+import { readerModelPolicyNotice, readerRequestCommand, type ReaderReview } from './studio-readers';
 import type { StudySpecRevision, StudyDesign, StudyArmsPlan, StudyArmDraft } from './study-types';
 
 export type DiscoveryState = 'checked' | 'unavailable' | 'partial';
 export interface StudioInventory {
-  readers?: Pick<import('./studio-readers').ReaderReview, 'state' | 'issue' | 'minutes' | 'seconds'>;
+  readers?: Pick<ReaderReview, 'state' | 'issue' | 'minutes' | 'seconds' | 'modelPolicy'>;
   registry?: {
     state: DiscoveryState;
     matches: Array<{ name: string; tag: string; digest: string; accelerated: boolean }>;
@@ -188,20 +189,15 @@ export function assessStudioReadiness(
   const attempts = study.value_card?.planned_attempts ?? study.arms_plan?.attempts ?? null;
   const suggestedPlan = suggestInstalledSetup(study, inventory);
   const planned = study.arms_plan ?? suggestedPlan;
-  const setups = planned
-    ? 1 + planned.arms.length
-    : execution.kind === 'data' && inventory.readers?.state === 'available'
-      ? 2
-      : null;
+  const readersAssigned =
+    execution.kind === 'data' && (inventory.readers?.state === 'available' || inventory.readers?.state === 'approved');
+  const setups = planned ? 1 + planned.arms.length : readersAssigned ? 2 : null;
   const total = attempts && setups && taskCount ? taskCount * attempts * setups : null;
   const blocker = offlineBlocker(study);
   const reasons: string[] = [];
-  if (blocker)
-    reasons.push(
-      execution.kind === 'data' && inventory.readers?.state === 'available'
-        ? 'Reader assignment found. Review the benchmark and access before measurement.'
-        : blocker
-    );
+  if (blocker && !readersAssigned) reasons.push(blocker);
+  if (readersAssigned && inventory.readers?.state === 'available')
+    reasons.push('Reader assignment found. Review the benchmark and access before measurement.');
   if (!taskCount) reasons.push('There are no cases to verify yet.');
   // Only the installed suite listing can identify the exact remaining batch.
   // AgentSetup and prepareMissingTests check every missing row and the batch limit.
@@ -218,7 +214,8 @@ export function assessStudioReadiness(
     reasons.push(
       'The current runner supports at most ' + MAX_EVAL_ATTEMPTS + ' attempts per case. Choose a smaller count.'
     );
-  const canPrepare = !reasons.length;
+  // A live comparison cannot use generated offline tasks, including after access approval.
+  const canPrepare = !blocker && !reasons.length;
   const hasRuntime = execution.kind === 'sdk' || execution.kind === 'factory';
   const target = execution.target || (execution.kind === 'factory' ? 'the factory' : 'the SDK');
   const setupError = study.arms_plan && studioSetupError(study, study.arms_plan);
@@ -265,8 +262,17 @@ export function assessStudioReadiness(
         return 'Review the two assigned readers. Confirm the benchmark and scoring rules, then approve temporary access separately.';
       if (inventory.readers?.state === 'approved')
         return 'Temporary access is approved for one measurement. Launch and runtime checks are separate.';
-      if (inventory.readers?.state === 'missing')
-        return 'Ask the workspace administrator to register a reader pair for this study. You can keep reviewing the design.';
+      if (inventory.readers?.state === 'missing') {
+        if ('study_lock_digest' in study && study.study_lock_digest)
+          return 'Ask an administrator to check the original reader registration for this sealed plan.';
+        return (
+          readerModelPolicyNotice(inventory.readers.modelPolicy) +
+          ' Use /readers in terminal Studio or run ' +
+          readerRequestCommand() +
+          ' to inspect the two existing reader identities and prepare a private proposal for operator review. ' +
+          'In the app, choose Download access request for an admin. Registration, access approval and launch are separate.'
+        );
+      }
       return 'Verify the benchmark version, matching facts, isolated readers and identical tools. Keep the independent answers private and available only to the grader.';
     }
     if (blocker) {

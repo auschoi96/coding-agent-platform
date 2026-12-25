@@ -40,7 +40,18 @@ def register(subparsers):
                 help="Review an explicit run setup from a local JSON file",
             )
         if name == "access":
-            p.add_argument(
+            action = p.add_mutually_exclusive_group()
+            action.add_argument(
+                "--prepare-readers",
+                action="store_true",
+                help="Check existing readers and prepare a private registration request",
+            )
+            action.add_argument(
+                "--register-readers",
+                metavar="REQUEST.json",
+                help="As the workspace administrator, review an exact private request and submit registration only",
+            )
+            action.add_argument(
                 "--approve",
                 action="store_true",
                 help="Review the precise access and expiry before approving",
@@ -148,9 +159,10 @@ def reuse(args, client):
     dest = study_id(args.new_id)
     if dest == src["study_id"]:
         raise CliError("Choose a new study ID.", code=2)
-    if any(
+    paired = any(
         arm.get("reader_pair") for arm in (src.get("arms_plan") or {}).get("arms", [])
-    ):
+    )
+    if paired and "reader_registration" not in getattr(client, "features", ()):
         raise CliError(
             "Start a new data comparison and register fresh reader access for that study."
         )
@@ -160,15 +172,22 @@ def reuse(args, client):
     }
     pause = review(
         args,
-        "Create a fresh draft without copying scores, locks or proof receipts",
-        {"newId": dest, "source": _brief(src)},
+        "Create a fresh draft without copying scores, locks or proof receipts"
+        + (". The reader setup is excluded. Register and approve a fresh pair." if paired else ""),
+        {"newId": dest, "source": {**_brief(src), "setup": None} if paired else _brief(src)},
         "create " + dest,
     )
     if pause:
         return pause
-    receipt = _receipt(
-        client, client.post("/api/cc/studies", payload), dest, 1, "draft"
-    )
+    result = client.post("/api/cc/studies", payload)
+    receipt = _receipt(client, result, dest, 1, "draft")
+    if paired:
+        copy = result["study"]
+        if copy.get("arms_plan") is not None or copy.get("study_lock_digest") or copy.get("card_locked_at"):
+            raise CliError(
+                "Could not confirm a fresh reader setup. Check the copied study before continuing."
+            )
+        return {**receipt, "next": f"Review the copied design and prepare fresh readers with studio resume {dest}."}
     return {**receipt, "next": "Review the copied design with eval design " + dest}
 
 
@@ -276,6 +295,14 @@ def access(args, client):
     root = path_for(args.study_id)
     study = checked_study(client.get(root), args.study_id)
     data = _readers(client, study)
+    if getattr(args, "register_readers", None) is not None:
+        from .reader_request import register_readers
+
+        return register_readers(args, client, study, data)
+    if getattr(args, "prepare_readers", False):
+        from .reader_request import prepare_readers
+
+        return prepare_readers(args, client, study, data)
     if not args.approve:
         return data
     if (

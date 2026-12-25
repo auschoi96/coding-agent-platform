@@ -34,6 +34,15 @@ def _load_eval_jobs(resources_dir: Path = EVALS_RESOURCES_DIR) -> dict[str, tupl
     return jobs
 
 
+def test_codex_and_regression_allow_long_multi_arm_runs_without_job_retries():
+    jobs = _load_eval_jobs()
+    for key in ("cap_harbor_regression", "cap_harbor_codex"):
+        harbor, = (t for t in jobs[key][1]["tasks"] if t["task_key"] == "harbor")
+        assert harbor["timeout_seconds"] == 4 * 60 * 60
+        assert harbor["max_retries"] == 0
+        assert harbor["disable_auto_optimization"] is True
+
+
 def _collect_wired_job_params(obj: Any) -> set[str]:
     wired: set[str] = set()
     if isinstance(obj, str):

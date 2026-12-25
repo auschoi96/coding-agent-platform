@@ -9,7 +9,12 @@ import { validateStep7ArmsPlanClient } from '@/lib/studies';
 import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
 import { studioArmPinError } from '../../../../shared/studio-arm-pins';
 import { studioLaunchHistory } from '../../../../shared/studio-launch-history';
-import { READER_PERMISSIONS, type ReaderReview } from '../../../../shared/studio-readers';
+import {
+  READER_PERMISSIONS,
+  readerModelPolicyNotice,
+  readerRequestCommand,
+  type ReaderReview,
+} from '../../../../shared/studio-readers';
 import { studioSetupError } from '../../../../shared/studio-readiness';
 import { canonicalJsonStringify, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
 
@@ -463,6 +468,8 @@ function ReaderPanel(props: Props) {
           : null);
   const available = !loading && !problem && !review?.issue && state === 'available' && profile;
   const busy = disabled || !visible || sending;
+  const requestable =
+    state === 'missing' && !study.study_lock_digest && (study.status === 'draft' || study.status === 'card_locked');
   const needsAdmin = state === 'missing' || state === 'unavailable' || state === 'expired' || state === 'changed';
 
   async function approve() {
@@ -577,14 +584,41 @@ function ReaderPanel(props: Props) {
                 <p>Automatic updates paused. Refresh access for the latest status.</p>
               )}
             </div>
-            {needsAdmin && (
-              <p>
-                Ask an admin to register two distinct readers, their data scopes, the benchmark and the warehouse.
-                Enrollment may also require configuring a dedicated single-model reader group. This keeps the existing
-                model audience unchanged. Your saved cases are unchanged.
-              </p>
+            {review && requestable && (
+              <div className="space-y-2">
+                <h4 className="font-semibold">Prepare a private reader request</h4>
+                {review.registration?.model && (
+                  <p>
+                    Reader model · <code>{escapeInvisibleChars(review.registration.model)}</code>
+                  </p>
+                )}
+                <p>{readerModelPolicyNotice(review.modelPolicy)}</p>
+                <p>
+                  Use <code>/readers</code> in terminal Studio to inspect the two existing reader identities and prepare
+                  a private proposal for operator review. Or run this command, replacing <code>PROFILE</code> with your
+                  Databricks profile.
+                </p>
+                <code className="block select-all rounded bg-muted p-2">{readerRequestCommand(study.study_id)}</code>
+                <RegistrationRequest review={review} />
+                <p>
+                  Preparing a request grants no access. After registration and plan sealing, approve temporary access
+                  and confirm launch separately. The runner must verify each reader can read its own side and cannot
+                  read the other side or the protected answers.
+                </p>
+              </div>
             )}
-            {review && <RegistrationRequest review={review} />}
+            {state === 'missing' && !requestable ? (
+              <p>Ask an admin to check the original reader registration for this study.</p>
+            ) : (
+              needsAdmin &&
+              !review?.registration && (
+                <p>
+                  Ask an admin to register two distinct readers, their data scopes, the benchmark and the warehouse. A
+                  dedicated single-model reader group keeps the existing model audience unchanged. Your saved cases are
+                  unchanged.
+                </p>
+              )
+            )}
             {profile && <Scope profile={profile} />}
             {available && study.status === 'draft' && onLock && (
               <div className="space-y-2">

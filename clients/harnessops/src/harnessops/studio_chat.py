@@ -7,6 +7,7 @@ from dataclasses import dataclass, field
 from .errors import CliError, safe_text
 from .intake import check_text
 from .review import study_id
+from .transport import HttpError
 
 _ASSISTANT = "/api/cc/assistant"
 _BAD_SESSION = "Could not verify the linked conversation. Reopen the study and check your access."
@@ -107,6 +108,10 @@ def _receive(events, expected_id: str | None, proposal_type: str | None):
             if kind != "session" or not _identifier(session_id) or (expected_id and session_id != expected_id):
                 raise CliError(_INTERRUPTED)
             check_text(session_id)
+        elif kind == "error" and event.get("status") in (401, 403, 409, 429):
+            # Transport strips untrusted error text. Preserve the same actionable
+            # status whether the server refused before or after flushing headers.
+            raise HttpError(event["status"])
         elif kind == "done":
             if event.get("sessionId") != session_id:
                 raise CliError(_INTERRUPTED)

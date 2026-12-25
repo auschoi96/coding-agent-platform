@@ -70,10 +70,13 @@ def _workspace_cloud(origin: str) -> str:
 class _WorkspaceAdapter(requests.adapters.HTTPAdapter):
     """The SDK probes host metadata before it initializes the OAuth strategy."""
 
+    def _allow(self, request):
+        return request.method == "GET"
+
     def send(self, request, **kwargs):
         url = urlsplit(request.url)
         _workspace_cloud(f"{url.scheme}://{url.netloc}")
-        if request.method != "GET":
+        if not self._allow(request):
             raise CliError(_IDENTITY)
         response = super().send(request, **kwargs)
         if 300 <= response.status_code < 400:

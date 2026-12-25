@@ -115,6 +115,7 @@ def _harmless_job_args(script_rel: str, tmp_path: Path) -> list[str]:
     cassettes.mkdir(exist_ok=True)
     args_by_script: dict[str, list[str]] = {
         "evals/harbor/cap_harbor/reader_controller.py": ["--help"],
+        "evals/harbor/cap_harbor/reader_registration.py": ["--help"],
         "evals/harbor/cap_harbor/reader_watch.py": ["--help"],
         "evals/harbor/wait_for_deploy.py": ["--help"],
         "evals/harbor/harbor_job.py": ["--help"],

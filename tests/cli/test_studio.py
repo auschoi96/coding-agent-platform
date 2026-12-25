@@ -245,6 +245,8 @@ class Service:
             return {"study": deepcopy(self.study), "canEdit": self.can_edit}
         if path == f"{STUDIES}/{ID}/experience":
             return {"study": deepcopy(self.study), **deepcopy(self.activity)}
+        if path == f"{STUDIES}/{ID}/reader-access":
+            return {"studyId": ID, "revision": self.study["revision_num"], "state": "missing"}
         if path == SESSION:
             return {"sessionId": "sess-example", "messages": deepcopy(self.history)}
         if path == "/api/cc/benchmarks/suites/exports/versions":
@@ -690,6 +692,23 @@ def test_missing_or_mismatched_save_receipt_is_not_retried(run, mode):
     with pytest.raises(CliError, match="studio resume"):
         run(client, lines=[GOAL, "send", "/save", f"create {ID}"])
     assert len(client.posts) == 1
+
+
+@pytest.mark.parametrize("status", [401, 403, 409, 429])
+def test_refusal_after_stream_headers_is_visible_without_exposing_text_or_retrying(run, status, capsys):
+    client = Service(intake())
+    stream = client.stream
+
+    def refused(path, payload):
+        frames = list(stream(path, payload))
+        yield from frames[:-1]
+        yield {"type": "error", "status": status, "error": "private-marker"}
+
+    client.stream = refused
+    with pytest.raises(CliError, match=f"HTTP {status}") as exc:
+        run(client, lines=[GOAL, "send", "/save", f"create {ID}"])
+    assert len(client.streams) == 1 and not client.posts
+    assert "private-marker" not in str(exc.value) + capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

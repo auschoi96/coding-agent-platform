@@ -287,6 +287,76 @@ describe('Study saves and revision-bound packages', () => {
   const path = 'envs/prod/suites/' + journalId + '.yaml';
   const setup = { job_key: 'cap_harbor_codex', attempts: 5, baseline_only: true, arms: [] };
 
+  it.each(['sealed', 'stale'])('reuses a %s reader benchmark without inheriting its plan or approval', async (kind) => {
+    const api = createFakeApp();
+    const pair = 'b'.repeat(64);
+    const matrix = makeValidMatrix();
+    const metrics = makeValidMetrics();
+    const reader = {
+      name: 'modeled-data',
+      reader_pair: pair,
+      mcp_servers: 'system.ai.genie_one_mcp',
+      mcp_tools: 'ontology_get_asset_info,ontology_list_domains,ontology_search',
+    };
+    const source: Record<string, string> = {
+      study_id: 'original',
+      revision_num: '4',
+      status: kind === 'sealed' ? 'study_locked' : 'draft',
+      owner_user: 'owner@example.invalid',
+      subject_json: JSON.stringify({ example_ids: [] }),
+      purpose_brief_json: JSON.stringify({
+        summary: 'Compare two data sources.',
+        execution: { kind: 'data', verification: 'live_workspace', harness: 'claude-code' },
+      }),
+      value_card_json: JSON.stringify(makeValidCard()),
+      claims_matrix_json: JSON.stringify(matrix),
+      metrics_json: JSON.stringify(metrics),
+      arms_plan_json: JSON.stringify({
+        ...makeValidArms(),
+        shipped_components: 'none',
+        arms: kind === 'sealed' ? [reader] : [{ name: 'other' }, reader],
+      }),
+      study_lock_digest: kind === 'sealed' ? 'c'.repeat(64) : '',
+    };
+    const writes: Record<string, string>[] = [];
+    const readReaderFile = vi.fn();
+    const putVolumeFile = vi.fn();
+    registerStudyRoutes(api.app, (_req, fn) => fn(), BASE_ENV, {
+      readDenylistObo: () => Promise.resolve([]),
+      readReaderFile,
+      putVolumeFile,
+      oboRunSql: (sql, params = {}) => {
+        if (sql === 'SELECT current_user()') return Promise.resolve([[source.owner_user]]);
+        if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
+        if (sql.startsWith('INSERT INTO')) writes.push(params);
+        return Promise.resolve(
+          params.study_id === source.study_id ? [STUDY_SPECS_EXPLICIT_COLUMNS.map((key) => source[key] ?? '')] : []
+        );
+      },
+    });
+    const copy = await api.dispatch('POST', '/api/cc/studies', {
+      headers,
+      body: { study_id: 'copy', reuse_from: { study_id: source.study_id, revision_num: 4 } },
+    });
+    expect(copy.status).toBe(201);
+    expect(copy.body).toMatchObject({
+      study: {
+        study_id: 'copy',
+        revision_num: 1,
+        status: 'draft',
+        arms_plan: null,
+        study_lock_digest: null,
+        claims_matrix: { suite_name: matrix.suite_name, reused_suite: matrix.suite_name, rows: matrix.rows },
+        metrics,
+      },
+    });
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({ study_id: 'copy', arms_plan_json: '', study_lock_digest: '' });
+    expect(JSON.stringify([copy.body, writes])).not.toContain(pair);
+    expect(readReaderFile).not.toHaveBeenCalled();
+    expect(putVolumeFile).not.toHaveBeenCalled();
+  });
+
   it('protects an unstamped pre-upgrade copy on direct saves and lock requests', async () => {
     const card = makeValidCard();
     const original = makeValidMatrix();

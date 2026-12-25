@@ -41,6 +41,7 @@ _HELP = """Type a goal, correction or question. Each paid turn needs a separate 
   /step N                Discuss goal (2), criteria (3), checks (4), cases (5) or setup (6–7)
   /setup                 Review missing suite, stock Ubuntu and first-measurement defaults
   /setup --domain NAME   Review the suggested Ontology comparison with an exact domain
+  /readers               Check access and prepare a private request for two existing readers
   /detach                Remove the local document from future turns
   /undo or /discard      Restore the previous proposal or clear unsaved changes
   /save                  Review and save the displayed draft
@@ -320,6 +321,8 @@ class _Interview:
         self.step = _resume_step(study)
         _say(read.render_status(summary))
         _show(study, None)
+        if ((study.get("purpose_brief") or {}).get("execution") or {}).get("kind") == "data":
+            self.reader_status()
         if self.conversation:
             _say("Conversation resumed. Previous replies are history only. Unsaved proposals are unavailable.")
             _display_message("Last reply", self.conversation.messages[-1].text)
@@ -413,6 +416,42 @@ class _Interview:
         )
         return None
 
+    def reader_status(self, *, prepare=False) -> None:
+        from .design import _readers
+        from .reader_request import prepare_readers
+
+        study = self.study
+        if not study or self.draft or ((study.get("purpose_brief") or {}).get("execution") or {}).get("kind") != "data":
+            _say("Open a saved data comparison and finish reviewing any pending edits first.")
+            return
+        sid = study["study_id"]
+        try:
+            access = _readers(self.client, study)
+            if (
+                access.get("state") == "missing"
+                and not study.get("study_lock_digest")
+                and study.get("status") in ("draft", "card_locked")
+            ):
+                if prepare:
+                    result = prepare_readers(self.args, self.client, study, access)
+                    _say(render_decision(result))
+                else:
+                    _say("No pair is registered. Use /readers for a private request. Keep account details out of chat.")
+                return
+            summary = {
+                "missing": "Ask the administrator to check the original registration for this sealed plan.",
+                "available": "Two readers are registered. Review the benchmark, scope and expiry before approval.",
+                "approved": "Access is approved for one measurement. Launch and runtime checks remain separate.",
+                "expired": f"The reader window expired. Use eval reuse {sid} --as NEW_ID to request a fresh pair.",
+                "changed": f"Reader settings changed. Check the scope, then use eval reuse {sid} --as NEW_ID for a fresh request.",
+                "released": "Temporary access was released. Review the recorded measurement.",
+                "cleaning": "Temporary reader access is being removed.",
+                "running": "A reader comparison is running.",
+            }.get(access.get("state"), "Verify reader status and any required operator action.")
+            _say(f"{summary} Use eval access {sid} for details.")
+        except CliError as exc:
+            _say(str(exc))
+
     def command(self, message: str) -> dict | None:
         if message == "/save":
             if self.draft:
@@ -420,6 +459,8 @@ class _Interview:
             _say("There is no unsaved proposal. Describe an edit or use /help.")
         elif message == "/review-source":
             return self.confirm_source()
+        elif message == "/readers":
+            self.reader_status(prepare=True)
         elif message == "/setup" or message.startswith("/setup --domain "):
             if not self.study or self.draft:
                 _say("Open a saved study and finish reviewing any pending proposal first.")
