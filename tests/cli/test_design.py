@@ -201,6 +201,31 @@ def test_review_does_not_confirm_access_or_publish(monkeypatch):
     assert len(client.posts) == 1
 
 
+@pytest.mark.parametrize("kept", [True, False])
+def test_reader_recovery_requires_a_new_unassigned_comparison(monkeypatch, kept, capsys):
+    client = Workspace()
+    client.features = ("reader_registration",)
+    client.study["arms_plan"] = {**PLAN, "arms": [{"name": "paired", "reader_pair": "b" * 64}]}
+    before = client.study
+    post = client.post
+
+    def create(path, data):
+        result = post(path, data)
+        if not kept:
+            result["study"]["arms_plan"] = None
+        return result
+
+    client.post = create
+    monkeypatch.setattr("builtins.input", lambda: "create pilot-copy")
+    if kept:
+        with pytest.raises(CliError, match="fresh reader setup"):
+            reuse(settings(), client)
+    else:
+        assert "fresh readers" in reuse(settings(), client)["next"]
+    assert len(client.posts) == 1 and before["arms_plan"]["arms"][0]["reader_pair"] == "b" * 64
+    assert "b" * 64 not in capsys.readouterr().err
+
+
 def test_new_study_missing_suite_stays_editable():
     client = Workspace()
     client.study.update(status="card_locked", arms_plan=None)

@@ -28,7 +28,14 @@ export function registerTerminal(
         buildId: config.buildId,
         workspaceId: config.workspaceId,
         user,
-        features: ['studies', 'results', 'operations', 'launch', ...(config.conversation ? ['studio'] : [])],
+        features: [
+          'studies',
+          'results',
+          'operations',
+          'launch',
+          'reader_registration',
+          ...(config.conversation ? ['studio'] : []),
+        ],
       });
     } catch (err) {
       return res.status(err instanceof ActionRefused ? err.status : 503).json({

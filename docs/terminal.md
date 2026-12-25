@@ -84,6 +84,12 @@ If an installation was interrupted after drafting, check its status first. Studi
 
 ## Confirm and measure
 
+For a comparison of current and modeled data, run `eval access STUDY_ID` first. If no pair is registered,
+use `/readers` in terminal Studio or `eval access STUDY_ID --prepare-readers` for a private review.
+The [operator registration guide](studio-readers.md#prepare-an-existing-pair-from-terminal-studio)
+explains who may submit it through `--register-readers`. Keep identities and protected reference names
+out of the conversation. Confirm the benchmark separately before approving temporary access.
+
 To repeat an existing study with a new ID, use `eval reuse ORIGINAL --as NEW`, review the draft and lock its criteria. An exact, already installed benchmark can go straight to sealing. Prior launches and approvals stay with the original.
 
 ```bash
@@ -102,6 +108,15 @@ harnessops --profile team eval results inventory-pilot --format json
 Review each stage before proceeding. Sealing records the task checksums as a suite digest. A change to the task files, checks or scoring rules needs fresh verification. If a sealed study refers to older tests, reuse the setup under a new study ID and review the current benchmark. You can supply a reviewed setup with `--setup PLAN.json`. Use `--domain` with the exact published name when the comparison needs a specific Ontology domain. For a [data comparison](studio-readers.md), check `eval access STUDY_ID` and review temporary access with `--approve` after sealing. Access approval itself never starts the measurement.
 
 Known-answer checks use compute. Consistency and measurement use models too. A small rehearsal may lack enough scored negative controls for calibration. With zero false passes the existing 95% upper bound needs at least 13 scored negatives to reach 25% or less. An excluded mutation contributes no score. A pricing gap requires an explicit acknowledgement. Keep the first verified result as the original reference. Review the actual metric denominators, task coverage, intervals and failure reasons before interpreting a difference.
+
+### When a check takes longer than expected
+
+Use `eval watch STUDY_ID` to follow the submitted Job. A round counts only after every setup
+finishes and any retry of excluded attempts resolves. The Codex and Claude Code Harbor tasks
+allow up to four hours for the full set of rounds. Individual trial limits, attempt counts and
+separate reader expiry still apply. Rate limits can delay a round even if the warehouse is warm.
+Closing the terminal stops the watch without cancelling the Job. Check the outcome before reviewing
+another paid launch. A timeout without a verified result is missing evidence.
 
 ## Automation and coding agents
 

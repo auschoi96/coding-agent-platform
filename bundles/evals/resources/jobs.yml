@@ -626,8 +626,9 @@ resources:
           environment_key: harbor
           max_retries: 0
           disable_auto_optimization: true
-          # As in cap-harbor-regression.
-          timeout_seconds: 7200
+          # Large paired runs share model rate limits. Match the regression runner's
+          # outer deadline, preserving task timeouts, attempts and max_retries.
+          timeout_seconds: 14400
           python_wheel_task:
             package_name: cap_kit_evals
             entry_point: run

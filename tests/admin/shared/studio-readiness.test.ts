@@ -39,6 +39,46 @@ function fixture(id = 'first_measurement_v1'): StudySpecRevision {
   };
 }
 describe('Studio prepares isolated configurations', () => {
+  it('keeps offline generation disabled without calling an approved comparison design-only', () => {
+    const study = fixture('data_comparison_v1');
+    const inventory = unavailableStudioInventory();
+    inventory.readers = { state: 'approved' };
+    const review = assessStudioReadiness(study, inventory);
+    expect(review).toMatchObject({ canPrepare: false, setups: 2 });
+    expect(review.blockers.join(' ')).not.toMatch(/Design only|register a reader/);
+    expect(review.nextAction).toContain('approved for one measurement');
+  });
+
+  it.each([
+    ['enabled', 'effective permissions still need verification'],
+    ['not_enabled', 'disabled or not configured for readers'],
+    ['unverified', 'couldn’t verify the reader model opt-in'],
+  ] as const)('offers only a private handoff for missing readers with model policy %s', (modelPolicy, explanation) => {
+    const study = fixture('data_comparison_v1');
+    const inventory = unavailableStudioInventory();
+    inventory.readers = { state: 'missing', modelPolicy };
+    const review = assessStudioReadiness(study, inventory);
+    expect(review).toMatchObject({ canPrepare: false, setups: null, trials: null });
+    expect(review.suggestedPlan).toBeUndefined();
+    expect(review.nextAction).toContain(explanation);
+    expect(review.nextAction).toContain('/readers');
+    expect(review.nextAction).toContain('harnessops --profile PROFILE eval access STUDY_ID --prepare-readers');
+    expect(review.nextAction).toContain('private proposal for operator review');
+    expect(review.nextAction).toContain('Download access request for an admin');
+    expect(review.nextAction).toContain('Registration, access approval and launch are separate');
+  });
+
+  it('keeps a sealed study with a missing profile bound to its original readers', () => {
+    const study = fixture('data_comparison_v1');
+    study.study_lock_digest = 'b'.repeat(64);
+    const inventory = unavailableStudioInventory();
+    inventory.readers = { state: 'missing' };
+    const review = assessStudioReadiness(study, inventory);
+    expect(review.nextAction).toContain('original reader registration');
+    expect(review.nextAction).not.toMatch(/\/readers|--prepare-readers|Download/);
+    expect(review.canPrepare).toBe(false);
+  });
+
   it.each([null, 13, 14])('distinguishes unavailable counts from unverified cases (%s proofs)', (proofCount) => {
     const study = fixture();
     study.claims_matrix!.suite_name = 'envs/prod/suites/inventory.yaml';

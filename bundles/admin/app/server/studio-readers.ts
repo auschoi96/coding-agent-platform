@@ -197,6 +197,12 @@ export async function reviewReaders(
       }
     }
     const { profile, pair } = await readerProfile(env, study.study_id, read);
+    const suite = study.claims_matrix?.suite_name ?? 'envs/' + env.target + '/suites/' + study.study_id + '.yaml';
+    const model =
+      study.purpose_brief.execution.harness === 'codex'
+        ? 'openai/' + env.catalog + '.cap_gateway.coding_astra'
+        : 'anthropic/' + env.catalog + '.cap_gateway.coding_default';
+    if (profile.suite !== suite || profile.model !== model) return { ...ref, state: 'changed' };
     const plan = readerPlan(study, pair, profile.model);
     if (studioArmPinError(plan, env.catalog) || !plan.attempts || plan.attempts > 5)
       return { ...ref, state: 'changed' };
@@ -248,9 +254,18 @@ export async function reviewReaders(
           ? 'openai/' + env.catalog + '.cap_gateway.coding_astra'
           : 'anthropic/' + env.catalog + '.cap_gateway.coding_default';
       const suite = study.claims_matrix?.suite_name ?? 'envs/' + env.target + '/suites/' + study.study_id + '.yaml';
+      let modelPolicy: ReaderReview['modelPolicy'] = 'unverified';
+      try {
+        const configured = await enabled(model);
+        if (configured === true) modelPolicy = 'enabled';
+        if (configured === false) modelPolicy = 'not_enabled';
+      } catch {
+        // A failed policy read leaves the enrollment missing and the request template usable.
+      }
       return {
         ...ref,
         state: 'missing',
+        modelPolicy,
         registration: { workspace: env.workspaceId, warehouse: env.warehouse, model, suite },
       };
     }

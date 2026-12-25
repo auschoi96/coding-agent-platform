@@ -211,6 +211,22 @@ const cases = 'Review cases and benchmark';
 const seal = 'Seal comparison plan';
 const lock = 'Lock success criteria';
 
+const missing: ReaderReview = {
+  studyId: draft.study_id,
+  revision: draft.revision_num,
+  state: 'missing',
+  registration: { workspace: '123456', warehouse: '0123456789abcdef', model, suite },
+};
+function accessRequest(root = dom.container): string | undefined {
+  if (root.getAttribute('download') === draft.study_id + '.json') return root.getAttribute('href') ?? undefined;
+  for (const child of root.childNodes) {
+    if (child.nodeType !== 1) continue;
+    const href = accessRequest(child as Node);
+    if (href) return href;
+  }
+  return undefined;
+}
+
 beforeEach(() => {
   vi.useFakeTimers();
   vi.setSystemTime(now);
@@ -312,6 +328,65 @@ it.each(['missing', 'unavailable', 'expired', 'changed'] as const)(
     expect(posts()).toEqual([]);
   }
 );
+
+it.each([
+  ['enabled', 'dedicated account group and effective permissions still need verification'],
+  ['not_enabled', 'disabled or not configured for readers'],
+  ['unverified', 'couldn’t verify the reader model opt-in'],
+  [undefined, 'couldn’t verify the reader model opt-in'],
+])('offers the private operator request while enrollment is missing (%s)', async (modelPolicy, advice) => {
+  fetchMock.mockResolvedValueOnce(Response.json({ ...missing, modelPolicy }));
+  await mount(locked);
+  expect(content()).toContain(model);
+  expect(content()).toContain(advice);
+  expect(content()).toContain('/readers');
+  expect(content()).toContain('harnessops --profile PROFILE eval access delivery-study --prepare-readers');
+  expect(content()).toContain('private proposal for operator review');
+  expect(content()).toContain('Preparing a request grants no access');
+  expect(content()).toContain('cannot read the other side or the protected answers');
+  expect(content()).toContain('Download access request for an admin');
+  expect(content()).not.toMatch(/123456|0123456789abcdef|Temporary access approved/);
+  expect(control(approve)).toBeUndefined();
+  expect(control(seal)).toBeUndefined();
+  expect(control(lock)).toBeUndefined();
+  expect(fetchMock.mock.calls.map(([path]) => path)).toEqual([url]);
+  expect(posts()).toEqual([]);
+});
+
+it('keeps the downloaded template incomplete and excludes model policy and private details', async () => {
+  fetchMock.mockResolvedValueOnce(Response.json({ ...missing, modelPolicy: 'enabled' }));
+  await mount(draft);
+  const href = accessRequest()!;
+  expect(href).toMatch(/^data:application\/json;charset=utf-8,/);
+  expect(JSON.parse(decodeURIComponent(href.split(',')[1]))).toEqual({
+    version: 1,
+    workspace_id: missing.registration!.workspace,
+    warehouse_id: missing.registration!.warehouse,
+    study_id: draft.study_id,
+    suite,
+    model,
+    minutes: 120,
+    expires_at: null,
+    readers: ['current', 'modeled'].map((label) => ({ label, application_id: null, tables: [], domain: 'tools' })),
+    protected: [],
+  });
+  await click(refresh);
+  expect(accessRequest()).toBeUndefined();
+  expect(content()).not.toContain('--prepare-readers');
+  expect(content()).toContain('Two readers are registered for review');
+  expect(posts()).toEqual([]);
+  expect(onLock).not.toHaveBeenCalled();
+});
+
+it('never suggests preparing a different pair for a sealed plan', async () => {
+  fetchMock.mockResolvedValueOnce(Response.json(missing));
+  await mount(sealed);
+  expect(content()).toContain('check the original reader registration');
+  expect(content()).not.toMatch(/\/readers|--prepare-readers|Download access request|Ask an admin to register/);
+  expect(accessRequest()).toBeUndefined();
+  expect(control(approve)).toBeUndefined();
+  expect(posts()).toEqual([]);
+});
 
 it('sends a mismatched suite to manual review without preparing or sealing anything', async () => {
   await mount({ ...locked, claims_matrix: { rows: [row], suite_name: 'envs/prod/suites/other.yaml' } });

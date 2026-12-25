@@ -61,6 +61,58 @@ resources:
               - ${resources.jobs.cap_harbor_codex.id}
               - --claude
               - ${resources.jobs.cap_harbor_regression.id}
+    # A manual registration can wait for its packet without occupying the
+    # lifecycle Job's only slot. Keep the bundle ACL, with no additional runners.
+    cap_studio_reader_register:
+      name: cap-studio-reader-register
+      description: >-
+        Register two existing readers for an unsealed comparison after checking
+        the administrator's approval. This Job never activates reader access.
+      run_as:
+        service_principal_name: ${var.ci_application_id}
+      max_concurrent_runs: 1
+      queue:
+        enabled: false
+      environments:
+        - environment_key: registration
+          spec:
+            environment_version: "4"
+            dependencies:
+              - databricks-sdk==0.168.0
+              - PyYAML==6.0.3
+              - ../dist/cap_kit_evals-*.whl
+      tasks:
+        - task_key: register
+          environment_key: registration
+          disable_auto_optimization: true
+          max_retries: 0
+          retry_on_timeout: false
+          timeout_seconds: 600
+          python_wheel_task:
+            package_name: cap_kit_evals
+            entry_point: run
+            parameters:
+              - evals/harbor/cap_harbor/reader_registration.py
+              - --run
+              - "{{job.run_id}}"
+              - --kit-folder
+              - ${var.kit_folder}
+              - --catalog
+              - ${var.catalog}
+              - --env
+              - ${var.environment}
+              - --warehouse
+              - ${var.eval_warehouse_id}
+              - --ci-id
+              - ${var.ci_application_id}
+              - --eval-id
+              - ${var.eval_application_id}
+              - --trial-id
+              - ${var.trial_application_id}
+              - --codex
+              - ${resources.jobs.cap_harbor_codex.id}
+              - --claude
+              - ${resources.jobs.cap_harbor_regression.id}
     cap_studio_reader_watch:
       name: cap-studio-reader-watch
       description: >-
