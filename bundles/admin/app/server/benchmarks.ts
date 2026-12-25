@@ -52,6 +52,7 @@ import {
   ProofNotStarted,
   stagedDispatch,
   studioDispatch,
+  studioDispatchIds,
   studioProofId,
   studioProofInput,
   studioProofQuery,
@@ -1756,8 +1757,7 @@ export function registerBenchmarks(
       return freshTask(who, task);
     });
     const taskDir = record.volumePrefix;
-    const ids = new Set([studioDispatch(task, taskDir, env.target).proofId]);
-    if (!record.suggestedRepo.startsWith('study-')) ids.add(stagedDispatch(task, taskDir, env.target).proofId);
+    const ids = studioDispatchIds(task, taskDir, env.target, record.suggestedRepo);
     const jobId = await findJobId(GENERATE_JOB_NAME);
     let pageToken = '';
     for (let page = 0; page < PROOF_RUNS_MAX_PAGES; page++) {

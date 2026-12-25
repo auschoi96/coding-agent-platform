@@ -209,15 +209,30 @@ def _scoring(row, metrics):
     return _digest(specs)
 
 
-def _installed(data, card, rows, metrics, prepared, applied):
-    """A partial suite can grow only by its full, disjoint remainder."""
-    suite, path, repo = card["suiteName"], card["suitePath"], card["taskRepo"]
-    active = data.get("activeEvalSuite")
+def _inventory(client, suite):
+    # The general listing can count historical trials. The selected-only
+    # listing omits names needed to rule out collisions before a draft.
+    data = client.get(f"{_BENCH}/suites", params={"studioInventory": suite})
+    _require(
+        data.get("studioInventory") == suite,
+        "Could not confirm Studio proof checks for this suite. Check the service version before installing.",
+    )
     _require(
         not data.get("problem")
         and not data.get("proofQueryError")
         and _matches(_SHA, data.get("installInputsDigest"))
-        and isinstance(active, str)
+        and ("installRelease" not in data or _matches(_SHA, data["installRelease"])),
+        _SUITE,
+    )
+    return data
+
+
+def _installed(data, card, rows, metrics, prepared, *, applied_proofs):
+    """A partial suite can grow only by its full, disjoint remainder."""
+    suite, path, repo = card["suiteName"], card["suitePath"], card["taskRepo"]
+    active = data.get("activeEvalSuite")
+    _require(
+        isinstance(active, str)
         and active == active.strip()
         and active
         and active.rsplit("/", 1)[-1] != f"{suite}.yaml",
@@ -262,10 +277,19 @@ def _installed(data, card, rows, metrics, prepared, applied):
                 _SUITE,
             )
             installed[slug] = t
-    if applied:
+    if applied_proofs is not None:
         _require(installed.keys() == rows.keys(), _SUITE)
-        for slug in prepared:
-            _require(installed[slug]["taskRepo"] == repo, _SUITE)
+        for slug, original in prepared.items():
+            member = installed[slug]
+            _require(member["taskRepo"] == repo, _SUITE)
+            # Match checkRevisionWork in studies.ts, including a submission
+            # recovered from Job history after the draft consumed staging.
+            proof_id = applied_proofs[slug]["proofId"]
+            _require(
+                member.get("studioAdoptionDigest")
+                == _digest([proof_id, original["taskChecksum"], member["taskChecksum"]]),
+                _PROOFS,
+            )
     else:
         _require(not (installed.keys() & prepared.keys()), _SUITE)
         names = {f"{repo}/{slug}" for slug in prepared}
@@ -810,7 +834,8 @@ def _snapshot(client, name, draft_run, expected=None):
         and _matches(r"[a-z][a-z0-9-]{0,31}", target)
         and _matches(r"[a-zA-Z0-9_]+", context.get("catalog")),
     )
-    study, prepared, submitted = _load_preparation(client, name)
+    preparation = _load_preparation(client, name)
+    study, prepared, submitted = preparation
     revision = study["revision_num"]
     current = checked_study(client.get(f"{_API}/studies/{name}"), name, revision)
     _require(
@@ -842,8 +867,7 @@ def _snapshot(client, name, draft_run, expected=None):
             and client.workspace_id == expected["workspaceId"]
         )
     repos = _repos(name)
-    data = client.get(f"{_BENCH}/suites")
-    _require(_matches(_SHA, data.get("installInputsDigest")), _SUITE)
+    data = _inventory(client, suite)
     card = {
         "studyId": name,
         "revision": revision,
@@ -855,7 +879,7 @@ def _snapshot(client, name, draft_run, expected=None):
         "suitePath": path,
         "suiteName": suite,
         "changeId": key,
-        "installInputsDigest": data.get("installInputsDigest"),
+        "installInputsDigest": data["installInputsDigest"],
     }
     detail = _change(client, key) if prepared else None
     if draft_run is not None or (prepared and detail is None):
@@ -870,11 +894,18 @@ def _snapshot(client, name, draft_run, expected=None):
     applied = False
     if detail is not None:
         applied = _check_change(detail, card, repos, prepared)
+        if "installRelease" in data:
+            _require(data["installRelease"] == card["baseRelease"])
         submitted = _recover_submissions(client, rows, prepared, submitted)
         outcomes = {s: "proven" for s in prepared}
     else:
         card["taskRepo"], outcomes = _staged(client, repos, prepared, submitted)
-    installed = _installed(data, card, rows, metrics, prepared, applied)
+    installed = _installed(data, card, rows, metrics, prepared, applied_proofs=submitted if applied else None)
+    source = study["claims_matrix"].get("reused_suite")
+    if source and source != path:
+        # As in installedStudyTasks, edited copies need their own suite and cases.
+        roots = tuple(f"tasks/{r}/" for r in repos)
+        _require(suite == name and all(rel.startswith(roots) for rel in installed), _SUITE)
     card["tasks"] = [
         {
             **submitted.get(slug, prepared[slug]),
@@ -903,6 +934,15 @@ def _snapshot(client, name, draft_run, expected=None):
         _manifest(client, card, detail["change"], prepared, submitted, installed, rows)
         state, action = _next_action(card, detail)
         approvals = tuple(sorted(_digest(a) for a in detail["approvals"]))
+        if state == "applied":
+            # A correction or a new install can land during history and manifest
+            # reads. Compare the saved references before adding recovered proofs.
+            _require(_digest(_load_preparation(client, name)) == _digest(preparation))
+            latest = _inventory(client, suite)
+            _require(
+                latest["installInputsDigest"] == card["installInputsDigest"]
+                and latest.get("installRelease") == data.get("installRelease")
+            )
     # Freeze the evidence before prompting. An approval changes status and adds
     # one receipt, but must never change the draft or the reviewed plan.
     change = detail["change"] if detail else {}

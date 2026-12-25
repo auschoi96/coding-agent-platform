@@ -34,6 +34,11 @@ def digest(text):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
+def adoption_digest(proof_id, staged, installed):
+    # verifiedStudioProof hashes the compact JSON array in this order.
+    return digest(json.dumps([proof_id, staged, installed], separators=(",", ":")))
+
+
 def iso(seconds):
     return datetime.fromtimestamp(NOW + seconds, timezone.utc).isoformat().replace("+00:00", "Z")
 
@@ -149,16 +154,19 @@ class Service:
                 "taskRelPath": f"tasks/{REPO}/{slug}",
                 "taskName": f"{REPO}/{slug}",
                 "taskChecksum": checksum(proven),
+                "studioAdoptionDigest": adoption_digest(pid, task["taskChecksum"], receipt["task_checksum"]),
                 "studioMetricsDigest": METRIC,
                 "proofStatus": "proven",
                 "oraclePassed": True,
                 "nopFailed": True,
             }
         self.suites = {
+            "studioInventory": "forecast",
             "activeEvalSuite": "suites/calibrated.yaml",
             "suites": [],
             "customTasks": [],
             "installInputsDigest": OLD,
+            "installRelease": RELEASE,
             "problem": None,
             "proofQueryError": None,
         }
@@ -331,6 +339,8 @@ class Service:
         if path == f"/api/cc/studies/{NAME}":
             return {"study": self.study, "canEdit": self.can_edit}
         if path == f"{BENCH}/suites":
+            slug = self.study["claims_matrix"]["suite_name"].rsplit("/", 1)[1].removesuffix(".yaml")
+            assert params == {"studioInventory": slug}
             return self.suites
         if path.startswith("/api/cc/change-sets/chg-batch-") and not self.detail:
             raise Missing("Not drafted")
@@ -629,6 +639,86 @@ def test_wrong_study_ref_or_suite_stops_before_preview(install_cli, mutation):
     assert not service.posts
 
 
+@pytest.mark.parametrize("marker", [None, NAME, SUITE, "forecast.yaml", ["forecast"]])
+def test_partial_suite_requires_the_exact_studio_inventory_marker(install_cli, marker):
+    service, invoke = install_cli
+    service.populate(["north"])
+    del service.prepared["north"], service.submitted["north"]
+    # An older service can claim a pass based solely on historical trials.
+    del service.installed["north"]["studioAdoptionDigest"]
+    if marker is None:
+        del service.suites["studioInventory"]
+    else:
+        service.suites["studioInventory"] = marker
+    with pytest.raises(CliError, match="Studio"):
+        invoke("draft")
+    assert [params for path, params in service.reads if path == BENCH + "/suites"] == [{"studioInventory": "forecast"}]
+    assert not service.prompts and not service.posts
+
+
+def test_strict_inventory_rejects_historical_trials_without_a_receipt(install_cli):
+    service, invoke = install_cli
+    service.populate(["north"])
+    del service.prepared["north"], service.submitted["north"]
+    task = service.installed["north"]
+    del task["studioAdoptionDigest"]
+    task.update(
+        proofStatus="not_proven", oraclePassed=False, nopFailed=False, lastOracleAt=iso(-20), lastNopAt=iso(-10)
+    )
+    service.suites["suites"][0]["unprovenTasks"] = [task["taskName"]]
+    for step in ("status", "draft"):
+        with pytest.raises(CliError):
+            invoke(step)
+    assert not service.prompts and not service.posts
+
+
+def test_reusing_a_complete_suite_still_requires_strict_inventory(install_cli):
+    service, invoke = install_cli
+    service.populate(["north", "south"])
+    service.prepared.clear()
+    service.submitted.clear()
+    assert invoke("status")["state"] == "installed"
+    del service.suites["studioInventory"]
+    with pytest.raises(CliError, match="Studio"):
+        invoke("status")
+    assert not service.prompts and not service.posts
+
+
+def test_edited_copy_cannot_claim_cases_from_the_source_study(install_cli):
+    service, invoke = install_cli
+    service.prepared.clear()
+    service.submitted.clear()
+    matrix = service.study["claims_matrix"]
+    matrix["reused_suite"] = SUITE
+    service.installed["north"].update(
+        taskRepo="studio-other", taskName="studio-other/north", taskRelPath="tasks/studio-other/north"
+    )
+    service.populate(["north", "south"])
+    assert invoke("status")["state"] == "installed"
+    matrix["suite_name"] = f"envs/prod/suites/{NAME}.yaml"
+    service.suites["studioInventory"] = NAME
+    service.suites["suites"][0].update(suiteName=NAME, suitePath=matrix["suite_name"])
+    with pytest.raises(CliError):
+        invoke("status")
+    assert not service.prompts and not service.posts
+
+
+def test_unrelated_inventory_blocks_collisions_without_requiring_unrelated_proofs(install_cli):
+    service, invoke = install_cli
+    other = {"taskRepo": "other", "taskSlug": "north", "taskName": "other/north", "taskRelPath": "tasks/other/north"}
+    service.suites["customTasks"].append({**other, "proofStatus": "not_proven"})
+    service.suites["suites"].append({"suiteName": "other", "suitePath": "suites/other.yaml"})
+    assert invoke()["nextStep"] == "draft"
+    service.suites["customTasks"][0]["taskName"] = f"{REPO}/north"
+    with pytest.raises(CliError):
+        invoke("draft")
+    service.suites["customTasks"].clear()
+    service.suites["suites"][0].update(suiteName="forecast", suitePath="suites/forecast.yaml")
+    with pytest.raises(CliError):
+        invoke("draft")
+    assert not service.posts and not service.prompts
+
+
 def test_only_uninstalled_remainder_with_matching_scoring_and_proofs(install_cli):
     service, invoke = install_cli
     service.populate(["north"])
@@ -788,6 +878,65 @@ def test_recovery_after_staging_cleanup_checks_the_exact_receipt(install_cli):
     with pytest.raises(CliError):
         invoke("plan")
     assert not service.posts
+
+
+def test_applied_status_binds_a_recovered_proof_to_the_reviewed_package(install_cli):
+    service, invoke = install_cli
+    service.applied()
+    proof = service.submitted.pop("north")
+    status = invoke("status")
+    assert status["state"] == "applied" and status["nextStep"] is None
+    assert status["tasks"][0]["proofId"] == proof["proofId"]
+    assert status["installedChecksums"] == status["adoptedChecksums"]
+    assert not service.prompts and not service.posts
+
+
+@pytest.mark.parametrize("recovered", [False, True])
+@pytest.mark.parametrize("wrong", ["missing", "proof", "staged", "adopted", "current"])
+def test_applied_status_rejects_a_different_adoption(install_cli, recovered, wrong):
+    service, invoke = install_cli
+    service.applied()
+    proof = service.submitted["north"]["proofId"]
+    staged = service.prepared["north"]["taskChecksum"]
+    task = service.installed["north"]
+    if recovered:
+        del service.submitted["north"]
+    if wrong == "current":
+        # This is a consistent receipt for a different installed package.
+        task["taskChecksum"] = OLD
+    if wrong == "missing":
+        del task["studioAdoptionDigest"]
+    else:
+        task["studioAdoptionDigest"] = adoption_digest(
+            service.submitted["south"]["proofId"] if wrong == "proof" else proof,
+            OLD if wrong == "staged" else staged,
+            OLD if wrong == "adopted" else task["taskChecksum"],
+        )
+    with pytest.raises(CliError):
+        invoke("status")
+    assert not service.prompts and not service.posts
+
+
+@pytest.mark.parametrize("changed", ["installInputsDigest", "installRelease", "stagingId"])
+def test_applied_status_rechecks_current_inputs_after_proof_recovery(install_cli, changed):
+    service, invoke = install_cli
+    service.applied()
+    del service.submitted["north"]
+    read = service.get
+
+    def change_during_review(path, params=None):
+        response = read(path, params)
+        if path == f"/api/cc/changes/{CHANGE}/files":
+            if changed == "stagingId":
+                service.prepared["north"]["stagingId"] = "stg-" + "8" * 24
+            else:
+                service.suites = {**service.suites, changed: OLD}
+        return response
+
+    service.get = change_during_review
+    with pytest.raises(CliError):
+        invoke("status")
+    assert not service.prompts and not service.posts
 
 
 @pytest.mark.parametrize(
@@ -973,6 +1122,8 @@ def test_approval_must_read_back_before_reporting_success(install_cli, mode):
         lambda c: c.detail["record"].update(appliedChange="other"),
         lambda c: c.detail["lastApply"].update(change="other"),
         lambda c: c.detail["lastApply"].update(result="FAILED"),
+        lambda c: c.suites.update(installInputsDigest=OLD),
+        lambda c: c.suites.update(installRelease=OLD),
         lambda c: c.installed["north"].update(taskChecksum=c.prepared["north"]["taskChecksum"]),
         lambda c: c.installed["south"].update(studioMetricsDigest=OLD),
     ],
@@ -1117,6 +1268,7 @@ def _studio_batch(service, monkeypatch, count=502):
             "taskName": name,
             "taskRelPath": root,
             "taskChecksum": adopted,
+            "studioAdoptionDigest": adoption_digest(proof, original, adopted),
         }
         receipt = {
             "schema_version": 1,

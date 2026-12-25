@@ -51,3 +51,11 @@ export function stagedDispatch(task: z.infer<typeof staged>, taskDir: string, ta
     target
   );
 }
+
+// Before installation we can recover the dispatch from Jobs. After adoption
+// consumes staging, the governed receipt must bind one of the same IDs.
+export function studioDispatchIds(task: StudioProofInput, taskDir: string, target: string, repo: string) {
+  const ids = new Set([studioDispatch(task, taskDir, target).proofId]);
+  if (!repo.startsWith('study-')) ids.add(stagedDispatch(task, taskDir, target).proofId);
+  return ids;
+}

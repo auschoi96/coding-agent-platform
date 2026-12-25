@@ -386,7 +386,12 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
         for (const reference of command.tasks) {
           signal.throwIfAborted();
           await emit({ phase: 'proving', taskSlug: reference.taskSlug });
-          signal.throwIfAborted();
+          // Cancellation can also land between the final intent check and
+          // this continuation. Nothing has reached Jobs for this case yet.
+          if (signal.aborted) {
+            await emit({ phase: 'failed', taskSlug: reference.taskSlug });
+            return { status: 'failed' };
+          }
           try {
             const { run, proofId, taskSlug } = await deps.proveForStudio(req, { ...reference, operationId });
             if (taskSlug !== reference.taskSlug) return { status: 'reconcile' };

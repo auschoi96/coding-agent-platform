@@ -82,6 +82,13 @@ describe('Verified suite listing', () => {
       expect(library.customTasks[0].proofStatus).toBe('proven');
       options.runSql.mockClear();
       const selected = await listBenchmarkSuitesAndTasks({ ...options, studySuite: 'checks' });
+      const inventory = await listBenchmarkSuitesAndTasks({
+        ...options,
+        studioInventory: 'checks',
+      });
+      expect(inventory.studioInventory).toBe('checks');
+      expect(inventory.customTasks[0]).toEqual(selected.customTasks[0]);
+      expect(inventory.suites.find((s) => s.suitePath === suite)).toEqual(selected.suites[0]);
       expect(options.runSql.mock.calls.some(([sql]) => sql === TASK_PROOF_STATUS_SQL)).toBe(false);
       return selected.customTasks[0];
     };
@@ -139,6 +146,19 @@ describe('Verified suite listing', () => {
     const selected = library.suites.find((s) => s.suitePath === suite);
     expect(selected?.unprovenTasks).toEqual(['custom/t0']);
     expect(library.customTasks).toHaveLength(2);
+    const inventory = await listBenchmarkSuitesAndTasks({
+      ...options,
+      studioInventory: 'checks',
+    });
+    expect(inventory.customTasks.map((t) => t.taskName)).toEqual(['custom/t0', 'other/t0']);
+    expect(inventory.suites.map((s) => s.suiteName)).toEqual(library.suites.map((s) => s.suiteName));
+    expect(inventory.suites.find((s) => s.suiteName === 'unrelated')?.tasks).toEqual(['tasks/other/t0']);
+    const absent = await listBenchmarkSuitesAndTasks({
+      ...options,
+      studioInventory: 'missing',
+    });
+    expect(absent.studioInventory).toBe('missing');
+    expect(absent.customTasks).toHaveLength(2);
     options.readInputBytes.mockClear();
     inputs.set(root + other, 'changed since installation');
     const scoped = await listBenchmarkSuitesAndTasks({ ...options, studySuite: 'checks' });
@@ -170,7 +190,22 @@ describe('Verified suite listing', () => {
       await expect(listBenchmarkSuitesAndTasks({ ...options, apiCall, studySuite })).rejects.toThrow(
         /Invalid study suite/
       );
+      await expect(
+        listBenchmarkSuitesAndTasks({
+          ...options,
+          apiCall,
+          studioInventory: studySuite,
+        })
+      ).rejects.toThrow(/Invalid study suite/);
     }
+    await expect(
+      listBenchmarkSuitesAndTasks({
+        ...options,
+        apiCall,
+        studySuite: 'checks',
+        studioInventory: 'checks',
+      })
+    ).rejects.toThrow(/Invalid study suite/);
     expect(apiCall).not.toHaveBeenCalled();
     expect(options.readInputBytes).not.toHaveBeenCalled();
     expect(options.runSql).not.toHaveBeenCalled();
@@ -276,6 +311,19 @@ describe('Verified suite listing', () => {
     }
     expect(peak).toBeGreaterThan(1);
     expect(peak).toBeLessThanOrEqual(8);
+    const json = vi.fn();
+    const res: Partial<Response> = { status: vi.fn().mockReturnThis(), json };
+    const route = routes.get('/api/cc/benchmarks/suites')!;
+    const inventoryReq: Partial<Request> = { query: { studioInventory: 'checks' } };
+    await route(inventoryReq as Request, res as Response);
+    expect(res.status).not.toHaveBeenCalled();
+    const result = json.mock.calls[0][0] as BenchmarkSuitesResponse;
+    expect(result.studioInventory).toBe('checks');
+    expect(result.customTasks.find((t) => t.taskSlug === 't0')?.proofStatus).toBe('not_proven');
+    expect(queries).not.toContain(TASK_PROOF_STATUS_SQL);
+    const badReq: Partial<Request> = { query: { studioInventory: ['checks'] } };
+    await route(badReq as Request, res as Response);
+    expect(res.status).toHaveBeenCalledWith(400);
   });
 
   it.each(['../escape', 'a//b', 'a%2Fb', "a'b", 'a\\b', 'a?b', '*'])(
@@ -348,6 +396,9 @@ describe('Verified suite listing', () => {
       'evals/harbor/tasks/custom/t1/task.toml': '[task]\nname = "custom/t1"\n',
     });
     await expect(listBenchmarkSuitesAndTasks({ ...options, studySuite: 'checks' })).rejects.toThrow(/cost preview/);
+    await expect(listBenchmarkSuitesAndTasks({ ...options, studioInventory: 'checks' })).rejects.toThrow(
+      /cost preview/
+    );
     const library = await listBenchmarkSuitesAndTasks(options);
     expect(library.suites.find((s) => s.suitePath === suite)).toMatchObject({
       tasks: ['tasks/custom/t0', 'tasks/custom/t1'],

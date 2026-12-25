@@ -766,6 +766,59 @@ it.each([1, 5])(
   }
 );
 
+it.each(['same', 'other'])(
+  'resumes a proof cancelled on the %s server between intent and Jobs submission',
+  async (server) => {
+    const f = await setup([slugs[0]]);
+    const { tasks } = await f.step(select(f.state.slugs));
+    const entered = latch();
+    const release = latch();
+    const sql = f.deps.oboRunSql!;
+    let waiting = true;
+    f.deps.oboRunSql = async (statement, params) => {
+      const latest = [...f.files.values()].pop();
+      if (waiting && latest?.toString().includes('"phase":"proving"')) {
+        waiting = false;
+        entered.release();
+        await release.wait;
+      }
+      return sql(statement, params);
+    };
+    const dispatch = f.register();
+    const pending = dispatch('operations', prove(tasks));
+    try {
+      await entered.wait;
+      const [intent] = (await f.view()).operations;
+      expect(intent.latestEvent.phase).toBe('proving');
+      const stop = server === 'same' ? dispatch : f.register();
+      const result = await stop(
+        'operations/:op/cancel',
+        { revision: 4, version: intent.version },
+        { op: intent.operationId }
+      );
+      expect(result.body.operation.latestEvent.category).toBe('uncertain');
+    } finally {
+      release.release();
+    }
+    const stopped = (await pending).body.operation;
+    expect(stopped).toMatchObject({
+      status: 'cancelled',
+      latestEvent: { phase: 'failed', taskSlug: slugs[0] },
+      tasks: [],
+    });
+    expect(f.submitProof).not.toHaveBeenCalled();
+    expect((await f.view()).resumableProofs).toEqual(tasks);
+    expect(f.findStudioProof).not.toHaveBeenCalled();
+    const restart = f.register();
+    expect((await restart('operations', prove(tasks))).body.replayed).toBe(true);
+    const retry = { ...prove(tasks), resumeFrom: stopped.operationId };
+    expect((await restart('operations', retry)).body.operation.status).toBe('submitted');
+    expect((await f.register()('operations', retry)).body.replayed).toBe(true);
+    expect(f.submitProof).toHaveBeenCalledOnce();
+    expect((await f.view()).resumableProofs).toBeUndefined();
+  }
+);
+
 it('does not reissue a cancelled dispatch with no receipt when fresh cases are approved', async () => {
   const f = await setup(slugs.slice(0, 3));
   const { tasks } = await f.runBatch(prepareBatch(f.study, f.state.slugs, f.state.now));

@@ -559,7 +559,9 @@ it('reviews a correction, resumes only the original five and waits for another c
         stale = undefined;
         return reply(snapshot);
       }
-      if (path.startsWith('/api/cc/benchmarks/suites')) return reply(listing);
+      if (path === '/api/cc/benchmarks/suites?studySuite=totals') return reply(listing);
+      if (path === '/api/cc/benchmarks/suites?studioInventory=totals')
+        return reply({ ...listing, studioInventory: 'totals' });
       if (path.startsWith(operationsUrl + '/') && path.includes('/tasks/'))
         return reply({
           studyId: six.study_id,

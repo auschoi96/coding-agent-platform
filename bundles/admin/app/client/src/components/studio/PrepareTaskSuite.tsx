@@ -9,6 +9,7 @@ import {
   CorrectionInputError,
   installedStudyTasks,
   proveBatch,
+  readStudioInventory,
   saveCaseCorrection,
   studioApi,
   taskReceipts,
@@ -101,6 +102,8 @@ function checkSuite(
   const check = installedStudyTasks(study, data);
   if (check.state === 'unavailable' || !data.activeEvalSuite)
     throw new Error('Could not verify the installed tasks and default suite. Check again before staging.');
+  if (check.state === 'unproven')
+    throw new Error('Some installed cases are missing verification. Check the task editor before continuing.');
   if (check.state !== 'missing' && check.state !== 'partial') throw new Error(conflict);
   const matches = data.suites.filter((s) => s.suitePath === matrix.suite_name || s.suiteName === suite);
   const existing = matches[0];
@@ -692,7 +695,7 @@ function Suite({
       if (planKey(detail.study) !== planKey(study)) throw new Error(changed);
     }
     async function installed(repo: string) {
-      const data = await request<BenchmarkSuitesResponse>(signal, api + 'suites');
+      const data = await readStudioInventory(suiteName, (url) => request(signal, url));
       checkSuite(data, study, drafts, suiteName, repo, prepared);
       return data.installInputsDigest;
     }

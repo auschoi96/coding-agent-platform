@@ -113,6 +113,8 @@ const drafts = slugs.map((taskSlug) => ({
   ],
 }));
 const api = '/api/cc/benchmarks/';
+const setupUrl = api + 'suites?studySuite=forecast';
+const inventoryUrl = api + 'suites?studioInventory=forecast';
 const stage = api + 'stage-task';
 const prove = api + 'prove-uploaded';
 const preview = '/api/cc/draft/quick-preview';
@@ -284,8 +286,9 @@ beforeEach(async () => {
     if (path.startsWith(operations + '/') && path.includes('/tasks/'))
       return reply({ ...drafts.find((d) => path.endsWith('/' + d.taskSlug)) });
     if (path === '/api/cc/studies/' + study.study_id) return reply({ study, canEdit: true });
-    if (path === api + 'suites' || path === api + 'suites?studySuite=forecast')
+    if (path === inventoryUrl || path === setupUrl)
       return reply({
+        ...(path === inventoryUrl && { studioInventory: 'forecast' }),
         suites: [],
         activeEvalSuite: 'suites/calibrated.yaml',
         customTasks: [],
@@ -440,7 +443,7 @@ function enterDomain(value: string) {
 function setupReview() {
   const onSeal = vi.fn<(plan: StudyArmsPlan, suiteDigest: string) => void>();
   respond = (path, value) =>
-    path.startsWith(api + 'suites')
+    path === setupUrl
       ? {
           ...value,
           suites: [{ suitePath, isEditable: true, tasks: slugs, unprovenTasks: [] }],
@@ -1283,7 +1286,7 @@ it('reviews all files before one explicit click, verifies each run and previews 
 
 it('ignores another suite’s legacy path with the same slug and uses the scoped destination', async () => {
   respond = (path, v) =>
-    path === api + 'suites'
+    path === inventoryUrl
       ? {
           ...v,
           customTasks: [
@@ -1306,6 +1309,7 @@ it('ignores another suite’s legacy path with the same slug and uses the scoped
 
 function partialSuite(): BenchmarkSuitesResponse {
   return {
+    studioInventory: 'forecast',
     installInputsDigest: digest,
     activeEvalSuite: 'suites/calibrated.yaml',
     problem: null,
@@ -1340,14 +1344,55 @@ function partialSuite(): BenchmarkSuitesResponse {
   };
 }
 
+it.each([undefined, 'forecast-study', 'forecast.yaml'])(
+  'refuses preparation and staging for an invalid Studio inventory marker (%s)',
+  async (studioInventory) => {
+    const listing = { ...partialSuite(), studioInventory };
+    respond = (path, value) => (path === inventoryUrl ? listing : value);
+    await expect(prepareMissingTests(study)).rejects.toThrow(/verify the installed benchmark/);
+    expect(calls).toEqual([inventoryUrl]);
+    app.rerender(view(drafts.slice(1)));
+    await click();
+    expect(calls.filter((p) => p.startsWith(api + 'suites'))).toEqual([inventoryUrl, inventoryUrl]);
+    expect(dom.container.textContent).toContain('verify the installed benchmark');
+    expect(writes()).toEqual([]);
+  }
+);
+
+it('blocks a partial suite with historical oracle and nop results but no installed proof receipt', async () => {
+  const listing = partialSuite();
+  const task = listing.customTasks[0];
+  task.lastOracleAt = task.lastNopAt = '2026-01-01T01:00:00Z';
+  task.proofStatus = 'not_proven';
+  listing.suites[0].unprovenTasks = [task.taskName!];
+  respond = (path, value) => (path === inventoryUrl ? listing : value);
+  expect(taskReadiness(study, listing)).toBe('unproven');
+  await prepareMissingTests(study);
+  expect(calls).toEqual([inventoryUrl]);
+  app.rerender(view(drafts.slice(1)));
+  await click();
+  expect(calls.filter((p) => p.startsWith(api + 'suites'))).toEqual([inventoryUrl, inventoryUrl]);
+  expect(dom.container.textContent).toContain('missing verification');
+  expect(writes()).toEqual([]);
+});
+
+it.each(['suites/forecast.yaml', 'envs/prod/suites/forecast.yaml.yaml', 'envs/prod/suites/../forecast.yaml'])(
+  'never falls back to a general listing for an invalid suite path (%s)',
+  async (suite_name) => {
+    const invalid = { ...study, claims_matrix: { ...study.claims_matrix!, suite_name } };
+    await expect(prepareMissingTests(invalid)).rejects.toThrow();
+    expect(calls).toEqual([]);
+  }
+);
+
 it.each([null, '', 'invalid', undefined])(
   'does not interpret installation digest %s as an empty library',
   async (value) => {
     const listing = { ...partialSuite(), suites: [], customTasks: [], installInputsDigest: value ?? null };
-    respond = (path, v) => (path === api + 'suites' ? { ...listing, installInputsDigest: value } : v);
+    respond = (path, v) => (path === inventoryUrl ? { ...listing, installInputsDigest: value } : v);
     expect(taskReadiness(study, listing)).toBe('unavailable');
     await expect(prepareMissingTests(study)).rejects.toThrow();
-    expect(calls).toEqual([api + 'suites']);
+    expect(calls).toEqual([inventoryUrl]);
     expect(writes()).toEqual([]);
   }
 );
@@ -1370,11 +1415,11 @@ it.each([
   if (mode === 'invalid checksum') task.taskChecksum = 'invalid';
   if (mode === 'missing scoring') task.studioMetricsDigest = null;
   if (mode === 'changed scoring') task.studioMetricsDigest = release;
-  respond = (path, v) => (path === api + 'suites' ? listing : v);
+  respond = (path, v) => (path === inventoryUrl ? listing : v);
   const expected = mode === 'missing scoring' ? 'manual' : mode === 'changed scoring' ? 'different' : 'unproven';
   expect(taskReadiness(study, listing)).toBe(expected);
   await prepareMissingTests(study);
-  expect(calls).toEqual([api + 'suites']);
+  expect(calls).toEqual([inventoryUrl]);
   app.rerender(view(drafts.slice(1)));
   await click();
   expect(writes()).toEqual([]);
@@ -1387,7 +1432,7 @@ it.each([true, false])('withholds paid preparation for an unresolved saved rule 
   if (linked) row.required_metrics = ['gap'];
   const listing = partialSuite();
   respond = (path, v) =>
-    path.startsWith(api + 'suites')
+    path === inventoryUrl || path === setupUrl
       ? listing
       : path === experience
         ? { study: plan, operations: [], draftDiscovery: 'complete' }
@@ -1407,28 +1452,64 @@ it.each([true, false])('withholds paid preparation for an unresolved saved rule 
 it('requests only the missing case after verifying a proven partial suite', async () => {
   const listing = partialSuite();
   respond = (path, v) => {
-    if (path === api + 'suites') return listing;
+    if (path === inventoryUrl) return listing;
     if (path === experience) return { study, operations: [], draftDiscovery: 'complete' };
     if (path === operations) return { operation: { ...saved, tasks: prepared.slice(1) }, replayed: false };
     return v;
   };
   expect(taskReadiness(study, listing)).toBe('partial');
   await prepareMissingTests(study);
+  expect(calls).toEqual([inventoryUrl, experience, operations]);
   expect(writes()).toEqual([operations]);
   expect(posts[0].body.command).toEqual({ kind: 'prepare', taskSlugs: ['south'] });
 });
 
 it('adds only the missing task when the existing suite contains a proven planned task', async () => {
   app.rerender(view(drafts.slice(1)));
-  respond = (path, v) => (path === api + 'suites' ? partialSuite() : v);
+  respond = (path, v) => (path === inventoryUrl ? partialSuite() : v);
   await click();
   expect(writes()).toEqual([stage, prove, preview]);
   expect(posts[1].body.taskSlug).toBe('south');
 });
 
-it.each(['before proof', 'before preview', 'before confirmation', 'lost member'])(
-  'rechecks installed scoring for a saved batch (%s)',
-  async (when) => {
+it.each(['suite name', 'default suite', 'repository and slug', 'task name', 'task path'])(
+  'checks the full inventory for a %s collision outside the partial suite',
+  async (collision) => {
+    const listing = partialSuite();
+    if (collision === 'suite name')
+      listing.suites.push({ ...listing.suites[0], suitePath: 'suites/forecast.yaml', group: 'shipped', tasks: [] });
+    else if (collision === 'default suite') listing.activeEvalSuite = 'suites/forecast.yaml';
+    else
+      listing.customTasks.push({
+        ...listing.customTasks[0],
+        taskRepo: collision === 'repository and slug' ? repo : 'other',
+        taskSlug: 'south',
+        taskName: collision === 'task name' ? repo + '/south' : 'other/south',
+        taskRelPath: collision === 'task path' ? 'tasks/' + repo + '/south' : 'tasks/other/south',
+        suites: ['envs/prod/suites/other.yaml'],
+      });
+    expect(taskReadiness(study, listing)).toBe('partial');
+    app.rerender(view(drafts.slice(1)));
+    respond = (path, value) => (path === inventoryUrl ? listing : value);
+    await click();
+    expect(dom.container.textContent).toContain('conflict with this plan');
+    expect(writes()).toEqual([]);
+  }
+);
+
+it.each<[string, string[]]>([
+  ['lost member', []],
+  ['changed scoring', []],
+  ['changed scoring', [operations]],
+  ['changed scoring', [operations, preview]],
+  ['missing marker', [operations]],
+  ['unproven member', [operations, preview]],
+  ['wrong marker', [operations, preview, confirm]],
+  ['new collision', [operations, preview, confirm]],
+  ['changed digest', [operations, preview, confirm]],
+])(
+  'rechecks the partial suite before each write and stops the saved batch on %s after %j',
+  async (change, allowedWrites) => {
     const plan = structuredClone(study);
     plan.claims_matrix!.rows[0].origin = 'from_session';
     const listing = partialSuite();
@@ -1447,14 +1528,15 @@ it.each(['before proof', 'before preview', 'before confirmation', 'lost member']
     );
     respond = (path, v) => {
       if (path === studyApi) return { ...v, study: plan };
-      if (path === api + 'suites') {
-        if (when === 'lost member') return v;
-        if (
-          when === 'before proof' ||
-          (when === 'before preview' && writes().includes(operations)) ||
-          writes().includes(preview)
-        )
-          listing.customTasks[0].studioMetricsDigest = release;
+      if (path === inventoryUrl) {
+        if (posts.length < allowedWrites.length) return listing;
+        if (change === 'lost member') return v;
+        if (change === 'missing marker') delete listing.studioInventory;
+        if (change === 'wrong marker') listing.studioInventory = 'elsewhere';
+        if (change === 'unproven member') listing.customTasks[0].proofStatus = 'not_proven';
+        if (change === 'new collision') listing.activeEvalSuite = 'suites/forecast.yaml';
+        if (change === 'changed digest') listing.installInputsDigest = release;
+        if (change === 'changed scoring') listing.customTasks[0].studioMetricsDigest = release;
         return listing;
       }
       if (path === experience) return { study: plan, operations: [{ ...saved, tasks: prepared.slice(1) }] };
@@ -1462,10 +1544,11 @@ it.each(['before proof', 'before preview', 'before confirmation', 'lost member']
       return v;
     };
     await click();
-    if (when === 'before confirmation') await click('suite-confirm');
-    expect(writes()).toEqual(
-      when === 'before confirmation' ? [operations, preview] : when === 'before preview' ? [operations] : []
-    );
+    if (allowedWrites.includes(preview)) await click('suite-confirm');
+    expect(writes()).toEqual(allowedWrites);
+    expect(calls.filter((p) => p === inventoryUrl)).toHaveLength(allowedWrites.length + 1);
+    expect(calls.includes(reviewPath())).toBe(false);
+    expect(find('suite-confirm')).toBeUndefined();
     expect(find('adopt')).toBeUndefined();
   }
 );
@@ -1491,7 +1574,7 @@ it.each([
       if (mode === 'digest') return { ...v, study: { ...study, value_card_digest: 'c'.repeat(64) } };
       if (mode === 'matrix') return { ...v, study: { ...study, claims_matrix: null } };
     }
-    if (path === api + 'suites') {
+    if (path === inventoryUrl) {
       if (mode === 'default') return { ...v, activeEvalSuite: suitePath };
       if (mode === 'extra')
         return {
@@ -1802,6 +1885,7 @@ it('uses the saved AgentSetup files and scoped runs after reopening, then plans 
   });
   expect(writes()).toEqual([]);
   expect(find('suite-prepare')?.textContent, dom.container.textContent).toBe('Review installation');
+  expect(calls.filter((p) => p.startsWith(api + 'suites'))).toEqual([setupUrl]);
   expect(dom.container.textContent).toContain('2 of 2 tests verified');
   await act(async () => {
     const control = button('suite-prepare');
@@ -1824,6 +1908,16 @@ it('uses the saved AgentSetup files and scoped runs after reopening, then plans 
     });
   });
   expect(posts.at(-1)?.headers.get('X-CC-Action')).toBe('plan');
+  expect(calls.filter((p) => p.startsWith(api + 'suites') || writes().includes(p))).toEqual([
+    setupUrl,
+    inventoryUrl,
+    inventoryUrl,
+    preview,
+    inventoryUrl,
+    confirm,
+    inventoryUrl,
+    '/api/cc/change-sets/' + changeId + '/plan',
+  ]);
   expect(find('adopt')?.textContent).toBe(changeId);
   expect(applied).not.toHaveBeenCalled();
 });

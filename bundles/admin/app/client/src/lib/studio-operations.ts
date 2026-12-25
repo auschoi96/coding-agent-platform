@@ -615,12 +615,25 @@ export async function suiteChangeId(study: StudySpecRevision, receipts: readonly
   );
 }
 
+// Only the selected suite has strict proof checks. Keep the other entries
+// for collision detection and reject a server that ignored the selector.
+export async function readStudioInventory(name: string, read: (url: string) => Promise<BenchmarkSuitesResponse>) {
+  const data = await read('/api/cc/benchmarks/suites?studioInventory=' + encodeURIComponent(name));
+  if (data?.studioInventory !== name)
+    throw new Error('Could not verify the installed benchmark for this study. Refresh and try again.');
+  return data;
+}
+
 // This is invoked only by the explicit design approval. Reading availability
 // on mount must never schedule work or recreate an installed benchmark.
 export async function prepareMissingTests(study: StudySpecRevision, signal?: AbortSignal) {
   const rows = study.claims_matrix?.rows;
   if (!rows?.length || !study.claims_matrix?.suite_name) return;
-  const data = await request<BenchmarkSuitesResponse>('/api/cc/benchmarks/suites', signal);
+  const name = /^envs\/[a-z][a-z0-9-]{0,31}\/suites\/([a-z0-9][a-z0-9_-]{0,63})\.yaml$/.exec(
+    study.claims_matrix.suite_name
+  )?.[1];
+  if (!name) throw new Error(uncertain);
+  const data = await readStudioInventory(name, (url) => request(url, signal));
   const check = installedStudyTasks(study, data);
   if (check.state === 'unavailable') throw new Error(uncertain);
   if (check.state !== 'partial' && check.state !== 'missing') return;

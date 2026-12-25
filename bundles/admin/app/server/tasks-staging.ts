@@ -256,12 +256,7 @@ export function validateTaskRelPath(raw: string, where = 'task'): string {
   return norm;
 }
 
-export function taskStagingVolumePath(
-  catalog: string,
-  stagingUserHash: string,
-  stagingId: string,
-  relPath: string
-): string {
+export function taskStagingDirectory(catalog: string, stagingUserHash: string, stagingId: string): string {
   if (!PLAIN_CATALOG_RE.test(catalog)) {
     throw new TaskStagingRefused(`invalid catalog ${JSON.stringify(catalog)}`, 400);
   }
@@ -271,8 +266,16 @@ export function taskStagingVolumePath(
   if (!STAGING_ID_RE.test(stagingId)) {
     throw new TaskStagingRefused(`invalid staging_id ${JSON.stringify(stagingId)}`, 400);
   }
-  const checkedRel = validateTaskRelPath(relPath, 'staging');
-  return `/Volumes/${catalog}/cap_evals/upload_inbox/_tasks_staging/${stagingUserHash}/${stagingId}/${checkedRel}`;
+  return `/Volumes/${catalog}/cap_evals/upload_inbox/_tasks_staging/${stagingUserHash}/${stagingId}`;
+}
+
+export function taskStagingVolumePath(
+  catalog: string,
+  stagingUserHash: string,
+  stagingId: string,
+  relPath: string
+): string {
+  return taskStagingDirectory(catalog, stagingUserHash, stagingId) + '/' + validateTaskRelPath(relPath, 'staging');
 }
 
 /**
@@ -953,7 +956,7 @@ export async function rehydrateStagedTaskFromVolume(opts: {
     throw new TaskStagingRefused('invalid caller staging hash', 400);
   }
 
-  const rootDir = `/Volumes/${opts.catalog}/cap_evals/upload_inbox/_tasks_staging/${userHash}/${opts.stagingId}`;
+  const rootDir = taskStagingDirectory(opts.catalog, userHash, opts.stagingId);
   const rootEntries = await opts.reader.listDir(rootDir);
   if (!rootEntries || rootEntries.length === 0) {
     if (opts.strictStudio) throw new TaskStagingRefused('Missing staged Studio task', 404);
@@ -1661,6 +1664,8 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   includeSampleCoverage?: boolean;
   /** Only the selected installed suite and its members are needed for Studio setup. */
   studySuite?: string;
+  /** Also keep unrelated names for collision checks before staging and installing. */
+  studioInventory?: string;
   readInputBytes?: InputReader;
   catalog: string;
   target: string;
@@ -1668,9 +1673,14 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   apiCall: ApiCall;
   runSql: SqlRunner;
 }): Promise<BenchmarkSuitesResponse> {
-  if (opts.studySuite !== undefined && !SUITE_NAME_RE.test(opts.studySuite))
+  const selectedName = opts.studySuite ?? opts.studioInventory;
+  if (
+    (opts.studySuite !== undefined && opts.studioInventory !== undefined) ||
+    (selectedName !== undefined && !SUITE_NAME_RE.test(selectedName))
+  )
     throw new TaskStagingRefused('Invalid study suite name.');
-  const selection = opts.studySuite ? `envs/${opts.target}/suites/${opts.studySuite}.yaml` : undefined;
+  const selection = selectedName ? `envs/${opts.target}/suites/${selectedName}.yaml` : undefined;
+  const selectedOnly = opts.studySuite !== undefined;
   if (!PLAIN_CATALOG_RE.test(opts.catalog) || !ENV_NAME_RE.test(opts.target)) {
     return {
       activeEvalSuite: 'suites/calibrated.yaml',
@@ -1745,6 +1755,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   );
   const manifestEntries = manifestText ? parseInputsManifestEntries(manifestText) : [];
   const index = opts.readInputBytes ? verifiedSuiteIndex(manifestText ?? '', manifestEntries) : null;
+  if (opts.studioInventory && !index) unverifiableInputs();
 
   // Group installed custom tasks by `<repo>/<slug>` and collect their file SHA-256 maps directly from INPUTS.
   const taskFilesByKey = new Map<string, { taskRepo: string; taskSlug: string; files: Map<string, string> }>();
@@ -1775,7 +1786,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
       /^[a-z0-9][a-z0-9_-]*\.yaml$/.test(entry.path.slice(suitePrefix.length))
     ) {
       const relSuite = entry.path.slice('evals/harbor/'.length);
-      if (selection && relSuite !== selection) continue;
+      if (selectedOnly && relSuite !== selection) continue;
       if (!customSuitePaths.includes(relSuite)) {
         customSuitePaths.push(relSuite);
       }
@@ -1815,9 +1826,9 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     }
   }
   const taskKeys = Array.from(taskFilesByKey.keys())
-    .filter((key) => !members || members.has('tasks/' + key))
+    .filter((key) => !selectedOnly || members?.has('tasks/' + key))
     .sort();
-  const shippedSuites = selection ? [] : SHIPPED_DEFAULT_SUITES;
+  const shippedSuites = selectedOnly ? [] : SHIPPED_DEFAULT_SUITES;
   const kitRel = `config/${opts.target}/kit.yaml`;
   const acceptedYamlRel = `evals/harbor/envs/${opts.target}/accepted.yaml`;
   const profilePath = (suite: string) => 'evals/harbor/' + suite.replace(/\.yaml$/, '.profile.yaml');
@@ -1826,7 +1837,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     [acceptedYamlRel, MAX_TASK_FILE_BYTES],
   ]);
   for (const suite of customSuitePaths) {
-    if (!selection) requested.set('evals/harbor/' + suite, MAX_TASK_FILE_BYTES);
+    if (suite !== selection) requested.set('evals/harbor/' + suite, MAX_TASK_FILE_BYTES);
     requested.set(profilePath(suite), MAX_TASK_FILE_BYTES);
   }
   for (const { suitePath } of shippedSuites) requested.set(profilePath(suitePath), MAX_TASK_FILE_BYTES);
@@ -1928,17 +1939,18 @@ export async function listBenchmarkSuitesAndTasks(opts: {
   const activeEvalSuite = parseActiveEvalSuiteFromKitYaml(texts.get(kitRel) ?? '');
   const suiteContents = await mapWithConcurrency(customSuitePaths, SUITE_READ_CONCURRENCY, async (relSuite) => {
     const profileTxt = texts.get(profilePath(relSuite));
-    if (selection && profileTxt) {
+    const selected = relSuite === selection;
+    if (selected && profileTxt) {
       const { canaries } = parsePlainKitYaml(profileTxt);
       if (canaries !== undefined && !(Array.isArray(canaries) && !canaries.length)) unverifiableInputs();
     }
     const profile = profileTxt ? parseSuiteProfileYaml(profileTxt) : null;
     const yaml = texts.get('evals/harbor/' + relSuite) ?? '';
-    const tasks = members ? [...members] : installedSuiteTasks(yaml, false);
+    const tasks = selected && members ? [...members] : installedSuiteTasks(yaml, false);
     return {
       relSuite,
       tasks,
-      consistentCount: members !== undefined || consistentSuiteCount(yaml, tasks.length),
+      consistentCount: selected || consistentSuiteCount(yaml, tasks.length),
       profile,
       ...(opts.includeSampleCoverage && profileTxt && profile?.suite_role === 'value'
         ? { sampleCoverage: await sampleCoverage(profileTxt, opts.catalog, opts.runSql) }
@@ -2018,11 +2030,12 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     const receiptMatched = Boolean(
       receipt && receipt.taskChecksum === taskChecksum && receipt.oraclePassed && receipt.nopFailed
     );
-    const verified = selection && index ? verifiedStudioProof(key, bucket.files, toml, receiptText) : null;
+    const selected = members?.has(taskRelPath);
+    const verified = selected && index ? verifiedStudioProof(key, bucket.files, toml, receiptText) : null;
     if (verified && proofIds.has(verified.proofId)) unverifiableInputs();
     if (verified) proofIds.add(verified.proofId);
-    const oraclePassed = selection ? Boolean(verified) : (proof?.oraclePassed ?? false) || receiptMatched;
-    const nopFailed = selection ? Boolean(verified) : (proof?.nopFailed ?? false) || receiptMatched;
+    const oraclePassed = selected ? Boolean(verified) : (proof?.oraclePassed ?? false) || receiptMatched;
+    const nopFailed = selected ? Boolean(verified) : (proof?.nopFailed ?? false) || receiptMatched;
     const entry: CustomTaskEntry = {
       ...(verified?.adoptionDigest && { studioAdoptionDigest: verified.adoptionDigest }),
       studioMetricsDigest: index && taskName === key ? installedMetrics(metrics) : null,
@@ -2101,7 +2114,8 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     suites,
     customTasks,
     installInputsDigest: installedDigest,
-    ...(opts.studySuite && { installRelease: recRes.record.release }),
+    ...(selection && { installRelease: recRes.record.release }),
+    ...(opts.studioInventory && { studioInventory: opts.studioInventory }),
     proofQueryError,
     problem: null,
   };
@@ -2203,11 +2217,16 @@ export function registerTaskStagingRoutes(
   app.get('/api/cc/benchmarks/suites', async (req, res) => {
     try {
       const studySuite = req.query?.studySuite;
-      if (studySuite !== undefined && typeof studySuite !== 'string')
+      const studioInventory = req.query?.studioInventory;
+      if (
+        (studySuite !== undefined && typeof studySuite !== 'string') ||
+        (studioInventory !== undefined && typeof studioInventory !== 'string')
+      )
         throw new TaskStagingRefused('Invalid study suite name.');
       const payload = await asUser(req, () =>
         listBenchmarkSuitesAndTasks({
           studySuite,
+          studioInventory,
           includeSampleCoverage: req.query?.sampleCoverage === '1',
           // Injected SQL-only backends must not accidentally use the ambient workspace client.
           readInputBytes:
@@ -2345,7 +2364,7 @@ export function registerTaskStagingRoutes(
           }
         }
 
-        const volumePrefix = `/Volumes/${env.catalog}/cap_evals/upload_inbox/_tasks_staging/${userHash}/${stagingId}`;
+        const volumePrefix = taskStagingDirectory(env.catalog, userHash, stagingId);
         return stagedTaskStore.put({
           stagingId,
           userId,

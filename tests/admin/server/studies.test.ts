@@ -1,5 +1,8 @@
 import { compileStudyDesign } from '@app/server/assistant/study-design';
-import { computeHarborTaskChecksum } from '@app/server/tasks-staging';
+import { computeHarborTaskChecksum, taskStagingDirectory } from '@app/server/tasks-staging';
+import { stagedDispatch, studioDispatch } from '@app/server/studio-proof';
+import { stagingUserHashOf } from '@app/server/skills-staging';
+import { legacyStudioTaskRepo } from '@app/shared/studio-task-repo';
 import { proofId as fixtureProof } from './studio-operation-fixture';
 import * as studioDiscovery from '@app/server/assistant/studio-discovery';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -422,6 +425,7 @@ describe('Study saves and revision-bound packages', () => {
       f.access();
       return Promise.resolve(listing);
     });
+    f.deps.installedSuites = installedSuites;
     const api = createFakeApp();
     registerStudyRoutes(api.app, (_req, fn) => f.context.run(true, fn), journalEnv, {
       oboRunSql: f.deps.oboRunSql,
@@ -528,9 +532,126 @@ describe('Study saves and revision-bound packages', () => {
     expect(f.writes[0]).toMatchObject({ revision_num: '5', status: 'card_locked' });
   });
 
-  it('refuses an active worker even with a full installation and rejects stale clients', async () => {
+  it('rechecks the actual proof before spending on a named suite and preserves an earlier receipt', async () => {
     const f = await revisionFixture();
     f.install();
+    f.listing.customTasks[0].proofStatus = 'not_proven';
+    expect((await f.operate('operations', prepare)).code).toBe(409);
+    expect(f.installedSuites).toHaveBeenCalledWith(expect.objectContaining({ studySuite: journalId }));
+    expect(f.files.size).toBe(0);
+    expect(f.execute).not.toHaveBeenCalled();
+    f.listing.customTasks = [];
+    f.listing.suites = [];
+    expect((await f.operate('operations', prepare)).body.operation.status).toBe('ready');
+    f.install();
+    expect((await f.operate('operations', prepare)).body.replayed).toBe(true);
+    expect(f.execute).toHaveBeenCalledOnce();
+    expect(f.installedSuites).toHaveBeenCalledTimes(2);
+  });
+
+  it.each(['current', 'legacy'])('binds the lost final %s submission to its exact installed receipt', async (kind) => {
+    const f = await revisionFixture();
+    vi.spyOn(studioDiscovery, 'assertCurrentInstallation').mockResolvedValue(undefined);
+    vi.spyOn(studioDiscovery, 'verifyInstalledLookups').mockResolvedValue({
+      inputs: 'c'.repeat(64),
+      release: 'a'.repeat(64),
+      suiteDigest: 'd'.repeat(64),
+    });
+    const item = ref('one');
+    await f.operate('operations', prepare);
+    f.execute.mockImplementationOnce(async ({ emit }) => {
+      await emit({ phase: 'proving', taskSlug: item.taskSlug });
+      return { status: 'reconcile' };
+    });
+    const request = {
+      revision: 4,
+      command: { kind: 'prove', tasks: [item] },
+    };
+    const op = (await f.operate('operations', request)).body.operation;
+    expect(op).toMatchObject({ status: 'reconcile', tasks: [] });
+    const directory = taskStagingDirectory(journalEnv.catalog, stagingUserHashOf(f.study.owner_user), item.stagingId);
+    const proofId =
+      kind === 'legacy'
+        ? studioDispatch({ ...item, operationId: op.operationId }, directory, journalEnv.target).proofId
+        : stagedDispatch(item, directory, journalEnv.target).proofId;
+    const size = f.files.size;
+    f.findStudioProof.mockResolvedValueOnce({
+      proofId,
+      run: 919,
+      taskSlug: item.taskSlug,
+    });
+    const view = (await f.operate<StudioExperienceResponse>('experience')).body;
+    expect(view.operations[0].tasks).toEqual([{ ...item, run: 919, proofId }]);
+    expect(f.files.size).toBe(size);
+    f.install(
+      kind === 'legacy' ? legacyStudioTaskRepo(createHash('sha256').update(journalId).digest('hex')) : undefined
+    );
+    // Staging is consumed, and the original response cannot be recovered from Jobs again.
+    const task = f.listing.customTasks[0];
+    const adopt = (id: string) => {
+      task.studioAdoptionDigest = createHash('sha256')
+        .update(JSON.stringify([id, item.taskChecksum, task.taskChecksum]))
+        .digest('hex');
+    };
+    adopt(stagedDispatch(item, directory + '-different', journalEnv.target).proofId);
+    expect((await f.seal()).status).toBe(409);
+    expect(f.writes).toHaveLength(0);
+    adopt(proofId);
+    expect((await f.seal()).status).toBe(200);
+    expect(f.writes[0]).toMatchObject({
+      revision_num: '5',
+      status: 'study_locked',
+    });
+    expect(f.findStudioProof).toHaveBeenCalledOnce();
+    expect(f.files.size).toBe(size);
+    expect(f.execute).toHaveBeenCalledTimes(2);
+  });
+
+  it('never releases a prepared package just because a plausible dispatch ID was installed', async () => {
+    const f = await revisionFixture();
+    const item = ref('one');
+    await f.operate('operations', prepare);
+    f.install();
+    const dir = taskStagingDirectory(journalEnv.catalog, stagingUserHashOf(f.study.owner_user), item.stagingId);
+    const { proofId } = stagedDispatch(item, dir, journalEnv.target);
+    const task = f.listing.customTasks[0];
+    task.studioAdoptionDigest = createHash('sha256')
+      .update(JSON.stringify([proofId, item.taskChecksum, task.taskChecksum]))
+      .digest('hex');
+    expect((await f.save()).status).toBe(409);
+    expect(f.writes).toHaveLength(0);
+  });
+
+  it('seals after a cancelled pre-dispatch proof is explicitly resumed on a new process', async () => {
+    const f = await revisionFixture();
+    vi.spyOn(studioDiscovery, 'assertCurrentInstallation').mockResolvedValue(undefined);
+    vi.spyOn(studioDiscovery, 'verifyInstalledLookups').mockResolvedValue({
+      inputs: 'c'.repeat(64),
+      release: 'a'.repeat(64),
+      suiteDigest: 'd'.repeat(64),
+    });
+    await f.operate('operations', prepare);
+    const proof = { revision: 4, command: { kind: 'prove', tasks: [ref('one')] } };
+    f.execute.mockImplementationOnce(async ({ emit, operationId }) => {
+      await emit({ phase: 'proving', taskSlug: 'one' });
+      await f.operate('operations/:op/cancel', { revision: 4, version: 2 }, { op: operationId });
+      await emit({ phase: 'failed', taskSlug: 'one' });
+      return { status: 'failed' };
+    });
+    const stop = (await f.operate('operations', proof)).body.operation;
+    expect(stop.status).toBe('cancelled');
+    const restart = f.register();
+    expect((await restart<StudioExperienceResponse>('experience')).body.resumableProofs).toEqual(proof.command.tasks);
+    const retry = { ...proof, resumeFrom: stop.operationId };
+    expect((await restart('operations', retry)).body.operation.status).toBe('submitted');
+    f.install();
+    expect((await f.seal()).status).toBe(200);
+    expect(f.writes[0].status).toBe('study_locked');
+    expect(f.findStudioProof).not.toHaveBeenCalled();
+  });
+
+  it('refuses an active worker even with a full installation and rejects stale clients', async () => {
+    const f = await revisionFixture();
     const started = latch();
     const resume = latch();
     f.execute.mockImplementationOnce(async () => {
@@ -540,6 +661,8 @@ describe('Study saves and revision-bound packages', () => {
     });
     const operation = f.operate('operations', prepare);
     await started.wait;
+    f.install();
+    f.installedSuites.mockClear();
     try {
       expect((await f.save()).status).toBe(409);
       expect((await f.save({ expected_revision: 3 })).status).toBe(409);

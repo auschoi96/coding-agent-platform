@@ -337,6 +337,8 @@ export interface DiscardDraftBaselineResponse {
 
 export interface BenchmarkSuitesResponse {
   installRelease?: string;
+  /** Strict proof checks for this suite, with all other names retained for collision checks. */
+  studioInventory?: string;
   activeEvalSuite: string;
   suites: BenchmarkSuiteSummary[];
   customTasks: CustomTaskEntry[];

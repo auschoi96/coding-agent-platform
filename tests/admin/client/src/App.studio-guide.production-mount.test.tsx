@@ -696,6 +696,9 @@ function installGuideMockServer(
       return Promise.resolve(jsonResponse({ available: true, reason: null }));
     if (url === '/api/cc/assistant/sessions') return Promise.resolve(jsonResponse({ sessions: [] }));
 
+    const inventoryRead = url.match(/^\/api\/cc\/benchmarks\/suites\?studioInventory=([a-z0-9][a-z0-9_-]{0,63})$/);
+    if (method === 'GET' && inventoryRead)
+      return Promise.resolve(jsonResponse({ ...suiteData, studioInventory: inventoryRead[1] }));
     if (/^\/api\/cc\/benchmarks\/suites(?:\?studySuite=[a-z0-9_-]+)?$/.test(url))
       return Promise.resolve(jsonResponse(suiteData));
     const stateRead = url.match(/^\/api\/cc\/studies\/([^/]+)\/(launch-history|experience|readiness|readout)$/);
@@ -1887,6 +1890,9 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
       if (scenario === 'stay') expected.push(api + '/operations');
       expect(writes()).toEqual(expected);
       if (scenario === 'stay') {
+        expect(server.calls.filter((c) => c.url.includes('?studioInventory='))).toEqual([
+          { method: 'GET', url: '/api/cc/benchmarks/suites?studioInventory=sdk-v2', body: null },
+        ]);
         expect(server.calls.filter((c) => c.url === api + '/operations').map((c) => c.body)).toEqual([
           { revision: draft.revision_num, checkpoint: 1, command: { kind: 'prepare' } },
           {

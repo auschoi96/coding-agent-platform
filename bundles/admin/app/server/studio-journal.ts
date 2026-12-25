@@ -672,9 +672,9 @@ export class StudioJournal {
     return current.filter((t) => pending.has(t.taskSlug) && !attempted.has(t.taskSlug));
   }
 
-  // A GET can discover a lost receipt in Jobs. Only the explicit correction
-  // POST may persist it, after confirming a terminal failure for these bytes.
-  lostDispatch(proof: StudioProofReference) {
+  // An attempt is only a hint. A correction needs an authoritative failed
+  // Job, and releasing a revision needs the matching installed receipt.
+  lostDispatch(proof: StudioTaskReference) {
     if (!this.previousTasks().some((t) => sameStudioTask(t, proof))) return;
     const ops = this.operations();
     if (ops.some((o) => o.status === 'running')) return;
@@ -1033,7 +1033,14 @@ export class StudioJournal {
     const change = progress.parse(raw);
     const { command, log, checkpoint } = this.entry(operationId);
     if (!slugsOf(command).includes(change.taskSlug)) throw unavailable();
-    const last = log[log.length - 1].change;
+    const latest = log[log.length - 1].change;
+    // The worker re-reads the journal after recording proof intent. A stop
+    // can win then, before Jobs is called. Only the worker's definitive
+    // non-dispatch may release that exact case for a fresh confirmation.
+    const last =
+      command.kind === 'prove' && latest.phase === 'cancelled' && change.phase === 'failed'
+        ? log[log.length - 2].change
+        : latest;
     const isDispatch = change.phase === 'preparing' || change.phase === 'repairing' || change.phase === 'proving';
     const start = command.kind === 'prepare' ? 'preparing' : 'proving';
     if (change.phase === 'staging') {

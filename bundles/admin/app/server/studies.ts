@@ -18,7 +18,10 @@ import { assertRegistryImage } from './assistant/studio-registry';
 import { launchPreview } from './terminal-launch';
 import { changesReusedWork, installedStudyTasks, reusedSuite } from '../shared/installed-study';
 import { reviewStudyQuality } from '../shared/study-quality';
-import { listBenchmarkSuitesAndTasks } from './tasks-staging';
+import { listBenchmarkSuitesAndTasks, taskStagingDirectory } from './tasks-staging';
+import { stagingUserHashOf } from './skills-staging';
+import { studioDispatchIds } from './studio-proof';
+import { legacyStudioTaskRepo, studioTaskRepo } from '../shared/studio-task-repo';
 import { lookupPlanError, lookupSpec } from './assistant/study-lookup';
 import { assertCurrentInstallation, verifyInstalledLookups } from './assistant/studio-discovery';
 import { sameStudioTask } from '../shared/studio-operations';
@@ -1552,21 +1555,35 @@ export function registerStudyRoutes(
       if (!current.length) throw blocked();
       const members = listing.suites.find((s) => s.suitePath === path)?.tasks;
       for (const item of current) {
-        const proof = operations
-          .filter((op) => op.command === 'prove')
-          .flatMap((op) => op.tasks)
-          .find((t) => t.taskSlug === item.taskSlug);
         const adopted = listing.customTasks.find(
           (task) => task.taskSlug === item.taskSlug && members?.includes(task.taskRelPath)
         );
+        if (!adopted?.studioAdoptionDigest) throw blocked();
+        const matches = (proofId: string) =>
+          adopted.studioAdoptionDigest === journalDigest([proofId, item.taskChecksum, adopted.taskChecksum]);
+        const proof = operations
+          .filter((op) => op.command === 'prove')
+          .flatMap((op) => op.tasks)
+          .find((t) => sameStudioTask(item, t));
+        if (proof) {
+          if (!('proofId' in proof) || !matches(proof.proofId)) throw blocked();
+          continue;
+        }
+        // A read-only poll can recover a dropped Job response without
+        // changing the journal. Once installation consumes the upload, bind
+        // the verified receipt directly to that exact attempted dispatch.
+        // Never infer a pass or authorize another submission from the log.
+        const operationId = journal.lostDispatch(item);
+        const hash = createHash('sha256').update(id).digest('hex');
         if (
-          !proof ||
-          !('proofId' in proof) ||
-          !sameStudioTask(item, proof) ||
-          !adopted ||
-          adopted.studioAdoptionDigest !== journalDigest([proof.proofId, item.taskChecksum, adopted.taskChecksum])
+          !operationId ||
+          journal.missingDispatches(operationId).length !== 1 ||
+          ![studioTaskRepo(id, hash), legacyStudioTaskRepo(hash)].includes(adopted.taskRepo)
         )
           throw blocked();
+        const dir = taskStagingDirectory(env.catalog, stagingUserHashOf(study.owner_user), item.stagingId);
+        const ids = studioDispatchIds({ ...item, operationId }, dir, env.target, adopted.taskRepo);
+        if (![...ids].some(matches)) throw blocked();
       }
       if (
         next.claims_matrix &&
