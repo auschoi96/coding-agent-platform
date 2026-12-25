@@ -351,9 +351,17 @@ def launch(args, client):
             return pause
     prepared = client.post("/api/cc/actions/prepare", request)
     card = _card(prepared, client, study, request, kind)
-    _require(type(card.get("task_count")) is int and card["task_count"] == preview["cases"] > 0
-             and _HEX.fullmatch(card.get("installed_release") or "")
-             and _HEX.fullmatch(card.get("installed_inputs_digest") or ""))
+    if params["suite"].startswith("envs/"):
+        _require(
+            installed.get("inputsDigest") == card.get("installed_inputs_digest")
+            and installed.get("release") == card.get("installed_release")
+        )
+    _require(
+        type(card.get("task_count")) is int
+        and card["task_count"] == preview["cases"] > 0
+        and _HEX.fullmatch(card.get("installed_release") or "")
+        and _HEX.fullmatch(card.get("installed_inputs_digest") or "")
+    )
     decision = review(
         args,
         "Review " + kind.replace("_", " "),

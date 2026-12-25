@@ -1,6 +1,5 @@
 """Offline Studio workflows against synthetic responses in the app's wire format."""
 
-import argparse
 import io
 import json
 import sys
@@ -10,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 import pytest
 
-from harnessops import studio
+from harnessops import cli, studio
 from harnessops.errors import CliError
 from harnessops.transport import HttpError
 
@@ -21,6 +20,10 @@ USER = "person@example.org"
 ID = "monthly-export"
 GOAL = "How good is my agent at fixing monthly exports?"
 RULE = "Each order appears once."
+ASTRA = "synthetic.cap_gateway.coding_astra"
+ONTOLOGY = "system.ai.genie_one_mcp"
+TOOLS = "ontology_get_asset_info,ontology_list_domains,ontology_search"
+SUITE = f"envs/prod/suites/{ID}.yaml"
 
 
 def intake():
@@ -155,9 +158,31 @@ class Service:
             pair(0, GOAL, "Here is the last saved reply.") if study and study["assistant_session_id"] else []
         )
         self.gets, self.streams, self.posts = [], [], []
+        self.inventory = {
+            "published": {
+                "state": "checked",
+                "agents": [{"harness": "codex", "model": ASTRA}],
+                "models": [{"harness": "codex", "service": ASTRA}],
+                "tools": [ONTOLOGY],
+            },
+            "ontology": {"state": "checked", "permitsReads": True},
+        }
+        self.suggestion = None
 
     def get(self, path, params=None):
         self.gets.append(path)
+        if path == "/api/cc/context":
+            return {"user": USER, "workspaceId": self.workspace_id, "target": "prod", "catalog": "synthetic"}
+        if path == f"{STUDIES}/{ID}/readiness":
+            return {
+                "studyId": ID,
+                "revision": self.study["revision_num"],
+                "readiness": {
+                    "inventory": deepcopy(self.inventory),
+                    "suggestedPlan": self.suggestion,
+                    "execution": self.study["purpose_brief"]["execution"],
+                },
+            }
         if path == f"{STUDIES}/{ID}":
             return {"study": deepcopy(self.study), "canEdit": self.can_edit}
         if path == f"{STUDIES}/{ID}/experience":
@@ -194,6 +219,9 @@ class Service:
             if design:
                 design["claims_matrix"]["suite_name"] = f"envs/prod/suites/{ID}.yaml"
             self.study = {
+                **dict.fromkeys(studio.FIELDS.values()),
+                "value_card_digest": None,
+                "study_lock_digest": None,
                 **design,
                 "study_id": payload["study_id"],
                 "status": "draft",
@@ -203,6 +231,17 @@ class Service:
                 "subject": payload["subject"],
                 "assistant_session_id": payload["assistant_session_id"],
             }
+        elif path == f"{STUDIES}/{ID}/lock-card":
+            assert payload == {
+                "expected_revision": self.study["revision_num"],
+                "value_card": self.study["value_card"],
+            }
+            self.study.update(
+                revision_num=self.study["revision_num"] + 1,
+                status="card_locked",
+                value_card_digest="a" * 64,
+                current_step=4,
+            )
         else:
             assert (
                 path == f"{STUDIES}/{ID}/revisions"
@@ -215,14 +254,10 @@ class Service:
 
 @pytest.fixture
 def run(monkeypatch):
-    parser = argparse.ArgumentParser(allow_abbrev=False)
-    parser.add_argument("--format", default="text")
-    parser.add_argument("--non-interactive", action="store_true")
-    parser.set_defaults(profile="synthetic")
-    studio.register(parser)
+    parser = cli.build_parser()
 
     def invoke(client, *argv, lines=()):
-        args = parser.parse_args(argv)
+        args = parser.parse_args(["--profile", "synthetic", "studio", *argv])
         monkeypatch.setattr(sys, "stdin", io.StringIO("".join(line + "\n" for line in lines)))
         assert args.render is studio.render
         return args.handler(args, client)
@@ -876,6 +911,246 @@ def test_subject_only_creation_does_not_lock_or_ask_for_another_turn(run):
     assert len(client.streams) == len(client.posts) == 1
 
 
+def section(step, revision, payload, before=None):
+    return {
+        "proposalKind": "study_step_proposal",
+        "studyId": ID,
+        "step": step,
+        "field": studio.FIELDS[step],
+        "expectedRevision": revision,
+        "before": before,
+        "payload": payload,
+        "persisted": False,
+        "guardrailsChecked": ["G1", "G2", "G3", "G4", "G6"],
+    }
+
+
+def incomplete():
+    return {
+        **saved(),
+        "current_step": 6,
+        "status": "card_locked",
+        "value_card_digest": "a" * 64,
+        "arms_plan": None,
+        "environment": None,
+    }
+
+
+def ontology_plan():
+    return {
+        "job_key": "cap_harbor_codex",
+        "current_model": f"openai/{ASTRA}",
+        "reasoning_effort": "high",
+        "attempts": 5,
+        "n_concurrent": 2,
+        "shipped_components": "none",
+        "arms": [{"name": "with-ontology", "mcp_servers": ONTOLOGY, "mcp_tools": TOOLS}],
+    }
+
+
+def comparison():
+    study = incomplete()
+    study["claims_matrix"]["suite_name"] = SUITE
+    study["environment"] = {"mode": "default_ubuntu", "allowed_cli_executables": []}
+    study["value_card"]["claims"][0]["pre_registered_claim"] = "better"
+    study["purpose_brief"]["execution"].update(kind="tool", target="Unity Ontology")
+    return study
+
+
+@pytest.mark.parametrize("combined", [True, False])
+def test_subject_only_to_reviewed_cases_after_separate_lock(run, monkeypatch, capsys, combined):
+    first = intake()
+    design = first.pop("design")
+    first.pop("readiness")
+    tasks = {**design["claims_matrix"], "suite_name": SUITE}
+    metrics = section(4, 4, design["metrics"])
+    if combined:
+        metrics["proposedTasks"] = tasks
+    client = Service(
+        first,
+        section(2, 1, design["purpose_brief"]),
+        section(3, 2, design["value_card"]),
+        metrics,
+        section(5, 5, tasks),
+    )
+    run(client, lines=[GOAL, "send", "/save", f"create {ID}"])
+    for rev in (1, 2):
+        run(client, "resume", ID, lines=["Draft the next section.", "send", "/save", f"save {ID} r{rev}"])
+    assert client.study["status"] == "draft" and client.study["environment"] is None
+    assert not any(path.endswith("lock-card") for path, _ in client.posts)
+    lock = cli.build_parser().parse_args(["--profile", "synthetic", "eval", "lock", ID])
+    monkeypatch.setattr(sys, "stdin", io.StringIO("lock criteria\n"))
+    assert lock.handler(lock, client)["state"] == "card_locked"
+    assert client.study["environment"] is None
+    for rev in (4,) if combined else (4, 5):
+        run(client, "resume", ID, lines=["Draft the checks and cases.", "send", "/save", f"save {ID} r{rev}"])
+        if rev == 4 and not combined:
+            assert client.study["current_step"] == 5 and not client.study["environment"]
+    assert client.study["status"] == "card_locked" and client.study["current_step"] == 6
+    assert client.study["environment"] == {"mode": "default_ubuntu", "allowed_cli_executables": []}
+    assert client.study["arms_plan"] == {
+        **design["arms_plan"],
+        "current_model": f"openai/{ASTRA}",
+        "reasoning_effort": "high",
+    }
+    assert client.study["claims_matrix"] == tasks
+    assert [p["pageContext"]["studio"]["step"] for p in client.streams[1:]] == (
+        [2, 3, 4] if combined else [2, 3, 4, 5]
+    )
+    assert len(client.posts) == (5 if combined else 6)
+    review_text = capsys.readouterr().err
+    for value in [ASTRA, SUITE, "High reasoning", "default_ubuntu"]:
+        assert value in review_text
+
+
+@pytest.mark.parametrize("mode", ["manual", "step6"])
+def test_repair_missing_environment_and_suite_without_replacing_rows(run, mode):
+    study = incomplete()
+    original = deepcopy(study["claims_matrix"]["rows"])
+    client = Service(section(6, 8, {"mode": "default_ubuntu", "allowed_cli_executables": []}), study=study)
+    lines = ["/setup"] if mode == "manual" else ["Propose the stock environment.", "send"]
+    run(client, "resume", ID, lines=[*lines, "/save", f"save {ID} r8"])
+    assert len(client.streams) == (mode == "step6")
+    if client.streams:
+        assert client.streams[0]["pageContext"]["studio"]["step"] == 6
+    ((path, patch),) = client.posts
+    assert path.endswith("/revisions") and patch["current_step"] == 7
+    assert patch["claims_matrix"] == {"suite_name": SUITE, "rows": original}
+    assert patch["environment"] == {"mode": "default_ubuntu", "allowed_cli_executables": []}
+    assert "value_card" not in patch and "status" not in patch
+
+
+@pytest.mark.parametrize("mode", ["manual", "step7"])
+def test_verified_ontology_plan_reviewed_with_domain_without_grant(run, capsys, mode):
+    plan = {**ontology_plan(), "ontology_domain": "Order Operations"}
+    client = Service(section(7, 8, plan), study=comparison())
+    client.suggestion = ontology_plan()
+    lines = ["/setup --domain Order Operations"] if mode == "manual" else ["Compare with Ontology.", "send"]
+    run(client, "resume", ID, lines=[*lines, "/save", f"save {ID} r8"])
+    assert client.posts == [
+        (f"{STUDIES}/{ID}/revisions", {"expected_revision": 8, "arms_plan": plan, "current_step": 7})
+    ]
+    output = capsys.readouterr().err
+    assert "Order Operations" in output and "access unverified" in output and TOOLS in output
+
+
+@pytest.mark.parametrize(
+    "bad", ["broad", "command", "scope", "effort", "attempts", "model", "access", "domain", "reader"]
+)
+def test_unverified_or_broader_setup_cannot_be_saved(run, capsys, bad):
+    plan = ontology_plan()
+    client = Service(section(7, 8, plan), study=comparison())
+    if bad == "broad":
+        del plan["arms"][0]["mcp_tools"]
+    if bad == "command":
+        plan["arms"][0]["command_argv_json"] = '["private-marker"]'
+    if bad == "scope":
+        plan["arms"][0]["mcp_tools"] = "*"
+    if bad == "effort":
+        del plan["reasoning_effort"]
+    if bad == "attempts":
+        plan["attempts"] = 1
+    if bad == "model":
+        client.inventory["published"]["models"] = []
+    if bad == "access":
+        client.inventory["ontology"]["permitsReads"] = False
+    if bad == "domain":
+        plan["ontology_domain"] = "token=private-marker"
+    if bad == "reader":
+        client.study["purpose_brief"]["execution"]["kind"] = "data"
+    with pytest.raises(CliError):
+        run(client, "resume", ID, lines=["Revise the plan.", "send", "/save", f"save {ID} r8"])
+    assert not client.posts and "private-marker" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "bad", ["custom", "runtime", "commands", "clean_install", "live_workspace", "wrong_target"]
+)
+def test_never_replace_requested_environment_or_cross_workspace_suite(run, bad):
+    study = incomplete()
+    env = {"mode": "default_ubuntu", "allowed_cli_executables": []}
+    if bad == "custom":
+        study["environment"] = {"mode": "custom_image", "image_slug": "important"}
+    elif bad == "runtime":
+        study["subject"]["byo_runtime"] = {"runtime_kind": "container_baked"}
+    elif bad == "commands":
+        env["allowed_cli_executables"] = ["bash"]
+    elif bad == "wrong_target":
+        study["claims_matrix"] = None
+    else:
+        study["purpose_brief"]["execution"]["verification"] = bad
+    proposal = section(6, 8, env, study["environment"])
+    if bad == "wrong_target":
+        matrix = {**saved()["claims_matrix"], "suite_name": f"envs/other/suites/{ID}.yaml"}
+        proposal = section(5, 8, matrix)
+    client = Service(proposal, study=study)
+    with pytest.raises(CliError):
+        run(
+            client,
+            "resume",
+            ID,
+            lines=[f"/step {proposal['step']}", "Set this up.", "send", "/save", f"save {ID} r8"],
+        )
+    assert not client.posts
+
+
+def test_disappearing_model_after_review_invalidates_the_setup(run):
+    client = Service(study=incomplete())
+    get = client.get
+
+    def changed(path, params=None):
+        data = get(path, params)
+        if path.endswith("/readiness") and client.gets.count(path) == 2:
+            data["readiness"]["inventory"]["published"]["models"] = []
+        return data
+
+    client.get = changed
+    with pytest.raises(CliError, match="changed"):
+        run(client, "resume", ID, lines=["/setup", "/save", f"save {ID} r8"])
+    assert not client.posts
+
+
+def test_unverified_default_is_not_pinned_and_saving_requires_explicit_review(run, capsys):
+    client = Service(study=incomplete())
+    client.inventory["published"]["models"] = []
+    assert run(client, "resume", ID, lines=["/setup", "/save", "yes"])["state"] == "declined"
+    assert not client.posts
+    run(client, "resume", ID, lines=["/setup", "/save", f"save {ID} r8"])
+    assert "Job default" in capsys.readouterr().err
+    assert client.study["arms_plan"] == saved()["arms_plan"]
+    assert not client.streams
+
+
+def test_case_proposal_preserves_explicit_prior_environment_and_setup(run):
+    study = incomplete()
+    matrix = study.pop("claims_matrix")
+    matrix["suite_name"] = SUITE
+    study.update(
+        claims_matrix=None,
+        environment={"mode": "custom_image", "image_slug": "existing"},
+        arms_plan=saved()["arms_plan"],
+    )
+    client = Service(section(5, 8, matrix), study=study)
+    run(client, "resume", ID, lines=["Add the cases.", "send", "/save", f"save {ID} r8"])
+    patch = client.posts[0][1]
+    assert patch == {"expected_revision": 8, "current_step": 6, "claims_matrix": matrix}
+
+
+def test_discovery_outage_leaves_offline_defaults_unpinned(run):
+    client = Service(study=incomplete())
+    get = client.get
+
+    def unavailable(path, params=None):
+        if path.endswith("/readiness"):
+            raise HttpError(503)
+        return get(path, params)
+
+    client.get = unavailable
+    run(client, "resume", ID, lines=["/setup", "/save", f"save {ID} r8"])
+    assert client.study["arms_plan"] == saved()["arms_plan"]
+    assert client.study["environment"] == saved()["environment"]
+
+
 @pytest.mark.parametrize("step", [2, 3, 4, 5])
 def test_first_section_for_an_existing_study_is_a_revision_only(run, step):
     original = saved()
@@ -1042,3 +1317,25 @@ def test_replaced_session_with_same_last_message_refuses_preflight(run):
     with pytest.raises(CliError, match="conversation changed"):
         run(client, "resume", ID, lines=["Continue.", "send"])
     assert not (client.streams or client.posts)
+
+
+def test_case_edit_of_copied_setup_proposes_a_fresh_suite(run, capsys):
+    study = saved()
+    original = "envs/prod/suites/earlier.yaml"
+    study["claims_matrix"].update(suite_name=original, reused_suite=original)
+    client = Service(study=study)
+    result = run(
+        client,
+        "resume",
+        ID,
+        lines=[
+            "/edit case split-order Reconcile a changed reporting day.",
+            "/save",
+            f"save {ID} r8",
+        ],
+    )
+    assert result["state"] == "saved"
+    [(path, patch)] = client.posts
+    assert patch["claims_matrix"]["suite_name"] == f"envs/prod/suites/{ID}.yaml"
+    assert patch["claims_matrix"]["reused_suite"] == original
+    assert "new suite path" in capsys.readouterr().err

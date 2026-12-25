@@ -21,7 +21,7 @@
 
 ## Where tasks come from
 
-- **Your sessions.** An admin picks a session in the Command Center or uploads an export. `cap-benchmark-intake` converts it to a trajectory and removes credentials. It does not remove personal data. `cap-benchmark-generate` has Claude Code write the task, running as `cap-trial`, then runs the proof.
+- **Your sessions.** An approver reviews a workspace session in the Command Center or uploads an export. The picker generates a random example ID. Keep it separate from the private session ID. `cap-benchmark-intake` checks the selected workspace revision before saving a trajectory and removing detected credentials. Personal data can remain. A changed session or an old bare-ID request requires [fresh selection and review](quickstart.md#optional-build-a-value-suite-from-your-own-sessions). `cap-benchmark-generate` has Claude Code write the task, running as `cap-trial`, then runs the proof.
 - **Your merged pull requests.** Built by hand with the `task-from-pr` skill (`evals/harbor/skills/task-from-pr/SKILL.md`): the repository at the base commit, the issue as the instruction, and the pull request's own tests as the grader.
 - **Uploads.** A hand-written task staged in the Command Center. It gets a static check and can be proven like a generated task (`cap_harbor/benchmark_gen.py` `prove_uploaded` mode). Adoption is allowed without a proof, and the task then shows "not proven".
 

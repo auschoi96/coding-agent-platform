@@ -269,6 +269,8 @@ export interface StudyLookup {
 
 export interface StudyClaimsMatrix {
   suite_name?: string | null;
+  /** Server-maintained origin of an editable recipe copy. Never a proof receipt. */
+  reused_suite?: string;
   rows: StudyClaimsMatrixRow[];
 }
 

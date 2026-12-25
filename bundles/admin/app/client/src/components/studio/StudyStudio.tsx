@@ -21,6 +21,7 @@ import { useInRouterContext, useSearchParams } from 'react-router';
 import { Lock, Plus, RefreshCw, ShieldCheck } from 'lucide-react';
 import { BenchmarkTaskUploadPanel } from '@/components/BenchmarkTaskUploadPanel';
 import { AUTH_FAILURE_EVENT, KitContext } from '@/lib/kit';
+import { changesReusedWork } from '../../../../shared/installed-study';
 import { ChatSetup } from '@/lib/studio-setup';
 import { resolveEvalsHubView } from '@/lib/navigation';
 import {
@@ -911,6 +912,26 @@ function StudioContent({
     source: 'editor' | 'proposal' = 'editor'
   ) => {
     if (!activeStudy || proposalReview.conflict || (pendingCardEdit && source === 'editor')) return;
+    const inherited = activeStudy.claims_matrix?.reused_suite;
+    if (inherited && changesReusedWork(activeStudy, patch)) {
+      const matrix = patch.claims_matrix ?? activeStudy.claims_matrix;
+      if (
+        !kit?.target ||
+        !matrix ||
+        !window.confirm(
+          'These cases or checks changed. Save them for a new suite under this study ID? The original suite stays installed. New cases need separate verification.'
+        )
+      )
+        return;
+      patch = {
+        ...patch,
+        claims_matrix: {
+          ...matrix,
+          reused_suite: inherited,
+          suite_name: `envs/${kit.target}/suites/${activeStudy.study_id}.yaml`,
+        },
+      };
+    }
     const expectedRevision = proposalReview.stagedExpectedRevision ?? activeStudy.revision_num;
     setBusy(true);
     setServerError(null);
@@ -930,7 +951,8 @@ function StudioContent({
           (canonical.status !== 'draft' ||
             canonical.value_card_digest ||
             canonical.study_lock_digest ||
-            canonicalJsonStringify(canonical.claims_matrix) !== canonicalJsonStringify(activeStudy.claims_matrix) ||
+            canonicalJsonStringify(canonical.claims_matrix) !==
+              canonicalJsonStringify(patch.claims_matrix ?? activeStudy.claims_matrix) ||
             canonicalJsonStringify(canonical.arms_plan) !== canonicalJsonStringify(activeStudy.arms_plan) ||
             canonicalJsonStringify(canonical.environment) !== canonicalJsonStringify(activeStudy.environment) ||
             canonicalJsonStringify(canonical.value_card) !== canonicalJsonStringify(patch.value_card) ||

@@ -1,6 +1,25 @@
 import type { BenchmarkSuitesResponse } from './benchmark-types';
-import { matchesRequiredRule, type StudySpecRevision } from './study-types';
+import { canonicalJsonStringify, matchesRequiredRule, type StudySpecRevision } from './study-types';
 import { matchesInstalledMetrics } from './studio-metrics';
+
+/** Reuse binds the instructions as well as the checks. A changed question
+ * needs a distinct suite even if its slug and required metric names survive.
+ * Changing the model or number of attempts alone preserves the work. */
+export function changesReusedWork(
+  study: StudySpecRevision,
+  patch: Partial<Pick<StudySpecRevision, 'claims_matrix' | 'metrics' | 'value_card'>>
+) {
+  const original = study.claims_matrix;
+  if (!original?.reused_suite || original.suite_name !== original.reused_suite) return false;
+  const after = { ...study, ...patch };
+  const work = (value: StudySpecRevision) =>
+    canonicalJsonStringify({
+      cases: value.claims_matrix?.rows ?? null,
+      metrics: value.metrics,
+      claims: value.value_card?.claims ?? null,
+    });
+  return work(study) !== work(after);
+}
 
 type InstalledStudyTasks =
   | { state: 'missing' | 'partial' | 'ready'; installed: Set<string> }

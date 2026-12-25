@@ -636,6 +636,26 @@ export class StudioJournal {
     );
   }
 
+  // Bind a continuation to the newest proof operation, even when a later
+  // selection covered only a correction. Keep the earlier exact packages
+  // eligible across restarts, excluding any dispatch without a definite refusal.
+  resumableProofs() {
+    const current = this.previousTasks();
+    const pending = new Set<string>();
+    const attempted = new Set<string>();
+    for (const entry of this.records) {
+      if (entry.command.kind !== 'prove') continue;
+      const sent = attemptedProofs(entry);
+      const interrupted = ['failed', 'cancelled', 'reconcile'].includes(this.operation(entry.operationId).status);
+      for (const task of entry.command.tasks) {
+        if (!current.some((ref) => sameStudioTask(ref, task))) continue;
+        if (sent.has(task.taskSlug)) attempted.add(task.taskSlug);
+        else if (interrupted) pending.add(task.taskSlug);
+      }
+    }
+    return current.filter((t) => pending.has(t.taskSlug) && !attempted.has(t.taskSlug));
+  }
+
   // A GET can discover a lost receipt in Jobs. Only the explicit correction
   // POST may persist it, after confirming a terminal failure for these bytes.
   lostDispatch(proof: StudioProofReference) {
@@ -864,23 +884,22 @@ export class StudioJournal {
       if (!previous || previous.operationId !== resumeFrom)
         throw new JournalError(409, 'The work changed. Refresh before continuing.');
       const interrupted = ['failed', 'cancelled', 'reconcile'].includes(previous.status);
-      const paused = command.kind === 'prepare' && previous.status === 'paused';
-      if (!interrupted && !paused && !(command.kind === 'prepare' && previous.status === 'ready'))
-        throw new JournalError(409, 'The work changed. Refresh before continuing.');
-      const prior = this.entry(resumeFrom).command;
-      const eligible = new Set(interrupted && command.kind === 'prove' ? slugsOf(prior) : []);
+      const outstanding = command.kind === 'prove' ? this.resumableProofs() : [];
+      const continuing =
+        command.kind === 'prepare'
+          ? previous.status === 'paused' || previous.status === 'ready'
+          : previous.status === 'submitted' &&
+            command.tasks.some((task) => outstanding.some((t) => sameStudioTask(t, task)));
+      if (!interrupted && !continuing) throw new JournalError(409, 'The work changed. Refresh before continuing.');
+      const eligible = new Set<string>();
       if (replace || reconcile || replacing) eligible.add(requested[0]);
-      if (command.kind === 'prove' && prior.kind === 'prove') {
+      if (command.kind === 'prove') {
         for (const task of command.tasks) {
           // A confirmation can cover a corrected case and the untouched
           // remainder. checkNames also rechecks the predecessor's failed Job.
-          if (this.correctionFor(task)) {
-            eligible.add(task.taskSlug);
-            continue;
-          }
-          const original = prior.tasks.find((t) => t.taskSlug === task.taskSlug);
-          if (!original || original.stagingId !== task.stagingId || original.taskChecksum !== task.taskChecksum)
+          if (!this.correctionFor(task) && !outstanding.some((t) => sameStudioTask(t, task)))
             throw new JournalError(409, 'The proof inputs changed. Review the saved tests again.');
+          eligible.add(task.taskSlug);
         }
       }
       if (refresh) {

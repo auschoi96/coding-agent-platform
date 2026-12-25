@@ -13,6 +13,7 @@ from .review import checked_study, interactive, render_decision, review, study_i
 from .studio_chat import DISABLED, Conversation, load_conversation, send_turn, studio_enabled, suite_reference
 from .studio_design import FIELDS, Draft, accept_proposal, manual_edit, visible_design
 from .studio_save import STUDIES, recheck_study, save_draft
+from .studio_setup import bind_setup, local_setup
 from .transport import Client
 
 _HELP = """Type a goal, correction or question. Each paid turn needs a separate review.
@@ -29,6 +30,8 @@ _HELP = """Type a goal, correction or question. Each paid turn needs a separate 
   /edit evidence TEXT    Change the citation in a new design
   /edit attempts N       Set 1 to 5 attempts for a new design
   /step N                Discuss goal (2), criteria (3), checks (4), cases (5) or setup (6–7)
+  /setup                 Review missing suite, stock Ubuntu and first-measurement defaults
+  /setup --domain NAME   Review the suggested Ontology comparison with an exact domain
   /detach                Remove the local document from future turns
   /undo or /discard      Restore the previous proposal or clear unsaved changes
   /save                  Review and save the displayed draft
@@ -140,7 +143,18 @@ def _show(study, draft, case=None) -> None:
     _say("Goal · " + _text(brief.get("summary") or view["subject"].get("subject_ref")))
     for ref in brief.get("citations", []):
         _say(f"  Evidence · {_text(ref.get('source'))} · {_text(ref.get('ref'))}")
-    if (view.get("arms_plan") or {}).get("baseline_only") is True:
+    if suite := (view.get("claims_matrix") or {}).get("suite_name"):
+        _say("Benchmark path · " + _text(suite))
+    if view.get("environment"):
+        _say("Environment · " + _text(view["environment"].get("mode")))
+    plan = view.get("arms_plan") or {}
+    if plan:
+        model = _text(plan["current_model"]) if plan.get("current_model") else "Job default"
+        effort = " · High reasoning" if plan.get("reasoning_effort") == "high" else ""
+        _say(f"Setup · {_text(plan.get('job_key'))} · {model}{effort}")
+        if plan.get("ontology_domain"):
+            _say("Requested Ontology domain · " + _text(plan["ontology_domain"]) + " · access unverified")
+    if plan.get("baseline_only") is True:
         _say("Current setup only. A first measurement cannot establish a gain.")
     for metric in metrics:
         role = "Required" if metric.get("kind") == "gating" else "Report only"
@@ -159,7 +173,20 @@ def _show(study, draft, case=None) -> None:
         )
         for row in rows:
             _case(row)
+    if not draft and view.get("status") == "draft" and card and not rows:
+        _say(f"Review the criteria with eval lock {study['study_id']}, then resume to draft checks and cases.")
+    if not draft and view.get("status") == "card_locked" and not rows:
+        _say("Ask Studio to propose cases." if metrics else "Ask Studio to propose checks and cases together.")
+    if (
+        not draft
+        and view.get("status") == "card_locked"
+        and rows
+        and (not view.get("environment") or not view["claims_matrix"].get("suite_name") or not plan)
+    ):
+        _say("Use /setup to review missing defaults, or /step 7 to discuss a specific setup.")
     if draft:
+        if view.get("status") == "card_locked" and rows and not view.get("environment"):
+            _say("The requested environment still needs review. These cases alone cannot start preparation.")
         for blocker in draft.readiness.get("blockers", []):
             _say("Before running · " + _text(blocker))
         if draft.readiness.get("nextAction"):
@@ -175,7 +202,9 @@ def _resume_step(study: dict) -> int:
     if study["status"] == "card_locked":
         if not study.get("metrics"):
             return 4
-        return 7 if (study.get("claims_matrix") or {}).get("rows") else 5
+        if not (study.get("claims_matrix") or {}).get("rows"):
+            return 5
+        return 7 if study.get("environment") else 6
     return 10 if study["status"] == "completed" else max(8, study["current_step"])
 
 
@@ -313,6 +342,8 @@ class _Interview:
         return payload
 
     def stage(self, updated: Draft) -> None:
+        if self.study:
+            updated = bind_setup(self.client, self.study, updated)
         self.previous, self.draft = self.draft, updated
         _show(self.study, updated)
         if self.previous:
@@ -356,6 +387,12 @@ class _Interview:
             if self.draft:
                 return save_draft(self.args, self.client, self.study, self.draft, self.conversation)
             _say("There is no unsaved proposal. Describe an edit or use /help.")
+        elif message == "/setup" or message.startswith("/setup --domain "):
+            if not self.study or self.draft:
+                _say("Open a saved study and finish reviewing any pending proposal first.")
+            else:
+                domain = message.removeprefix("/setup --domain ") if message != "/setup" else None
+                self.stage(local_setup(self.client, self.study, domain))
         elif message == "/history":
             if not self.conversation:
                 _say("No verified messages yet.")

@@ -551,6 +551,25 @@ describe('S6b OBO PUT volume upload helper', () => {
 });
 
 describe('S6b ingest & generate confirmation digest guards', () => {
+  it.each([
+    ['private-123', 'private-123'],
+    ['PRIVATE-123', 'private-123'],
+    ['Private/Trace.42', 'private-trace-42'],
+    ['Private/Trace.42', 'private-trace-42-2'],
+    ['private_id', 'private-id'],
+    ['a'.repeat(72), 'a'.repeat(48)],
+  ])('rejects a copied or derived example ID for %s without reflecting it', (sourceSessionId, exampleId) => {
+    const checked = validateIngestInput('ingest', {
+      sourceKind: 'agent_turns',
+      sourceSessionId,
+      exampleId,
+      sourceRevision,
+      label: 'good',
+    });
+    expect(checked).toMatchObject({ ok: false, status: 400 });
+    expect(JSON.stringify(checked)).not.toContain(exampleId);
+  });
+
   it('binds Jobs idempotency to the exact reviewed version and keeps identifiers out of history', () => {
     const input = { exampleId: 'x', sourceKind: 'session_review', sourceSessionId: 'private:session/1', label: 'good' };
     expect(validateIngestInput('ingest', input)).toMatchObject({ ok: false, status: 400 });
@@ -1201,6 +1220,21 @@ describe('PR-I1 P1 #1, #8, #9 unit guards', () => {
   it('scrubRunParams and toRunView remove notes and source_session_id while preserving non-sensitive params', () => {
     expect(
       scrubRunParams({
+        example_id: 'session-42',
+        source_session_id: `v1~${sessionKey('session-42')}~${sourceRevision}`,
+        created_by: 'analyst@example.invalid',
+      })
+    ).toEqual({ created_by: 'analyst@example.invalid' });
+    expect(
+      scrubRunParams({
+        source_session_id: 'Private/Session-42',
+        example_id: 'private-session-42-2',
+        suite_goal: 'Imported Private/Session-42',
+        work_type: 'coding',
+      })
+    ).toEqual({ work_type: 'coding' });
+    expect(
+      scrubRunParams({
         example_id: 'ex_1',
         notes: 'sensitive prompt notes',
         source_session_id: 'sess-private-99',
@@ -1427,6 +1461,32 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
     expect(request).toHaveBeenCalledTimes(22);
     expect(request).toHaveBeenLastCalledWith(expect.objectContaining({ method: 'GET' }));
   });
+
+  it.each(['agent_turns', 'session_review'])(
+    'blocks copies of the %s session ID before any Job request',
+    async (sourceKind) => {
+      const request = vi.fn();
+      getExecutionContextMock.mockReturnValue({ client: { apiClient: { request } } });
+      const { app, invoke } = createTestRouter();
+      registerBenchmarks(app, async (_req, fn) => fn(), env);
+      for (const field of ['exampleId', 'workType', 'notes', 'suiteGoal']) {
+        const response = await invoke('POST', '/api/cc/benchmarks/ingest', {
+          headers: { 'x-cc-action': 'ingest' },
+          body: {
+            exampleId: 'ex-neutral',
+            sourceKind,
+            sourceSessionId: 'client-trace-24',
+            sourceRevision,
+            label: 'partly',
+            [field]: 'client-trace-24',
+          },
+        });
+        expect(response.status).toBe(400);
+        expect(JSON.stringify(response.json)).not.toContain('client-trace-24');
+      }
+      expect(request).not.toHaveBeenCalled();
+    }
+  );
 
   it.each(['agent_turns', 'session_review'])(
     'refuses unbound or changed %s selections before dispatch',
@@ -1677,6 +1737,7 @@ describe('PR-I1 Express route wiring (authz, TOCTOU, prices.yaml, sessions)', ()
           });
       expect(start).toMatchObject({ status: 200, json: { run: 123, exampleId } });
       if (workspace) {
+        expect(JSON.stringify(appRequest.mock.calls)).not.toContain(sid);
         const table = sourceKind === 'agent_turns' ? 'cap_traces.agent_turns' : 'cap_evals.session_review';
         expect(
           userRequest.mock.calls.find(([r]) => r.payload?.statement?.includes('= :sid'))?.[0].payload

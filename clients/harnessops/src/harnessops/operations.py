@@ -49,18 +49,17 @@ def register(subparsers):
                 "--replace-unconfirmed",
                 type=study_id,
                 metavar="CASE",
-                help="Review a fresh draft after an incomplete upload",
+                help="Replace one incomplete upload with one draft and up to one repair. No custom time limit.",
             )
             p.add_argument(
                 "--minutes",
                 type=int,
-                default=55,
-                help="Limit new dispatches to 1–59 minutes",
+                help="Limit background drafting to 1–59 minutes (default 55). Unavailable with --replace-unconfirmed.",
             )
             p.add_argument(
                 "--no-repair",
                 action="store_true",
-                help="Disable the one allowed repair per case",
+                help="Disable the one allowed repair per case. Unavailable with --replace-unconfirmed.",
             )
             p.add_argument(
                 "--retry-interrupted",
@@ -73,7 +72,13 @@ def register(subparsers):
                 dest="only",
                 type=study_id,
                 action="append",
-                help="Select by case ID. Repeatable.",
+                metavar="CASE",
+                help=(
+                    "Verify only these cases after all cases are prepared or installed. "
+                    "Repeat for more cases. Review and submit the remainder separately."
+                    if name == "prove"
+                    else "Select by case ID. Repeatable."
+                ),
             )
         if name in ("correct", "cases"):
             p.add_argument("--case", type=study_id, required=name == "correct")
@@ -245,7 +250,15 @@ def _approval(study):
 
 
 def prepare(args, client):
-    if not 1 <= args.minutes <= 59:
+    replacement = getattr(args, "replace_unconfirmed", None)
+    if replacement and (args.minutes is not None or args.no_repair):
+        raise CliError(
+            "--replace-unconfirmed cannot use --minutes or --no-repair. "
+            "A replacement allows one draft and up to one repair for that case, with no custom time limit.",
+            code=2,
+        )
+    minutes = 55 if args.minutes is None else args.minutes
+    if not 1 <= minutes <= 59:
         raise CliError("Choose a duration from 1 to 59 minutes.", code=2)
     sid = args.study_id
     pinned, installed = benchmark(client, sid)
@@ -263,7 +276,6 @@ def prepare(args, client):
         raise CliError(
             "Verification already began. Inspect the proof results with eval cases."
         )
-    replacement = getattr(args, "replace_unconfirmed", None)
     if replacement:
         previous = _latest(snapshot, "prepare")
         if (
@@ -280,6 +292,10 @@ def prepare(args, client):
             {
                 **_approval(study),
                 "case": replacement,
+                "maxDrafts": 1,
+                "maxRepairs": 1,
+                "limits": "Only this case. One draft and up to one repair, with no custom time limit. "
+                "Each turn can make several model requests. Proof requires separate review.",
                 "cost": "The earlier attempt may have been charged. The replacement may incur new model charges.",
             },
             "replace " + replacement,
@@ -355,9 +371,9 @@ def prepare(args, client):
         "criteriaDigest": study["value_card_digest"],
         "maxDrafts": len(names),
         "maxRepairs": 0 if args.no_repair else len(names),
-        "expiresAt": (
-            datetime.now(timezone.utc) + timedelta(minutes=args.minutes)
-        ).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "expiresAt": (datetime.now(timezone.utc) + timedelta(minutes=minutes)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        ),
         "continueAfterDisconnect": True,
         "acceptUnknownCost": True,
     }
@@ -373,7 +389,12 @@ def prepare(args, client):
             "cases": names,
             "alreadySaved": len(prepared),
             "batch": batch,
-            "limits": "One draft and at most one permitted repair per case. A turn can make several model requests. "
+            "limits": (
+                "One draft per case. Repairs are disabled. "
+                if args.no_repair
+                else "One draft and at most one permitted repair per case. "
+            )
+            + "A turn can make several model requests. "
             "Work continues after disconnect while authorization lasts. Proof and launch remain separate.",
         },
         "prepare " + str(len(names)) + " cases",
@@ -431,6 +452,23 @@ def prove(args, client):
         raise CliError(_UNCERTAIN)
     names = _selected([n for n in prepared if n not in submitted], args)
     tasks = [prepared[n] for n in names]
+    # A submitted correction can be newer than the interrupted request.
+    # Use the server's exact outstanding inputs only to choose the resume
+    # anchor. Never add anything to the user's reviewed selection.
+    outstanding = snapshot.get("resumableProofs", [])
+    _require(isinstance(outstanding, list))
+    for ref in outstanding:
+        _require(
+            previous
+            and _reference(ref) == prepared.get(ref["taskSlug"])
+            and ref["taskSlug"] not in submitted
+        )
+    resume = None
+    if previous and (
+        previous["status"] in ("failed", "cancelled")
+        or any(task in outstanding for task in tasks)
+    ):
+        resume = previous
     if any(_review_task(client, snapshot, ref).get("unobservable") for ref in tasks):
         raise CliError(
             "A case has no observable result. Correct the case before proof."
@@ -447,9 +485,6 @@ def prove(args, client):
     )
     if pause:
         return pause
-    resume = (
-        previous if previous and previous["status"] in ("failed", "cancelled") else None
-    )
     return _send(client, study, {"kind": "prove", "tasks": tasks}, resume)
 
 

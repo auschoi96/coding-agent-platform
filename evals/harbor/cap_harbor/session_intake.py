@@ -1436,7 +1436,10 @@ def _load_reviewed_session(
         raise ValueError("session source must be a plain three-part identifier")
     match = _SESSION_REFERENCE.fullmatch(reference) if isinstance(reference, str) else None
     if not match or not isinstance(created_by, str) or not created_by.strip():
-        raise ValueError("source_session_id requires a reviewed workspace selection and caller")
+        raise ValueError(
+            "source_session_id requires a reviewed selection and caller. "
+            "Refresh the updated workspace picker or CLI, select the session again and confirm its revision."
+        )
     key, expected = match.groups()
     if kind == "agent_turns":
         query = (

@@ -129,6 +129,7 @@ export function syncBenchmarkWizardUser(
 }
 
 const WIZARD_PARAM_KEYS = ['step', 'batchInterrupted', 'exampleId', 'intakeRunId', 'genId', 'genRunId'] as const;
+const PRIVATE_SESSION_KEYS = ['sessionId', 'sourceSessionId', 'source_session_id', 'sourceRevision', 'sessionKey'];
 const VALID_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const VALID_RUN_ID_RE = /^[1-9]\d{0,18}$/;
 
@@ -180,7 +181,9 @@ function normalizeState(raw: {
   const genRunId = sanitizeRunId(raw.genRunId);
 
   const out: PersistedWizardState = { step };
-  if (exampleId) out.exampleId = exampleId;
+  // A draft may contain a copied private identifier, including in old links.
+  // Only an intake run number is needed to reconnect before registration.
+  if (step >= 3 && !intakeRunId && exampleId) out.exampleId = exampleId;
   if (intakeRunId) out.intakeRunId = intakeRunId;
   if (genId) out.genId = genId;
   if (genRunId) out.genRunId = genRunId;
@@ -260,6 +263,7 @@ export function writeWizardState(
   if (historyLike) {
     const base = currentUrl ?? (typeof window !== 'undefined' ? window.location.href : 'http://localhost/benchmarks');
     const url = new URL(base, 'http://localhost');
+    for (const key of PRIVATE_SESSION_KEYS) url.searchParams.delete(key);
     if (empty) {
       for (const key of WIZARD_PARAM_KEYS) url.searchParams.delete(key);
     } else {
@@ -305,7 +309,7 @@ export function clearWizardState(
   if (historyLike) {
     const base = currentUrl ?? (typeof window !== 'undefined' ? window.location.href : 'http://localhost/benchmarks');
     const url = new URL(base, 'http://localhost');
-    for (const key of WIZARD_PARAM_KEYS) url.searchParams.delete(key);
+    for (const key of [...WIZARD_PARAM_KEYS, ...PRIVATE_SESSION_KEYS]) url.searchParams.delete(key);
     historyLike.replaceState(null, '', `${url.pathname}${url.search}${url.hash}`);
   }
 
@@ -358,32 +362,28 @@ export function resolveResumePlan(persisted: PersistedWizardState, examples: rea
       step: 2,
       resumed: true,
       action: { kind: 'poll_intake', runId, url: `/api/cc/benchmarks/runs/${runId}` },
-      exampleId: clean.exampleId,
       intakeRunId: clean.intakeRunId,
-      banner: clean.exampleId
-        ? `Resumed example ${clean.exampleId} (polling intake run ${clean.intakeRunId})`
-        : `Resumed intake run ${clean.intakeRunId}`,
+      banner: `Resumed intake run ${clean.intakeRunId}`,
     };
   }
 
   // 3. Step 2 with exampleId and no active intakeRunId: if example is already registered, jump to Step 3.
-  if (clean.step === 2 && clean.exampleId) {
-    const registered = examples.some((ex) => ex.exampleId === clean.exampleId);
-    if (registered) {
+  if (clean.step === 2) {
+    const registered = sanitizeId(persisted.exampleId);
+    if (registered && examples.some((ex) => ex.exampleId === registered)) {
       return {
         step: 3,
         resumed: true,
-        action: { kind: 'hydrate_example', exampleId: clean.exampleId },
-        exampleId: clean.exampleId,
-        banner: `Resumed example ${clean.exampleId} in Step 3`,
+        action: { kind: 'hydrate_example', exampleId: registered },
+        exampleId: registered,
+        banner: `Resumed example ${registered} in Step 3`,
       };
     }
     return {
-      step: 2,
+      step: 1,
       resumed: true,
       action: { kind: 'none' },
-      exampleId: clean.exampleId,
-      banner: `Resumed Step 2 for example ${clean.exampleId}`,
+      banner: 'Check recent runs and registered examples before selecting and reviewing your source again.',
     };
   }
 

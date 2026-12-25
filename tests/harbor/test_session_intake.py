@@ -1397,6 +1397,17 @@ def test_ingest_example_agent_turns_and_session_review_query_only_named_session(
         si.ingest_example(vol, example_id="ex-no-sid", source_kind="agent_turns", label="good", source_session_id="", spark=spark, turns_view="cat.cap_traces.agent_turns")
 
 
+@pytest.mark.parametrize("relative", [
+    "docs/quickstart.md", ".agents/skills/kit-admin/evals.md", ".agents/skills/kit-admin/evals-reference.md",
+])
+def test_workspace_intake_guidance_requires_fresh_review_on_upgrade(relative):
+    text = (REPO_ROOT / relative).read_text()
+    assert "source_session_id=<session_id>" not in text
+    assert "Pick from workspace" in text and "random example ID" in text
+    assert "bare" in text and "source_session_id" in text and "rolling upgrade" in text.lower()
+    assert "select again" in text or "select the session again" in text or "fresh selection" in text
+
+
 def test_turn_projection_matches_the_authorized_sql_exactly():
     source = (REPO_ROOT / "bundles/admin/app/server/benchmarks.ts").read_text()
     projection = source.split("export const SESSION_TURN_JSON =", 1)[1].split(";", 1)[0]

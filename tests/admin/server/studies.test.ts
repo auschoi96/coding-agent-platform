@@ -1569,6 +1569,24 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
     expect((await reuse({ reuse_from: source })).status).toBe(409);
     expect(storedRows).toHaveLength(4);
 
+    const copied = JSON.parse(String(storedRows[3].claims_matrix_json)) as StudyClaimsMatrix;
+    expect(copied.reused_suite).toBe(copied.suite_name);
+    const revised = {
+      rows: copied.rows.map((row) => ({ ...row, prompt_goal: 'Repair a different constraint.' })),
+      suite_name: copied.suite_name,
+    };
+    const revise = (matrix: StudyClaimsMatrix, revision: number) =>
+      dispatch('POST', '/api/cc/studies/next-release/revisions', {
+        headers: csrfHeaders,
+        body: { expected_revision: revision, claims_matrix: matrix },
+      });
+    expect((await revise(revised, 1)).status).toBe(409);
+    const changed = await revise({ ...revised, suite_name: 'envs/prod/suites/next-release.yaml' }, 1);
+    expect(changed.status).toBe(200);
+    expect(changed.body).toHaveProperty('study.claims_matrix.reused_suite', copied.suite_name);
+    expect((await revise(revised, 2)).status).toBe(409);
+    expect(JSON.stringify(storedRows[2])).toBe(original);
+
     // Confirm zero UPDATE/DELETE SQL anywhere in executedSql
     expect(executedSql.length).toBeGreaterThan(0);
     for (const stmt of executedSql) {

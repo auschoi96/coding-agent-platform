@@ -59,9 +59,9 @@ class Broker:
             "attempts": params.get("attempts", 1),
             "n_concurrent": params.get("n_concurrent", 1),
             "clicked_by": self.user,
-            "task_count":14,
-            "installed_inputs_digest":"d"*64,
-            "installed_release":"e"*64,
+            "task_count": 14,
+            "installed_inputs_digest": "d" * 64,
+            "installed_release": "e" * 64,
             "estimated_cost_usd": cost,
             "requires_unknown_cost_ack": cost is None,
             "cost_basis_note": "Basis",
@@ -133,6 +133,37 @@ def test_noninteractive_does_not_approve_or_disclose_credentials():
     assert result["state"] == "review" and result["review"]["estimateUsd"] is None
     assert "private-value" not in json.dumps(result)
     assert len(broker.posts) == 1
+
+
+@pytest.mark.parametrize("field", ["inputsDigest", "release"])
+def test_reviewed_installation_cannot_change_before_prepare(field):
+    client = Broker("known_answer", 0)
+    slug = "envs/prod/suites/sample.yaml"
+    client.card["suite"] = client.preview["request"]["params"]["suite"] = slug
+    names = [f"task-{i}" for i in range(14)]
+    client.study["claims_matrix"] = {
+        "suite_name": slug,
+        "rows": [{"task_slug": n} for n in names],
+    }
+    snapshot = {
+        "state": "ready",
+        "installed": names,
+        "inputsDigest": "d" * 64,
+        "release": "e" * 64,
+    }
+    normal = client.get
+
+    def scoped(path, params=None):
+        return {**normal(path, params), "benchmark": snapshot}
+
+    client.get = scoped
+    assert launch(args("known_answer", unattended=True), client)["state"] == "review"
+    snapshot[field] = "f" * 64
+    with pytest.raises(CliError, match="Launch details"):
+        launch(args("known_answer", unattended=True), client)
+    assert len(client.posts) == 2 and all(
+        p.endswith("/prepare") for p, _ in client.posts
+    )
 
 
 def test_deterministic_check_and_calibration_are_separate(monkeypatch):
@@ -227,8 +258,8 @@ def test_lost_submission_is_observed_without_reposting(monkeypatch):
         {"params_summary": "effort=low"},
         {"n_concurrent": 1},
         {"studio_once": False},
-        {"task_count":15},
-        {"installed_inputs_digest":None},
+        {"task_count": 15},
+        {"installed_inputs_digest": None},
         {"study_binding": {}},
         {"clicked_by": "someone@example.invalid"},
         {"requires_unknown_cost_ack": False},

@@ -1,6 +1,8 @@
 """Terminal and browser use the same journal, including uncertain handoffs."""
 
+import argparse
 from copy import deepcopy
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -15,6 +17,7 @@ from harnessops.operations import (
     cancel,
     correct,
     recover,
+    register,
 )
 
 SCOPE = {"studyId": "sample", "revision": 3}
@@ -29,7 +32,7 @@ STUDY = {
 PARAMS = {
     "study_id": "sample",
     "preview": False,
-    "minutes": 50,
+    "minutes": None,
     "only": None,
     "case": None,
     "retry_interrupted": False,
@@ -37,6 +40,13 @@ PARAMS = {
     "format": "text",
     "non_interactive": False,
 }
+
+
+def parse(*tokens):
+    parser = argparse.ArgumentParser()
+    parser.set_defaults(format="text", non_interactive=False)
+    register(parser.add_subparsers())
+    return parser.parse_args(tokens)
 
 
 def ref(n, *, copy=False, proof=False):
@@ -113,9 +123,14 @@ class App:
                 "replayed": False,
             }
         if url.endswith("corrections"):
+            index = NAMES.index(body["proof"]["taskSlug"]) + 1
             return {
                 "operation": op(
-                    8, "prepare", "ready", [ref(3, copy=True)], corrects=body["proof"]
+                    8,
+                    "prepare",
+                    "ready",
+                    [ref(index, copy=True)],
+                    corrects=body["proof"],
                 )
             }
         if url.endswith("cancel"):
@@ -162,10 +177,47 @@ def test_fully_installed_does_not_regenerate():
     assert not app.posts
 
 
-def test_early_proof_cannot_strand_the_remaining_nine_cases():
+@pytest.mark.parametrize("only", [None, [NAMES[0]]])
+def test_early_proof_cannot_strand_the_remaining_nine_cases(only):
     app = App(op(1, "prepare", "paused", [ref(n) for n in range(1, 6)]))
     with pytest.raises(CliError, match="9 remaining"):
-        prove(SimpleNamespace(**PARAMS), app)
+        prove(SimpleNamespace(**{**PARAMS, "only": only}), app)
+    assert not app.posts
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ("--no-repair",),
+        ("--minutes", "5"),
+        ("--minutes", "55"),
+        ("--no-repair", "--minutes", "5"),
+    ],
+)
+def test_replacement_refuses_unsupported_limits_before_review(flags):
+    app = App(op(1, "prepare", "reconcile", [ref(1)]))
+    app.log.update(pendingUploads=[ref(2)], replaceableDrafts=[NAMES[1]])
+    args = parse("prepare", "sample", "--replace-unconfirmed", NAMES[1], *flags)
+    with pytest.raises(CliError, match="up to one repair") as caught:
+        prepare(args, app)
+    assert caught.value.code == 2
+    assert not app.posts
+
+
+@pytest.mark.parametrize(
+    "flags,minutes,repairs", [((), 55, 14), (("--no-repair", "--minutes", "5"), 5, 0)]
+)
+def test_batch_preview_still_honors_limits(flags, minutes, repairs):
+    app = App()
+    args = parse("prepare", "sample", "--preview", *flags)
+    before = datetime.now(timezone.utc).replace(microsecond=0)
+    detail = prepare(args, app)["review"]
+    batch = detail["batch"]
+    expiry = datetime.fromisoformat(batch["expiresAt"].replace("Z", "+00:00"))
+    start = expiry - timedelta(minutes=minutes)
+    assert before <= start <= datetime.now(timezone.utc)
+    assert batch["maxRepairs"] == repairs
+    assert ("Repairs are disabled" in detail["limits"]) == (repairs == 0)
     assert not app.posts
 
 
@@ -176,7 +228,15 @@ def test_a_partial_upload_can_be_replaced_only_after_separate_consent(monkeypatc
     with pytest.raises(CliError):
         prepare(params, app)
     assert not app.posts
-    params.replace_unconfirmed = NAMES[1]
+    params = parse("prepare", "sample", "--replace-unconfirmed", NAMES[1], "--preview")
+    details = prepare(params, app)["review"]
+    assert (
+        details["case"] == NAMES[1]
+        and details["maxDrafts"] == details["maxRepairs"] == 1
+    )
+    assert "no custom time limit" in details["limits"]
+    assert not app.posts
+    params.preview = False
     monkeypatch.setattr("builtins.input", lambda: "replace case-02")
     prepare(params, app)
     assert app.posts[0][1]["command"] == {
@@ -184,6 +244,62 @@ def test_a_partial_upload_can_be_replaced_only_after_separate_consent(monkeypatc
         "taskSlugs": ["case-02"],
         "replaceUnconfirmed": True,
     }
+
+
+@pytest.mark.parametrize("failed", [1, 3])
+def test_correct_then_prove_only_copy_then_resume_outstanding(
+    tmp_path, monkeypatch, failed
+):
+    name = NAMES[failed - 1]
+    remaining = [ref(n) for n in range(failed + 1, 15)]
+    saved = op(1, "prepare", "ready", [ref(n) for n in range(1, 15)])
+    interrupted = op(
+        2, "prove", "failed", [ref(n, proof=True) for n in range(1, failed + 1)]
+    )
+    app = App(interrupted, saved)
+    app.log["resumableProofs"] = deepcopy(remaining)
+    edits = tmp_path / "edits.json"
+    edits.write_text('{"solution/solve.sh":"corrected answer"}')
+    answers = iter(
+        [f"correct {name}", "prove 1 cases", f"prove {len(remaining)} cases"]
+    )
+    monkeypatch.setattr("builtins.input", lambda: next(answers))
+    args = parse("correct", "sample", "--case", name, "--edits", str(edits))
+    assert correct(args, app)["next"] == f"eval prove sample --case {name}"
+    assert app.posts[0][1]["proof"] == ref(failed, proof=True)
+    copy = ref(failed, copy=True)
+    app.log["operations"].insert(
+        0, op(8, "prepare", "ready", [copy], corrects=ref(failed, proof=True))
+    )
+    assert prove(parse("prove", "sample", "--case", name), app)["state"] == "running"
+    assert app.posts[1][1] == {
+        "revision": 3,
+        "command": {"kind": "prove", "tasks": [copy]},
+        "resumeFrom": interrupted["operationId"],
+    }
+    corrected = op(
+        7, "prove", "submitted", [{**ref(failed, copy=True, proof=True), "run": 5010}]
+    )
+    app.log["operations"].insert(0, corrected)
+    for submitted in NAMES[:failed]:
+        with pytest.raises(CliError, match="unsubmitted"):
+            prove(parse("prove", "sample", "--case", submitted), app)
+    app.log["resumableProofs"][0]["taskChecksum"] = "0" * 64
+    with pytest.raises(CliError, match="changed"):
+        prove(parse("prove", "sample", "--preview"), app)
+    app.log["resumableProofs"] = deepcopy(remaining)
+    assert (
+        prove(parse("prove", "sample", "--preview"), app)["review"]["cases"]
+        == remaining
+    )
+    assert len(app.posts) == 2
+    prove(parse("prove", "sample"), app)
+    assert app.posts[2][1] == {
+        "revision": 3,
+        "command": {"kind": "prove", "tasks": remaining},
+        "resumeFrom": corrected["operationId"],
+    }
+    assert app.posts[2][2] == {"Prefer": "respond-async"}
 
 
 def test_nonce_poll_cannot_dispatch_and_cancel_is_versioned(monkeypatch):

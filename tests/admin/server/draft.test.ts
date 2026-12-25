@@ -30,6 +30,7 @@ vi.mock('@databricks/appkit', () => ({
 
 import {
   DRAFT_JOB_NAME,
+  canonicalManifestDigest,
   MAX_SCIM_PRINCIPALS,
   type DraftRoutesDeps,
   escapeScimFilterValue,
@@ -1571,6 +1572,177 @@ describe('GET /api/cc/draft/runs/:run OBO gate, Job scoping, and step parsing', 
         },
       };
     }
+
+    function studioBatch(count = 25, workType = 'forecast') {
+      const quick = setupQuickMocks();
+      const stagedTaskStore = new StagedTaskStore();
+      const manifestDigests: string[] = [];
+      const tasks = Array.from({ length: count }, (_, i) => {
+        const suffix = String(i + 1);
+        const stagingId = 'stg-' + suffix.padStart(24, '0');
+        const taskRepo = 'studio-forecast-study';
+        const taskSlug = 'check-region-' + suffix.padStart(2, '0');
+        const filesManifest = {
+          'task.toml': suffix.padStart(64, 'a'),
+          'instruction.md': suffix.padStart(64, 'b'),
+          'tests/metrics.json': suffix.padStart(64, 'c'),
+          'tests/verify.sh': suffix.padStart(64, 'd'),
+          'solution/solve.sh': suffix.padStart(64, 'e'),
+          'solution/weak.sh': suffix.padStart(64, 'f'),
+        };
+        manifestDigests.push(canonicalManifestDigest(filesManifest));
+        stagedTaskStore.put({
+          stagingId,
+          userId: 'alice@example.com',
+          stagingUserHash: '2'.repeat(16),
+          catalog: ENV.catalog,
+          target: ENV.target,
+          suggestedRepo: taskRepo,
+          suggestedSlug: taskSlug,
+          taskName: taskRepo + '/' + taskSlug,
+          taskChecksum: suffix.padStart(64, '0'),
+          files: Object.entries(filesManifest).map(([relPath, sha256]) => ({ relPath, bytes: 20, sha256 })),
+          filesManifest,
+          totalBytes: 120,
+          hasMetricsJson: true,
+          usesFromSessionTemplate: false,
+          volumePrefix: '/synthetic/' + stagingId,
+        });
+        return {
+          stagingId,
+          taskRepo,
+          taskSlug,
+          overwriteTask: false,
+          workType,
+          suiteName: 'forecast',
+          proofId: 'proof-' + 'b'.repeat(20) + '-' + suffix.padStart(32, '0'),
+        };
+      });
+      const headers = { 'content-type': 'application/json', 'x-forwarded-email': 'alice@example.com' };
+      const { invoke } = makeApp(undefined, {
+        stagedTaskStore,
+        taskVolumeReader: {
+          listDir: (path) => Promise.resolve([{ path: path + '/task.toml', name: 'task.toml', isDirectory: false }]),
+          getFile: () => Promise.resolve(null),
+        },
+      });
+      return {
+        ...quick,
+        tasks,
+        manifestDigests,
+        preview: () =>
+          invoke('POST', '/api/cc/draft/quick-preview', {
+            headers: { ...headers, 'x-cc-action': 'draft-quick-preview' },
+            body: {
+              kind: 'draft_benchmark_task',
+              changeId: studioChange,
+              tasks,
+              note: 'Add proven tasks for study forecast-study revision 7',
+            },
+          }),
+        confirm: (proposalToken: unknown) =>
+          invoke('POST', '/api/cc/draft/quick-confirm', {
+            headers: { ...headers, 'x-cc-action': 'draft-quick-confirm' },
+            body: { proposalToken },
+          }),
+      };
+    }
+
+    it('signs, verifies and dispatches 25 proven Studio cases as one reviewed draft', async () => {
+      const batch = studioBatch();
+      const preview = await batch.preview();
+      expect(preview.status, String(preview.body.error)).toBe(200);
+      expect(preview.body.params).toMatchObject({ mode: 'import_task', batchTaskCount: 25 });
+      expect(preview.body.diffLines).toHaveLength(50);
+      expect(batch.runNowCalls).toHaveLength(0);
+      const confirmation = await batch.confirm(preview.body.proposalToken);
+      expect(confirmation.status).toBe(202);
+      expect((await batch.confirm(preview.body.proposalToken)).status).toBe(409);
+      expect(batch.runNowCalls).toHaveLength(1);
+      const params = batch.runNowCalls[0].job_parameters as Record<string, string>;
+      expect(Buffer.byteLength(params.edits_json)).toBe(8571);
+      expect(Buffer.byteLength(JSON.stringify(batch.runNowCalls[0]))).toBeLessThanOrEqual(10_000);
+      expect(Buffer.byteLength(JSON.stringify(params))).toBe(9708);
+      const batchEdits = JSON.parse(params.edits_json) as { tasks: Record<string, unknown>[] };
+      expect(batchEdits.tasks).toHaveLength(25);
+      for (const [i, item] of batchEdits.tasks.entries()) {
+        expect(item).toMatchObject({
+          task_slug: batch.tasks[i].taskSlug,
+          staging_id: batch.tasks[i].stagingId,
+          proof_id: batch.tasks[i].proofId,
+        });
+        expect(item.manifest_digest).toBe(batch.manifestDigests[i]);
+        expect(item).not.toHaveProperty('files_manifest');
+      }
+      // Send the exact dispatched argument through the worker's parser, offline.
+      const parsed = execFileSync(
+        process.env.CAP_HARBOR_PYTHON || 'python3',
+        [
+          '-B',
+          '-c',
+          'import sys, json\nfrom cap_harbor.draft_change import _parse_draft_benchmark_task_payload as parse\n' +
+            'print(json.dumps([item["proof_id"] for item in parse(sys.stdin.read())["tasks"]]))',
+        ],
+        {
+          input: params.edits_json,
+          encoding: 'utf8',
+          env: { ...process.env, PYTHONPATH: path.resolve(process.cwd(), '../../../evals/harbor') },
+        }
+      );
+      expect(JSON.parse(parsed)).toEqual(batch.tasks.map((t) => t.proofId));
+    });
+
+    it('refuses over-budget Jobs arguments during preview even when the edits alone fit', async () => {
+      // 8,871 bytes of edits. Escaping the JSON and including the actor, note,
+      // release and installed digest takes the Job parameters over 10,000 bytes.
+      const batch = studioBatch(25, 'x'.repeat(20));
+      const preview = await batch.preview();
+      expect(preview.status).toBe(400);
+      expect(preview.body.error).toContain('10000');
+      expect(preview.body).not.toHaveProperty('proposalToken');
+      expect(batch.runNowCalls).toHaveLength(0);
+      expect(apiMock.mock.calls.some(([r]) => r.path.includes('/jobs/'))).toBe(false);
+    });
+
+    it('refuses oversized and duplicate batches before producing a proposal', async () => {
+      for (const count of [25, 26]) {
+        const batch = studioBatch(count);
+        if (count === 25) batch.tasks[24].proofId = batch.tasks[0].proofId;
+        const result = await batch.preview();
+        expect(result.status).toBe(400);
+        expect(result.body).not.toHaveProperty('proposalToken');
+        expect(batch.runNowCalls).toHaveLength(0);
+      }
+    });
+
+    it('checks the measured Jobs argument size again with the current OBO actor at confirmation', async () => {
+      const batch = studioBatch();
+      const preview = await batch.preview();
+      expect(preview.status).toBe(200);
+      const previous = apiMock.getMockImplementation()!;
+      apiMock.mockImplementation((req, asUser) =>
+        req.path === '/api/2.0/sql/statements' ? Promise.resolve(sqlOk([['雪'.repeat(128)]])) : previous(req, asUser)
+      );
+      const result = await batch.confirm(preview.body.proposalToken);
+      expect(result.status).toBe(400);
+      expect(result.body.error).toContain('10000');
+      expect(apiMock.mock.calls.some(([r]) => r.path.includes('/jobs/'))).toBe(false);
+    });
+
+    it('rejects malformed and oversized direct benchmark edits before SQL, discovery or dispatch', async () => {
+      const { createDraftLauncher } = await import('@app/server/draft');
+      const launcher = createDraftLauncher(ENV);
+      for (const editsJson of ['{bad', '{"mode":"import_task","tasks":[]}', 'x'.repeat(65537)]) {
+        await expect(
+          launcher.launchDraftBenchmarkTask({} as Request, (_req, fn) => fn(), {
+            changeId: studioChange,
+            editsJson,
+            note: '',
+          })
+        ).rejects.toMatchObject({ status: 400 });
+      }
+      expect(apiMock).not.toHaveBeenCalled();
+    });
 
     it('coalesces fresh signed confirmations after Jobs queued a proven batch and the reply was lost', async () => {
       const quick = setupQuickMocks();

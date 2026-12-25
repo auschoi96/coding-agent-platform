@@ -38,12 +38,12 @@ describe('Studio workflow templates', () => {
     expect(draft.arms_plan?.baseline_only).toBe(true);
     expect(draft.value_card.claims[1].falsifier_rule).toContain('agree on the number');
     expect(reviewStudyQuality(draft)).toMatchObject({
-      cases: 4,
-      distinctBriefs: 4,
-      notes: [expect.stringContaining('13 flawed') as string],
+      cases: 7,
+      distinctBriefs: 7,
+      notes: [],
       requiredCoverage: [
-        { metric: 'usable_balance', cases: 4 },
-        { metric: 'correct_basis', cases: 4 },
+        { metric: 'usable_balance', cases: 7 },
+        { metric: 'correct_basis', cases: 7 },
       ],
     });
     const data = example('portfolio_exposure_v1');
@@ -63,7 +63,7 @@ describe('Studio workflow templates', () => {
     for (const row of rows) row.required_metrics = ['usable_balance'];
     const original = JSON.stringify(draft);
     const check = reviewStudyQuality(draft);
-    expect(check.distinctBriefs).toBe(3);
+    expect(check.distinctBriefs).toBe(6);
     expect(check.notes.join(' ')).toContain(rows[1].task_slug);
     expect(check.notes.join(' ')).toContain('correct_basis');
     expect(JSON.stringify(draft)).toBe(original);

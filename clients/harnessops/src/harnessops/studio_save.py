@@ -8,6 +8,7 @@ from .intake import check_text
 from .review import checked_study, review, study_id
 from .studio_chat import Conversation
 from .studio_design import FIELDS, Draft, same
+from .studio_setup import bind_setup
 
 STUDIES = "/api/cc/studies"
 _STALE = (
@@ -85,6 +86,33 @@ def _matches_receipt(row, study, payload, draft, client) -> bool:
     return all(same(row.get(k), expected.get(k)) for k in keys)
 
 
+def edited_benchmark(study, patch):
+    """Keep edited work out of the suite attached to the source study."""
+    matrix = study.get("claims_matrix") or {}
+    source = matrix.get("reused_suite")
+    if not source or source != matrix.get("suite_name"):
+        return None
+    target = patch.get("claims_matrix", matrix)
+    if (
+        same(target.get("rows"), matrix.get("rows"))
+        and same(patch.get("metrics", study.get("metrics")), study.get("metrics"))
+        and same(
+            (patch.get("value_card", study.get("value_card")) or {}).get("claims"),
+            (study.get("value_card") or {}).get("claims"),
+        )
+    ):
+        return None
+    match = re.fullmatch(
+        r"envs/([a-z][a-z0-9-]{0,39})/suites/[a-z0-9][a-z0-9_-]{0,63}\.yaml", source
+    )
+    if not match:
+        raise CliError("Create a new study to change the cases in a supplied suite.")
+    fresh = f"envs/{match[1]}/suites/{study_id(study['study_id'])}.yaml"
+    if fresh == source:
+        raise CliError("Choose a new study ID for changed cases.")
+    return {**target, "suite_name": fresh, "reused_suite": source}
+
+
 def save_draft(
     args, client, study: dict | None, draft: Draft, conversation: Conversation | None
 ) -> dict:
@@ -108,7 +136,12 @@ def save_draft(
             raise CliError(_STALE)
         path += f"/{target}/revisions"
         patch = dict(draft.changes)
-        if study["status"] == "card_locked":
+        fork = edited_benchmark(study, patch)
+        if fork:
+            patch["claims_matrix"] = fork
+        if draft.step in (6, 7):
+            patch["current_step"] = 7
+        elif study["status"] == "card_locked":
             patch["current_step"] = 6 if "claims_matrix" in patch else 5
         elif draft.step in (2, 3):
             patch["current_step"] = 3
@@ -125,8 +158,12 @@ def save_draft(
             ],
         }
         label = (
-            "Save this revision only. Installed benchmarks and locks stay unchanged."
+            "Save this edit under a new suite path. Prepare and prove it separately. The source suite stays unchanged."
+            if fork
+            else "Save this revision only. Installed benchmarks and locks stay unchanged."
         )
+        if "environment" in patch or "arms_plan" in patch:
+            label += " This setup grants no access and starts no work. Runtime permissions remain unverified."
         phrase = f"save {target} r{draft.revision}"
     check_text(json.dumps(details, ensure_ascii=False, allow_nan=False))
     decision = review(args, label, details, phrase)
@@ -139,6 +176,8 @@ def save_draft(
         conversation.recheck(client)
     if study:
         recheck_study(client, study)
+        if not same(bind_setup(client, study, draft).changes, draft.changes):
+            raise CliError(_STALE)
     uncertain = f"Could not verify the save. Check studio resume {target} before repeating the action."
     try:
         response = client.post(path, payload)

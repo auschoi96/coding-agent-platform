@@ -158,6 +158,15 @@ def test_only_callers_examples_and_recent_intake_metadata(service, capsys):
     no_write(service)
 
 
+def test_scrubbed_legacy_run_does_not_block_other_examples_or_recover_a_private_id(service, capsys):
+    del service.responses[EXAMPLES]["runs"][0]["params"]["example_id"]
+    listed = json.loads(run(["examples", "--format", "json"], capsys).out)
+    assert listed["examples"] and not listed["runs"]
+    run(["import-status", "71"], capsys, code=1)
+    assert RUN not in [call.args[0] for call in service.get.call_args_list]
+    no_write(service)
+
+
 def test_workspace_sessions_separate_sources_filter_invalid_ids_and_report_partial_access(service, capsys):
     data = service.responses[SESSIONS]
     data["notes"] = ["private"]
@@ -229,6 +238,40 @@ def test_review_only_modes_never_submit(service, capsys, monkeypatch, flags):
 def test_generic_or_wrong_confirmation_is_a_decline(service, monkeypatch, capsys, answer):
     prompt = terminal(monkeypatch, answer)
     assert "Stopped at review" in run(TRACE, capsys).out
+    prompt.assert_called_once()
+    no_write(service)
+
+
+@pytest.mark.parametrize(
+    "identifier,alias",
+    [
+        ("session-4", "session-4"),
+        ("SESSION-4", "session-4"),
+        ("Session/4", "session-4"),
+        ("Session.4", "session-4-2"),
+        ("a" * 72, "a" * 48),
+    ],
+)
+def test_reject_session_alias_before_lookup_or_confirmation(service, monkeypatch, capsys, identifier, alias):
+    prompt = terminal(monkeypatch)
+    args = ["import-session", "--trace-id", identifier, "--label", "good", "--example-id", alias]
+    output = run(args, capsys, code=2)
+    assert alias not in output.err
+    prompt.assert_not_called()
+    service.get.assert_not_called()
+    no_write(service)
+
+
+def test_default_id_is_neutral_random_and_requires_its_own_confirmation(service, monkeypatch, capsys):
+    args = ["import-session", "--reviewed-session-id", "trace:4/1", "--label", "good"]
+    first = json.loads(run([*args, "--preview"], capsys).out)["review"]["exampleId"]
+    second = json.loads(run([*args, "--preview"], capsys).out)["review"]["exampleId"]
+    assert first != second
+    for name in (first, second):
+        assert name.startswith("ex-") and len(name) == 19
+        int(name[3:], 16)
+    prompt = terminal(monkeypatch, f"import {first}")
+    assert "Stopped at review" in run(args, capsys).out
     prompt.assert_called_once()
     no_write(service)
 

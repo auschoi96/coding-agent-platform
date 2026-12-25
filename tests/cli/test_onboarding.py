@@ -218,7 +218,7 @@ def test_mismatched_trial_binding_inherited_permissions_and_missing_grant(
     workspace, capsys
 ):
     workspace.trial = "eval"
-    workspace.api_client.permissions["trial", "test_kit.cap_gateway.coding_astra"] = []
+    workspace.api_client.permissions["trial", "test_kit.cap_gateway.coding_codex"] = []
     workspace.api_client.permissions["eval", "test_kit.cap_secrets.cap_trial_oauth"] = (
         None
     )
@@ -228,7 +228,9 @@ def test_mismatched_trial_binding_inherited_permissions_and_missing_grant(
     states = {entry["requirement"]: entry["status"] for entry in result["checks"]}
     assert states["cap-harbor-codex runner and CAN_MANAGE_RUN"] == "missing"
     assert states["READ_SECRET on test_kit.cap_secrets.cap_trial_oauth"] == "unverified"
-    assert states["EXECUTE on test_kit.cap_gateway.coding_astra"] == "missing"
+    assert states["EXECUTE on test_kit.cap_gateway.coding_codex"] == "missing"
+    assert states["EXECUTE on test_kit.cap_gateway.coding_default"] == "verified"
+    assert "EXECUTE on test_kit.cap_gateway.coding_astra" not in states
     assert states["Direct human membership for benchmark installation"] == "missing"
     assert any(
         row["role"] == "user"

@@ -342,7 +342,7 @@ describe('BenchmarksPage (III-6 cluster deep-link)', () => {
       configurable: true,
       writable: true,
       value: {
-        location: { search: '?step=2&exampleId=ex-1' },
+        location: { search: '?step=2&intakeRunId=400' },
         sessionStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
       },
     });
@@ -1490,6 +1490,7 @@ describe('Pick from workspace', () => {
           { sourceKind: 'agent_turns', sessionId: 'Fix/SQL', turns: 1, sourceRevision: 'c'.repeat(64) },
           { sourceKind: 'agent_turns', sessionId: 'bad session', sourceRevision: 'c'.repeat(64) },
           { sourceKind: 'agent_turns', sessionId: 'missing-revision' },
+          { sourceKind: 'agent_turns', sessionId: 'workspace-secret-14', sourceRevision: 'd'.repeat(64) },
         ],
         notes: [],
       },
@@ -1569,20 +1570,26 @@ describe('Pick from workspace', () => {
     const review = async (...indices: number[]) => {
       for (const i of indices) change('workspace-session-' + i);
       await click('workspace-review');
+      return indices.map((_, i) => {
+        const id = props(indices.length === 1 ? 'intake-example-id' : 'workspace-example-' + i).value!;
+        expect(id).toMatch(/^ex-[a-f0-9]{16}$/);
+        return id;
+      });
     };
     const posts = () =>
       request.mock.calls
         .filter(([, init]) => init?.method === 'POST')
         .map(([, init]) => JSON.parse(init?.body as string) as Record<string, unknown>);
     const manualReview = async (sessionId: string, sourceRevision = 'e'.repeat(64)) => {
+      const beforeLookup = request.mock.calls.length;
       request.mockResolvedValueOnce(
         Response.json({ sessions: [{ sourceKind: 'agent_turns', sessionId, turns: 5, sourceRevision }], notes: [] })
       );
       await click('workspace-manual-review');
       await act(async () => {
-        await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+        await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(beforeLookup + 1));
       });
-      expect(request.mock.calls[0][0]).toMatch(
+      expect(request.mock.calls[beforeLookup][0]).toMatch(
         /^\/api\/cc\/benchmarks\/sessions\?sourceKind=agent_turns&sessionKey=[a-f0-9]{64}$/
       );
       expect(posts()).toEqual([]);
@@ -1603,7 +1610,7 @@ describe('Pick from workspace', () => {
   }
 
   const started = (run: number) => Response.json({ run });
-  const ended = (run: number, exampleId: string | null = 'fix-sql-2', result = 'SUCCESS') =>
+  const ended = (run: number, exampleId: string | null, result = 'SUCCESS') =>
     Response.json({
       run,
       job: 'intake',
@@ -1633,7 +1640,7 @@ describe('Pick from workspace', () => {
     expect(ui.onSelect).not.toHaveBeenCalled();
     await ui.click('workspace');
     await ui.review(0);
-    expect(ui.props('intake-example-id').value).toBe('fix-sql-2');
+    expect(ui.props('intake-example-id').value).toMatch(/^ex-[a-f0-9]{16}$/);
     expect(ui.request).not.toHaveBeenCalled();
   });
 
@@ -1686,13 +1693,9 @@ describe('Pick from workspace', () => {
     expect(ui.props('workspace-session-1').checked).toBe(true);
     await ui.click('workspace-clear');
     expect(ui.props('workspace-review').disabled).toBe(true);
-    await ui.review(1, 0, 2);
-    expect([0, 1, 2].map((i) => ui.props('workspace-example-' + i).value)).toEqual([
-      'fix-sql-2',
-      'fix-sql-3',
-      'fix-sql-4',
-    ]);
-    for (const invalid of ['../bad', 'a'.repeat(65), 'fix-sql-2', 'fix-sql', '']) {
+    const ids = await ui.review(1, 0, 2);
+    expect(new Set(ids).size).toBe(3);
+    for (const invalid of ['../bad', 'a'.repeat(65), ids[0], 'fix-sql', 'fix-sql-2', 'fix_sql', '']) {
       ui.change('workspace-example-1', invalid);
       expect(ui.props('workspace-intake').disabled).toBe(true);
     }
@@ -1701,20 +1704,58 @@ describe('Pick from workspace', () => {
     expect(ui.request).not.toHaveBeenCalled();
   });
 
+  it.each(['manual', 'listed'])(
+    'keeps %s session IDs out of drafts, run links and public example names',
+    async (mode) => {
+      const ui = mountPicker('wizard');
+      const sid = 'workspace-secret-14';
+      if (mode === 'manual') {
+        ui.change('workspace-manual-id', sid);
+        await ui.manualReview(sid);
+      } else await ui.click('workspace-single-5');
+      const neutral = ui.props('intake-example-id').value!;
+      expect(neutral).toMatch(/^ex-[a-f0-9]{16}$/);
+      for (const copy of [sid, 'workspace_secret_14', sid + '-2']) {
+        ui.change('intake-example-id', copy);
+        expect(ui.props('workspace-intake').disabled).toBe(true);
+        expect(ui.container.textContent).toContain('unrelated to the private session ID');
+      }
+      expect(ui.posts()).toHaveLength(0);
+      ui.change('intake-example-id', neutral);
+      ui.request
+        .mockResolvedValueOnce(started(88))
+        .mockResolvedValueOnce(Response.json({ run: 88, job: 'intake', state: 'RUNNING' }));
+      await ui.click('workspace-intake');
+      expect(ui.posts()).toHaveLength(1);
+      expect(ui.posts()[0].exampleId).toBe(neutral);
+      expect(JSON.stringify(ui.replaceState.mock.calls)).not.toMatch(/workspace[-_]secret|exampleId|sourceRevision/);
+      expect(ui.replaceState.mock.calls.at(-1)?.[2]).toContain('intakeRunId=88');
+      expect(ui.request.mock.calls.some(([url]) => url.includes(sid))).toBe(false);
+    }
+  );
+
+  it('blocks copying a different selected session into another row of the batch', async () => {
+    const ui = mountPicker();
+    await ui.review(0, 5);
+    ui.change('workspace-example-0', 'workspace-secret-14');
+    expect(ui.props('workspace-intake').disabled).toBe(true);
+    expect(ui.posts()).toEqual([]);
+  });
+
   it('waits for each terminal run, retries failed jobs only, and returns all IDs to Studio once in selection order', async () => {
     const ui = mountPicker();
-    await ui.review(1, 0, 2);
+    const [first, , last] = await ui.review(1, 0, 2);
     ui.change('workspace-label-1', 'bad');
     ui.change('workspace-example-1', 'custom');
     vi.useFakeTimers();
     ui.request
       .mockResolvedValueOnce(started(10))
       .mockResolvedValueOnce(Response.json({ run: 10, job: 'intake', state: 'RUNNING' }))
-      .mockResolvedValueOnce(ended(10))
+      .mockResolvedValueOnce(ended(10, first))
       .mockResolvedValueOnce(started(11))
       .mockResolvedValueOnce(ended(11, null, 'FAILED'))
       .mockResolvedValueOnce(started(12))
-      .mockResolvedValueOnce(ended(12, 'fix-sql-4'));
+      .mockResolvedValueOnce(ended(12, last));
     await ui.click('workspace-intake');
     expect(ui.props('workspace-intake').disabled).toBe(true);
     expect(ui.posts()).toHaveLength(1);
@@ -1722,7 +1763,7 @@ describe('Pick from workspace', () => {
       sourceKind: 'session_review',
       sourceSessionId: 'Fix.SQL',
       sourceRevision: 'b'.repeat(64),
-      exampleId: 'fix-sql-2',
+      exampleId: first,
     });
     await act(async () => {
       await vi.advanceTimersByTimeAsync(4000);
@@ -1747,19 +1788,19 @@ describe('Pick from workspace', () => {
     expect(ui.onSelectMany).not.toHaveBeenCalled();
     ui.request.mockResolvedValueOnce(started(13)).mockResolvedValueOnce(ended(13, 'custom'));
     await ui.click('workspace-intake');
-    expect(ui.posts().map((p) => p.exampleId)).toEqual(['fix-sql-2', 'custom', 'fix-sql-4', 'custom']);
+    expect(ui.posts().map((p) => p.exampleId)).toEqual([first, 'custom', last, 'custom']);
     expect(ui.posts()[1].intakeRequestId).not.toBe(ui.posts()[3].intakeRequestId);
-    expect(ui.onSelectMany).toHaveBeenCalledExactlyOnceWith(['fix-sql-2', 'custom', 'fix-sql-4']);
+    expect(ui.onSelectMany).toHaveBeenCalledExactlyOnceWith([first, 'custom', last]);
     expect(ui.onSelect).not.toHaveBeenCalled();
   });
 
   it('rechecks an uncertain run without a second POST and allows explicit continuation after a rejected intake', async () => {
     const ui = mountPicker();
-    await ui.review(0, 1);
+    const [first] = await ui.review(0, 1);
     ui.request
       .mockResolvedValueOnce(started(20))
       .mockRejectedValueOnce(new Error('Offline'))
-      .mockResolvedValueOnce(ended(20))
+      .mockResolvedValueOnce(ended(20, first))
       .mockResolvedValueOnce(Response.json({ error: 'Session unavailable' }, { status: 403 }));
     await ui.click('workspace-intake');
     expect(ui.posts()).toHaveLength(1);
@@ -1768,21 +1809,21 @@ describe('Pick from workspace', () => {
     expect(ui.container.textContent).toContain('Session unavailable');
     expect(ui.onSelect).not.toHaveBeenCalled();
     await ui.click('workspace-continue');
-    expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith('fix-sql-2');
+    expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith(first);
     expect(ui.onSelectMany).not.toHaveBeenCalled();
   });
 
   it('pauses on a lost submission response and preserves successes when resuming', async () => {
     const ui = mountPicker();
-    await ui.review(0, 1, 2);
+    const ids = await ui.review(0, 1, 2);
     ui.request
       .mockResolvedValueOnce(started(23))
-      .mockResolvedValueOnce(ended(23))
+      .mockResolvedValueOnce(ended(23, ids[0]))
       .mockRejectedValueOnce(new Error('Lost response'))
       .mockResolvedValueOnce(started(24))
-      .mockResolvedValueOnce(ended(24, 'fix-sql-3'))
+      .mockResolvedValueOnce(ended(24, ids[1]))
       .mockResolvedValueOnce(started(25))
-      .mockResolvedValueOnce(ended(25, 'fix-sql-4'));
+      .mockResolvedValueOnce(ended(25, ids[2]));
     await ui.click('workspace-intake');
     expect(ui.posts()).toHaveLength(2);
     expect(ui.container.textContent).toContain('This job may have started');
@@ -1793,12 +1834,12 @@ describe('Pick from workspace', () => {
     expect(ui.posts()[2]).toEqual(ui.posts()[1]);
     expect(new Set(ui.posts().map((p) => p.intakeRequestId)).size).toBe(3);
     expect(ui.request.mock.calls.filter(([url]) => url.endsWith('/24'))).toHaveLength(1);
-    expect(ui.onSelectMany).toHaveBeenCalledExactlyOnceWith(['fix-sql-2', 'fix-sql-3', 'fix-sql-4']);
+    expect(ui.onSelectMany).toHaveBeenCalledExactlyOnceWith(ids);
   });
 
   it('waits through a retry and continues after skipped and internal-error runs without registering them', async () => {
     const ui = mountPicker();
-    await ui.review(0, 1, 2);
+    const [, , last] = await ui.review(0, 1, 2);
     vi.useFakeTimers();
     ui.request
       .mockResolvedValueOnce(started(51))
@@ -1807,7 +1848,7 @@ describe('Pick from workspace', () => {
       .mockResolvedValueOnce(started(52))
       .mockResolvedValueOnce(Response.json({ run: 52, job: 'intake', state: 'INTERNAL_ERROR', result: null }))
       .mockResolvedValueOnce(started(53))
-      .mockResolvedValueOnce(ended(53, 'fix-sql-4'));
+      .mockResolvedValueOnce(ended(53, last));
     await ui.click('workspace-intake');
     expect(ui.posts()).toHaveLength(1);
     await act(async () => {
@@ -1815,7 +1856,7 @@ describe('Pick from workspace', () => {
     });
     expect(ui.container.textContent).toContain('1 of 3 registered · 2 failed');
     await ui.click('workspace-continue');
-    expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith('fix-sql-4');
+    expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith(last);
   });
 
   it('persists an interruption warning instead of a single intake run for a batch', async () => {
@@ -1832,7 +1873,7 @@ describe('Pick from workspace', () => {
 
   it('does not accept a mismatched intake result or start the next session until status is confirmed', async () => {
     const ui = mountPicker();
-    await ui.review(1, 0);
+    const ids = await ui.review(1, 0);
     ui.request
       .mockResolvedValueOnce(started(26))
       .mockResolvedValueOnce(
@@ -1845,9 +1886,9 @@ describe('Pick from workspace', () => {
         })
       )
       .mockResolvedValueOnce(ended(26, null))
-      .mockResolvedValueOnce(ended(26))
+      .mockResolvedValueOnce(ended(26, ids[0]))
       .mockResolvedValueOnce(started(27))
-      .mockResolvedValueOnce(ended(27, 'fix-sql-3'));
+      .mockResolvedValueOnce(ended(27, ids[1]));
     await ui.click('workspace-intake');
     expect(ui.posts()).toHaveLength(1);
     expect(ui.onSelectMany).not.toHaveBeenCalled();
@@ -1855,7 +1896,7 @@ describe('Pick from workspace', () => {
     expect(ui.posts()).toHaveLength(1);
     await ui.click('benchmark-retry-status');
     expect(ui.posts()).toHaveLength(2);
-    expect(ui.onSelectMany).toHaveBeenCalledExactlyOnceWith(['fix-sql-2', 'fix-sql-3']);
+    expect(ui.onSelectMany).toHaveBeenCalledExactlyOnceWith(ids);
   });
 
   it.each(['single', 'manual', 'checked', 'wizard'])('keeps the %s single-session flow', async (source) => {
@@ -1868,13 +1909,15 @@ describe('Pick from workspace', () => {
     } else if (source === 'checked') await ui.review(0);
     else await ui.click('workspace-single-0');
     expect(ui.container.textContent).toContain('revision ' + (source === 'manual' ? 'e' : 'a').repeat(12));
+    const id = ui.props('intake-example-id').value!;
+    expect(id).toMatch(/^ex-[a-f0-9]{16}$/);
     expect(ui.posts()).toEqual([]);
     ui.request.mockResolvedValueOnce(started(30)).mockResolvedValueOnce(ended(30, null));
     await ui.click('workspace-intake');
     expect(ui.posts()[0].sourceSessionId).toBe(source === 'manual' ? 'My:manual' : 'Fix.SQL');
     expect(ui.posts()[0].sourceRevision).toBe((source === 'manual' ? 'e' : 'a').repeat(64));
     if (source === 'wizard') expect(ui.onSelect).not.toHaveBeenCalled();
-    else expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith(source === 'manual' ? 'my-manual' : 'fix-sql-2');
+    else expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith(id);
     expect(ui.onSelectMany).not.toHaveBeenCalled();
   });
 
@@ -1934,12 +1977,13 @@ describe('Pick from workspace', () => {
     const ui = mountPicker();
     ui.change('workspace-manual-id', 'Private:One');
     await ui.manualReview('Private:One');
+    const id = ui.props('intake-example-id').value!;
     ui.request
       .mockResolvedValueOnce(Response.json({ run: 33, exampleId: 'other' }))
       .mockResolvedValueOnce(started(34))
-      .mockResolvedValueOnce(ended(33, 'private-one'))
+      .mockResolvedValueOnce(ended(33, id))
       .mockResolvedValueOnce(ended(34, 'other'))
-      .mockResolvedValueOnce(ended(34, 'private-one'));
+      .mockResolvedValueOnce(ended(34, id));
     await ui.click('workspace-intake');
     expect(ui.request).toHaveBeenCalledTimes(2);
     await ui.click('workspace-intake');
@@ -1948,30 +1992,30 @@ describe('Pick from workspace', () => {
     expect(ui.onSelect).not.toHaveBeenCalled();
     await ui.click('benchmark-retry-status');
     expect(ui.posts()).toHaveLength(2);
-    expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith('private-one');
+    expect(ui.onSelect).toHaveBeenCalledExactlyOnceWith(id);
   });
 
   it('passes only successful examples into generation even before the refreshed example list catches up', async () => {
     const ui = mountPicker('wizard');
-    await ui.review(0, 1, 2);
+    const [, second, third] = await ui.review(0, 1, 2);
     vi.useFakeTimers();
     ui.request
       .mockResolvedValueOnce(started(40))
       .mockResolvedValueOnce(ended(40, null, 'FAILED'))
       .mockResolvedValueOnce(started(41))
-      .mockResolvedValueOnce(ended(41, 'fix-sql-3'))
+      .mockResolvedValueOnce(ended(41, second))
       .mockResolvedValueOnce(started(42))
-      .mockResolvedValueOnce(ended(42, 'fix-sql-4'))
+      .mockResolvedValueOnce(ended(42, third))
       .mockResolvedValueOnce(
         Response.json({ previewDigest: 'a'.repeat(64), preview: { tasks: 1, attempts: 1, display: 'unknown' } })
       )
       .mockResolvedValueOnce(Response.json({ error: 'test ends at submission' }, { status: 400 }));
     await ui.click('workspace-intake');
     await ui.click('workspace-continue');
-    expect(ui.props('benchmark-primary-example').value).toBe('fix-sql-3');
-    expect(ui.props('benchmark-pair-fix-sql-4')['aria-pressed']).toBe(true);
-    ui.change('benchmark-primary-example', 'fix-sql-4');
-    expect(ui.props('benchmark-pair-fix-sql-3')['aria-pressed']).toBe(true);
+    expect(ui.props('benchmark-primary-example').value).toBe(second);
+    expect(ui.props('benchmark-pair-' + third)['aria-pressed']).toBe(true);
+    ui.change('benchmark-primary-example', third);
+    expect(ui.props('benchmark-pair-' + second)['aria-pressed']).toBe(true);
     await act(async () => {
       await vi.advanceTimersByTimeAsync(450);
     });
@@ -1979,6 +2023,6 @@ describe('Pick from workspace', () => {
     ui.change('confirm');
     await ui.click('generate');
     expect(ui.request.mock.calls.at(-1)?.[0]).toBe('/api/cc/benchmarks/generate');
-    expect(ui.posts().at(-1)).toMatchObject({ primaryExampleId: 'fix-sql-4', exampleIds: ['fix-sql-4', 'fix-sql-3'] });
+    expect(ui.posts().at(-1)).toMatchObject({ primaryExampleId: third, exampleIds: [third, second] });
   });
 });

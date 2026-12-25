@@ -341,9 +341,15 @@ def _step(proposal: dict, study: dict, step: int) -> Draft:
             metrics = changes.get("metrics") or study.get("metrics")
             _require(metrics)
             _check_cases(changes["claims_matrix"], study["value_card"], metrics)
-    else:
-        raise CliError(
-            "Review setup and environment changes in the setup editor. No revision was staged."
+    elif step in (6, 7):
+        # The setup reviewer checks the environment, installation and published
+        # services separately. A proposal cannot introduce a case or lock here.
+        _require(
+            study["status"] == "card_locked"
+            and study.get("value_card_digest")
+            and study.get("metrics")
+            and (study.get("claims_matrix") or {}).get("rows"),
+            "Lock the criteria and save the checks and cases before reviewing setup.",
         )
     return Draft(study["study_id"], study["revision_num"], step, changes)
 

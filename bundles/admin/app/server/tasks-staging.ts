@@ -2048,6 +2048,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     suites,
     customTasks,
     installInputsDigest: installedDigest,
+    ...(opts.studySuite && { installRelease: recRes.record.release }),
     proofQueryError,
     problem: null,
   };

@@ -3381,7 +3381,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
           job: 'intake',
           state: 'TERMINATED',
           result: 'SUCCESS',
-          intakeSummary: { exampleId: 'private-one' },
+          intakeSummary: { exampleId: writes()[0].body?.exampleId },
         })
       );
       await flush();
@@ -3452,6 +3452,9 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         }
         await clickNode(node('workspace-review'));
         expect(writes()).toHaveLength(0);
+        const ids = [0, 1].map((index) => String(reactPropsOf(node('workspace-example-' + index)!)?.value));
+        expect(new Set(ids).size).toEqual(2);
+        for (const id of ids) expect(id).toMatch(/^ex-[a-f0-9]{16}$/);
         expect(reactPropsOf(node('workspace-intake')!)?.disabled).toBe(false);
         await clickNode(node('workspace-intake'));
         await flush(10);
@@ -3464,7 +3467,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
               sourceKind: 'agent_turns',
               sourceSessionId: 'Session/A',
               sourceRevision: 'a'.repeat(64),
-              exampleId: 'session-a',
+              exampleId: ids[0],
             },
           },
           {
@@ -3474,7 +3477,7 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
               sourceKind: 'session_review',
               sourceSessionId: 'Session/B',
               sourceRevision: 'b'.repeat(64),
-              exampleId: 'session-b',
+              exampleId: ids[1],
             },
           },
         ]);
@@ -3486,8 +3489,8 @@ describe('Studio Guide UI production mount (real <App />, fetch-only mocks)', ()
         );
         expect(reactPropsOf(draft())?.value).toBe(
           mode === 'chat'
-            ? 'Check these sessions.\nExample ID: session-a\nExample ID: session-b'
-            : 'ex-101, session-a, session-b'
+            ? `Check these sessions.\nExample ID: ${ids[0]}\nExample ID: ${ids[1]}`
+            : `ex-101, ${ids[0]}, ${ids[1]}`
         );
       } finally {
         app.unmount();

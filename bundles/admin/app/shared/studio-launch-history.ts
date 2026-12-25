@@ -123,8 +123,14 @@ export const graderCheck = z
   );
 export type GraderCheck = z.infer<typeof graderCheck>;
 
-export function graderBlocker(check?: GraderCheck): string | undefined {
-  if (!check || check.state === 'eligible') return;
+export function graderBlocker(check: GraderCheck | undefined, cases: number): string | undefined {
+  if (!check)
+    return 'The known-answer report is unavailable. Check again before starting paid consistency. For an older run, reuse the setup in a new study.';
+  if (check.state === 'eligible') {
+    if (cases < 1 || check.references !== cases)
+      return 'Some reference answers lack a verified score. Review the known-answer report before starting paid consistency.';
+    return;
+  }
   switch (check.state) {
     case 'reference_failed':
       return 'A reference answer failed. Review the tests before spending on consistency.';

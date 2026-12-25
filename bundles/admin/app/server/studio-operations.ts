@@ -461,6 +461,7 @@ export function registerStudioOperations(
         !operations.some((op) => op.command === 'prove' || op.status === 'running') &&
         (await legacyTasks(context)).size > 0;
       const unstartedDrafts = journal.unstartedDrafts();
+      const resumableProofs = journal.resumableProofs();
       const replaceableDrafts = journal.replaceableDrafts();
       const pendingUploads = journal.pendingUploads();
       // Only look for unattached drafts before preparation starts. Polling
@@ -484,6 +485,7 @@ export function registerStudioOperations(
         ...(pendingUploads.length && { pendingUploads }),
         ...recovery,
         ...(unstartedDrafts.length && { unstartedDrafts }),
+        ...(resumableProofs.length && { resumableProofs }),
         pendingRuns: [...new Set(operations.flatMap((op) => op.pendingRuns))],
         ...(refreshTaskNames && { refreshTaskNames: true }),
       };

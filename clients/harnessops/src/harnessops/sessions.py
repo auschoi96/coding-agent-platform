@@ -63,7 +63,9 @@ def register(eval_subparsers) -> None:
     intake = eval_subparsers.add_parser(
         "import-session", help="Review one session for registration as an example"
     )
-    intake.add_argument("--example-id", action=_Once, required=True, help="New lowercase example ID")
+    intake.add_argument(
+        "--example-id", action=_Once, help="Neutral example ID (default is generated at random)"
+    )
     intake.add_argument("--label", choices=_LABELS, action=_Once, required=True)
     source = intake.add_mutually_exclusive_group(required=True)
     source.add_argument(
@@ -151,6 +153,7 @@ def _own_run(client: Client, row: dict) -> dict | None:
         row.get("job") != "intake"
         or not isinstance(params, dict)
         or not _caller(client, params.get("created_by"))
+        or not _identifier(params.get("example_id"), _EXAMPLE)
     ):
         return None
     identity = _identity(params.get("example_id"), params.get("source_kind"), params.get("label"))
@@ -351,8 +354,28 @@ def _check_available(client: Client, example_id: str) -> None:
             raise CliError(f"An intake is active for this example. Check eval import-status {run['run']}.")
 
 
+def _references_session(value: str, identifier: str) -> bool:
+    """Mirror referencesSession in shared/benchmark-types.ts, including pre-upgrade aliases."""
+
+    def normalize(text):
+        return re.sub(r"[^a-z0-9]+", "-", text.lower()).strip("-")
+
+    raw = identifier.strip().lower()
+    old = re.sub(r"[^a-z0-9_-]+", "-", raw).lstrip("-_")
+    old = re.sub("-+", "-", old)[:48]
+    candidate = normalize(value)
+    return value.lower() == raw or any(
+        key
+        and (
+            candidate == key or re.sub(r"-\d+$", "", candidate) == key or (len(key) >= 4 and key in candidate)
+        )
+        for key in (normalize(raw), normalize(old))
+    )
+
+
 def import_session(args, client: Client) -> dict:
-    if not _identifier(args.example_id, _EXAMPLE):
+    example_id = "ex-" + uuid.uuid4().hex[:16] if args.example_id is None else args.example_id
+    if not _identifier(example_id, _EXAMPLE):
         raise CliError(
             "Choose an example ID of 1–64 lowercase letters, digits, underscores or hyphens.", code=2
         )
@@ -377,14 +400,16 @@ def import_session(args, client: Client) -> dict:
             kind, source_id = "session_review", args.reviewed_session_id
         if not _identifier(source_id):
             raise CliError("Use the exact workspace session ID from eval sessions.", code=2)
+        if _references_session(example_id, source_id):
+            raise CliError("Choose an unrelated example ID or omit --example-id for a random one.", code=2)
         selected = _selected(client, kind, source_id)
         selection = {
             **selected,
             "privacy": "Confirm you can share this workspace session. Intake redacts credentials but personal data may remain.",
         }
 
-    identity = _identity(args.example_id, kind, args.label)
-    _check_available(client, args.example_id)
+    identity = _identity(example_id, kind, args.label)
+    _check_available(client, example_id)
     if data is not None and review.interactive(args) and not callable(getattr(client, "upload", None)):
         raise CliError("This client build does not support session uploads.")
 
@@ -398,11 +423,11 @@ def import_session(args, client: Client) -> dict:
             **selection,
             "work": "One cap-benchmark-intake Job. Compute cost unknown. No model calls.",
         },
-        f"import {args.example_id}",
+        f"import {example_id}",
     )
     if decision is not None:
         return decision
-    _check_available(client, args.example_id)
+    _check_available(client, example_id)
     if source_id is not None and _selected(client, kind, source_id) != selected:
         raise CliError("The session changed during review. Refresh eval sessions and review again.")
 
@@ -411,7 +436,7 @@ def import_session(args, client: Client) -> dict:
             response = client.upload(
                 _BASE + "/upload",
                 data,
-                params={"example_id": args.example_id, "source_kind": kind, "label": args.label},
+                params={"example_id": example_id, "source_kind": kind, "label": args.label},
                 headers={"Content-Type": "application/octet-stream", "X-CC-Action": "upload"},
             )
         else:
@@ -432,7 +457,7 @@ def import_session(args, client: Client) -> dict:
     except CliError:
         raise CliError(_UNCERTAIN) from None
     run = _count(response.get("run"))
-    if not run or response.get("exampleId") != args.example_id:
+    if not run or response.get("exampleId") != example_id:
         raise CliError(_UNCERTAIN)
     return {"state": "submitted", **identity, "run": run, "next": f"Check eval import-status {run}."}
 

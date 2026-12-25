@@ -37,6 +37,8 @@ harnessops --profile team studio resume inventory-pilot
 
 Choose one starting command. Each new message can incur model charges. Studio shows what it will send. Use `/show`, `/case NAME`, `/edit pass C1 TEXT` or `/edit fail C1 TEXT` to inspect and revise the proposal. Use `/save` to review and save it. Use `/help` for the remaining commands. Opening a saved study performs no paid work. Attachments stay local until you review sending the extracted text. Shared text may appear in workspace traces. Keep answer keys and restricted data out of chat.
 
+For a saved draft with cases but no environment or setup, use `/setup` to review compatible workspace settings without a model call. Work that needs a custom runtime still needs a compatible environment. When you edit cases or checks copied from a previously installed suite, review the new suite path before saving. Verify and install those changes separately.
+
 To start from examples, use `eval sessions` for permitted workspace sessions and `eval examples` for registered examples. Direct trace selection requires transcript access, which is separate from access to reviewed sessions. Here are two alternative ways to register one example.
 
 ```bash
@@ -66,11 +68,13 @@ After acceptance you can disconnect. The workspace app uses the current delegate
 | Situation | Next step |
 |---|---|
 | A response was lost | Run `eval status STUDY_ID`. Check the recorded operation or run before considering another request. |
-| A saved upload needs reconnecting | Review `eval recover STUDY_ID`, then select the exact `--upload CASE=STAGING_ID`. If the upload is incomplete, only a case flagged for replacement can use `eval prepare STUDY_ID --replace-unconfirmed CASE`. |
+| A saved upload needs reconnecting | Review `eval recover STUDY_ID`, then select the exact `--upload CASE=STAGING_ID`. For an incomplete upload, use `eval prepare STUDY_ID --replace-unconfirmed CASE` only for a case marked replaceable. That single-case action allows one draft and up to one repair. It has no custom expiry and refuses `--minutes` and `--no-repair`. |
 | A failed proof is eligible for correction | Read `eval cases STUDY_ID --case CASE`. Use `eval correct STUDY_ID --case CASE --edits edits.json`. The JSON object maps existing example file paths to replacement text. Corrections keep the original and leave the grader intact. Review `eval prove STUDY_ID --case CASE` for that new copy. |
 | Checks are still running | Use `eval watch STUDY_ID`. Check the exact run IDs. A submitted Job can finish before a verified report arrives. |
 
-For a new benchmark, use `eval install STUDY_ID` to review the verified packages. Run one `--step` at a time. The order is `draft`, `plan`, `approve`, `apply`. Check `--step status` between steps. Use the returned `--draft-run` number when needed. The dedicated install commands accept only the studied benchmark. They cannot approve arbitrary workspace changes.
+If a verification batch stopped before submitting every case, verify the corrected case first. Review `eval prove STUDY_ID` again for the remaining unsubmitted packages. Confirm each selection separately. Uncertain dispatches stay blocked until the service can reconcile them.
+
+For a new benchmark, use `eval install STUDY_ID` to review the verified packages. Run one `--step` at a time. The order is `draft`, `plan`, `approve`, `apply`. Check `--step status` between steps. Use the returned `--draft-run` number when needed. The dedicated install commands accept only the studied benchmark. They cannot approve arbitrary workspace changes. A batch supports up to 25 cases within the Job argument size limit. Long labels or additional metadata may require a smaller batch.
 
 ## Confirm and measure
 

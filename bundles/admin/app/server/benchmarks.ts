@@ -10,7 +10,7 @@
 // - Starting and watching cap-benchmark-intake / cap-benchmark-generate runs uses cap-admin's SP (CAN_MANAGE_RUN via
 //   cap-benchmark-runners-<env>, S6a), strictly scoped to those two Job names only.
 
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { isStudioTaskRepo } from '../shared/studio-task-repo';
 import { failedProofResult } from '../shared/studio-operations';
 import type { Readable } from 'node:stream';
@@ -75,7 +75,7 @@ import { errorMessage, type KitEnv } from './kit';
 import { redactSecrets } from './redact';
 import { previewCost, type HistoryRow, type PriceEntry } from '../shared/cost-preview';
 import type { RecordView } from '../shared/change-types';
-import { BENCHMARK_SAFE_ID_RE } from '../shared/benchmark-types';
+import { BENCHMARK_SAFE_ID_RE, referencesSession } from '../shared/benchmark-types';
 import type {
   BenchmarkExample,
   BenchmarkExamplesResponse,
@@ -885,10 +885,20 @@ function toHistoryRow(row: SqlCell[]): HistoryRow {
 
 const SCRUBBED_RUN_PARAMS = new Set(['notes', 'source_session_id']);
 
+// Older clients could copy an ID into public Job fields. Check both the
+// original plain parameter and the versioned lookup without revealing either.
+function copiesSession(value: string, reference?: string): boolean {
+  if (!reference) return false;
+  const key = /^v1~([0-9a-f]{64})~[0-9a-f]{64}$/.exec(reference)?.[1];
+  return key ? createHash('sha256').update(value).digest('hex') === key : referencesSession(value, reference);
+}
+
 export function scrubRunParams(params: Record<string, string>): Record<string, string> {
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(params)) {
-    if (!SCRUBBED_RUN_PARAMS.has(k)) out[k] = k === 'suite_goal' ? scrubIntakeMetadata(v) : redactSecrets(v);
+    if (SCRUBBED_RUN_PARAMS.has(k)) continue;
+    if (['example_id', 'suite_goal', 'work_type'].includes(k) && copiesSession(v, params.source_session_id)) continue;
+    out[k] = k === 'suite_goal' ? scrubIntakeMetadata(v) : redactSecrets(v);
   }
   return out;
 }
@@ -1941,8 +1951,10 @@ export function registerBenchmarks(
         }
         const logs = typeof output.logs === 'string' ? output.logs : '';
         const rawErr = typeof output.error === 'string' ? output.error : '';
-        if (job === 'intake') intakeSummary = parseIntakeLogs(logs);
-        else if (uploaded) {
+        if (job === 'intake') {
+          const summary = parseIntakeLogs(logs);
+          if (summary && !copiesSession(summary.exampleId, params.source_session_id)) intakeSummary = summary;
+        } else if (uploaded) {
           const proof = uploadedProofOutput(output, params.proof_id ?? '', params.task_slug ?? '', state, result);
           if (expected && failedRun !== null) correctable = failedOutput(output, expected, state, result);
           generateSummary = expected && proof.summary ? studioVerdict(proof.summary) : proof.summary;

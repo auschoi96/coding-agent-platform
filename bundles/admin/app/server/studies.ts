@@ -16,7 +16,7 @@ import type { SkillOverlayFilePreview } from '../shared/assistant-types';
 import { defaultStudioEnvironment, hasStudioArmPins, studioArmPinError } from '../shared/studio-arm-pins';
 import { assertRegistryImage } from './assistant/studio-registry';
 import { launchPreview } from './terminal-launch';
-import { installedStudyTasks } from '../shared/installed-study';
+import { changesReusedWork, installedStudyTasks } from '../shared/installed-study';
 import { reviewStudyQuality } from '../shared/study-quality';
 import { listBenchmarkSuitesAndTasks } from './tasks-staging';
 import { lookupPlanError, lookupSpec } from './assistant/study-lookup';
@@ -615,6 +615,33 @@ export function validateEnvironmentSpec(raw: unknown): StudyEnvironmentSpec {
     allowed_cli_executables: allowedCli,
     ...(byoRuntimePin !== undefined ? { byo_runtime_pin: byoRuntimePin } : {}),
   };
+}
+
+function preserveReusedWork(
+  previous: StudySpecRevision,
+  matrix: StudyClaimsMatrix | null,
+  metrics: StudySpecRevision['metrics'],
+  card: StudySpecRevision['value_card'],
+  target: string
+) {
+  const source = previous.claims_matrix?.reused_suite;
+  if (!source) return;
+  const fresh = `envs/${target}/suites/${previous.study_id}.yaml`;
+  const original = previous.claims_matrix?.suite_name === source && matrix?.suite_name === source;
+  if (
+    !matrix ||
+    (original
+      ? changesReusedWork(previous, { claims_matrix: matrix, metrics, value_card: card })
+      : matrix.suite_name !== fresh || fresh === source)
+  ) {
+    throw new StudyRefused(
+      'This edit changes the copied benchmark. Save the revised work as a new suite and verify it separately.',
+      409,
+      'Use the new study ID for the new suite. The original benchmark remains unchanged.'
+    );
+  }
+  // Restore the stamp from the saved record, even if a client omitted it.
+  matrix.reused_suite = source;
 }
 
 export function validateArmsPlan(raw: unknown, catalog?: string): StudyArmsPlan {
@@ -1660,21 +1687,24 @@ export function registerStudyRoutes(
         if (!/^[a-z0-9][a-z0-9_-]{0,63}$/.test(name) || suite !== prefix + name + '.yaml') {
           benchmark = { state: 'manual', installed: [] };
         } else {
-          const check = await asUser(req, async () =>
-            installedStudyTasks(
-              latest,
-              await (deps.installedSuites ?? listBenchmarkSuitesAndTasks)({
-                studySuite: name,
-                catalog: env.catalog,
-                target: env.target,
-                kitFolder: env.kitFolder,
-                readInputBytes: readVolumeStreamBounded,
-                apiCall: databricksRequest,
-                runSql: rawSqlRunner,
-              })
-            )
+          const listing = await asUser(req, () =>
+            (deps.installedSuites ?? listBenchmarkSuitesAndTasks)({
+              studySuite: name,
+              catalog: env.catalog,
+              target: env.target,
+              kitFolder: env.kitFolder,
+              readInputBytes: readVolumeStreamBounded,
+              apiCall: databricksRequest,
+              runSql: rawSqlRunner,
+            })
           );
-          benchmark = { state: check.state, installed: 'installed' in check ? [...check.installed] : [] };
+          const check = installedStudyTasks(latest, listing);
+          benchmark = {
+            state: check.state,
+            installed: 'installed' in check ? [...check.installed] : [],
+            inputsDigest: listing.installInputsDigest,
+            release: listing.installRelease,
+          };
         }
       }
       const intent = req.query?.launch;
@@ -1791,6 +1821,7 @@ export function registerStudyRoutes(
             ? validateClaimsMatrix(source.claims_matrix, undefined, metrics?.value ?? [])
             : null;
           if (matrix) for (const row of matrix.rows) delete row.proof_status;
+          if (matrix?.suite_name) matrix.reused_suite = matrix.suite_name;
           const recipe = {
             purpose_brief: source.purpose_brief ? validatePurposeBrief(source.purpose_brief) : null,
             value_card: card?.value ?? null,
@@ -1905,6 +1936,7 @@ export function registerStudyRoutes(
         } else if (body.metrics !== undefined && claimsMatrix?.rows.some((row) => row.required_metrics !== undefined)) {
           claimsMatrix = validateClaimsMatrix(claimsMatrix, undefined, metrics ?? []);
         }
+        preserveReusedWork(latest, claimsMatrix, metrics, valueCard, env.target);
         const armsPlan =
           body.arms_plan !== undefined
             ? body.arms_plan === null
@@ -2005,6 +2037,7 @@ export function registerStudyRoutes(
         assertCleanG2AndG6(cardCheck.value, denylist);
 
         assertStudyPlan(cardCheck.value, null, latest.purpose_brief);
+        preserveReusedWork(latest, latest.claims_matrix, latest.metrics, cardCheck.value, env.target);
         const digest = computeValueCardDigest(cardCheck.value);
         const ts = nowIso();
         const lockedRev: StudySpecRevision = {
@@ -2063,6 +2096,7 @@ export function registerStudyRoutes(
           metricsCheck.value,
           'seal'
         );
+        preserveReusedWork(latest, claimsMatrix, metricsCheck.value, latest.value_card, env.target);
         const armsPlan = validateArmsPlan(
           body.arms_plan !== undefined ? body.arms_plan : latest.arms_plan,
           env.catalog

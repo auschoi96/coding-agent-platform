@@ -178,6 +178,24 @@ const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTempla
             checks: ['usable_balance', 'correct_basis'],
           },
           {
+            slug: 'zero-available',
+            work: 'Boundary',
+            goal: 'Report the verified balance and closing revision for Central on June 2. Include a product whose entire on-hand balance is reserved.',
+            checks: ['usable_balance', 'correct_basis'],
+          },
+          {
+            slug: 'renamed-site',
+            work: 'Identity',
+            goal: 'Reconcile the final closing balance and source revision for West Annex on June 9 using the dated alias register. The previous site code now belongs to a different depot.',
+            checks: ['usable_balance', 'correct_basis'],
+          },
+          {
+            slug: 'midnight-close',
+            work: 'Cutoff',
+            goal: 'Report East depot’s final June 30 balance and supporting revision. Distinguish the local closing date from a next-day UTC publication time.',
+            checks: ['usable_balance', 'correct_basis'],
+          },
+          {
             slug: 'depot-held-out',
             work: 'Held out',
             goal: 'Use a fresh inventory extract to answer the South depot request at July close. Supply the final unit balance, exact date and source revision or explain a gap.',

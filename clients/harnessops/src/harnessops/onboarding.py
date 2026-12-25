@@ -325,7 +325,9 @@ def _delegated(report, client, study):
         "studio" in client.features,
         "Ask the operator to check Studio availability in this release.",
     )
-    services = {"coding_astra"}
+    # The two installed Job defaults are required. Astra is optional and
+    # checked only for a study that explicitly selects that service.
+    services = {"coding_default", "coding_codex"}
     if study:
         path = "/api/cc/studies/" + study_id(study)
         data = _try(lambda: client.get(path))

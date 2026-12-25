@@ -165,6 +165,8 @@ export interface StudioExperienceResponse {
   pendingUploads?: StudioTaskReference[];
   /** Requested cases without a per-task event. The journal rechecks every continuation. */
   unstartedDrafts?: string[];
+  /** Exact current packages requested earlier with no possible proof dispatch. Hints only. */
+  resumableProofs?: StudioTaskReference[];
   refreshTaskNames?: true;
   study: StudySpecRevision;
   operations: StudioOperation[];

@@ -6,6 +6,7 @@ import {
   DRAFT_PROPOSAL_TTL_MS,
   DRAFT_REPLAY_ERROR,
   DraftConfirmStore,
+  type SignDraftProposalInput,
   VALID_ACTIONS,
 } from '@app/server/assistant/draft-confirm';
 
@@ -396,6 +397,82 @@ describe('DraftConfirmStore (ephemeral HMAC-SHA256 & replay protection)', () => 
     expect([...ASSISTANT_DRAFT_ACTIONS].sort()).toEqual(expected);
     expect([...VALID_ACTIONS].sort()).toEqual(expected);
     expect(VALID_ACTIONS.has('draft_benchmark_task')).toBe(true);
+  });
+
+  it('reserves the larger signed payload for a verified compact import and keeps the ordinary UTF-8 limit', () => {
+    const store = new DraftConfirmStore();
+    const tasks = Array.from({ length: 25 }, (_, i) => ({
+      staging_id: 'stg-' + String(i).padStart(24, '0'),
+      task_repo: 'studio-forecast-study',
+      task_slug: 'check-region-' + i,
+      manifest_digest: sha256Hex('file-' + i),
+      overwrite_task: false,
+      proof_id: 'proof-' + 'f'.repeat(20) + '-' + String(i).padStart(32, '0'),
+      suite_name: 'forecast',
+      work_type: 'forecast',
+    }));
+    const batch = { mode: 'import_task', staging_user_hash: 'a'.repeat(16), tasks };
+    const input: SignDraftProposalInput = {
+      action: 'draft_benchmark_task',
+      userId: 'alice@example.com',
+      sessionId: 'quick-ui',
+      changeId: 'chg-batch-' + 'a'.repeat(48),
+      summary: 'Add the reviewed cases',
+      touchesAccess: false,
+      params: {
+        mode: 'import_task',
+        taskRepo: tasks[0].task_repo,
+        taskSlug: tasks[0].task_slug,
+        suiteName: 'forecast',
+        batchTaskCount: tasks.length,
+      },
+      installedDigest: 'a'.repeat(64),
+      baseRelease: 'b'.repeat(64),
+      editsJson: JSON.stringify(batch),
+      diffLines: tasks.map((task) => ({
+        file: 'evals/harbor/tasks/' + task.task_repo + '/' + task.task_slug,
+        path: 'Task files',
+        op: 'add',
+        oldValue: null,
+        newValue: task.task_slug,
+        accessImpact: false,
+      })),
+      kitYamlHasComments: false,
+    };
+    expect(Buffer.byteLength(input.editsJson!)).toBeGreaterThan(8192);
+    const { proposalToken } = store.signDraftProposal(input);
+    expect(store.verifyDraftProposal(proposalToken, 'other', input.sessionId)).toMatchObject({ status: 403 });
+    const verified = store.verifyDraftProposal(proposalToken, input.userId, input.sessionId);
+    expect(verified.ok && verified.proposal.editsJson).toBe(input.editsJson);
+    expect(store.verifyDraftProposal(proposalToken, input.userId, input.sessionId)).toMatchObject({ status: 409 });
+
+    const sign = (patch: Partial<SignDraftProposalInput>) => store.signDraftProposal({ ...input, ...patch });
+    const ordinary = { action: 'edit_inputs' as const, displayAction: input.action };
+    const atLimit = JSON.stringify('雪'.repeat(2730));
+    expect(Buffer.byteLength(atLimit)).toBe(8192);
+    expect(() => sign({ ...ordinary, editsJson: atLimit })).not.toThrow();
+    expect(() => sign({ ...ordinary, editsJson: atLimit + ' ' })).toThrow(/8192/);
+    expect(() => sign(ordinary)).toThrow(/8192/);
+    expect(() => sign({ params: { ...input.params, batchTaskCount: 24 } })).toThrow();
+    expect(() => sign({ params: { ...input.params, note: '雪'.repeat(200) } })).toThrow(/10000/);
+    for (const editsJson of [
+      '{bad',
+      'x'.repeat(65537),
+      input.editsJson!.replace('{', '{"mode":"import_task",'),
+      JSON.stringify({ ...batch, tasks: [...tasks, tasks[0]] }),
+      ...[
+        { proof_id: undefined },
+        { proof_id: tasks[1].proof_id },
+        { manifest_digest: 'unverified' },
+        { staging_id: tasks[1].staging_id },
+        { overwrite_task: true },
+        { task_slug: '../other' },
+        { mode: 'remove_task' },
+        { suite_name: 'unrelated' },
+      ].map((patch) => JSON.stringify({ ...batch, tasks: [{ ...tasks[0], ...patch }, ...tasks.slice(1)] })),
+    ]) {
+      expect(() => sign({ editsJson })).toThrow();
+    }
   });
 
   it('binds editsJson, installedDigest, baseRelease, diffLines, and kitYamlHasComments for draft_benchmark_task', () => {

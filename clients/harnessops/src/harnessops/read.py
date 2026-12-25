@@ -532,6 +532,7 @@ def status(args, client: Client, *, verified: set | None = None) -> dict:
 
 
 def _next(snapshot: dict) -> tuple[str | None, str]:
+    sid = snapshot["studyId"]
     operations = snapshot["operations"] or []
     launches = snapshot["launches"] or []
     if any(row["status"] == "running" for row in operations + launches):
@@ -569,7 +570,7 @@ def _next(snapshot: dict) -> tuple[str | None, str]:
     }:
         return (
             None,
-            "Review the last operation and its saved work in Studio before continuing.",
+            f"Review saved work with eval cases {sid}. Check eval recover {sid} for interrupted uploads.",
         )
     publication = snapshot["results"]
     if publication:
@@ -584,7 +585,7 @@ def _next(snapshot: dict) -> tuple[str | None, str]:
                 "The export does not yet cover every setup in the latest measurement.",
             )
         if publication["state"] == "ready":
-            return None, "Inspect the published runs with eval results."
+            return None, f"Inspect the published runs with eval results {sid}."
         if any(
             row["kind"] == "measurement" and row["status"] == "succeeded"
             for row in launches
@@ -602,6 +603,29 @@ def _next(snapshot: dict) -> tuple[str | None, str]:
             return (
                 None,
                 "Check access to recent activity before considering a new launch.",
+            )
+        if snapshot["canEdit"] and publication["state"] == "pending":
+            if any(row["kind"] == "calibration" for row in launches):
+                return (
+                    None,
+                    f"Check the matching calibration receipt with eval run {sid} --preview.",
+                )
+            known = next(
+                (row for row in launches if row["kind"] == "known_answer"), None
+            )
+            if not known:
+                return (
+                    None,
+                    f"Review the locked benchmark with eval known-answer {sid} --preview.",
+                )
+            if known.get("grader", {}).get("state") != "eligible":
+                return (
+                    None,
+                    "The grader report is missing. Check again before starting paid consistency.",
+                )
+            return (
+                None,
+                f"Review consistency costs with eval calibrate {sid} --preview.",
             )
     if snapshot["pendingRuns"]:
         return (

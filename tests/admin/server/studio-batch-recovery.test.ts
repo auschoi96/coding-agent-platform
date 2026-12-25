@@ -7,7 +7,12 @@ import { stagingUserHashOf } from '@app/server/skills-staging';
 import { computeValueCardDigest } from '@app/server/studies';
 import { digest } from '@app/server/studio-journal';
 import { studioPreparation } from '@app/server/studio-preparation';
-import { studioProofId, type CheckFailedStudioProof, type ProveForStudio } from '@app/server/studio-proof';
+import {
+  ProofNotStarted,
+  studioProofId,
+  type CheckFailedStudioProof,
+  type ProveForStudio,
+} from '@app/server/studio-proof';
 import {
   generateTaskStagingId,
   type makeDefaultTaskVolumePutter,
@@ -888,6 +893,54 @@ const alternate = {
   path: solvePath,
   content: '#!/bin/bash\necho $((8 - 3)) > total.txt\n',
 };
+
+it.each(['refused', 'uncertain'])(
+  'resumes untouched cases after proving only a correction with a %s sibling',
+  async (outcome) => {
+    const names = slugs.slice(0, 6);
+    const f = await setup(names);
+    const { tasks } = await f.runBatch(prepareBatch(f.study, names, f.state.now));
+    const [passed, failed, stopped, fourth, fifth, outside] = tasks;
+    const send = (selected: StudioTaskReference[], resumeFrom?: string) =>
+      f.register()('operations', { ...prove(selected), resumeFrom });
+    const submit = f.submitProof.getMockImplementation()!;
+    f.submitProof
+      .mockImplementationOnce(submit)
+      .mockImplementationOnce(submit)
+      .mockRejectedValueOnce(outcome === 'refused' ? new ProofNotStarted(403) : new Error('Lost Jobs response'));
+    const first = (await send(tasks.slice(0, 5))).body.operation;
+    expect(first.tasks.map((t) => t.taskSlug)).toEqual([passed.taskSlug, failed.taskSlug]);
+    expect(first.status).toBe(outcome === 'refused' ? 'failed' : 'reconcile');
+    const proof = first.tasks[1];
+    f.checkFailedStudioProof.mockImplementation((_req, receipt) => Promise.resolve(isDeepStrictEqual(receipt, proof)));
+    const change = await f.register()('corrections', { revision: first.revision, proof, edits: [alternate] });
+    const [copy] = change.body.operation.tasks;
+    const corrected = (await send([copy], first.operationId)).body.operation;
+    expect(corrected.status).toBe('submitted');
+    expect(corrected.tasks).toMatchObject([copy]);
+    const remaining = outcome === 'refused' ? [stopped, fourth, fifth] : [fourth, fifth];
+    expect((await f.view()).resumableProofs).toEqual(remaining);
+    const before = f.files.size;
+    expect((await send(remaining, first.operationId)).code).toBe(409);
+    expect((await send(remaining)).code).toBe(409);
+    for (const bad of [passed, failed, copy, outside, { ...fourth, taskChecksum: '0'.repeat(64) }])
+      expect((await send([bad, fifth], corrected.operationId)).code).toBe(409);
+    if (outcome === 'uncertain') expect((await send([stopped, fifth], corrected.operationId)).code).toBe(409);
+    expect(f.files.size).toBe(before);
+    expect(f.submitProof.mock.calls.map(([, task]) => task.stagingId)).toEqual(
+      [passed, failed, stopped, copy].map((task) => task.stagingId)
+    );
+    const next = raceWinner(
+      await Promise.all([send(remaining, corrected.operationId), send(remaining, corrected.operationId)])
+    );
+    expect(next.tasks.map((task) => task.taskSlug)).toEqual(remaining.map((task) => task.taskSlug));
+    expect((await send(remaining, corrected.operationId)).body.replayed).toBe(true);
+    const final = await f.view();
+    expect(final.resumableProofs).toBeUndefined();
+    expect(final.operations.find((o) => o.operationId === first.operationId)?.tasks).toEqual(first.tasks);
+    expect(f.submitProof).toHaveBeenCalledTimes(4 + remaining.length);
+  }
+);
 
 async function failedBatch(names = [slugs[0]]) {
   const f = await setup(names);

@@ -1,5 +1,6 @@
 import {
   BENCHMARK_SAFE_ID_RE,
+  referencesSession,
   type BenchmarkLabel,
   type WorkspaceSessionOption,
   type WorkspaceSessionsResponse,
@@ -81,7 +82,8 @@ export async function manualSessionSnapshot(session: WorkspaceSession, signal: A
   return snapshotFields(row);
 }
 
-export function availableExampleId(stem: string, reserved: string[]) {
+export function newExampleId(reserved: string[] = []) {
+  const stem = 'ex-' + crypto.randomUUID().replaceAll('-', '').slice(0, 16);
   const used = new Set(reserved);
   let id = stem;
   for (let n = 2; used.has(id); n++) {
@@ -91,9 +93,11 @@ export function availableExampleId(stem: string, reserved: string[]) {
   return id;
 }
 
-export function exampleIdIssue(id: string, reserved: string[]) {
+export function exampleIdIssue(id: string, reserved: string[], sessionIds: string[] = []) {
   if (!BENCHMARK_SAFE_ID_RE.test(id))
     return 'Use 1–64 lowercase letters, digits, hyphens or underscores. Start with a letter or digit.';
+  if (sessionIds.some((sid) => referencesSession(id, sid)))
+    return 'Choose an example ID unrelated to the private session ID.';
   if (reserved.includes(id)) return 'This example ID is already in use. Choose another ID.';
   return null;
 }
@@ -113,7 +117,8 @@ export async function ingestSession(
   signal?: AbortSignal
 ): Promise<number> {
   if (!validSession(session)) throw new IntakeRejected('Select the session again and review its current version.', 409);
-  if (!BENCHMARK_SAFE_ID_RE.test(fields.exampleId)) throw new Error('Enter a valid example ID.');
+  const issue = exampleIdIssue(fields.exampleId, [], [session.sessionId]);
+  if (issue) throw new IntakeRejected(issue, 400);
   const response = await fetch('/api/cc/benchmarks/ingest', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-CC-Action': 'ingest' },

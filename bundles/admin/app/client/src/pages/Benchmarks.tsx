@@ -4,7 +4,7 @@ import { StudyTaskImport } from '@/components/StudyTaskImport';
 import { HarborExamples } from '@/components/HarborExamples';
 import { generationPayload } from '@/lib/study-task-import';
 import {
-  availableExampleId,
+  newExampleId,
   exampleIdIssue,
   ingestSession,
   IntakeRejected,
@@ -127,6 +127,7 @@ import {
 } from '../../../shared/metric-spec-contract';
 import type { DraftStartResponse } from '../../../shared/draft-types';
 import { PAGE_PLAIN_COPY } from '../../../shared/tour-content';
+import { referencesSession } from '../../../shared/benchmark-types';
 
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 const PICKER_READ_TIMEOUT_MS = 60_000;
@@ -652,7 +653,7 @@ export function BenchmarksPage({
   const [manualSessionId, setManualSessionId] = useState('');
   const [manualSnapshot, setManualSnapshot] = useState<WorkspaceSessionOption>();
 
-  const [exampleId, setExampleId] = useState(() => initialPlan.exampleId ?? `ex-${Date.now().toString(36)}`);
+  const [exampleId, setExampleId] = useState(() => initialPlan.exampleId ?? newExampleId());
   const [label, setLabel] = useState<BenchmarkLabel>('good');
   const [workType, setWorkType] = useState('');
   const [suiteGoal, setSuiteGoal] = useState('');
@@ -761,13 +762,24 @@ export function BenchmarksPage({
         )
     );
   const selectionUnavailable = hasUnavailableSelection(exampleNow);
+  const privateIds =
+    sourceMode === 'workspace' ? [...picks.map((pick) => pick.sessionId), manualSessionId.trim()].filter(Boolean) : [];
+  const metadataIssue = privateIds.some((id) =>
+    [workType, suiteGoal, notes].some((field) => referencesSession(field, id))
+  );
   const pickIssues = picks.map((pick, index) =>
     pick.status === 'registered' || pick.status === 'unconfirmed'
       ? null
-      : exampleIdIssue(pick.exampleId, [...existingIds, ...picks.filter((_, i) => i !== index).map((p) => p.exampleId)])
+      : exampleIdIssue(
+          pick.exampleId,
+          [...existingIds, ...picks.filter((_, i) => i !== index).map((p) => p.exampleId)],
+          privateIds
+        )
   );
   const singleIssue =
-    !batch && (sourceMode === 'workspace' || selectExample) ? exampleIdIssue(exampleId.trim(), existingIds) : null;
+    !batch && (sourceMode === 'workspace' || selectExample)
+      ? exampleIdIssue(exampleId.trim(), existingIds, privateIds)
+      : null;
   const filteredSessions = useMemo(() => {
     const all = sessionsRes.data?.sessions ?? [];
     const targetHarness = clusterFilter.harness?.toLowerCase();
@@ -876,12 +888,8 @@ export function BenchmarksPage({
       );
       return;
     }
-    const activeExampleId =
-      step >= 3
-        ? primaryExampleId.trim() || undefined
-        : step === 2 || intakeRun !== null
-          ? exampleId.trim() || undefined
-          : undefined;
+    // Step 2 contains editable text, including invalid input before validation.
+    const activeExampleId = step >= 3 ? primaryExampleId.trim() || undefined : undefined;
     const activeGenId = (genSummary?.genId || genMeta?.genId || '').trim() || undefined;
     const nextState: PersistedWizardState = {
       step,
@@ -891,19 +899,7 @@ export function BenchmarksPage({
       ...(genRun !== null ? { genRunId: String(genRun) } : {}),
     };
     writeWizardState(nextState, window.history ?? null, getSafeSessionStorage(), window.location.href, wizardScope);
-  }, [
-    step,
-    exampleId,
-    primaryExampleId,
-    intakeRun,
-    genRun,
-    genSummary,
-    genMeta,
-    wizardScope,
-    embedded,
-    batch,
-    pairedIds.length,
-  ]);
+  }, [step, primaryExampleId, intakeRun, genRun, genSummary, genMeta, wizardScope, embedded, batch, pairedIds.length]);
 
   const resetWizard = useCallback(() => {
     if (!embedded && typeof window !== 'undefined' && window.location) {
@@ -917,7 +913,7 @@ export function BenchmarksPage({
     setPicks([]);
     setRecentlyRegistered([]);
     setManualSessionId('');
-    setExampleId(`ex-${Date.now().toString(36)}`);
+    setExampleId(newExampleId());
     setIntakeBusy(false);
     setIntakeError(null);
     setIntakeRun(null);
@@ -994,7 +990,7 @@ export function BenchmarksPage({
     setPastedExport('');
     setUploadReviewed(false);
     setUploadFile(file);
-    if (file && !selectExample) setExampleId(slugify(file.name.replace(/\.[^.]+$/, '')));
+    if (file && !selectExample) setExampleId(newExampleId(existingIds));
   };
 
   const selectExistingExample = (ex: BenchmarkExample) => {
@@ -1018,7 +1014,7 @@ export function BenchmarksPage({
     if (!allowMany || next.length === picks.length) {
       next.push({
         ...snapshotFields(session),
-        exampleId: availableExampleId(slugify(session.sessionId), [...existingIds, ...next.map((p) => p.exampleId)]),
+        exampleId: newExampleId([...existingIds, ...next.map((p) => p.exampleId)]),
         label,
         status: 'ready',
       });
@@ -1244,8 +1240,15 @@ export function BenchmarksPage({
       setIntakeRun(null);
       if (!selectExample) reload();
       if (status.state === 'TERMINATED' && status.result === 'SUCCESS') {
-        const resolvedId = status.intakeSummary?.exampleId || exampleId.trim();
-        if (exampleIdIssue(resolvedId, [])) {
+        const resumed = initialPlan.intakeRunId === String(status.run);
+        const expected = resumed ? '' : exampleId.trim();
+        const resolvedId = status.intakeSummary?.exampleId || expected;
+        if (
+          status.job !== 'intake' ||
+          status.run !== intakeRun ||
+          (expected && resolvedId !== expected) ||
+          exampleIdIssue(resolvedId, [])
+        ) {
           setIntakeError('Intake finished with an invalid example ID. Check recent runs before retrying.');
           return;
         }
@@ -1260,7 +1263,17 @@ export function BenchmarksPage({
         );
       }
     },
-    [exampleId, reload, batch, picks, advanceBatch, selectExample, continueWithExamples]
+    [
+      exampleId,
+      reload,
+      batch,
+      picks,
+      advanceBatch,
+      selectExample,
+      continueWithExamples,
+      initialPlan.intakeRunId,
+      intakeRun,
+    ]
   );
 
   const metricErrors = useMemo(() => metrics.map((row, idx) => metricDraftRowError(row, idx, metrics)), [metrics]);
@@ -1273,10 +1286,8 @@ export function BenchmarksPage({
   const hasMetricError = metricErrors.some(Boolean) || Boolean(metricsPayloadError);
 
   const askAssistantForMetrics = useCallback(() => {
-    const sourceContext =
-      sourceMode === 'upload'
-        ? `uploaded ${uploadKind} file (${uploadFile?.name ?? 'session'})`
-        : `workspace session ${selectedSession?.sessionId ?? (manualSessionId || 'selected')} (${selectedSession?.sourceKind ?? manualSessionKind})`;
+    if (metadataIssue || singleIssue) return;
+    const sourceContext = sourceMode === 'upload' ? `uploaded ${uploadKind} file` : 'a workspace session';
     const prompt = [
       batch
         ? `Suggest 1-5 named benchmark metrics for ${picks.length} workspace sessions. Outcomes in selection order: ${picks.map((p) => p.label).join(', ')}.`
@@ -1290,20 +1301,7 @@ export function BenchmarksPage({
     if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
       window.dispatchEvent(new CustomEvent(CAP_OPEN_ASSISTANT_EVENT, { detail: { prompt } }));
     }
-  }, [
-    sourceMode,
-    uploadKind,
-    uploadFile,
-    selectedSession,
-    batch,
-    picks,
-    manualSessionId,
-    manualSessionKind,
-    exampleId,
-    label,
-    workType,
-    suiteGoal,
-  ]);
+  }, [sourceMode, uploadKind, metadataIssue, singleIssue, batch, picks, exampleId, label, workType, suiteGoal]);
 
   const startGenerate = async () => {
     if (!previewState.data || !costConfirmed || hasMetricError) return;
@@ -1503,7 +1501,7 @@ export function BenchmarksPage({
     sourceMode === 'upload'
       ? Boolean(exportData) && !fileError && (!selectExample || uploadReviewed)
       : sourceMode === 'workspace'
-        ? Boolean(reviewedSession && validSession(reviewedSession) && picks.every(validSession))
+        ? Boolean(!metadataIssue && reviewedSession && validSession(reviewedSession) && picks.every(validSession))
         : false;
 
   const intakeButtonText = () => {
@@ -2024,7 +2022,7 @@ export function BenchmarksPage({
                       disabled={!exportData || !!fileError}
                       onClick={() => {
                         if (selectExample) {
-                          setExampleId(availableExampleId(`ex-${Date.now().toString(36)}`, existingIds));
+                          setExampleId(newExampleId(existingIds));
                           setIntakeError(null);
                           setUploadReviewed(false);
                         }
@@ -2287,8 +2285,6 @@ export function BenchmarksPage({
                           setPicks([]);
                           setIntakeError(null);
                           setManualSessionId(e.target.value);
-                          if (e.target.value.trim())
-                            setExampleId(availableExampleId(slugify(e.target.value.trim()), existingIds));
                         }}
                       />
                       {manualSessionId.trim() &&
@@ -2303,6 +2299,7 @@ export function BenchmarksPage({
                       disabled={!manualSessionValid}
                       onClick={() => {
                         setManualSource(manualSessionKind);
+                        setExampleId(newExampleId(existingIds));
                         setManualSnapshot(undefined);
                         setIntakeError(null);
                         setStep(2);
@@ -2557,7 +2554,13 @@ export function BenchmarksPage({
                         </div>
                       </div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <Button type="button" variant="outline" size="sm" onClick={askAssistantForMetrics}>
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          disabled={metadataIssue || !!singleIssue}
+                          onClick={askAssistantForMetrics}
+                        >
                           <Sparkles className="size-3.5 mr-1.5" />
                           Ask assistant to suggest metrics
                         </Button>
@@ -2816,6 +2819,7 @@ export function BenchmarksPage({
                   </div>
                 )}
 
+                {metadataIssue && <Failed error="Remove private session IDs from the work type, goal and notes." />}
                 {intakeError && <Failed error={intakeError} />}
                 {selectExample && intakeActive && (
                   <p role="status" className="text-sm">

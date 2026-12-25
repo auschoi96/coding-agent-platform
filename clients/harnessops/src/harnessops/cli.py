@@ -109,6 +109,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         if args.app is None:
             args.app = "cap-admin"
+        if (
+            args.handler is onboarding.setup
+            and args.format == "text"
+            and not args.non_interactive
+        ):
+            print(
+                "Checking your sign-in, workspace, Job identities and permissions. The warehouse may need to start.",
+                file=sys.stderr,
+            )
         client = (
             None
             if args.handler is onboarding.setup

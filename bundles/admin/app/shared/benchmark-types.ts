@@ -6,6 +6,31 @@ import type { SuiteMetricLockSummary } from './metric-lock';
 /** Mirrors `evals/harbor/cap_harbor/draft_change.py:SAFE_ID_RE`. */
 export const BENCHMARK_SAFE_ID_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
 
+// The old picker lowercased session IDs, replaced punctuation, clipped at
+// 48 characters and sometimes appended a collision suffix. Keep those
+// aliases, as well as the original ID, out of public example metadata.
+export function referencesSession(value: string, sessionId: string): boolean {
+  const normalize = (s: string) =>
+    s
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-|-$/g, '');
+  const raw = sessionId.trim().toLowerCase();
+  if (!raw || !value) return false;
+  if (value.trim().toLowerCase() === raw) return true;
+  const old = raw
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^[^a-z0-9]+/, '')
+    .replace(/-+/g, '-')
+    .slice(0, 48);
+  const candidate = normalize(value);
+  return [normalize(raw), normalize(old)].some(
+    (key) =>
+      key &&
+      (candidate === key || candidate.replace(/-\d+$/, '') === key || (key.length >= 4 && candidate.includes(key)))
+  );
+}
+
 // Only the editable lines in the Studio composer select examples. Document
 // bodies, previous chat messages and fields written by the model never do.
 export function studioExampleIds(message: string) {
@@ -309,6 +334,7 @@ export interface DiscardDraftBaselineResponse {
 }
 
 export interface BenchmarkSuitesResponse {
+  installRelease?: string;
   activeEvalSuite: string;
   suites: BenchmarkSuiteSummary[];
   customTasks: CustomTaskEntry[];
