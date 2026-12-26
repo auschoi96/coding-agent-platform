@@ -462,7 +462,7 @@ def test_one_use_operator_transport_checks_the_exact_target_and_request_body():
 
 @pytest.mark.parametrize(
     "fault", ["none", "role", "denied", "operator", "group", "job", "controller", "identity", "paused",
-              "owner", "shared", "scheduled", "different target", "retries", "different group"]
+              "owner", "shared", "scheduled", "different target", "retries", "different group", "unassigned"]
 )
 def test_admin_requires_direct_roles_and_a_dedicated_controller_before_dispatch(monkeypatch, fault):
     from harnessops import onboarding
@@ -512,6 +512,10 @@ def test_admin_requires_direct_roles_and_a_dedicated_controller_before_dispatch(
 
     def read(method, endpoint, **kwargs):
         assert method == "GET"
+        if endpoint == "/api/2.0/preview/permissionassignments":
+            return {"permission_assignments": [] if fault == "unassigned" else [
+                {"principal": {"principal_id": 24, "group_name": group_name}, "permissions": ["USER"]}
+            ]}
         if endpoint == "/.well-known/databricks-config":
             return {"account_id": "f0000000-0000-4000-8000-000000000001"}
         if endpoint.endswith("/Groups"):
@@ -548,6 +552,7 @@ def test_admin_requires_direct_roles_and_a_dedicated_controller_before_dispatch(
             ),
         ),
         service_principals=obj(list=lambda **_: [obj(application_id=ci_id, active=True)]),
+        groups=obj(get=lambda id: obj(id=id, display_name=group_name, roles=[], members=[], groups=[], entitlements=[])),
         api_client=obj(do=read),
         account_access_control_proxy=obj(get_rule_set=roles),
     )

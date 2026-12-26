@@ -1,0 +1,116 @@
+"""Studio can connect only the empty, already approved group in the selected workspace."""
+
+import json
+from types import SimpleNamespace as NS
+from unittest.mock import Mock
+
+import pytest
+from databricks.sdk.errors import NotFound
+
+from harnessops import design, reader_group as groups, reader_plan, reader_request
+from harnessops.errors import CliError
+
+
+@pytest.fixture
+def link(monkeypatch):
+    name = "cap-study-model-101-prod-coding_astra"
+    host = "https://team.cloud.databricks.com"
+    study = {
+        "study_id": "trial", "revision_num": 3, "owner_user": "operator@example.org", "status": "study_locked",
+        "purpose_brief": {"execution": {"kind": "data", "verification": "live_workspace", "harness": "codex"}},
+        "arms_plan": {"current_model": "openai/kit.cap_gateway.coding_astra", "arms": [{"reader_pair": "b" * 64}]},
+    }
+    access = {"studyId": "trial", "revision": 3, "state": "attention"}
+    state = NS(
+        visible=False, access=access, study=study, group={"id": "12", "displayName": name},
+        rows=[], calls=[], rights={"EXECUTE"}, name=name,
+        expected={"principal": {"principal_id": 12, "group_name": name}, "permissions": ["USER"]},
+    )
+
+    def read(path):
+        if path.endswith("reader-access"):
+            return state.access.copy()
+        if path.endswith("/trial"):
+            return {"study": study.copy(), "canEdit": True}
+        assert path == "/api/cc/context"
+        return {"target": "prod", "workspaceId": "101", "catalog": "kit", "user": "operator@example.org"}
+
+    client = NS(user=study["owner_user"], workspace_id="101", workspace_url=host, get=read)
+
+    def visible(id):
+        if not state.visible:
+            raise NotFound("Missing")
+        return NS(id=id, display_name=name, roles=[], members=[], groups=[], entitlements=[NS(value="workspace-access")])
+
+    def query(method, path, **kwargs):
+        if method == "GET":
+            if path == groups._ACCOUNT_GROUPS:
+                return {"Resources": [state.group], "totalResults": 1}
+            if path == groups._ACCOUNT_GROUPS + "/12":
+                return state.group
+            assert path == groups._ASSIGNMENTS
+            return {"permission_assignments": state.rows}
+        assert method == "PUT" and path == groups._ASSIGNMENTS + "/principals/12"
+        req = NS(method=method, url=host+path, body=json.dumps(kwargs["body"]), headers=kwargs["headers"])
+        assert state.adapter._allow(req) and not state.adapter._allow(req)
+        state.calls.append(kwargs)
+        state.rows.append(state.expected)
+        state.visible = True
+        if getattr(state, "lost", False):
+            raise TimeoutError("private detail")
+        return state.expected
+
+    def workspace(profile, adapter):
+        assert profile == "team"
+        state.adapter = adapter
+        return NS(api_client=NS(do=query), groups=NS(get=visible), config=NS(host=host))
+
+    monkeypatch.setattr(groups, "_workspace", workspace)
+    monkeypatch.setattr(reader_request, "_require_operator", Mock())
+    monkeypatch.setattr(reader_plan, "_privileges", lambda *a, **kw: state.rights)
+    monkeypatch.setattr("builtins.input", lambda: "connect group 12")
+    args = NS(profile="team", study_id="trial", connect_group=True, format="text", non_interactive=False)
+    state.run = lambda: design.access(args, client)
+    state.args = args
+    return state
+
+
+def test_link_once_after_confirmation_and_reread(link):
+    link.args.format = "json"
+    assert link.run()["state"] == "review" and not link.calls
+    link.args.format = "text"
+    assert link.run()["state"] == "assigned"
+    assert link.run()["state"] == "assigned"
+    assert link.calls == [{"body": {"permissions": ["USER"]}, "headers": {"X-Databricks-Workspace-Id": "101"}}]
+
+
+def test_no_retry_or_replacement_of_a_lost_write(link):
+    link.lost = True
+    with pytest.raises(CliError, match="verify the assignment"):
+        link.run()
+    assert link.run()["state"] == "assigned" and len(link.calls) == 1
+
+
+@pytest.mark.parametrize("change", ["member", "admin", "drift", "role", "unpublished", "owner", "other model"])
+def test_no_unsafe_or_changed_assignment(link, change, monkeypatch):
+    if change == "member":
+        link.group["members"] = [{"value": "123"}]
+    elif change == "role":
+        link.group["roles"] = [{"value": "admin"}]
+    elif change == "admin":
+        link.rows.append({**link.expected, "permissions": ["ADMIN"]})
+        link.visible = True
+    elif change == "unpublished":
+        link.rights.clear()
+    elif change == "other model":
+        link.study["arms_plan"]["current_model"] = "openai/another.cap_gateway.coding_astra"
+    elif change == "owner":
+        link.study["owner_user"] = "other@example.org"
+    else:
+        def change_group():
+            link.group["members"] = [{"value": "321"}]
+            return "connect group 12"
+        monkeypatch.setattr("builtins.input", change_group)
+    with pytest.raises(CliError):
+        link.run()
+    assert not link.calls

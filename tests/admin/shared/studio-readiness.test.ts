@@ -50,7 +50,7 @@ describe('Studio prepares isolated configurations', () => {
   });
 
   it.each([
-    ['enabled', 'effective permissions still need verification'],
+    ['enabled', 'assigned to this workspace'],
     ['not_enabled', 'disabled or not configured for readers'],
     ['unverified', 'couldn’t verify the reader model opt-in'],
   ] as const)('offers only a private handoff for missing readers with model policy %s', (modelPolicy, explanation) => {

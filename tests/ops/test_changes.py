@@ -479,6 +479,7 @@ def test_study_reader_model_services_opt_in_and_removal_are_access_changes(chang
         line, = changes.report(old, new, ENV, (before, after))
         assert "[access changed: terraform.study_reader_model_services" in line
         assert "EXECUTE" in line and "coding_astra" in line and "coding_default" in line
+        assert "CAN_USE on the cap-evals SQL warehouse" in line
 
 
 @pytest.mark.parametrize("services, other", [

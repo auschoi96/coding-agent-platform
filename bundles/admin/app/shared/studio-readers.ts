@@ -59,7 +59,7 @@ export interface ReaderReview {
 
 export function readerModelPolicyNotice(policy: ReaderReview['modelPolicy']) {
   if (policy === 'enabled')
-    return 'The kit’s reader model opt-in is enabled. The dedicated account group and effective permissions still need verification.';
+    return 'The kit’s reader model opt-in is enabled. Verify that the empty model group is assigned to this workspace and can use the evaluation warehouse.';
   if (policy === 'not_enabled')
     return 'This model is disabled or not configured for readers. Ask an admin to review the kit’s reader opt-in and kill switch.';
   return 'Studio couldn’t verify the reader model opt-in. Ask an admin to check the installed kit settings.';
@@ -71,7 +71,7 @@ export function readerRequestCommand(studyId?: string) {
 }
 
 export const READER_PERMISSIONS = [
-  'CAN_USE on the SQL warehouse',
+  'CAN_USE on the SQL warehouse through the approved model group',
   'USE CATALOG on the kit catalog',
   'USE SCHEMA on cap_gateway',
   'EXECUTE on the selected model service through the approved model group',

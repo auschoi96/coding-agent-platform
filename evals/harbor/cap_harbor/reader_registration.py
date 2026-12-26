@@ -400,11 +400,10 @@ def _groups(w, principal):
     return names
 
 
-def _model_group(w, args, model):
+def _model_group(w, args, model, committed):
     role = grants.model_group(w, args, model, args.kit_folder, args.eval_id)
-    group = w.api_client.do("GET", "/api/2.0/account/scim/v2/Groups/" + role["id"])
-    require(group["id"] == role["id"] and group["displayName"] == role["name"]
-            and not any(group.get(k) for k in ("members", "roles", "groups", "entitlements")), "model")
+    views = grants.assigned_group(w, role, args.warehouse, (committed + _APPROVAL_MS) / 1000)
+    require(not any(views), "model")
     return role
 
 
@@ -490,7 +489,7 @@ def _authorize(w, spark, args, binding, packet, delivery):
                 require(info.owner == owner or "MANAGE" in grants._uc(w, kind, name, owner, effective=True), "grader")
     codex = _study(spark, args, packet, owner)
     _runner(w, args, codex)
-    role = _model_group(w, args, profile["model"])
+    role = _model_group(w, args, profile["model"], committed)
     store = _readers(w, args, profile, *identities)
     return _Approval(committed, owner, user_id, identities, codex, role, store)
 

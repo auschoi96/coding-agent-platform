@@ -90,7 +90,8 @@ SPEND_KEYS = ("bundles.admin.allow_eval_launch", "bundles.admin.eval_daily_usd_c
 # What the review queues' reviewers see, said in the flag so an approver knows what they grant (the owner's ask; session_review.py and
 # review.py).
 ACCESS_SEES = {
-    "terraform.study_reader_model_services": "each live service grants its dedicated cap-study-model group EXECUTE on that service only",
+    "terraform.study_reader_model_services": "each live service grants its dedicated cap-study-model group EXECUTE on that service "
+                                            "and CAN_USE on the cap-evals SQL warehouse",
     "bundles.evals.session_reviewers": "sees the transcripts (developers' prompts, tool calls and the agents' replies, redacted and cut) "
                                        "of the sessions the online review flags or samples",
     "bundles.evals.integrity_reviewers": "sees the passed eval trials with a suspicious integrity finding other than network, and the "

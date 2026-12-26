@@ -317,7 +317,7 @@ def _warehouse_access(ws, principal):
     return None if any(e.group_name for e in acl) else False
 
 
-def _delegated(report, client, study, catalog):
+def _delegated(report, client, study, catalog, ws=None):
     report.add("user", "App access and matching SQL identity", True)
     info = _try(lambda: client.get("/api/cc/studies"))
     report.add(
@@ -389,6 +389,16 @@ def _delegated(report, client, study, catalog):
         ) == "data":
             access = _try(lambda: client.get(path + "/reader-access"))
             state = (access or {}).get("state")
+            if ws and access and state in {"available", "missing", "approved", "blocked", "attention", "released"}:
+                from .reader_group import _inspect as group_setup
+
+                assignment = _try(lambda: group_setup(ws, client, saved, access))
+                report.add(
+                    "study", "Dedicated model group assigned to this workspace",
+                    assignment.get("assigned") if assignment else None,
+                    f"Have a workspace admin review eval access {study} --connect-group. "
+                    "An account group or a model grant alone cannot establish workspace access.",
+                )
             report.add(
                 "study",
                 "Registered pair for this revision",
@@ -464,7 +474,7 @@ def _inspect(args, ws, report):
         raise CliError(
             "The app and profile no longer match. Check the workspace before continuing."
         )
-    services = _delegated(report, client, args.study, catalog)
+    services = _delegated(report, client, args.study, catalog, ws)
     group = _try(lambda: _runner_group(ws, app, target))
     principals = {
         key: _principal(ws, report, key) for key in ("cap-eval", "cap-trial", "cap-ci")

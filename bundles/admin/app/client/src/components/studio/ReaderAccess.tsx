@@ -47,9 +47,9 @@ const status = {
 
 const diagnosis = {
   reader: 'A reader identity could not be verified.',
-  warehouse: 'Check access to the SQL warehouse.',
+  warehouse: 'Check that the dedicated reader group has CAN_USE on the evaluation warehouse.',
   model:
-    'Check access to the selected model service. Ask an admin to verify its dedicated reader group and kill switch.',
+    'Ask an admin to verify the dedicated model group in this workspace, its execution permission and the kill switch. Use setup --study with this study ID to check the assignment.',
   tools: 'The required read-only Ontology tools could not be verified.',
   isolation: 'Studio could not verify that each reader sees only its assigned data.',
   access: 'The required data access could not be verified.',

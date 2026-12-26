@@ -30,6 +30,14 @@ class Workspace:
     def __init__(self):
         self.api_client = self
         self.warehouses = sql.WarehousesAPI(self)
+        self.groups = iam.GroupsAPI(self)
+        self.now = 100
+        self.group_acl = [{"group_name": MODEL_ROLE["name"], "all_permissions": [{"permission_level": "CAN_USE"}]}]
+        self.workspace_group = {"id": MODEL_ROLE["id"], "displayName": MODEL_ROLE["name"], "meta": {"resourceType": "Group"}}
+        self.assigned_at = self.account_at = self.workspace_at = self.effective_at = 100
+        self.assignment = {"principal": {"principal_id": 600, "display_name": MODEL_ROLE["name"]}, "permissions": ["USER"]}
+        self.assignment_page = {"permission_assignments": [self.assignment]}
+        self.assignment_at = 100
         self.service_principals = iam.ServicePrincipalsAPI(self)
         self.service_principal_secrets_proxy = oauth2.ServicePrincipalSecretsProxyAPI(self)
         self.secrets_uc = catalog.SecretsUcAPI(self)
@@ -77,9 +85,17 @@ class Workspace:
             return {}
         if path == "/api/2.0/account/scim/v2/Groups" and method=="GET":
             return {"Resources":[{"displayName":MODEL_ROLE["name"],"id":MODEL_ROLE["id"]}]}
+        if path == "/api/2.0/preview/scim/v2/Groups/600" and method == "GET":
+            if self.now < self.assigned_at:
+                raise NotFound(PRIVATE)
+            return {"members": [{"value": m} for m in self.model_members if self.now >= self.workspace_at],
+                    **self.workspace_group}
+        if path == "/api/2.0/preview/permissionassignments" and method == "GET":
+            return self.assignment_page if self.now >= self.assignment_at else {"permission_assignments": []}
         if path == "/api/2.0/account/scim/v2/Groups/600":
             if method == "GET":
-                return dict(id="600", displayName=MODEL_ROLE["name"], members=[{"value":m} for m in self.model_members])
+                return dict(id="600", displayName=MODEL_ROLE["name"],
+                            members=[{"value": m} for m in self.model_members if self.now >= self.account_at])
             op, = body["Operations"]
             if op["op"] == "add":
                 self.model_members.add(op["value"][0]["value"])
@@ -103,23 +119,21 @@ class Workspace:
             if method == "PATCH":
                 change, = body["access_control_list"]
                 app = change["service_principal_name"]
-                if "permission_level" in change:
-                    self.levels[app] = change["permission_level"]
-                else:
-                    self.levels.pop(app)
+                assert change == {"service_principal_name": app}
+                self.levels.pop(app)
                 return {}
             assert method == "GET"
             acl = [{"user_name": "operator", "all_permissions": [{"permission_level": "IS_OWNER"}]}]
             for inherited, levels in ((False, self.levels), (True, self.inherited)):
                 acl.extend(dict(service_principal_name=app, all_permissions=[dict(permission_level=p, inherited=inherited)])
                            for app, p in levels.items())
-            return {"access_control_list": acl}
+            return {"access_control_list": acl + self.group_acl}
         if path.startswith("/api/2.0/accounts/servicePrincipals/"):
             sid, suffix = path.split("/")[5], path.split("/credentials/secrets")[1]
             if method == "GET":
                 return {"secrets": [{"id": key} for owner, key in self.credentials if owner == sid]}
             if method == "POST":
-                assert body["lifetime"] == "890s"
+                assert body["lifetime"] == f"{self.lease['expires'] - int(self.now) - 10}s"
                 self.credentials.add((sid, "issued"))
                 assert set(body["scopes"]) == {"sandbox", "sql:restricted-query", "unity-catalog:read"}
                 return dict(id="issued", secret=PRIVATE + sid, scopes=body["scopes"], expire_time="1970-01-01T00:16:30Z")
@@ -153,7 +167,7 @@ class Workspace:
                 if not self.killed and target == MODEL:
                     if app in (MODEL_ROLE["name"], EVAL):
                         values.append("EXECUTE")
-                    if effective and any(self.sp[n]["applicationId"] == app for n in self.model_members):
+                    if effective and self.now >= self.effective_at and any(self.sp[n]["applicationId"] == app for n in self.model_members):
                         values.append({"privilege":"EXECUTE"})
                 return {"privilege_assignments": [{"principal": app, "privileges": values}]}
             assert method == "PATCH" and endpoint == "permissions"
@@ -176,9 +190,10 @@ class Workspace:
 @pytest.fixture
 def w(monkeypatch, capsys, caplog):
     monkeypatch.setenv("DATABRICKS_RUNTIME_VERSION", "synthetic")
-    monkeypatch.setattr(grants, "time", SimpleNamespace(time=lambda: 100))
     caplog.set_level(logging.DEBUG)
     workspace = Workspace()
+    monkeypatch.setattr(grants, "time", SimpleNamespace(time=lambda: workspace.now, monotonic=lambda: workspace.now,
+                        sleep=lambda seconds: setattr(workspace, "now", workspace.now + seconds)))
     yield workspace
     assert PRIVATE not in "".join(workspace.journal) + caplog.text
     assert capsys.readouterr() == ("", "")
@@ -193,8 +208,9 @@ def test_existing_and_incremental_access_survive_restart_and_replay(w):
     w.effective.add((RIGHT, SCHEMA, "USE_SCHEMA"))
     before = w.direct.copy()
     w.access().provision(w.profile)
-    assert [i["added"] for i in w.lease["items"]] == [["model"], ["warehouse", "model"]]
-    assert w.levels == {LEFT: "CAN_USE", RIGHT: "CAN_USE"}
+    assert [i["needed"] for i in w.lease["items"]] == [["model"], ["warehouse", "model"]]
+    assert [i["added"] for i in w.lease["items"]] == [["model"], ["model"]]
+    assert w.levels == {LEFT: "CAN_USE"}
     assert w.model_members == {"101","102"}
     assert w.direct == before | {
         (EVAL, "secret/" + REQ.secret(i), "READ_SECRET") for i in (0, 1)}
@@ -244,7 +260,7 @@ def test_drift_preserves_replacement_acl_and_secret_while_other_undo_continues(w
     assert w.levels == {LEFT: "CAN_MANAGE"} and w.secrets == {REQ.secret(0): "replaced"}
     assert w.credentials == {("101", "preexisting")}
     assert w.direct == {(EVAL, "secret/" + REQ.secret(0), "READ_SECRET")}
-    assert [i["added"] for i in w.lease["items"]] == [["warehouse"], []]
+    assert [i["added"] for i in w.lease["items"]] == [[], []]
 
 
 def test_lost_grant_reply_does_not_authorize_removal_or_reissue(w):
@@ -294,6 +310,137 @@ def test_inherited_can_use_needs_no_direct_warehouse_grant(w):
     assert not redundant, "Reader already inherited CAN_USE"
 
 
+@pytest.mark.parametrize("change", [
+    lambda w: w.group_acl.clear(),
+    lambda w: w.group_acl.append(w.group_acl[0]),
+    lambda w: w.group_acl[0].update(group_name="different"),
+    lambda w: w.group_acl[0].update(service_principal_name=LEFT),
+    lambda w: w.group_acl[0]["all_permissions"][0].update(inherited=True),
+    lambda w: w.group_acl[0]["all_permissions"][0].update(inherited_from_object=["parent"]),
+    lambda w: w.group_acl[0]["all_permissions"][0].update(permission_level="CAN_MANAGE"),
+    lambda w: w.group_acl[0]["all_permissions"].append({"permission_level": "CAN_MONITOR"}),
+])
+def test_direct_group_use_required_even_if_both_readers_already_have_access(w, change):
+    w.levels.update({LEFT: "CAN_USE", RIGHT: "CAN_USE"})
+    change(w)
+    with pytest.raises(ReaderError, match="warehouse"):
+        w.access().provision(w.profile)
+    assert not w.events and not w.lease["items"]
+
+
+@pytest.mark.parametrize("change", [
+    lambda w: w.assignment.update(permissions=["ADMIN"]),
+    lambda w: w.assignment.update(error=PRIVATE),
+    lambda w: w.assignment["principal"].update(principal_id=601),
+    lambda w: w.assignment["principal"].update(display_name="wrong"),
+    lambda w: w.assignment_page["permission_assignments"].append(w.assignment),
+    lambda w: w.assignment_page.update(next_page_token="more"),
+    lambda w: w.workspace_group.update(meta={"resourceType": "WorkspaceGroup"}),
+    lambda w: w.workspace_group.update(id="601"),
+    lambda w: w.workspace_group.update(displayName="different"),
+    lambda w: w.workspace_group.update(roles=[{"value": "admin"}]),
+    lambda w: w.workspace_group.update(groups=[{"value": "1"}]),
+    lambda w: w.workspace_group.update(members=[{"value": "102"}]),
+    lambda w: w.model_members.add("101"),
+    lambda w: w.direct.add((MODEL_ROLE["name"], MODEL, "MANAGE")),
+])
+def test_wrong_group_or_assignment_fails_before_writes(w, change):
+    change(w)
+    with pytest.raises(ReaderError, match="model"):
+        w.access().provision(w.profile)
+    assert not w.events and w.now == 100
+
+
+def test_waits_for_workspace_assignment_then_both_readers_before_issuance(w, monkeypatch):
+    w.assignment_at, w.assigned_at = 103, 106
+    w.account_at, w.workspace_at, w.effective_at = 112, 121, 148
+    original = grants.WorkspaceAccess._credential
+
+    def checked(access, index, item):
+        assert w.now == 148 and w.model_members == {"101", "102"}
+        original(access, index, item)
+
+    monkeypatch.setattr(grants.WorkspaceAccess, "_credential", checked)
+    w.access().provision(w.profile)
+    w.access().release()
+    assert not w.model_members and not w.direct
+    assert not any("warehouses" in path for _, path in w.events)
+    assert sum(method == "PATCH" and path.endswith("/Groups/600") for method, path in w.events) == 4
+
+
+@pytest.mark.parametrize("late", ["assignment_at", "assigned_at", "account_at", "workspace_at", "effective_at"])
+def test_propagation_fails_closed_at_lease_expiry(w, late):
+    w.lease["expires"] = 117
+    setattr(w, late, 118)
+    with pytest.raises(ReaderError, match="model"):
+        w.access().provision(w.profile)
+    assert w.now == 117 and not any("/credentials/" in path for _, path in w.events)
+    if late in {"assignment_at", "assigned_at"}:
+        assert not w.events
+    if late == "account_at":
+        with pytest.raises(ReaderError, match="cleanup"):
+            w.access().release()
+        assert w.model_members == {"101", "102"}
+        w.now = 118
+    w.access().release()
+    assert not w.direct and not w.model_members
+
+
+def test_no_independent_wait_per_reader_or_late_success(w):
+    w.effective_at = w.now + grants._PROPAGATION_SECONDS
+    with pytest.raises(ReaderError, match="model"):
+        w.access().provision(w.profile)
+    assert w.now == w.effective_at and not w.secrets
+    w.access().release()
+    assert not w.model_members
+
+
+@pytest.mark.parametrize("change,issue", [
+    (lambda w: setattr(w, "killed", True), "model"),
+    (lambda w: w.group_acl.clear(), "warehouse"),
+    (lambda w: w.assignment.update(permissions=["ADMIN"]), "model"),
+    (lambda w: w.direct.add((RIGHT, MODEL, "EXECUTE")), "model"),
+    (lambda w: w.effective.add((RIGHT, MODEL, "MANAGE")), "model"),
+])
+def test_drift_during_propagation_never_issues_either_credential(w, monkeypatch, change, issue):
+    w.effective_at = 103
+
+    def drift(seconds):
+        w.now += seconds
+        change(w)
+
+    monkeypatch.setattr(grants.time, "sleep", drift)
+    with pytest.raises(ReaderError, match=issue):
+        w.access().provision(w.profile)
+    assert not any("/credentials/" in path for _, path in w.events)
+    w.access().release()
+    assert not w.model_members
+
+
+@pytest.mark.parametrize("state", ["sent", "acknowledged", "pending", "drift"])
+def test_legacy_ambiguous_or_changed_warehouse_access_is_never_replayed(w, state):
+    item = {"app": LEFT, "id": "101", "added": ["warehouse"]}
+    if state == "pending":
+        item.update(pending="warehouse", added=[])
+    elif state != "drift":
+        item["removals"] = {"warehouse": state}
+    w.lease["items"] = [item]
+    w.levels[LEFT] = "CAN_MANAGE" if state == "drift" else "CAN_USE"
+    for _ in range(2):
+        with pytest.raises(ReaderError, match="cleanup"):
+            w.access().release()
+    assert not w.events and LEFT in w.levels
+
+
+def test_legacy_owned_warehouse_removal_survives_restart(w):
+    w.lease["items"] = [{"app": LEFT, "id": "101", "added": ["warehouse"]}]
+    w.levels.update({LEFT: "CAN_USE", RIGHT: "CAN_USE"})
+    w.access().release()
+    w.access().release()
+    assert w.events == [("PATCH", "/api/2.0/permissions/warehouses/" + WAREHOUSE)]
+    assert w.levels == {RIGHT: "CAN_USE"} and w.group_acl
+
+
 def test_rejected_credential_can_be_rolled_back_without_stranding_membership(w, monkeypatch):
     def denied(**kwargs):
         raise PermissionDenied(PRIVATE)
@@ -305,27 +452,28 @@ def test_rejected_credential_can_be_rolled_back_without_stranding_membership(w, 
     assert not w.direct and not w.levels and not w.secrets and not any(item["pending"] for item in w.lease["items"])
 
 
-def test_successful_grant_with_lost_readback_is_recovered_from_journal(w,monkeypatch):
-    original = w.warehouses.get_permissions
+def test_successful_grant_with_lost_readback_is_recovered_from_journal(w, monkeypatch):
+    original = grants._uc
     fail = True
 
-    def intermittent(**kwargs):
+    def intermittent(*args, **kwargs):
         nonlocal fail
-        if w.levels and fail:
+        if w.direct and fail:
             fail = False
             raise TimeoutError
-        return original(**kwargs)
+        return original(*args, **kwargs)
 
-    monkeypatch.setattr(w.warehouses,"get_permissions",intermittent)
+    monkeypatch.setattr(grants, "_uc", intermittent)
     with pytest.raises(TimeoutError):
         w.access().provision(w.profile)
-    assert w.levels == {LEFT:"CAN_USE"}
+    assert w.direct == {(LEFT, CAT, "USE_CATALOG")}
     w.access().release()
-    assert not w.levels
+    assert not w.direct
 
 
 def test_admin_restoration_after_revoke_is_not_a_second_cleanup_target(w, monkeypatch):
-    w.access().provision(w.profile)
+    w.lease["items"] = [{"app": LEFT, "id": "101", "added": ["warehouse"]}]
+    w.levels[LEFT] = "CAN_USE"
     original = w.warehouses.get_permissions
     fail = True
 

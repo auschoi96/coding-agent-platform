@@ -330,7 +330,7 @@ it.each(['missing', 'unavailable', 'expired', 'changed'] as const)(
 );
 
 it.each([
-  ['enabled', 'dedicated account group and effective permissions still need verification'],
+  ['enabled', 'empty model group is assigned to this workspace'],
   ['not_enabled', 'disabled or not configured for readers'],
   ['unverified', 'couldn’t verify the reader model opt-in'],
   [undefined, 'couldn’t verify the reader model opt-in'],

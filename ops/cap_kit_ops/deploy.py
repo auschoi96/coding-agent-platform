@@ -649,13 +649,96 @@ def put_inputs(
 
 def module_values(kit: Path, environment: str, commit: str, env: dict[str, str], runner) -> dict:
     # kit.yaml's top-level warehouse_id (the approvals are read on it) and workspace_id (the approvers group's name) too (PR-2b-3a).
+    # Keep the study policy out of BUNDLE_VAR_* overrides. Use the same decoded inputs and target-specific model inventory
+    # as bundle-vars, including the installed overlay or the change's replacement. Only the final values drive the render.
     expression = ("jsonencode({problems = local.problems, vars = local.vars, target = local.target, host = local.workspace_host, "
-                  "warehouse = try(tostring(local.kit.warehouse_id), \"\"), workspace_id = try(tostring(local.kit.workspace_id), \"\")})")
+                  "warehouse = try(tostring(local.kit.warehouse_id), \"\"), workspace_id = try(tostring(local.kit.workspace_id), \"\"), "
+                  "study = try(local.kit.terraform.study_reader_model_services, []) == [] ? null : "
+                  "{config = local.kit, killed = local.kill_switch_list, created = local.created}})")
     rc, out, err = runner(["terraform", f"-chdir={kit / MODULE}", "console", "-no-color", f"-var=environment={environment}",
                            f"-var=repo={kit}", f"-var=kit_commit={commit}"], env, kit, expression)
     if rc:
         refuse(f"terraform console on {MODULE} failed: {' '.join(scrub(err, [])[-5:])}")
     return json.loads(json.loads(out))
+
+
+def study_group_id(client, name: str) -> str:
+    """Require the same empty, isolated account group in both SCIM views. Assignment is an operator action."""
+    workspace = "/api/2.0/preview/scim/v2/Groups"
+    account = "/api/2.0/account/scim/v2/Groups"
+    try:
+        page = client.api_client.do("GET", workspace, query={"filter": f'displayName eq "{name}"', "attributes": "id,displayName"})
+        if (page.get("totalResults", 1) != 1 or page.get("startIndex", 1) != 1 or page.get("next_page_token")
+                or page.get("has_more") or not isinstance(page.get("Resources"), list) or len(page["Resources"]) != 1):
+            refuse(f"{name} must be one account group assigned to this workspace before enabling study access")
+        entry, = page["Resources"]
+        gid = entry["id"]
+        if entry["displayName"] != name or not re.fullmatch(r"[1-9][0-9]{0,18}", gid):
+            refuse(f"the workspace group does not exactly match {name}")
+        # Studio connects the group separately. Visibility alone cannot distinguish USER from ADMIN.
+        assignments = client.api_client.do("GET", "/api/2.0/preview/permissionassignments")
+        if (assignments.get("next_page_token") or assignments.get("has_more")
+                or not isinstance(assignments.get("permission_assignments"), list)):
+            refuse(f"cannot verify {name} from incomplete workspace assignments")
+        matches = []
+        for row in assignments["permission_assignments"]:
+            principal = row["principal"]
+            if str(principal["principal_id"]) == gid or name in (principal.get("group_name"), principal.get("display_name")):
+                matches.append(row)
+        if (len(matches) != 1 or str(matches[0]["principal"]["principal_id"]) != gid or matches[0].get("error")
+                or matches[0].get("permissions") != ["USER"]):
+            refuse(f"{name} needs exactly one USER assignment to this workspace before enabling study access")
+        # A list response can omit members. Only the workspace view may carry the two automatic access entitlements.
+        for root in (workspace, account):
+            group = client.api_client.do("GET", f"{root}/{gid}")
+            allowed = {"workspace-access", "databricks-sql-access"} if root == workspace else set()
+            entitlements = group.get("entitlements", [])
+            if (group["id"] != gid or group["displayName"] != name
+                    or group.get("meta", {}).get("resourceType") not in (None, "Group")
+                    or any(group.get(field, []) != [] for field in ("members", "roles", "groups"))
+                    or not isinstance(entitlements, list)
+                    or any(not isinstance(e, dict) or e.get("value") not in allowed for e in entitlements)):
+                refuse(f"{name} must be the same empty account and workspace group without roles, parent groups, "
+                       "account entitlements or extra workspace entitlements")
+        return gid
+    except Exception as error:
+        refuse(f"could not verify the assigned study group {name} as cap-ci ({type(error).__name__})")
+
+
+def study_warehouse_permissions(kit: Path, environment: str, values: dict, client) -> dict[str, str]:
+    """Extend only the verified temporary core resource. Core remains the sole owner of warehouse permissions."""
+    policy = values.get("study")
+    if policy is None:
+        return {}
+    config = policy["config"]
+    if problems := changes._study_reader_access_problems(config):
+        refuse("; ".join(problems))
+    services = set(config["terraform"]["study_reader_model_services"]) - set(policy["killed"])
+    if not services:
+        return {}  # A kill or opt-out must not depend on the removed group's visibility or membership.
+    if not services.issubset(policy["created"]):
+        refuse("terraform.study_reader_model_services must name model services deployed by this core target")
+    workspace_id = values["workspace_id"]
+    try:
+        actual = str(client.get_workspace_id())
+    except Exception as error:
+        refuse(f"could not verify the study group workspace as cap-ci ({type(error).__name__})")
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", workspace_id) or actual != workspace_id:
+        refuse("the study group workspace_id does not match the deployment workspace")
+    names = [f"cap-study-model-{workspace_id}-{environment}-{service}" for service in sorted(services)]
+    groups = {name: study_group_id(client, name) for name in names}
+
+    # The checked-in template ends with the command center permission. Append to that list in place, retaining every
+    # original byte and substitution. Fail closed on template drift instead of relying on DAB sequence merge behavior.
+    path = kit / "bundles/core/resources/sql_warehouses.yml"
+    original = path.read_bytes()
+    end = b"\n        - level: CAN_USE\n          group_name: ${var.command_center_group}\n"
+    if not original.endswith(end) or original.count(end) != 1:
+        refuse("cap-evals warehouse permissions template changed, cannot append study groups safely")
+    extra = "".join(f"        - level: CAN_USE\n          group_name: {name}\n" for name in names)
+    path.write_bytes(original + extra.encode("ascii"))
+    say("study_warehouse_permissions", warehouse="cap-evals", level="CAN_USE", groups=names)
+    return groups
 
 
 def parsed(out: str, what: str) -> dict:
@@ -689,7 +772,7 @@ def bundle_plan(out: str, what: str) -> tuple[dict[str, int], list[str]]:
 
 def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, work: Path,
                  runner, planned: dict | None = None, approved: dict | None = None, upgrade: bool = False,
-                 tally: dict | None = None, drift_out: list[str] | None = None) -> str:
+                 tally: dict | None = None, drift_out: list[str] | None = None, study_groups: dict[str, str] | None = None) -> str:
     """One bundle, validated and planned; in bootstrap mode also deployed and re-planned. Returns the failed step, or "".
 
     Bootstrap mode, after the plan:
@@ -757,6 +840,9 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
         return ""
     saved = work / f"{bundle}.plan.json"
     saved.write_text(out, encoding="utf-8")  # the same text the reader checked; `deploy --plan` decodes it as JSON (UTF-8)
+    for name, gid in (study_groups or {}).items():
+        if study_group_id(client, name) != gid:
+            refuse(f"{name} changed identity during the core plan")
     if cli(f"{bundle}_deploy", "deploy", "--plan", str(saved))[0]:
         return f"{bundle}_deploy"
     say(f"{bundle}_deploy", ok=True, **({} if planned_changes else {"files_only": "upgrade, plan all skip"}))
@@ -2570,6 +2656,7 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             return 0
         if a.mode != "apply":
             approved = None
+        study_groups = study_warehouse_permissions(kit, a.env, values, client) if "core" in stages else {}
         record_at = install_record(client, kit_folder, a.env, a.release, commit) if a.mode == "bootstrap" else None
 
         stages_run = [s for s in STAGES if s in stages]
@@ -2593,7 +2680,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                 continue
             failed = bundle_stage(bundle, stage_mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner,
                                   planned, approved, upgrade=a.mode == "apply" and change.tree[0] != change.base[0],
-                                  tally=stage, drift_out=planned_drift if planned is not None else None)
+                                  tally=stage, drift_out=planned_drift if planned is not None else None,
+                                  study_groups=study_groups if bundle == "core" else None)
             if not failed and a.mode == "bootstrap" and bundle == "admin":
                 failed = app_ready(client, host, bindir, home, kit, values["vars"].get("admin", {}), runner)
             if failed:

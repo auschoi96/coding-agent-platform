@@ -150,9 +150,13 @@ class World:
         self.leaf = "coding_astra" if codex else "coding_default"
         self.model = "kit.cap_gateway." + self.leaf
         self.model_group = {"displayName": "cap-study-model-123-prod-" + self.leaf, "id": "88", "members": []}
+        self.workspace_group = dict(self.model_group, meta={"resourceType": "Group"})
+        self.group_assignment = {"principal": {"principal_id": 88, "group_name": self.model_group["displayName"]},
+                                 "permissions": ["USER"]}
         self.model_owner = CI
         self.warehouse = {"id": WH, "name": "cap-evals"}
-        self.acl = [{"user_name": OWNER, "all_permissions": [{"permission_level": "IS_OWNER"}]}]
+        self.acl = [{"user_name": OWNER, "all_permissions": [{"permission_level": "IS_OWNER"}]},
+                    {"group_name": self.model_group["displayName"], "all_permissions": [{"permission_level": "CAN_USE"}]}]
         self.direct = {("model_service/" + self.model, key): ["EXECUTE"] for key in (self.model_group["displayName"], EVAL)}
         self.effective = {}
         self.principals = {
@@ -281,6 +285,12 @@ class World:
             return self.admins
         if path == SCIM + "Groups/911":
             return self.data_group
+        if path == SCIM + "Groups/88":
+            if self.workspace_group is None:
+                raise NotFound(PRIVATE)
+            return self.workspace_group
+        if path == "/api/2.0/preview/permissionassignments":
+            return {"permission_assignments": [self.group_assignment]}
         if path == SCIM + "ServicePrincipals":
             results = [sp for sp in self.principals.values() if query["filter"] == f'applicationId eq "{sp["applicationId"]}"']
             return {"Resources": results if query["startIndex"] == 1 else []}
@@ -341,6 +351,7 @@ def world(monkeypatch, request):
     monkeypatch.setenv("DATABRICKS_RUNTIME_VERSION", "synthetic")
     monkeypatch.setattr(registration, "time", NS(time=lambda: w.now, monotonic=lambda: w.now,
                                               sleep=lambda seconds: setattr(w, "now", w.now + seconds)))
+    monkeypatch.setattr(registration.grants, "time", registration.time)
     monkeypatch.setitem(sys.modules, "pyspark.sql", NS(SparkSession=NS(builder=NS(getOrCreate=lambda: w))))
     monkeypatch.setattr(sys, "argv", [SCRIPT, *w.argv])
     monkeypatch.setattr(registration, "WorkspaceClient", lambda **kw: w)
@@ -636,6 +647,19 @@ def test_only_an_original_dedicated_registration_task_may_read_the_packet(world,
     lambda w: w.model_group.update(members=[{"value": "42"}]),
     lambda w: w.model_group.update(members=[{"value": "93"}]),
     lambda w: w.model_group.update(roles=[{"value": "admin"}]),
+    lambda w: setattr(w, "workspace_group", None),
+    lambda w: w.group_assignment.update(permissions=["ADMIN"]),
+    lambda w: w.group_assignment["principal"].update(principal_id=89),
+    lambda w: w.workspace_group.update(id="89"),
+    lambda w: w.workspace_group.update(displayName="different"),
+    lambda w: w.workspace_group.update(meta={"resourceType": "WorkspaceGroup"}),
+    lambda w: w.workspace_group.update(members=[{"value": "41"}]),
+    lambda w: w.workspace_group.update(groups=[{"value": "222"}]),
+    lambda w: w.workspace_group.update(entitlements=[{"value": "allow-cluster-create"}]),
+    lambda w: w.acl.pop(),
+    lambda w: w.acl[-1].update(group_name="unrelated"),
+    lambda w: w.acl[-1]["all_permissions"][0].update(inherited=True),
+    lambda w: w.acl[-1]["all_permissions"][0].update(permission_level="CAN_MANAGE"),
     lambda w: w.warehouse.update(name="different"),
     lambda w: w.acl.append({"service_principal_name": LEFT, "all_permissions": [{"permission_level": "CAN_MANAGE"}]}),
     lambda w: w.principals.pop("42"),

@@ -253,11 +253,10 @@ def _administrative_job(ws, client, registration, profile):
         ) from None
 
 
-def _verified_job(ws, client, registration, profile):
+def _require_operator(ws, client, target):
     from .onboarding import _direct_approval
 
     user = ws.current_user.me()
-    target = registration["suite"].split("/")[1]
     if (
         ws.config.host != client.workspace_url
         or str(ws.get_workspace_id()) != client.workspace_id
@@ -267,8 +266,15 @@ def _verified_job(ws, client, registration, profile):
         or _direct_approval(ws, target, str(user.id), client.workspace_id) is not True
     ):
         raise CliError(
-            "Registration requires the signed-in study owner, workspace administrator and direct kit approver."
+            "Reader setup requires the signed-in study owner, workspace administrator and direct kit approver."
         )
+
+
+def _verified_job(ws, client, registration, profile):
+    from .reader_group import assigned
+
+    target = registration["suite"].split("/")[1]
+    _require_operator(ws, client, target)
     # A manual registration must never occupy the lifecycle controller's only slot.
     name = "cap-studio-reader-register"
     (listed,) = ws.jobs.list(name=name)
@@ -330,6 +336,10 @@ def _verified_job(ws, client, registration, profile):
         group.get(k) for k in ("members", "roles", "groups", "entitlements")
     ):
         raise CliError("The dedicated model group must be empty and isolated before registration.")
+    if not assigned(ws, entry["id"], model_group):
+        raise CliError(
+            "The account group is not assigned to this workspace. Review eval access STUDY_ID --connect-group first."
+        )
     objects = [("groups/" + entry["id"], "roles/group.manager")]
     objects.extend(
         ("servicePrincipals/" + r["application_id"], "roles/servicePrincipal.manager")
