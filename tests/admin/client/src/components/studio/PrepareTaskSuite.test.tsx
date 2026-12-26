@@ -479,6 +479,64 @@ function setupReview() {
   return { onSeal, open };
 }
 
+it('offers reviewed copies of checksum-rejected questions once, without starting another proof', async () => {
+  const rows = Array.from({ length: 7 }, (_, i) => ({
+    ...study.claims_matrix!.rows[0],
+    task_slug: 'q-' + i,
+    required_metrics: ['answer_correct'],
+    gating_reward_rule: 'answer_correct == 1',
+    protected_answer: { question_id: 'item-' + i, answer_type: 'integer' as const, decimals: 0, source_digest: digest },
+    question_digest: 'a'.repeat(64),
+  }));
+  const selected: StudySpecRevision = {
+    ...study,
+    metrics: [{ ...study.metrics![0], name: 'answer_correct' }],
+    claims_matrix: { suite_name: suitePath, rows },
+  };
+  const tasks = rows.map((row, i) => ({
+    ...prepared[0],
+    taskSlug: row.task_slug,
+    stagingId: 'stg-' + String(i + 1).repeat(24),
+  }));
+  const sent = tasks.map((task, i) => ({
+    ...recovered[0],
+    ...task,
+    run: 100 + i,
+    proofId: 'proof-' + 'a'.repeat(20) + '-' + String(i + 1).repeat(32),
+  }));
+  const proof = sent[0],
+    proposedChecksum = 'e'.repeat(64);
+  const response = {
+    ...saved,
+    version: 2,
+    operationId: '9'.repeat(64),
+    corrects: proof,
+    tasks: [{ ...tasks[0], stagingId: 'stg-' + 'e'.repeat(24), taskChecksum: proposedChecksum }],
+  };
+  respond = (path, value) =>
+    path === experience
+      ? {
+          study: selected,
+          operations: [
+            { ...submitted, tasks: sent },
+            { ...saved, version: 1, tasks },
+          ],
+          questionUpdates: [{ proof, proposedChecksum }],
+        }
+      : path === corrections
+        ? { operation: response, replayed: false }
+        : value;
+  await act(async () => {
+    app.rerender(<AgentSetup study={selected} disabled={false} onSeal={vi.fn()} />);
+    await Promise.resolve();
+  });
+  expect(find('studio-update-questions')?.textContent).toBe('Update question files');
+  await click('studio-update-questions', true);
+  expect(posts.map((p) => [p.path, p.body])).toEqual([
+    [corrections, { revision: study.revision_num, proof, proposedChecksum }],
+  ]);
+});
+
 it('keeps the task editor reachable until a protected benchmark is installed, then returns to its reader review', async () => {
   const { onSeal } = setupReview();
   const installed = respond;

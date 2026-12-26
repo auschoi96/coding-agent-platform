@@ -5,10 +5,12 @@ from datetime import timedelta
 from types import SimpleNamespace as NS
 
 import pytest
+from conftest import HARBOR_DIR
 
 import test_pilot_receipt as grader
 import test_study_pilot as measures
 from cap_harbor import known_answer as ka, pilot_receipt as pilot, study_receipts as sr
+from cap_harbor.benchmark_gen import scan_uploaded_task
 from cap_harbor.draft_change import compute_harbor_task_checksum
 from test_gate import Col, Frame
 from test_study_pilot import SPECS, compact, sha, study, trials
@@ -106,12 +108,16 @@ def installed(case):
     case.plan = deepcopy(_READER_PLAN)
     for slug, question in sr.protected_questions(mark(case.matrix)).items():
         path = case.code / "tasks/example" / slug
-        with (path / "task.toml").open("a") as f:
-            f.write(f'''[metadata]
+        task = path / "task.toml"
+        task.write_text(f'''artifacts = ["/app"]
+{task.read_text()}
+[verifier]
+environment_mode = "separate"
+[metadata]
 studio_answer_id = "{question["question_id"]}"
 studio_answer_type = "{question["answer_type"]}"
 studio_answer_decimals = {question["decimals"]}
-studio_answer_source = "{question["source_digest"]}"
+studio_answer_source_digest = "{question["source_digest"]}"
 ''')
         case.checksums[slug] = compute_harbor_task_checksum(path)
     case.suite_digest = case.matrix["sealed_suite_digest"] = sr.pilot_suite_digest(case.checksums.values())
@@ -119,6 +125,18 @@ studio_answer_source = "{question["source_digest"]}"
     case.binding["study_lock_digest"] = reseal(case.row, case.matrix, case.plan)
     case.bind()
     return case
+
+
+@pytest.mark.parametrize("bad", [
+    {"reward": 0, "integrity": 0, "metric.answer_correct": 0},
+    {"reward": 0, "integrity": 1},
+    {"reward": 0, "integrity": 1, "metric.answer_correct": 1},
+])
+def test_incomplete_or_inconsistent_negatives_cannot_certify_a_protected_grader(installed, bad):
+    installed.rewards[("c0", "weak")] = bad
+    with pytest.raises(RuntimeError):
+        ka.main(installed.argv)
+    assert not installed.spark.records
 
 
 def test_grader_only_receipt_checks_the_sealed_reader_pair(installed):
@@ -129,7 +147,22 @@ def test_grader_only_receipt_checks_the_sealed_reader_pair(installed):
     installed.access.assert_not_called()
 
 
-@pytest.mark.parametrize("change", ["id", "type", "decimals", "source", "missing", "lookup", "extra", "ordinary", "roster"])
+@pytest.mark.parametrize("slug", ["c0", "c1"])
+def test_uploaded_answer_digest_does_not_exempt_other_values(installed, slug):
+    template = HARBOR_DIR / "task-template/from-session"
+    task = installed.code / "tasks/example" / slug
+    path = task / "task.toml"
+    raw = path.read_text()
+    hit = "task.toml: potential secret detected (Hex High Entropy String)"
+    assert scan_uploaded_task(task, template, code_dir=HARBOR_DIR) == []
+    path.write_text(raw.replace("studio_answer_source_digest", "studio_answer_source"))
+    assert hit in scan_uploaded_task(task, template, code_dir=HARBOR_DIR)
+    path.write_text(raw + f'other_value = "{sha("unrelated " + slug)}"\n')
+    assert hit in scan_uploaded_task(task, template, code_dir=HARBOR_DIR)
+
+
+@pytest.mark.parametrize("change", ["id", "type", "decimals", "source", "legacy", "both", "missing", "lookup", "extra",
+                                    "ordinary", "roster"])
 def test_task_markers_must_match_before_checksums_can_certify_them(installed, change):
     questions = sr.protected_questions(installed.matrix)
     path = installed.code / "tasks/example/c0/task.toml"
@@ -143,6 +176,8 @@ def test_task_markers_must_match_before_checksums_can_certify_them(installed, ch
             "id": raw.replace("q_0", "q_1"), "type": raw.replace("integer", "number"),
             "decimals": raw.replace("decimals = 0", "decimals = false"),
             "source": raw.replace(sha("0"), sha("1")), "missing": raw.partition("[metadata]")[0],
+            "legacy": raw.replace("studio_answer_source_digest", "studio_answer_source"),
+            "both": raw + f'studio_answer_source = "{sha("0")}"\n',
             "lookup": raw + 'studio_lookup_metric = "other"\n', "extra": raw + 'studio_answer_extra = "other"\n',
         }[change])
     with pytest.raises(ValueError, match="Unverified pilot"):
@@ -154,13 +189,19 @@ def test_protected_receipt_refuses_ordinary_ontology_scope(installed):
     grader.refused_before_grading(installed)
 
 
-def test_metadata_must_still_match_when_controls_finish(installed, monkeypatch):
+@pytest.mark.parametrize("change", ["question", "integrity"])
+def test_metadata_and_control_evidence_must_still_match_when_controls_finish(installed, monkeypatch, change):
     run = ka.run_known_answer_check
 
     def drift(**kwargs):
         report = run(**kwargs)
-        path = installed.code / "tasks/example/c0/task.toml"
-        path.write_text(path.read_text().replace("q_0", "q_1"))
+        if change == "question":
+            path = installed.code / "tasks/example/c0/task.toml"
+            path.write_text(path.read_text().replace("q_0", "q_1"))
+        else:
+            item = next(i for i in report["results"] if i["kind"] == "weak")
+            trial = installed.volume / "_known_answer/_runs" / report["check_id"] / item["run_id"] / "batch/trial"
+            (trial / "verifier/reward.json").write_text(compact({"reward": 0, "integrity": 0, "metric.answer_correct": 0}))
         return report
 
     monkeypatch.setattr(ka, "run_known_answer_check", drift)

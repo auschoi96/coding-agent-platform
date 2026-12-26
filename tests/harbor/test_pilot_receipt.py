@@ -179,7 +179,13 @@ class Fixture:
         (trial / "verifier").mkdir(parents=True)
         (trial / "result.json").write_text(compact({"task_checksum": self.checksums[slug]}))
         reward = self.rewards.get((slug, kind), int(kind == "reference"))
-        if reward is not None:
+        if isinstance(reward, dict):
+            (trial / "verifier/reward.json").write_text(compact(reward))
+        elif any("protected_answer" in r for r in self.matrix["rows"]) and reward is not None:
+            (trial / "verifier/reward.json").write_text(compact({
+                "reward": reward, "integrity": 1, "metric.answer_correct": reward,
+            }))
+        elif reward is not None:
             (trial / "verifier/reward.txt").write_text(str(reward))
         return subprocess.CompletedProcess(cmd, 0, "", "")
 

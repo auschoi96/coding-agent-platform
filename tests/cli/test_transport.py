@@ -3,7 +3,9 @@
 import io
 import json
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Barrier
 from types import SimpleNamespace
 from urllib.parse import urlsplit
 
@@ -314,6 +316,47 @@ def test_refresh_during_read_checks_identity_before_sending_another_study_reques
     service.routes[CONTEXT]["user"] = "someone@example.com"
     with pytest.raises(CliError):
         client.get(STUDIES)
+    assert not any(call.url == APP + STUDIES for call in service.calls)
+
+
+def test_concurrent_gets_verify_refresh_once_then_use_separate_sessions(service, monkeypatch):
+    client = Client("team")
+    service.calls.clear()
+    service.login["Authorization"] = "Bearer refreshed"
+    request = requests.Session.request
+    ready, reading = Barrier(3, timeout=5), Barrier(3, timeout=5)
+    sessions = []
+
+    def observe(session, method, url, **kwargs):
+        if url == APP + STUDIES:
+            assert method == "GET" and not session.trust_env and not kwargs["allow_redirects"]
+            sessions.append(session)
+            reading.wait()
+        return request(session, method, url, **kwargs)
+
+    def read(index):
+        ready.wait()
+        return client.get(STUDIES, {"after": index})
+
+    monkeypatch.setattr(requests.Session, "request", observe)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        assert list(pool.map(read, range(3))) == [service.routes[STUDIES]] * 3
+    assert len(set(sessions)) == 3
+    assert [call.url for call in service.calls[:3]] == [APP + path for path in (BUILD, CONTEXT, VERSION)]
+    assert sorted(call.url for call in service.calls[3:]) == [f"{APP}{STUDIES}?after={i}" for i in range(3)]
+    assert all(call.headers["Authorization"] == service.login["Authorization"] for call in service.calls)
+
+
+@pytest.mark.parametrize("path, field", [(CONTEXT, "user"), (BUILD, "buildId")])
+def test_concurrent_refresh_mismatch_never_reaches_study(service, path, field):
+    client = Client("team")
+    service.login["Authorization"] = "Bearer refreshed"
+    service.routes[path][field] = "changed"
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        checks = [pool.submit(client.get, STUDIES) for _ in range(3)]
+        for check in checks:
+            with pytest.raises(CliError, match="workspace|build changed"):
+                check.result()
     assert not any(call.url == APP + STUDIES for call in service.calls)
 
 

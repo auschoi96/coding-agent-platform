@@ -58,6 +58,7 @@ import {
   studioProofInput,
   studioProofQuery,
   type CheckFailedStudioProof,
+  type InspectStudioProof,
   type FindStudioProof,
   type ProveForStudio,
   type StudioProofInput,
@@ -1003,7 +1004,7 @@ function studioVerdict(summary: ParsedGenerateSummary): ParsedGenerateSummary {
     taskSlug,
     advisories,
     proofPassed,
-    status: ['passed', 'failed_proof', 'failed_lint'].includes(status) ? status : 'unconfirmed',
+    status: ['passed', 'failed_proof', 'failed_lint', 'rejected_integrity'].includes(status) ? status : 'unconfirmed',
     ...(proofErrors.length && { proofErrors }),
     ...(proofPoints && {
       proofPoints: {
@@ -1029,6 +1030,7 @@ export function registerBenchmarks(
   proveForStudio: ProveForStudio;
   findStudioProof: FindStudioProof;
   checkFailedStudioProof: CheckFailedStudioProof;
+  inspectStudioProof: InspectStudioProof;
   unsubmittedForStudio: UnsubmittedForStudio;
 } {
   const ready = PLAIN_CATALOG_RE.test(env.catalog) && env.warehouse !== '';
@@ -1855,8 +1857,12 @@ export function registerBenchmarks(
   const readTaskOutput = async (taskRun: number) =>
     (await call('GET', '/api/2.2/jobs/runs/get-output', { run_id: String(taskRun) })) as Json;
 
-  function failedTaskRunId(run: Json, state: string, result: string | null) {
-    if ((state !== 'TERMINATED' && state !== 'INTERNAL_ERROR') || !failedProofResult(result)) return null;
+  function scopedTaskRunId(run: Json, state: string, result: string | null, includeSuccess = false) {
+    if (
+      !(includeSuccess && state === 'TERMINATED' && result === 'SUCCESS') &&
+      ((state !== 'TERMINATED' && state !== 'INTERNAL_ERROR') || !failedProofResult(result))
+    )
+      return null;
     if (!Array.isArray(run.tasks) || run.tasks.length !== 1 || run.next_page_token) return null;
     // runParams flattens repeated names. An ambiguous binding cannot authorize an edit.
     const parameters = Array.isArray(run.job_parameters) ? run.job_parameters.filter(isObj) : [];
@@ -1899,19 +1905,47 @@ export function registerBenchmarks(
 
   // A failed Job alone could mean infrastructure trouble. Only the current
   // package's own failed prover or lint verdict permits a correction.
-  const checkFailedStudioProof: CheckFailedStudioProof = async (req, receipt) => {
+  const inspectStudioProof: InspectStudioProof = async (req, receipt, includeSuccess = true) => {
     const checked = studioProofQuery.safeParse(receipt);
-    if (!ready || !checked.success || !Number.isSafeInteger(receipt.run) || receipt.run <= 0) return false;
+    if (!ready || !checked.success || !Number.isSafeInteger(receipt.run) || receipt.run <= 0) return 'unconfirmed';
     try {
       const expected = checked.data;
       const { run, state, result } = await readBenchmarkRun(req, String(receipt.run), { expected, purpose: 'correct' });
-      const id = failedTaskRunId(run, state, result);
-      return id !== null && failedOutput(await readTaskOutput(id), expected, state, result);
+      if (ACTIVE_STATES.includes(state)) return 'checking';
+      const id = scopedTaskRunId(run, state, result, includeSuccess);
+      if (id === null) return 'unconfirmed';
+      const output = await readTaskOutput(id);
+      if (result !== 'SUCCESS' && failedOutput(output, expected, state, result)) return 'failed';
+      const { summary, proofIssue } = uploadedProofOutput(output, expected.proofId, expected.taskSlug, state, result);
+      if (!summary || proofIssue) return 'unconfirmed';
+      if (summary.proofPassed) return 'passed';
+      if (result === 'SUCCESS' || summary.status !== 'rejected_integrity') return 'unconfirmed';
+      // A single known diagnostic can identify a compiler issue. Never return
+      // error text to chat or authorize editable changes for a screening failure.
+      const marker =
+        'proof_id=' +
+        expected.proofId +
+        ' task_slug=' +
+        expected.taskSlug +
+        ' status=rejected_integrity proof_passed=False advisories=0';
+      const error =
+        'RuntimeError: benchmark run failed (status=rejected_integrity) for ' +
+        expected.taskSlug +
+        ' (' +
+        expected.proofId +
+        '): presence of tests/verify.sh, tests/run_tests.py triggers the from-session template check ' +
+        '(rename those files if this is a standard hand-built task, or match the from-session template); ' +
+        'task.toml: potential secret detected (Hex High Entropy String)';
+      return typeof output.logs === 'string' && output.logs.trim() === marker && output.error === error
+        ? 'checksum'
+        : 'screened';
     } catch {
       // Missing permissions, stale staging or unavailable evidence cannot unlock a test.
-      return false;
+      return 'unconfirmed';
     }
   };
+  const checkFailedStudioProof: CheckFailedStudioProof = async (req, receipt) =>
+    (await inspectStudioProof(req, receipt, false)) === 'failed';
 
   app.get('/api/cc/benchmarks/runs/:run', (req, res) =>
     send(res, async (): Promise<BenchmarkRunStatusResponse & { studioVerified?: boolean }> => {
@@ -1928,7 +1962,7 @@ export function registerBenchmarks(
       const url = typeof run.run_page_url === 'string' ? run.run_page_url : null;
       // INTERNAL_ERROR can wrap a normal failed wheel task. Only a scoped
       // current package and a matching terminal child can supply evidence.
-      const failedRun = expected && modern ? failedTaskRunId(run, state, result) : null;
+      const failedRun = expected && modern ? scopedTaskRunId(run, state, result) : null;
       let correctable = false;
       const taskRun = failedRun ?? outputTaskRunId(run, state, result);
 
@@ -2312,5 +2346,5 @@ export function registerBenchmarks(
       });
     })
   );
-  return { proveForStudio, findStudioProof, checkFailedStudioProof, unsubmittedForStudio };
+  return { proveForStudio, findStudioProof, checkFailedStudioProof, inspectStudioProof, unsubmittedForStudio };
 }

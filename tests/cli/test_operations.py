@@ -3,6 +3,7 @@
 import argparse
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+from threading import Barrier, Event, Lock, current_thread
 from types import SimpleNamespace
 
 import pytest
@@ -136,6 +137,31 @@ class App:
         if url.endswith("cancel"):
             return {"operation": op(1, "prepare", "cancelled", [])}
         raise AssertionError(url)
+
+
+def test_prepare_offers_only_reviewed_checksum_corrections_and_stops_before_proof(monkeypatch):
+    proofs = [ref(i, proof=True) for i in range(1, 3)]
+    app = App(op(2, "prove", "submitted", proofs), op(1, "prepare", "ready", [ref(1), ref(2)]))
+    updates = [{"proof": p, "proposedChecksum": ref(i, copy=True)["taskChecksum"]} for i, p in enumerate(proofs, 1)]
+    app.log["questionUpdates"] = updates
+    with pytest.raises(CliError):
+        prepare(SimpleNamespace(**PARAMS), app)
+    for row in app.log["study"]["claims_matrix"]["rows"]:
+        row["protected_answer"] = {"question_id": row["task_slug"]}
+    progress, wait, advice = follow_proofs(app, app.log, "sample", set())
+    assert wait is None and "eval prepare sample" in advice and progress["submitted"] == 2
+    altered = {**updates[1], "proof": {**updates[1]["proof"], "run": 1}}
+    app.log["questionUpdates"] = [updates[0], altered]
+    with pytest.raises(CliError):
+        prepare(SimpleNamespace(**PARAMS), app)
+    app.log["questionUpdates"] = updates
+    preview = prepare(SimpleNamespace(**{**PARAMS, "preview": True}), app)
+    assert preview["state"] == "review" and not app.posts
+    monkeypatch.setattr("builtins.input", lambda: "update 2 cases")
+    assert prepare(SimpleNamespace(**PARAMS), app)["next"] == "eval prove sample"
+    assert [r[:2] for r in app.posts] == [
+        ("/api/cc/studies/sample/corrections", {"revision": 3, **update}) for update in updates
+    ]
 
 
 def test_close_after_five_then_resume_only_outstanding(monkeypatch):
@@ -594,6 +620,124 @@ def test_pending_upload_can_only_be_recovered_by_its_recorded_id(monkeypatch):
     }
 
 
+def test_proof_reviews_overlap_in_threes_before_one_ordered_confirmation(monkeypatch):
+    groups = [op(i, "prepare", "ready", [ref(n) for n in range(i, 15, 2)]) for i in (1, 2)]
+    app = App(*groups)
+    selected = [ref(n) for n in (6, 3, 5, 1, 7, 2, 4)]
+    names = [task["taskSlug"] for task in selected]
+    owner = {t["taskSlug"]: group["operationId"] for group in groups for t in group["tasks"]}
+    caller = current_thread()
+    lock, first_three, second_done = Lock(), Barrier(3, timeout=5), Event()
+    active, finished = set(), []
+
+    def get(path, params=None):
+        item = App.get(app, path, params)
+        if "/tasks/" not in path:
+            return item
+        name = item["taskSlug"]
+        assert path == f"/api/cc/studies/sample/operations/{owner[name]}/tasks/{name}"
+        with lock:
+            active.add(name)
+            assert len(active) <= 3
+        if name in names[:3]:
+            first_three.wait()
+        if name == names[0]:
+            assert second_done.wait(5)
+        with lock:
+            finished.append(name)
+            active.remove(name)
+        if name == names[1]:
+            second_done.set()
+        return item
+
+    def confirm():
+        assert current_thread() is caller and not active and not app.posts
+        assert sorted(finished) == sorted(names) and finished.index(names[1]) < finished.index(names[0])
+        return "prove 7 cases"
+
+    def post(*args, **kwargs):
+        assert current_thread() is caller and not active
+        return App.post(app, *args, **kwargs)
+
+    app.get, app.post = get, post
+    monkeypatch.setattr("builtins.input", confirm)
+    prove(SimpleNamespace(**{**PARAMS, "only": names}), app)
+    [(_, body, _)] = app.posts
+    assert body["command"] == {"kind": "prove", "tasks": selected}
+
+
+@pytest.mark.parametrize("invalid", [
+    {"studyId": "other"}, {"expectedRevision": 4}, {"taskSlug": NAMES[1]},
+    {"files": []}, {"unobservable": True},
+])
+def test_first_invalid_review_stops_before_confirmation_or_more_reads(invalid, monkeypatch):
+    app = App(op(1, "prepare", "ready", [ref(n) for n in range(1, 15)]))
+    reviewed = []
+
+    def get(path, params=None):
+        item = App.get(app, path, params)
+        if "/tasks/" in path:
+            reviewed.append(item["taskSlug"])
+            if item["taskSlug"] == NAMES[0]:
+                item.update(invalid)
+        return item
+
+    app.get = get
+    monkeypatch.setattr("builtins.input", lambda: pytest.fail("unexpected confirmation"))
+    with pytest.raises(CliError, match="changed|observable"):
+        prove(parse("prove", "sample"), app)
+    assert NAMES[0] in reviewed and set(reviewed) <= set(NAMES[:3]) and not app.posts
+
+
+def test_case_listing_keeps_study_order_and_limits_selected_reads():
+    proofs = [ref(n, proof=True) for n in (5, 4, 2)]
+    app = App(op(2, "prove", "submitted", proofs), op(1, "prepare", "ready", [ref(n) for n in (5, 4, 2)]))
+    checked = []
+
+    def get(path, params=None):
+        if "/runs/" in path:
+            checked.append(params["taskSlug"])
+        return App.get(app, path, params)
+
+    app.get = get
+    rows = cases(parse("cases", "sample"), app)["cases"]
+    assert [row["case"] for row in rows] == NAMES
+    assert [row["proof"]["run"] for row in rows if "proof" in row] == [p["run"] for p in reversed(proofs)]
+    checked.clear()
+    [selected] = cases(parse("cases", "sample", "--case", NAMES[3]), app)["cases"]
+    assert checked == [NAMES[3]] and selected["files"] and not app.posts
+
+
+def test_watch_uses_receipt_order_and_caches_only_verified_predecessors():
+    proofs = [ref(n, proof=True) for n in (4, 1, 3, 2, 5, 6)]
+    app = App(op(2, "prove", "submitted", proofs), op(1, "prepare", "ready", [ref(n) for n in range(1, 7)]))
+    cached = tuple(sorted(proofs[1].items()))
+    old = tuple(sorted(ref(4, copy=True, proof=True).items()))
+    cache = {cached, old}
+    gate, later_done, checked = Barrier(3, timeout=5), Event(), []
+    app.success = True
+
+    def get(path, params):
+        row = App.get(app, path, params)
+        name = params["taskSlug"]
+        checked.append(name)
+        if name in (NAMES[3], NAMES[2], NAMES[1]):
+            gate.wait()
+        if name == NAMES[2]:
+            assert later_done.wait(5)
+            return row  # terminal, but no verified receipt
+        if name == NAMES[1]:
+            later_done.set()
+        return {**row, "studioVerified": True}
+
+    app.get = get
+    progress, waiting, message = follow_proofs(app, app.log, "sample", cache)
+    assert progress == {"submitted": 6, "verified": 2} and not waiting
+    assert NAMES[2] in message and "unconfirmed" in message
+    assert NAMES[0] not in checked and NAMES[5] not in checked and not app.posts
+    assert cache == {cached, old, tuple(sorted(proofs[0].items()))}
+
+
 def test_live_progress_waits_for_scoped_proofs_and_does_not_repoll_settled_jobs():
     app = App(
         op(2, "prove", "submitted", [ref(i, proof=True) for i in (1, 2)]),
@@ -604,7 +748,7 @@ def test_live_progress_waits_for_scoped_proofs_and_does_not_repoll_settled_jobs(
     def get(path, params):
         requests.append(path)
         ret = App.get(app, path, params)
-        if len(requests) == 2:
+        if params["taskSlug"] == NAMES[1] and requests.count(path) == 1:
             return {"job": "generate", "run": ret["run"], "state": "RUNNING"}
         return {**ret, "studioVerified": True}
 

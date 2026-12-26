@@ -32,7 +32,7 @@ def incomplete_required_grading(rewards: Mapping[str, Any]) -> bool:
 
 
 def complete_studio_control(
-    row: Mapping[str, Any], *, require_evidence: bool = False, reference: bool = False,
+    row: Mapping[str, Any], *, require_evidence: bool = False, reference: bool = False, protected: bool = False,
 ) -> bool:
     """Validate observation controls before publishing reusable trial or calibration evidence.
 
@@ -43,6 +43,11 @@ def complete_studio_control(
     """
     if "studio_incomplete" in row:
         return False
+    if protected:
+        # A zero from a failed verifier is not a successfully rejected answer.
+        return (not require_evidence and set(row) == {"reward", "integrity", "metric.answer_correct"}
+                and all(type(v) in (int, float) and v in (0, 1) for v in row.values())
+                and row["integrity"] == 1 and row["reward"] == row["metric.answer_correct"])
     absent = [k.removeprefix("missing_observation.") for k in row if k.startswith("missing_observation.")]
     if not require_evidence and not absent and "required_failures" not in row:
         return True  # Earlier verifiers have no observation protocol.

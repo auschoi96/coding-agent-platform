@@ -177,6 +177,7 @@ export interface ValidatedChatRequest {
 }
 
 export interface AssistantRouteDeps {
+  verificationContext?: (req: Request, id: string, revision: number) => Promise<string>;
   installedSuites?: typeof import('../tasks-staging').listBenchmarkSuitesAndTasks;
   readReviewedSuite?: typeof readReviewedSuite;
   discoverAssets?: typeof discoverStudioAssets;
@@ -495,7 +496,7 @@ export function buildAssistantSystemPrompt(
 
 const READER_GUIDANCE = [
   'When comparing original and modeled data, flag the need for two isolated readers up front. Continue the design while registration is pending. Explain readers.state and readers.issue from the saved study. Distinguish missing registration, missing permission and unverified access.',
-  'For this comparison, explain how to prepare a request after saving the design. If registration is missing on an unsealed study, offer /readers in terminal Studio or ' +
+  'For this comparison, explain how to prepare a request after saving the design. Include /readers in terminal Studio even when describing the app button. If registration is missing on an unsealed study, offer /readers in terminal Studio or ' +
     readerRequestCommand() +
     ' to inspect the exact two existing reader identities and prepare a private proposal for a human operator. The app also offers Download access request for an admin. Neither path activates access. Never choose identities, request IDs, tables, answers or credentials in chat, or grant permissions. If registration is missing after sealing, ask the operator to check the original pair.',
   'Explain readers.modelPolicy in plain language when supplied. For the selected kit model, enabled means configuration only. It cannot verify that the dedicated account group exists or that readers have effective permissions. The value not_enabled means disabled or not configured for readers. The value unverified means Studio could not check the policy. For a model issue ask the operator to check the opt-in, publication, dedicated group and kill switch. Never bypass a kill switch.',
@@ -1334,6 +1335,27 @@ export function registerAssistantRoutes(
       ]
         .join(' ')
         .slice(0, 4096);
+      const asksVerification =
+        studio &&
+        studio !== 'new' &&
+        !taskDraft &&
+        !attached &&
+        !draftContext &&
+        /\b(?:verif(?:y|ied|ying|ication)|proofs?|failure|failed|stuck|stopped|paused|blocked|resume)\b/i.test(
+          validated.value.message
+        );
+      if (asksVerification && deps.verificationContext) {
+        const evidence = await deps
+          .verificationContext(req, studio.studyId, studio.revision)
+          .catch(
+            () =>
+              'Verification could not be checked. Use eval status for the current run. Do not guess the cause or recommend another launch.'
+          );
+        if (evidence)
+          userPrompt +=
+            '\n\nCurrent verified Studio activity. Use this for questions about progress. Give the actionable next step, including the terminal command. Do not ask the customer to lock a measurement before verification.\n' +
+            evidence;
+      }
       const discover =
         studio &&
         !taskDraft &&

@@ -17,6 +17,7 @@ import {
   nextApprovedCases,
   proofSelection,
   reviewTask,
+  saveCaseCorrection,
   startBackgroundPreparation,
   startOperation,
   studioApi,
@@ -30,12 +31,18 @@ import { validateStep7ArmsPlanClient } from '@/lib/studies';
 import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
 import {
   canResumeStudioDraft,
+  sameStudioProof,
   type StudioExperienceResponse,
   type StudioFailureCategory,
   type StudioOperation,
   type StudioTaskReference,
 } from '../../../../shared/studio-operations';
-import { studyTaskDraftMetrics, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
+import {
+  protectedQuestions,
+  studyTaskDraftMetrics,
+  type StudyArmsPlan,
+  type StudySpecRevision,
+} from '../../../../shared/study-types';
 import { installedStudyTasks } from '../../../../shared/installed-study';
 import { OntologyDomainField } from './Step7ArmsEditor';
 import { StudioTaskAdoption, recoverInstallation } from './StudioTaskAdoption';
@@ -768,6 +775,54 @@ function Preparation({
         onFresh={() => setStartFresh(true)}
         onReuse={(refs) => void command(undefined, undefined, remaining, refs)}
       />
+    );
+  }
+  const updates = data.questionUpdates;
+  if (updates?.length && !working) {
+    if (
+      !protectedQuestions(study.claims_matrix) ||
+      new Set(updates.map((u) => u.proof.taskSlug)).size !== updates.length ||
+      !updates.every(({ proof, proposedChecksum }) => {
+        const latest = submitted.get(proof.taskSlug);
+        return (
+          latest &&
+          names.includes(proof.taskSlug) &&
+          sameStudioProof(proof, latest) &&
+          /^[a-f0-9]{64}$/.test(proposedChecksum) &&
+          proof.taskChecksum !== proposedChecksum
+        );
+      })
+    )
+      return <p role="alert">The saved question files changed. Reopen this study to check them.</p>;
+    return (
+      <div className="space-y-2 text-sm">
+        <p>
+          File screening stopped these cases before verification because Studio mislabeled the public source checksum.
+        </p>
+        <p className="break-words">{updates.map((u) => u.proof.taskSlug).join(', ')}</p>
+        <p>
+          Save copies with the corrected checksum label. The questions, checks and original files stay intact. Review
+          verification separately. This step uses no model or Sandbox.
+        </p>
+        {notice && <p role="alert">{notice}</p>}
+        <Button
+          type="button"
+          data-testid="studio-update-questions"
+          disabled={disabled || loading}
+          onClick={() =>
+            void submit(async () => {
+              let last: StudioOperation | null = null;
+              const controller = new AbortController();
+              for (const { proof, proposedChecksum } of updates) {
+                last = await saveCaseCorrection(study, proof, { proposedChecksum }, controller.signal);
+              }
+              return last;
+            }, 'Check the saved copies before continuing. Only outstanding files need an update.')
+          }
+        >
+          Update question files
+        </Button>
+      </div>
     );
   }
   if (!pending.length && !working && !refreshNames) {

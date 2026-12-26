@@ -168,6 +168,8 @@ export interface StudioExperienceResponse {
   /** Exact current packages requested earlier with no possible proof dispatch. Hints only. */
   resumableProofs?: StudioTaskReference[];
   refreshTaskNames?: true;
+  /** Exact rejected packages only. Copies still need a new, separately approved proof. */
+  questionUpdates?: { proof: StudioProofReference; proposedChecksum: string }[];
   study: StudySpecRevision;
   operations: StudioOperation[];
   pendingRuns: number[];

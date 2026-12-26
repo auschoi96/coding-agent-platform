@@ -156,7 +156,7 @@ def _installed(a, report=None, *, questions=None):
             _require(question and not any(k.startswith("studio_lookup_") for k in metadata)
                      and type(markers.get("studio_answer_decimals")) is int and markers == {
                          "studio_answer_id": question["question_id"], "studio_answer_type": question["answer_type"],
-                         "studio_answer_decimals": question["decimals"], "studio_answer_source": question["source_digest"],
+                         "studio_answer_decimals": question["decimals"], "studio_answer_source_digest": question["source_digest"],
                      })
         else:
             _require(not markers)
@@ -172,6 +172,7 @@ def _installed(a, report=None, *, questions=None):
                      and item["task"] == slug and item["kind"] == case.kind
                      and item["expected"] == case.expected and item["agent"] == case.agent
                      and item.get("studio_observations", False) is observations
+                     and item.get("protected_question", False) is bool(questions)
                      and type(item["reward"]) in (float, int) and 0 <= item["reward"] <= 1)
             directory = Path(a.volume) / "_known_answer" / "_runs" / report["check_id"] / item["run_id"]
             result, = directory.glob("*/*/result.json")

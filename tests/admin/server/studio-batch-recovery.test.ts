@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { expect, it, vi } from 'vitest';
 import type { DraftStudioTask } from '@app/server/assistant/routes';
 import { compileStudyDesign } from '@app/server/assistant/study-design';
+import { questionDigest } from '@app/server/assistant/question-contract';
 import { compileStudyTaskFiles } from '@app/server/assistant/study-task-files';
 import { stagingUserHashOf } from '@app/server/skills-staging';
 import { computeValueCardDigest } from '@app/server/studies';
@@ -119,6 +120,7 @@ async function setup(cases = slugs) {
   f.deps.saveCopy = deps.saveCopy;
   f.deps.prepareCorrection = deps.prepareCorrection;
   f.deps.checkFailedStudioProof = checkFailedStudioProof;
+  f.deps.refreshQuestion = deps.refreshQuestion;
 
   // Re-register routes so the next request cannot depend on the prior handler's active operations.
   const post = (input: ReturnType<typeof select>) => f.register()('operations', input, checkpoint);
@@ -970,6 +972,108 @@ it('rejects a changed batch receipt, criteria or intent order even with a recomp
   expect((await f.view()).operations).toEqual([saved]);
   expect(f.drafted()).toEqual(names);
   expect(f.submitProof).not.toHaveBeenCalled();
+});
+
+it('recovers only the rejected checksum label through the journal, then proves the new package once', async () => {
+  const names = slugs.slice(0, 7);
+  const f = await setup(names);
+  const design = compileStudyDesign(
+    {
+      mode: 'compare',
+      harness: 'codex',
+      attempts: 1,
+      execution: { kind: 'data', verification: 'live_workspace' },
+      evidence: 'Selected questions',
+      checks: [
+        {
+          name: 'answer_correct',
+          description: 'The controlled value matches.',
+          required: true,
+          verify: 'Match the independent answer.',
+          fail: 'Wrong amount.',
+        },
+      ],
+      tasks: names.map((slug, i) => ({
+        slug,
+        work: 'Business question',
+        goal: 'What was the total in week ' + (i + 1) + '?',
+        checks: ['answer_correct'],
+      })),
+    },
+    { example_ids: [], subject_ref: 'Compare the two catalogs.' }
+  );
+  for (const row of design.claims_matrix.rows) {
+    row.protected_answer = {
+      question_id: row.task_slug,
+      answer_type: 'integer',
+      decimals: 0,
+      source_digest: digest(row.task_slug),
+    };
+    row.question_digest = questionDigest(row.prompt_goal, row.protected_answer);
+  }
+  const sql = f.deps.oboRunSql!;
+  f.deps.oboRunSql = async (...args) => {
+    const rows = await sql(...args);
+    for (const row of rows)
+      if (row.length === STUDY_SPECS_EXPLICIT_COLUMNS.length) {
+        row[7] = JSON.stringify(design.purpose_brief);
+        row[8] = JSON.stringify(design.value_card);
+        row[9] = computeValueCardDigest(design.value_card);
+        row[12] = JSON.stringify(design.metrics);
+        row[13] = JSON.stringify({ ...design.claims_matrix, suite_name: f.state.suite });
+      }
+    return rows;
+  };
+  const { study } = await f.view();
+  const taskSlug = names[0],
+    stagingId = generateTaskStagingId();
+  const compiled = compileStudyTaskFiles(study, taskSlug, null);
+  const expected = packageFiles(compiled).taskChecksum;
+  const metadata = compiled.files.find((t) => t.path === 'task.toml')!;
+  metadata.content = metadata.content.replace('studio_answer_source_digest = ', 'studio_answer_source = ');
+  const { files, taskChecksum } = packageFiles(compiled);
+  const original = { taskSlug, stagingId, taskChecksum };
+  f.execute.mockImplementationOnce(async ({ emit }) => {
+    await emit({ phase: 'preparing', taskSlug });
+    await emit({ phase: 'staging', ...original });
+    for (const { relPath, bytes } of files) f.staged.set(savedPath(stagingId, relPath), bytes);
+    await emit({ phase: 'ready', ...original });
+    return { status: 'ready', tasks: [original] };
+  });
+  const first = await f.step(select([taskSlug]));
+  f.submitProof.mockRejectedValueOnce(new Error('Reply lost after submission'));
+  const request = await f.register()('operations', prove(first.tasks));
+  expect(request.body.operation.status).toBe('reconcile');
+  const remote = { taskSlug, proofId: 'proof-' + 'c'.repeat(20) + '-' + 'f'.repeat(32), run: 987 };
+  f.findStudioProof.mockResolvedValue(remote);
+  const proof = { ...original, ...remote };
+  const before = f.files.size;
+  const update = { proof, proposedChecksum: expected };
+  const save = (extra: Record<string, unknown> = {}) =>
+    f.register()('corrections', { revision: study.revision_num, ...update, ...extra });
+  f.deps.inspectStudioProof = vi.fn().mockResolvedValue('screened');
+  expect((await f.view()).questionUpdates).toBeUndefined();
+  expect((await save()).code).toBe(409);
+  f.deps.inspectStudioProof = vi.fn().mockResolvedValue('checksum');
+  expect((await f.view()).questionUpdates).toEqual([update]);
+  expect(f.files.size).toBe(before);
+  expect((await save({ edits: [] })).code).toBe(400);
+  expect((await save({ proposedChecksum: taskChecksum })).code).toBe(422);
+  expect(f.put).not.toHaveBeenCalled();
+  const result = await save();
+  expect(result.code).toBe(200);
+  f.findStudioProof.mockResolvedValue(null);
+  expect((await f.view()).operations[1].tasks).toEqual([proof]);
+  const copy = result.body.operation.tasks[0];
+  expect(copy.taskChecksum).toBe(expected);
+  expect(copy.stagingId).not.toBe(stagingId);
+  expect(f.staged.get(savedPath(stagingId, 'task.toml'))?.toString()).toBe(metadata.content);
+  expect((await save()).body.replayed).toBe(true);
+  expect((await f.view()).questionUpdates).toBeUndefined();
+  expect(f.submitProof).toHaveBeenCalledTimes(1);
+  expect((await f.register()('operations', prove([copy]))).body.operation.status).toBe('submitted');
+  expect(f.submitProof).toHaveBeenCalledTimes(2);
+  expect(f.draft).not.toHaveBeenCalled();
 });
 
 async function savedCases(names = slugs.slice(0, 2)) {

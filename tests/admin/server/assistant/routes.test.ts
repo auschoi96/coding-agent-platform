@@ -1321,8 +1321,12 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
     const history: string[] = [];
     let restricted = false;
     let reads = 0;
+    const activity = vi.fn((_req: unknown, id: string, revision: number) =>
+      Promise.resolve('Reviewed verification for ' + id + ' revision ' + revision)
+    );
     const app = makeTestApp(
       {
+        verificationContext: activity,
         getOboToken: () => Promise.resolve('synthetic'),
         loadPrices: () => Promise.resolve({}),
         readDenylistObo: () => Promise.resolve(restricted ? ['Finance manual'] : []),
@@ -1363,6 +1367,14 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
     expect(answer).toContain('Count line months.');
     expect(answer).toContain('Count distinct people.');
     expect(answer).not.toContain('Another case.');
+    expect(activity).not.toHaveBeenCalled();
+    expect(await ask('Why did verification stop? Can I continue?')).toContain(
+      'Reviewed verification for reports revision 3'
+    );
+    activity.mockRejectedValueOnce(new Error('private activity diagnostic'));
+    const unknown = await ask('Is proof blocked?');
+    expect(unknown).toContain('Verification could not be checked');
+    expect(unknown).not.toContain('private activity diagnostic');
     expect(await ask('Explain case 11-finance-rate')).toContain('Finance manual');
     expect(await ask('Explain the rate case.')).not.toContain('Finance manual');
     expect(await ask('Explain case 11-finance-rate or 12-team-rate')).not.toContain('Finance manual');
@@ -1373,7 +1385,8 @@ describe('POST /api/cc/assistant/chat (SSE streaming, subagent usage, guardrails
     expect(await ask('Explain case 11-finance-rate', 2)).not.toContain('Finance manual');
     restricted = true;
     expect(await ask('Explain case 11-finance-rate')).not.toContain('Finance manual');
-    expect(history).toHaveLength(8);
+    expect(history).toHaveLength(10);
+    expect(history.join('')).not.toContain('Reviewed verification for reports');
     expect(history.join('')).not.toContain('Finance manual');
   });
 

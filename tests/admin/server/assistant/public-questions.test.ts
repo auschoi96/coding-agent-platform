@@ -5,6 +5,8 @@ import { compileStudyTaskFiles, validateReusableDraft } from '@app/server/assist
 import { computeValueCardDigest, validateClaimsMatrix } from '@app/server/studies';
 import { installedQuestionDigest, questionDigest } from '@app/server/assistant/question-contract';
 import { sha256Hex } from '@app/server/input-edits';
+import { questionUpdate } from '@app/server/studio-preparation';
+import { normalizeUploadedTaskFiles } from '@app/server/tasks-staging';
 import { installedStudyTasks, reviewedTaskDigest } from '@app/shared/installed-study';
 import { plannedMetrics } from '@app/shared/studio-metrics';
 import type { BenchmarkSuitesResponse } from '@app/shared/benchmark-types';
@@ -30,7 +32,7 @@ const source = questionSet.parse({
       question_id: 'item-' + (i + 1),
       answer_type: kind,
       decimals: i === 0 ? 2 : 0,
-      source_digest: String(i + 1).repeat(64),
+      source_digest: sha256Hex('public-source-' + i),
     },
   })),
 });
@@ -181,13 +183,43 @@ describe('public question selection', () => {
       expect(reviewedTaskDigest(matrix, data)).toBeNull();
     }
   });
+  it('offers a fresh copy only for an exact previous compiler output, keeping the saved source binding', () => {
+    const study = design();
+    for (const row of study.claims_matrix!.rows) {
+      const { files } = compileStudyTaskFiles(study, row.task_slug, null);
+      const prior = files.map(({ path, content }) => ({
+        path,
+        content:
+          path === 'task.toml' ? content.replace('studio_answer_source_digest = ', 'studio_answer_source = ') : content,
+      }));
+      const checksum = (items: typeof files) =>
+        normalizeUploadedTaskFiles(items.map((f) => ({ path: f.path, bytes: Buffer.from(f.content) }))).taskChecksum;
+      const ref = { taskSlug: row.task_slug, stagingId: 'stg-' + 'a'.repeat(24), taskChecksum: checksum(prior) };
+      expect(questionUpdate(study, ref)).toMatchObject({
+        ...ref,
+        files,
+        replacement: { proposedChecksum: checksum(files) },
+      });
+      expect(questionUpdate(study, { ...ref, taskChecksum: checksum(files) })).toBeNull();
+      expect(
+        installedQuestionDigest(
+          prior.find((f) => f.path === 'task.toml')!.content,
+          sha256Hex(prior.find((f) => f.path === 'instruction.md')!.content)
+        )
+      ).toBeNull();
+      prior.find((f) => f.path === 'instruction.md')!.content += ' altered';
+      expect(questionUpdate(study, { ...ref, taskChecksum: checksum(prior) })).toBeNull();
+    }
+  });
   it('compiles exactly the fixed contract for each scalar and refuses altered copies', () => {
     const study = design();
     for (const row of study.claims_matrix!.rows) {
       const compiled = compileStudyTaskFiles(study, row.task_slug, { tests: 'untrusted' }, []);
       validateReusableDraft(study, compiled, []);
       const files = new Map(compiled.files.map((f) => [f.path, f.content]));
-      expect(files.get('task.toml')).toContain('studio_answer_source = "' + row.protected_answer!.source_digest + '"');
+      expect(files.get('task.toml')).toContain(
+        'studio_answer_source_digest = "' + row.protected_answer!.source_digest + '"'
+      );
       expect(files.get('instruction.md')).toContain(row.prompt_goal);
       expect(files.get('environment/base/query.py')).toContain('WorkspaceClient()');
       expect(JSON.stringify(compiled)).not.toContain('untrusted');

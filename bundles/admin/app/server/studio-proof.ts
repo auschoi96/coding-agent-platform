@@ -16,6 +16,12 @@ export const adoptionProofQuery = staged.strict();
 export type StudioProofInput = z.infer<typeof studioProofInput>;
 export type StudioProofReceipt = { run: number; proofId: string; taskSlug: string };
 export type CheckFailedStudioProof = (req: Request, receipt: StudioProofReference) => Promise<boolean>;
+export type StudioProofState = 'checking' | 'passed' | 'failed' | 'screened' | 'checksum' | 'unconfirmed';
+export type InspectStudioProof = (
+  req: Request,
+  receipt: StudioProofReference,
+  includeSuccess?: boolean
+) => Promise<StudioProofState>;
 export type UnsubmittedForStudio = (req: Request, task: StudioTaskReference) => Promise<boolean>;
 export type FindStudioProof = (req: Request, task: StudioProofInput) => Promise<StudioProofReceipt | null>;
 export type ProveForStudio = (req: Request, task: StudioProofInput) => Promise<StudioProofReceipt>;

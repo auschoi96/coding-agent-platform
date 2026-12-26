@@ -48,7 +48,7 @@ import {
   slugsOf,
   StudioJournal,
 } from './studio-journal';
-import { isLegacyStudioTask } from './studio-preparation';
+import { isLegacyStudioTask, questionUpdate } from './studio-preparation';
 import {
   type listBenchmarkSuitesAndTasks,
   makeDefaultTaskVolumePutter,
@@ -98,6 +98,8 @@ export interface StudioOperationsDeps {
     edits: StudioDraftPreview['files']
   ) => Promise<StudioDraftPreview | null>;
   checkFailedStudioProof?: import('./studio-proof').CheckFailedStudioProof;
+  inspectStudioProof?: import('./studio-proof').InspectStudioProof;
+  refreshQuestion?: (context: AuthorizedStudy, ref: StudioTaskReference) => Promise<StudioDraftPreview | null>;
   findStudioProof?: import('./studio-proof').FindStudioProof;
   unsubmittedForStudio?: import('./studio-proof').UnsubmittedForStudio;
   execute: (context: StudioOperationContext) => Promise<StudioOperationResult>;
@@ -120,14 +122,21 @@ const copyRequest = z.strictObject({
   taskChecksum: z.string().regex(SHA256_RE),
   proposedChecksum: z.string().regex(SHA256_RE),
 });
-const correctionRequest = z.strictObject({
-  revision: z.int().positive(),
-  proof: proofReference,
-  edits: z
-    .array(z.strictObject({ path: z.string().min(1).max(160), content: z.string().max(16000) }))
-    .min(1)
-    .max(14),
-});
+const correctionRequest = z.union([
+  z.strictObject({
+    revision: z.int().positive(),
+    proof: proofReference,
+    edits: z
+      .array(z.strictObject({ path: z.string().min(1).max(160), content: z.string().max(16000) }))
+      .min(1)
+      .max(14),
+  }),
+  z.strictObject({
+    revision: z.int().positive(),
+    proof: proofReference,
+    proposedChecksum: z.string().regex(SHA256_RE),
+  }),
+]);
 const stale = () => new JournalError(409, 'The study changed. Refresh and review the current version.');
 const conflict = () => new JournalError(409, 'The activity changed. Check its progress before continuing.');
 class OwnerRequired extends JournalError {}
@@ -265,8 +274,7 @@ export function registerStudioOperations(
     return legacy;
   }
 
-  async function authorize(req: Request, revision?: number): Promise<AuthorizedJournal> {
-    const id = String(req.params.id);
+  async function authorize(req: Request, revision?: number, id = String(req.params.id)): Promise<AuthorizedJournal> {
     if (!STUDY_ID_RE.test(id)) throw new JournalError(400, 'Invalid study.');
     if (!PLAIN_CATALOG_RE.test(env.catalog) || !env.warehouse)
       throw new JournalError(503, 'Study storage is unavailable.');
@@ -347,9 +355,126 @@ export function registerStudioOperations(
   // The journal is a restart hint, never the authority for a failed proof.
   // Require an exact Job result and recompile the caller's original package.
   async function failedSource(ctx: AuthorizedStudy, proof: StudioProofReference) {
+    if (protectedQuestions(ctx.study.claims_matrix)) {
+      // inspectStudioProof checks the signed-in owner, exact staged bytes,
+      // original Job, terminal failure and sole checksum diagnostic.
+      const update = await deps.refreshQuestion?.(ctx, proof);
+      if (
+        !update?.replacement ||
+        !sameStudioTask(update, proof) ||
+        (await deps.inspectStudioProof?.(ctx.req, proof)) !== 'checksum'
+      )
+        throw conflict();
+      return update;
+    }
     if (!deps.preview || !(await deps.checkFailedStudioProof?.(ctx.req, proof)))
       throw new JournalError(409, 'I couldn’t confirm a failed verification for these files. Check the original run.');
     return currentPackage(ctx, proof);
+  }
+
+  // Only the latest submitted package for each case can be repaired. Ordinary
+  // studies never need extra Jobs reads when opening or polling the page.
+  function currentProofs(journal: StudioJournal, operations: StudioExperienceResponse['operations']) {
+    const submitted = new Map<string, StudioProofReference>();
+    for (const op of operations) {
+      if (op.command !== 'prove') continue;
+      for (const ref of op.tasks) if ('run' in ref && !submitted.has(ref.taskSlug)) submitted.set(ref.taskSlug, ref);
+    }
+    return journal.previousTasks().flatMap((task) => {
+      const proof = submitted.get(task.taskSlug);
+      return proof && sameStudioTask(task, proof) ? [proof] : [];
+    });
+  }
+
+  function priorQuestion(study: StudySpecRevision, proof: StudioProofReference) {
+    try {
+      return questionUpdate(study, proof)?.replacement?.proposedChecksum;
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function availableUpdates(
+    { req, journal, study }: AuthorizedJournal,
+    operations: StudioExperienceResponse['operations']
+  ) {
+    if (!deps.inspectStudioProof || !deps.refreshQuestion || !protectedQuestions(study.claims_matrix)) return [];
+    const candidates = currentProofs(journal, operations).flatMap((proof) => {
+      const proposedChecksum = priorQuestion(study, proof);
+      return proposedChecksum && (journal.correctionSource(proof) || journal.lostDispatch(proof))
+        ? [{ proof, proposedChecksum }]
+        : [];
+    });
+    const verified = await mapWithConcurrency(
+      candidates,
+      3,
+      async ({ proof }) => (await deps.inspectStudioProof?.(req, proof)) === 'checksum'
+    );
+    return candidates.filter((_, i) => verified[i]);
+  }
+
+  // A setup step is not evidence of what happened to a verification Job.
+  // Give the conversation only fixed guidance and counts, never run output.
+  async function verificationContext(req: Request, id: string, revision: number) {
+    const context = await authorize(req, revision, id);
+    const { study, journal, checkCurrent } = context;
+    if (study.status !== 'card_locked' || !deps.inspectStudioProof) return '';
+    const reconciled = await reconcileDispatches(context, false);
+    const proofs = currentProofs(journal, reconciled);
+    if (!proofs.length && reconciled[0]?.corrects && reconciled[0].status === 'ready')
+      return (
+        'Corrected copies are saved. Review eval prove ' +
+        id +
+        ' to verify them. Earlier results belong to the originals.'
+      );
+    if (!proofs.length)
+      return 'Criteria are locked. No verification receipt matches the current packages. Inspect eval cases before requesting verification.';
+    if (proofs.length > 25)
+      return 'Check the current verification batch with eval status. Do not infer a result from the saved step.';
+    const states = await mapWithConcurrency(proofs, 3, async (proof) => {
+      const state = await deps.inspectStudioProof!(req, proof);
+      return state === 'checksum' && !priorQuestion(study, proof) ? 'screened' : state;
+    });
+    await checkCurrent();
+    const count = (state: string) => states.filter((s) => s === state).length;
+    const progress =
+      'Criteria are locked. The benchmark needs verification before the measurement plan can be sealed. ' +
+      count('passed') +
+      ' of ' +
+      states.length +
+      ' submitted packages passed. ' +
+      count('checking') +
+      ' still running. ';
+    if (count('checksum'))
+      return (
+        progress +
+        count('checksum') +
+        ' generated packages stopped before Sandbox checks because Studio mislabeled the public source checksum. Use Update question files in Studio or eval prepare ' +
+        id +
+        ' to review corrected copies. Then review eval prove ' +
+        id +
+        '. Keep the originals and the grading rules. No change to success criteria or reader permissions is needed for this repair.'
+      );
+    if (count('screened'))
+      return (
+        progress +
+        'File screening rejected a package. Review the flagged files with the owner before proceeding. The screening result cannot serve as proof.'
+      );
+    if (count('failed'))
+      return (
+        progress +
+        'Verification or lint failed. Inspect eval cases ' +
+        id +
+        ' for the affected checks. Keep passed cases and verify any corrected copies separately.'
+      );
+    if (count('unconfirmed'))
+      return progress + 'The cause could not be verified. Check the existing run with eval cases before any retry.';
+    return (
+      progress +
+      (count('checking')
+        ? 'Use eval watch ' + id + '. Do not resubmit.'
+        : 'Review eval cases ' + id + ' and check installation status. This is not a measurement result.')
+    );
   }
 
   async function currentPackage(ctx: AuthorizedStudy, ref: StudioTaskReference) {
@@ -367,13 +492,17 @@ export function registerStudioOperations(
 
   async function checkCorrection(ctx: AuthorizedStudy, source: StudioDraftPreview, copy: StudioTaskReference) {
     const saved = await currentPackage(ctx, copy);
+    if (source.replacement && source.replacement.proposedChecksum !== copy.taskChecksum) throw conflict();
     const before = new Map(source.files.map((f) => [f.path, f.content]));
     if (
       source.taskSlug !== copy.taskSlug ||
       source.taskChecksum === copy.taskChecksum ||
       source.stagingId === copy.stagingId ||
       before.size !== saved.files.length ||
-      saved.files.some((f) => !before.has(f.path) || (!editableCaseFile(f.path) && before.get(f.path) !== f.content))
+      saved.files.some(
+        (f) =>
+          !before.has(f.path) || ((source.replacement || !editableCaseFile(f.path)) && before.get(f.path) !== f.content)
+      )
     )
       throw conflict();
   }
@@ -426,7 +555,7 @@ export function registerStudioOperations(
       checkCsrfAndJson(req);
       const parsed = correctionRequest.safeParse(req.body);
       if (!parsed.success) throw new JournalError(400, 'Choose the failed case and review its changed files.');
-      const { proof, revision, edits } = parsed.data;
+      const { proof, revision } = parsed.data;
       const ctx = await authorize(req, revision);
       const { journal, checkCurrent } = ctx;
       normalize(ctx.study, { kind: 'prepare', taskSlugs: [proof.taskSlug] });
@@ -435,7 +564,14 @@ export function registerStudioOperations(
       const lost = journal.lostDispatch(proof);
       if (!journal.correctionSource(proof) && !lost && !replay()) throw conflict();
       const original = await failedSource(ctx, proof);
-      const proposed = await deps.prepareCorrection(ctx, original, edits);
+      const proposed =
+        'proposedChecksum' in parsed.data
+          ? original.replacement?.proposedChecksum === parsed.data.proposedChecksum
+            ? original
+            : null
+          : original.replacement
+            ? null
+            : await deps.prepareCorrection(ctx, original, parsed.data.edits);
       if (
         !proposed?.replacement ||
         !sameStudioTask(proposed, proof) ||
@@ -464,7 +600,10 @@ export function registerStudioOperations(
       const copy = await deps.saveCopy(ctx, proposed, 'correction');
       if (copy.taskChecksum !== checksum || !STAGING_ID_RE.test(copy.stagingId) || !SHA256_RE.test(checksum))
         throw conflict();
-      await Promise.all([currentPackage(ctx, proof), checkCorrection(ctx, original, copy)]);
+      await Promise.all([
+        original.replacement ? failedSource(ctx, proof) : currentPackage(ctx, proof),
+        checkCorrection(ctx, original, copy),
+      ]);
       return withStudyWriteLock(
         ctx.study.study_id,
         async () => {
@@ -483,6 +622,7 @@ export function registerStudioOperations(
       const context = await authorize(req);
       const { study, journal } = context;
       const operations = await reconcileDispatches(context, false);
+      const questionUpdates = await availableUpdates(context, operations);
       const refreshTaskNames =
         study.status === 'card_locked' &&
         !operations.some((op) => op.command === 'prove' || op.status === 'running') &&
@@ -508,6 +648,7 @@ export function registerStudioOperations(
       return {
         study,
         operations,
+        ...(questionUpdates.length && { questionUpdates }),
         ...(replaceableDrafts.length && { replaceableDrafts }),
         ...(pendingUploads.length && { pendingUploads }),
         ...recovery,
@@ -928,4 +1069,5 @@ export function registerStudioOperations(
       return executeClaim();
     })
   );
+  return { verificationContext };
 }

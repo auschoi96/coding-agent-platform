@@ -375,6 +375,25 @@ def test_paused_preparation_is_an_explicit_stop_with_only_recorded_counts(
     assert "Proof run references · 56" in text and "passed" not in text
 
 
+def test_watch_requires_fresh_proof_for_a_corrected_copy_instead_of_following_historical_jobs(studies, capsys):
+    studies.row.update(status="card_locked", claims_matrix={"rows": [{"task_slug": "q1", "protected_answer": True}]})
+    src = {"taskSlug": "q1", "taskChecksum": "e" * 64, "stagingId": "stg-" + "4" * 24}
+    proof = {**src, "run": 56, "proofId": "proof-" + "a" * 20 + "-" + "1" * 32}
+    saved = {"studyId": "pilot", "revision": 3, "command": "prepare", "operationId": "c" * 64,
+             "status": "ready", "tasks": [src], "version": 2}
+    sent = {**saved, "command": "prove", "operationId": "d" * 64, "status": "submitted", "tasks": [proof]}
+    current = studies.routes[EXPERIENCE]
+    current.update(operations=[sent, saved], pendingRuns=[56],
+                   questionUpdates=[{"proof": proof, "proposedChecksum": "f" * 64}])
+    assert "eval prepare pilot" in run("status pilot", capsys).out
+    copy = {**src, "taskChecksum": "f" * 64, "stagingId": "stg-" + "5" * 24}
+    del current["questionUpdates"]
+    current["operations"].insert(0, {**saved, "operationId": "a" * 64, "tasks": [copy], "corrects": proof})
+    text = run("watch pilot", capsys).out
+    assert "eval prove pilot" in text and "eval watch" not in text
+    assert studies.calls == [STUDY, EXPERIENCE] * 2
+
+
 def test_status_does_not_suggest_paid_calibration_with_different_cases(studies, capsys):
     studies.row["claims_matrix"] = {"sealed_suite_digest": "3" * 64}
     grader = {

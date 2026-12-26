@@ -341,7 +341,7 @@ export function taskReceipts(study: StudySpecRevision, data: StudioExperienceRes
 export async function saveCaseCorrection(
   study: StudySpecRevision,
   proof: StudioProofReference,
-  edits: StudyTaskFilesProposal['files'],
+  edits: StudyTaskFilesProposal['files'] | { proposedChecksum: string },
   signal: AbortSignal
 ) {
   const { operation } = await request<StudioOperationResponse>(
@@ -350,7 +350,7 @@ export async function saveCaseCorrection(
     {
       revision: study.revision_num,
       proof,
-      edits,
+      ...(Array.isArray(edits) ? { edits } : { proposedChecksum: edits.proposedChecksum }),
     }
   );
   const [copy] = operation.tasks;
@@ -365,6 +365,7 @@ export async function saveCaseCorrection(
     copy.taskSlug !== proof.taskSlug ||
     copy.stagingId === proof.stagingId ||
     copy.taskChecksum === proof.taskChecksum ||
+    (!Array.isArray(edits) && copy.taskChecksum !== edits.proposedChecksum) ||
     !/^stg-[a-f0-9]{24}$/.test(copy.stagingId) ||
     !/^[a-f0-9]{64}$/.test(copy.taskChecksum)
   )
