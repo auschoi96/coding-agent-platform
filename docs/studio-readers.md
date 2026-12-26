@@ -1,5 +1,6 @@
 # Compare data representations with separate readers
 
+Use full confirmation for this comparison. The shorter first readout does not cover separate readers.
 Use this option to ask whether the same agent answers the same business questions more accurately
 with a modeled representation of the same underlying data. Keep the model, tools, budget, reporting
 date, population, currency, reference answers and pass rules fixed. Review any question only one

@@ -343,6 +343,20 @@ describe('existing reader registration', () => {
     expect(f.put).not.toHaveBeenCalled();
   });
 
+  it('accepts multiline deployment descriptions and still protects registration fields', async () => {
+    const f = fixture();
+    f.deployment['resources.jobs.other'] = { settings: { description: 'First line\nSecond line' } };
+    expect((await f.post()).status).toBe(200);
+    for (const field of ['id', 'key', 'bidi']) {
+      const bad = fixture();
+      if (field === 'id') bad.deployment[registrationKey] = { __id__: marker.job + '\n' };
+      else if (field === 'key') bad.deployment['unrelated\nkey'] = {};
+      else bad.deployment['resources.jobs.unrelated'] = { description: 'invalid\u202E' };
+      expect((await bad.post()).status).toBe(409);
+      expect(bad.effects).toHaveLength(0);
+    }
+  });
+
   it('requires the exact deployed registration resource and an unambiguous decimal Job ID', async () => {
     const f = fixture();
     for (const bad of [

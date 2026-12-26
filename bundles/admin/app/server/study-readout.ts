@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { z } from 'zod';
 import { EXPLICIT_COMPONENTS } from '../shared/action-types';
 import { canonicalMetricSpecSha256 } from '../shared/metric-lock';
+import { pilotReceiptFromRow } from '../shared/study-calibration';
 import { READOUT_UNAVAILABLE, isGenieService, validReaderPlan } from '../shared/study-results-readout';
 import {
   READER_ARM,
@@ -26,6 +27,7 @@ import { redactSecrets } from './redact';
 import { studyPairSchema, type StudyPairResult } from '../shared/study-pair';
 
 interface LockedIdentity {
+  pilotSuite?: string;
   studyId: string;
   revision: number;
   lockDigest: string;
@@ -62,6 +64,8 @@ WITH ranked AS (
     AND TRIM(run_id) <> '' AND TRIM(labels['card.comparison']) <> ''
     AND labels['card.study_evidence_status'] = 'eligible'
     AND labels['card.study_run_kind'] = 'measurement'
+    AND ((:measurement_mode = '' AND labels['card.study_measurement_mode'] IS NULL)
+      OR (:measurement_mode = 'pilot' AND labels['card.study_measurement_mode'] = 'pilot'))
     AND labels['card.study_id'] = :study_id
     AND labels['card.study_revision'] = :revision
     AND labels['card.study_lock_digest'] = :lock_digest
@@ -103,6 +107,8 @@ HAVING COUNT(DISTINCT t.trial_id) = COUNT(*)
    AND MIN(CASE WHEN t.labels['comparison'] = g.comparison_id
                  AND t.labels['arm'] = g.arm
                  AND t.labels['study_run_kind'] = 'measurement'
+                 AND ((:measurement_mode = '' AND t.labels['study_measurement_mode'] IS NULL)
+                   OR (:measurement_mode = 'pilot' AND t.labels['study_measurement_mode'] = 'pilot'))
                  AND t.labels['study_id'] = :study_id
                  AND t.labels['study_revision'] = :revision
                  AND t.labels['study_lock_digest'] = :lock_digest
@@ -232,6 +238,8 @@ const COMPARISONS_SQL = `${MATCHED_SQL}, counted AS (
   SELECT * FROM counted
   WHERE copies=1 AND suite_digest=:suite_digest
     AND labels['study_evidence_status']='eligible' AND labels['study_run_kind']='measurement'
+    AND ((:measurement_mode = '' AND labels['study_measurement_mode'] IS NULL)
+      OR (:measurement_mode = 'pilot' AND labels['study_measurement_mode'] = 'pilot'))
     AND labels['study_id']=:study_id AND labels['study_revision']=:revision
     AND labels['study_lock_digest']=:lock_digest AND labels['value_card_digest']=:card_digest
     AND labels['study_suite_digest']=:suite_digest
@@ -954,7 +962,7 @@ function addComparisonMetrics(comparisons: VerifiedComparisons, results: string[
 export async function readStudyEvidence(
   oboRunSql: SqlRunner,
   catalog: string,
-  { studyId, revision, lockDigest, cardDigest, armsPlan, reportPair, baselineOnly, metrics }: LockedIdentity
+  { studyId, revision, lockDigest, cardDigest, armsPlan, reportPair, baselineOnly, metrics, pilotSuite }: LockedIdentity
 ): Promise<StudyReadoutResponse> {
   const unverifiedReaders = {
     state: 'unavailable',
@@ -975,17 +983,22 @@ export async function readStudyEvidence(
   )
     return unverifiedReaders;
   const identity = { study_id: studyId, lock_digest: lockDigest, card_digest: cardDigest };
+  const pilot = pilotSuite !== undefined;
   // Use the same latest receipt as launch. Never fall back past a failing calibration.
   const receipts = await oboRunSql(
     `SELECT suite_digest, overall_trust_status, recorded_at
+      ${pilot ? ', calibration_id, known_answer_job_run_id, known_answer_fp_upper_bound, known_answer_reference_pass, known_answer_nop_pass, gate_cal_run_id, aa_verdict, known_bad_verdict, known_good_verdict' : ''}
      FROM IDENTIFIER(:receipts)
      WHERE study_id = :study_id AND study_lock_digest = :lock_digest AND value_card_digest = :card_digest
      ORDER BY recorded_at DESC LIMIT 2`,
     { ...identity, receipts: `${catalog}.${STUDY_CALIBRATION_TABLE}` }
   );
-  const [suite, trust, recorded] = receipts[0] ?? [];
+  const [suite, trust, recorded, receiptId, ...evidence] = receipts[0] ?? [];
+  if (pilot && !receipts.length && READER_PIN.test(pilotSuite)) return { state: 'confirmed_empty', studyId };
   if (
     !recorded ||
+    (pilot &&
+      (readerPlan || trust !== 'warn' || suite !== pilotSuite || !pilotReceiptFromRow(evidence, receiptId, suite))) ||
     receipts[1]?.[2] === recorded ||
     !/^[a-f0-9]{64}$/.test(suite) ||
     !['pass', 'warn'].includes(trust)
@@ -999,6 +1012,7 @@ export async function readStudyEvidence(
   const scope = {
     ...identity,
     reader_pair: readerPlan?.arms[0].reader_pair ?? '',
+    measurement_mode: pilot ? 'pilot' : '',
     revision: String(revision),
     suite_digest: suite,
     gates: `${catalog}.cap_evals.harbor_gate_results`,

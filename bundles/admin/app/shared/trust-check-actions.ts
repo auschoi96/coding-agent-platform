@@ -153,7 +153,7 @@ export function canLaunchStudyKnownAnswer(study: StudySpecRevision, canEdit: boo
 }
 
 export function canLaunchStudyCalibration(study: StudySpecRevision, canEdit: boolean): boolean {
-  if (!canEdit) return false;
+  if (!canEdit || study.claims_matrix?.measurement_mode === 'pilot') return false;
   const readiness = resolveStudyTrustLaunchContext(study);
   return readiness.ok && readiness.context.lockedJobKey !== null;
 }
@@ -210,6 +210,8 @@ export function buildCalibrationPrepareRequest(
   study: StudySpecRevision,
   options: CalibrationLaunchOptions = {}
 ): { action_name: 'launch_eval_run'; params: LaunchEvalRunInput } {
+  if (study.claims_matrix?.measurement_mode === 'pilot')
+    throw new Error('A first readout proceeds from verified grader evidence to measurement.');
   const readiness = resolveStudyTrustLaunchContext(study);
   if (!readiness.ok) {
     throw new Error(readiness.reason);

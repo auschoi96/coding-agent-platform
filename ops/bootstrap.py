@@ -2690,7 +2690,8 @@ def linked_verdict(
                         "SELECT verdict, variant, CAST(gated_at AS STRING), to_json(reasons), "
                         "element_at(labels, 'card.verdict'), element_at(labels, 'card.broken_kinds'), "
                         "element_at(labels, 'card.incomplete_kinds'), "
-                        "element_at(labels, 'card.hack_class'), element_at(labels, 'card.behavior_hack_count') "
+                        "element_at(labels, 'card.hack_class'), element_at(labels, 'card.behavior_hack_count'), "
+                        "element_at(labels, 'card.study_measurement_mode') "
                         "FROM IDENTIFIER(:gates) WHERE run_id = :run "
                         "QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1",
                         {"gates": f"{catalog}.{GATE_TABLE}", "run": verdict}, sleep)
@@ -2704,6 +2705,8 @@ def linked_verdict(
         raise Stop(f"no gate run in {catalog}.{GATE_TABLE} has run_id {verdict}: type one the Evals page or the after-change card names, "
                    "or leave verdict blank")
     row = found[0]
+    if len(row) > 9 and row[9] is not None:
+        raise Stop("A first readout cannot support release approval. Run full confirmation to obtain a decision.")
     reasons = _parse_gate_reasons(row[3] if len(row) > 3 else None)
     rung = str((row[4] if len(row) > 4 else None) or "").strip().lower()
     broken_kinds = {k.strip().lower() for k in str((row[5] if len(row) > 5 else None) or "").split(",") if k.strip()}

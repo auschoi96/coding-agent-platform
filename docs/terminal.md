@@ -82,7 +82,38 @@ For a new benchmark, use `eval install STUDY_ID` to review the verified packages
 
 If an installation was interrupted after drafting, check its status first. Studio can look up a saved proof by its original Job run ID after it leaves recent history. If the response was lost and Studio asks for an ID, find the original parent run under **Jobs & Pipelines → cap-benchmark-generate → Runs**. For example, use `eval install inventory-pilot --step status --proof-run ordinary-close=123456789` with the real case and run ID. Repeat the option for each missing receipt and carry it into the next installation step. Studio checks the original caller, package and proof. Supplying a run ID cannot approve an installation or start another proof.
 
-## Confirm and measure
+## Choose a first readout or full confirmation
+
+For an early look at an installed benchmark, keep all its questions and use one or two attempts
+per case. Start a new draft to change the attempt count. The original result and its settings stay
+intact. Here is one way to compare two setups on the same fixed questions.
+
+```bash
+harnessops --profile team eval reuse inventory-pilot --as inventory-first --attempts 2
+harnessops --profile team eval design inventory-first
+harnessops --profile team eval lock inventory-first
+harnessops --profile team eval seal inventory-first --pilot
+harnessops --profile team eval known-answer inventory-first
+harnessops --profile team eval watch inventory-first
+harnessops --profile team eval run inventory-first --preview
+harnessops --profile team eval run inventory-first
+harnessops --profile team eval watch inventory-first
+harnessops --profile team eval results inventory-first
+```
+
+The browser offers **Lock first readout** for eligible plans. The grader still has to accept every
+reference, reject negative controls, and satisfy the false-pass bound. Access and integrity checks
+still apply. Review the paid measurement separately. A first readout skips the paid consistency run.
+It describes these specific cases, gives limited evidence of repeatability and cannot promote a
+baseline. Distinct readers require full confirmation. A spending reservation can differ from the
+invoice. Job compute, Sandboxes, shared SQL and app usage may have separate charges.
+
+For example, 14 cases with two attempts on two setups use 56 measurement trials. Full confirmation
+on those same cases with five attempts runs 210 consistency trials before the 140 measurement trials.
+The time and price of a trial vary with the work and model. Inspect failures and check more examples
+before drawing conclusions about other work.
+
+## Full confirmation
 
 For a comparison of current and modeled data, run `eval access STUDY_ID` first. If no pair is registered,
 use `/readers` in terminal Studio or `eval access STUDY_ID --prepare-readers` for a private review.

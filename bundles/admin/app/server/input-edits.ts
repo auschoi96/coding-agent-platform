@@ -577,6 +577,16 @@ function deepCloneJson<T>(value: T): T {
 // ---- Strict RFC 8259 JSON parser (refuses duplicate keys & non-finite constants) ----
 
 export function parseJsonStrict(raw: string, label: string): unknown {
+  return parseCheckedJson(raw, label, false);
+}
+
+// Databricks bundle state includes multiline Job descriptions. Permit LF in
+// values here only. Config, marker and key validation stay strict.
+export function parseDeploymentState(raw: string): unknown {
+  return parseCheckedJson(raw, 'deployed resources', true);
+}
+
+function parseCheckedJson(raw: string, label: string, multilineValues: boolean): unknown {
   let i = 0;
   const n = raw.length;
 
@@ -591,7 +601,7 @@ export function parseJsonStrict(raw: string, label: string): unknown {
     }
   };
 
-  const parseString = (): string => {
+  const parseString = (value = false): string => {
     const start = i;
     if (raw[i] !== '"') {
       throw new InputEditError(`invalid JSON in ${label}: expected '"' at offset ${i}`);
@@ -611,7 +621,7 @@ export function parseJsonStrict(raw: string, label: string): unknown {
         } catch (e) {
           throw new InputEditError(`invalid JSON in ${label}: ${errorMessage(e)}`);
         }
-        const badChar = findForbiddenUnicodeChar(decoded);
+        const badChar = findForbiddenUnicodeChar(decoded, value && multilineValues);
         if (badChar !== null) {
           const lineNum = raw.slice(0, start).split('\n').length;
           throw new InputEditError(
@@ -634,7 +644,7 @@ export function parseJsonStrict(raw: string, label: string): unknown {
       throw new InputEditError(`invalid JSON in ${label}: unexpected end of input`);
     }
     const ch = raw[i];
-    if (ch === '"') return parseString();
+    if (ch === '"') return parseString(true);
     if (ch === '{') return parseObject();
     if (ch === '[') return parseArray();
     if (raw.startsWith('true', i)) {

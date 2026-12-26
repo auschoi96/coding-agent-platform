@@ -1381,6 +1381,33 @@ describe('Step 10 evidence selection', () => {
   });
   const empty = { state: 'confirmed_empty', studyId: locked.studyId };
 
+  it('requires matching grader evidence and explicit pilot provenance on both gate and trials', async () => {
+    for (const column of [
+      'calibration_id',
+      'known_answer_job_run_id',
+      'known_answer_fp_upper_bound',
+      'known_answer_reference_pass',
+      'known_answer_nop_pass',
+      'gate_cal_run_id',
+      'aa_verdict',
+      'known_bad_verdict',
+      'known_good_verdict',
+    ])
+      db.exec('ALTER TABLE study_calibration_v1 ADD COLUMN ' + column);
+    db.exec(
+      "UPDATE study_calibration_v1 SET overall_trust_status='warn', calibration_id='pilot-17', known_answer_job_run_id=17,known_answer_fp_upper_bound=0.22,known_answer_reference_pass=1,known_answer_nop_pass=0"
+    );
+    const pilot = () => readStudyEvidence(sql, 'test_cat', { ...locked, pilotSuite: suite });
+    gate({ study_measurement_mode: 'pilot', verdict: 'inconclusive', better: 'false' }, 1, suite, 'inconclusive');
+    trial('a', 0.25, { study_measurement_mode: 'pilot' });
+    expect((await pilot()).state).toBe('partial');
+    expect(await read()).toEqual(empty);
+    trial('b', 1);
+    expect(await pilot()).toEqual(empty);
+    db.exec("UPDATE study_calibration_v1 SET gate_cal_run_id='job-72'");
+    expect((await pilot()).state).toBe('unavailable');
+  });
+
   it('sums only matched trials once, ignores unrelated receipts and retains the newest verdict', async () => {
     expect(await read()).toEqual(empty);
     receipt('fail', 2, suite, 'other-lock');

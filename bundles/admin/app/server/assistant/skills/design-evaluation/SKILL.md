@@ -5,6 +5,8 @@ description: Turn a customer outcome into representative cases and independently
 
 # Design an evaluation
 
+For new fixed cases, suggest two attempts unless specified. A first readout checks graders then measures directly. It skips paid consistency and cannot authorize promotion. Offer full confirmation for formal decisions or separate readers. Never guarantee a price.
+
 When a visible draft accompanies the request, work from it. Preserve the same projects, task slugs, inputs, output rules, agent, comparison and attempt count unless the user changes them. For an output-only revision remove installation or live requirements from the goals and checks. Retain the work itself, including held-out cases. If a case has no offline outcome, explain the gap instead of substituting a new project. A question about the proposal does not request a replacement.
 
 For a requested offline revision, use the visible draft directly. Skip the template lookup. State only positive local requirements in task goals, descriptions and verification instructions. Even a sentence excluding deployment or installation can look like a requirement there. Keep deferred work in the explanation. Preserve unaffected required checks, independent expectations, failure cases and task mappings. For bundle files, check the manifest structure, local includes and entry paths against the delivered files. A missing entry file fails even if the manifest parses. Local checks cannot prove deployment.
@@ -21,6 +23,6 @@ Use relevant supplied metadata. Do not consult earlier runs, copy answers, set a
 
 Check what can be verified before proposing. The automatic builder supports offline Python and local fixtures. It cannot install the delivered project on a new machine, run commands from a guide, fetch packages or verify a live service. When the goal needs one of these, name the limitation. Offer a choice between a narrower offline test and the original goal with its required environment. Never silently substitute the proxy. An existing draft can remain editable while blocked.
 
-Choose realistic difficulty and varied work, including repair, change to an existing project, missing information, negative cases and an unseen example where appropriate. Describe a concrete input, deliverable, independent expectation and plausible wrong answer for each. A tiny example that both agents can solve cannot support a broad improvement claim. Distinguish the number of distinct cases from repeated attempts. Estimate uncertainty on cases, not on repeats as independent projects.
+Vary difficulty with repairs, changes, missing information, negative cases and held-out examples. Name the input, deliverable, independent expectation and plausible mistake. Easy tasks cannot show general gains. Estimate uncertainty across distinct cases. Repeats measure variability within a case.
 
 Use the first_measurement_v2 or customer_handoff_v1 template when relevant. Keep counts in the structured attempts field. Never put counts, prices, access claims or readiness promises in evidence. Cite only supplied facts. When the customer asks for help or status, answer directly without replacing a proposal. One material question at a time with concrete replies and a write-in. Never ask the customer to design the test.

@@ -76,7 +76,13 @@ import {
 } from '../../shared/action-types';
 import type { BenchmarkSuiteProfileSummary } from '../../shared/benchmark-types';
 import { getClaimRefusalReason, hasValidSuiteMargin } from '../../shared/claim-eligibility';
-import { calibrationIssue, selectLatestCalibrationReceipt } from '../../shared/study-calibration';
+import {
+  calibrationIssue,
+  selectLatestCalibrationReceipt,
+  pilotEligible,
+  pilotJobParameter,
+  pilotReceiptFromRow,
+} from '../../shared/study-calibration';
 import { graderBlocker, type StudioLaunchHistory } from '../../shared/studio-launch-history';
 import { ontologyAccessScope } from '../studio-access';
 import { reviewReaders, type ReaderSource, type ReaderEnv } from '../studio-readers';
@@ -2191,6 +2197,25 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
         driftCode
       );
   }
+  const pilot = claimsMatrix.measurement_mode === 'pilot';
+  if (claimsMatrix.measurement_mode !== undefined && !pilot) throw studyInstallationRefusal();
+  if (
+    pilot &&
+    (!opts.installation ||
+      !opts.evidence ||
+      !claimsMatrix.sealed_suite_digest ||
+      !pilotEligible(valueCard, armsPlan, claimsMatrix) ||
+      purpose?.execution?.kind === 'data' ||
+      (opts.mode === 'eval' &&
+        (!opts.evalParams || opts.evalParams.calibration_mode || opts.study_run_kind !== 'measurement')))
+  )
+    throw new ActionRefused(
+      'This first readout requires the verified benchmark and its exact setup.',
+      409,
+      'Open the sealed study in Studio. Full confirmation needs a separate study.',
+      driftCode
+    );
+  let pilotRun: string | undefined;
   let resolvedSuiteDigest: string | undefined = opts.study_suite_digest;
 
   if (opts.mode === 'eval' && opts.evalParams) {
@@ -2298,6 +2323,13 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
         calRows = await opts.oboRunSql(
           [
             'SELECT calibration_id, suite_digest, overall_trust_status, recorded_at',
+            ...(pilot
+              ? [
+                  ', CAST(known_answer_job_run_id AS STRING), CAST(known_answer_fp_upper_bound AS STRING),',
+                  'CAST(known_answer_reference_pass AS STRING), CAST(known_answer_nop_pass AS STRING),',
+                  'gate_cal_run_id, aa_verdict, known_bad_verdict, known_good_verdict',
+                ]
+              : []),
             'FROM IDENTIFIER(:tbl)',
             'WHERE study_id = :study_id',
             '  AND value_card_digest = :value_card_digest',
@@ -2328,7 +2360,8 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
         );
       }
       const latest = selectLatestCalibrationReceipt(
-        calRows.map(([calibration_id, suite_digest, overall_trust_status, recorded_at]) => ({
+        calRows.map(([calibration_id, suite_digest, overall_trust_status, recorded_at, ...proof]) => ({
+          proof,
           calibration_id,
           suite_digest,
           overall_trust_status,
@@ -2344,6 +2377,23 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
         );
       }
       const { calibration_id: calId, suite_digest: calSuiteDigest, overall_trust_status: trustStatus } = latest;
+      if (pilot) {
+        pilotRun = pilotReceiptFromRow(latest.proof, calId, calSuiteDigest);
+        if (!pilotRun || trustStatus !== 'warn' || calSuiteDigest !== claimsMatrix.sealed_suite_digest)
+          throw new ActionRefused(
+            'The grader evidence is incomplete or belongs to another plan.',
+            409,
+            'Review the latest known-answer check for this exact first readout.',
+            driftCode
+          );
+      } else if (calId.startsWith('pilot-')) {
+        throw new ActionRefused(
+          'First-readout evidence cannot authorize full confirmation.',
+          409,
+          'Check the current study.',
+          driftCode
+        );
+      }
       const issue = calibrationIssue(latest);
       if (issue === 'trust') {
         throw new ActionRefused(
@@ -2399,7 +2449,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
       (resolvedSuiteDigest !== undefined && resolvedSuiteDigest !== live.suiteDigest)
     )
       throw studyInstallationRefusal();
-    if (opts.mode === 'eval' && opts.study_run_kind === 'calibration' && opts.installation) {
+    if (opts.mode === 'eval' && (pilot || opts.study_run_kind === 'calibration') && opts.installation) {
       const history = await opts.evidence.history(opts.study_id).catch(() => undefined);
       const known = history?.launches.find((r) => r.kind === 'known_answer');
       if (
@@ -2411,6 +2461,8 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
         history.launches.length !== 1 ||
         !known?.runId ||
         known.status !== 'succeeded' ||
+        (pilot &&
+          (known.runId !== pilotRun || (ontologyAccessScope(armsPlan) && known.access?.state !== 'verified'))) ||
         graderBlocker(known.grader, claimsMatrix.rows.length, live.suiteDigest)
       ) {
         throw new ActionRefused(
@@ -2425,6 +2477,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
   }
   const access = ontologyAccessScope(armsPlan);
   const resolved: StudyLaunchBinding = {
+    ...(pilot && { measurement_mode: 'pilot' as const }),
     ...(access && { ontology_access: access }),
     study_id: opts.study_id,
     study_revision: revNum,
@@ -2443,6 +2496,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
       exp.study_lock_digest !== resolved.study_lock_digest ||
       exp.study_suite_digest !== resolved.study_suite_digest ||
       exp.ontology_access !== resolved.ontology_access ||
+      exp.measurement_mode !== resolved.measurement_mode ||
       exp.study_run_kind !== resolved.study_run_kind
     ) {
       throw new ActionRefused(
@@ -4872,6 +4926,15 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         study_suite_digest: rawParams.suite_digest,
         study_run_kind: 'calibration',
       });
+      if (
+        studyBinding.measurement_mode === 'pilot' &&
+        (rawParams.check_id !== undefined || rawParams.dry_run || rawParams.suite_digest !== undefined)
+      )
+        throw new ActionRefused(
+          'A first readout needs fresh, observed grader evidence.',
+          400,
+          'Use the standard Studio grader check.'
+        );
       params = {
         ...rawParams,
         study_id: studyBinding.study_id,
@@ -5774,6 +5837,23 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       // Never forward an agent or browser supplied probe or a raw domain name.
       if (payload.study_binding?.ontology_access && !kaParams?.dry_run) {
         jobParams.ontology_access = payload.study_binding.ontology_access;
+      }
+      if (kaParams && payload.study_binding?.measurement_mode === 'pilot') {
+        const b = payload.study_binding;
+        if (
+          !b.study_suite_digest ||
+          kaParams.dry_run ||
+          kaParams.check_id !== undefined ||
+          kaParams.suite_digest !== undefined
+        )
+          throw studyInstallationRefusal();
+        jobParams.study_pilot = pilotJobParameter(
+          b.study_id,
+          b.study_revision,
+          b.value_card_digest,
+          b.study_lock_digest,
+          b.study_suite_digest
+        );
       }
 
       // Claim the reviewed decision only after all preflight checks. Never release

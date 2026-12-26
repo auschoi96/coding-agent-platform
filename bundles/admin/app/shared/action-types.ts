@@ -40,6 +40,8 @@ export const ALLOWED_STUDY_RUN_KINDS = ['calibration', 'measurement'] as const;
 export type StudyRunKind = (typeof ALLOWED_STUDY_RUN_KINDS)[number];
 
 export interface StudyLaunchBinding {
+  /** Derived from the verified seal. A launch request cannot opt itself into this mode. */
+  measurement_mode?: 'pilot';
   /** Derived by the broker from the sealed plan. Never accepted as a request parameter. */
   ontology_access?: string;
   study_id: string;

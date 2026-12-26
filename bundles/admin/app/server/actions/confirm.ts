@@ -207,8 +207,9 @@ function parseArmSpecs(rawArms: unknown): EvalArmSpec[] | null {
 function parseStudyBinding(raw: unknown): StudyLaunchBinding | null {
   if (!isPlainObject(raw)) return null;
   for (const k of Object.keys(raw)) {
-    if (k !== 'ontology_access' && !STUDY_BINDING_KEYS.has(k)) return null;
+    if (k !== 'ontology_access' && k !== 'measurement_mode' && !STUDY_BINDING_KEYS.has(k)) return null;
   }
+  if (raw.measurement_mode !== undefined && (raw.measurement_mode !== 'pilot' || !raw.study_suite_digest)) return null;
   if (
     raw.ontology_access !== undefined &&
     raw.ontology_access !== 'tools' &&
@@ -227,6 +228,7 @@ function parseStudyBinding(raw: unknown): StudyLaunchBinding | null {
   }
   return {
     ...(typeof raw.ontology_access === 'string' ? { ontology_access: raw.ontology_access } : {}),
+    ...(raw.measurement_mode === 'pilot' && { measurement_mode: 'pilot' as const }),
     study_id: raw.study_id,
     study_revision: raw.study_revision,
     value_card_digest: raw.value_card_digest,
@@ -311,6 +313,7 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
   if (raw.study_binding !== undefined && parsedStudyBinding === null) {
     return null;
   }
+  if (parsedStudyBinding?.measurement_mode === 'pilot' && raw.studio_once !== true) return null;
   let installation: StudioInstallation | undefined;
   if (raw.studio_once !== undefined || raw.studio_installation !== undefined) {
     const pin = raw.studio_installation;
@@ -444,7 +447,9 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
       raw.job_key !== vp.job_key ||
       raw.target_resource !== `${vp.job_key}:${raw.job_id}` ||
       vp.reasoning_effort !== 'high' ||
-      Object.entries(parsedStudyBinding).some(([key, value]) => key !== 'ontology_access' && vp[key] !== value))
+      Object.entries(parsedStudyBinding).some(
+        ([key, value]) => key !== 'ontology_access' && key !== 'measurement_mode' && vp[key] !== value
+      ))
   )
     return null;
   if (parsedArms.some(hasStudioArmPins)) {
@@ -453,7 +458,9 @@ function parseSignedPayload(raw: unknown): SignedActionConfirmPayload | null {
       (parsedArms[0]?.reader_pair && parsedStudyBinding.ontology_access !== undefined) ||
       parsedStudyBinding.study_run_kind !== 'measurement' ||
       !parsedStudyBinding.study_suite_digest ||
-      Object.entries(parsedStudyBinding).some(([key, value]) => key !== 'ontology_access' && vp[key] !== value) ||
+      Object.entries(parsedStudyBinding).some(
+        ([key, value]) => key !== 'ontology_access' && key !== 'measurement_mode' && vp[key] !== value
+      ) ||
       raw.job_key !== vp.job_key ||
       raw.target_resource !== `${vp.job_key}:${raw.job_id}` ||
       !/^[1-9][0-9]*$/.test(raw.job_id) ||

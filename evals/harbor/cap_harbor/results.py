@@ -736,6 +736,27 @@ def arm_runs(volume: Path) -> dict[str, tuple[str, str]]:
     return found
 
 
+_STUDY_BINDINGS = ("study_id", "study_revision", "study_run_kind", "study_lock_digest", "study_suite_digest", "value_card_digest")
+
+
+def _ordinary_run_params(w, run_id: str) -> dict | None:
+    """Only the original, complete Jobs record can establish a non-study run."""
+    if not re.fullmatch(r"job-[1-9][0-9]{0,18}", run_id):
+        return None
+    try:
+        run = w.jobs.get_run(int(run_id[4:]))
+        entries = run.job_parameters or []
+        params = {p.name: p.value if p.value is not None else p.default for p in entries}
+        if (type(run.run_id) is not int or f"job-{run.run_id}" != run_id or run.has_more or run.next_page_token
+                or len(params) != len(entries) or any(not isinstance(name, str) or not name for name in params)
+                or any(params.get(key) != "" for key in _STUDY_BINDINGS)):
+            return None
+        return params
+    except Exception:
+        # A copied volume is not authority to reclassify an unavailable study as ordinary work.
+        return None
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--run-ids", default="", help="Space-separated job-<id> run directories; empty records every run in the volume")
@@ -764,13 +785,10 @@ def main() -> None:
             # Its variant and labels are in the manifest, not the Job run's parameters: recorded here it would join the as-shipped slot.
             print(run_id, f"skipped: candidate arm {arm} of {comparison}; only its harbor task records it")
             continue
-        params = {}
-        if w is not None:
-            try:
-                run = w.jobs.get_run(int(run_id.removeprefix("job-")))
-                params = {x.name: x.value if x.value is not None else x.default for x in run.job_parameters or []}
-            except Exception as e:  # noqa: BLE001 - a run outside the Jobs' history (local, expired) keeps its trials, without a suite
-                print(run_id, f"no Job run parameters ({type(e).__name__})")
+        params = _ordinary_run_params(w, run_id) if w is not None else {}
+        if params is None:
+            print(run_id, "skipped: missing verified non-study Job parameters. Preserve the original run and its evidence.")
+            continue
         # The rows come from the installed Harbor's models and error policy, so a run another Harbor version made would be graded by
         # rules it didn't run under (v0.26.0 grades a non-zero agent exit that the pin excluded).
         ran = harbor_build(Path(a.volume) / run_id).get("harbor_version")

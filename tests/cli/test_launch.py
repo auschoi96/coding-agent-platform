@@ -112,6 +112,67 @@ def args(kind="measurement", unattended=False):
     )
 
 
+def pilot():
+    broker = Broker()
+    broker.features = {"study_pilot"}
+    digest = "c" * 64
+    names = [f"example{i}" for i in range(14)]
+    suite = "envs/prod/suites/sample.yaml"
+    broker.study["claims_matrix"] = {
+        "suite_name": suite, "rows": [{"task_slug": name} for name in names],
+        "sealed_suite_digest": digest, "measurement_mode": "pilot",
+    }
+    broker.study["arms_plan"]["attempts"] = 2
+    broker.card.update(attempts=2, suite=suite)
+    broker.card["study_binding"]["measurement_mode"] = "pilot"
+    broker.preview.update(pilot=True, knownAnswerRun="789", caution="First readout only")
+    broker.preview["request"]["params"].update(suite=suite, attempts=2)
+    broker.history = [{
+        "kind": "known_answer", "runId": "789", "status": "succeeded",
+        "grader": {"suiteDigest":digest, "state":"eligible","tested":28,"references":14,"upper":0.123,"falsePasses":0},
+    }]
+    snapshot = {"state":"ready","installed":names,"suiteDigest":digest,"inputsDigest":"d"*64,"release":"e"*64}
+    original = broker.get
+    broker.get = lambda path, params=None: {**original(path, params), "benchmark":snapshot}
+    return broker
+
+
+def test_pilot_runs_only_the_two_measured_setups(monkeypatch, capsys):
+    broker = pilot()
+    choices = iter(["launch measurement","accept unknown cost"])
+    monkeypatch.setattr("builtins.input",lambda:next(choices))
+    assert launch(args(), broker)["runId"]=="123"
+    assert len(broker.posts)==2
+    text=capsys.readouterr().err
+    assert "56" in text and "First readout" in text and "Price unknown" in text
+
+
+@pytest.mark.parametrize("fault", ["missing","stale","other","unverified","false-pass","access","count","calibration","mode"])
+def test_direct_pilot_cannot_lose_the_grader_or_change_mode(fault):
+    broker=pilot()
+    if fault=="missing":
+        broker.history=[]
+    elif fault=="stale":
+        broker.history[0]["runId"]="790"
+    elif fault=="other":
+        broker.history[0]["grader"]["suiteDigest"]="f"*64
+    elif fault=="unverified":
+        broker.history[0]["grader"]["state"]="unverified"
+    elif fault=="false-pass":
+        broker.history[0]["grader"]["falsePasses"]=1
+    elif fault=="access":
+        broker.study["arms_plan"]["ontology_domain"]="warehouse"
+    elif fault=="count":
+        broker.history[0]["grader"]["references"]=13
+    elif fault=="calibration":
+        broker.history.append({"kind":"calibration","status":"succeeded","runId":"846"})
+    else:
+        broker.card["study_binding"].pop("measurement_mode")
+    with pytest.raises(CliError):
+        launch(args(unattended=True), broker)
+    assert not any(path.endswith("/confirm") for path,_ in broker.posts)
+
+
 def test_review_and_unknown_cost_are_distinct(monkeypatch, capsys):
     broker = Broker()
     replies = iter(["launch measurement", "accept unknown cost"])

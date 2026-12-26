@@ -5,7 +5,7 @@
 // from `cap_evals.study_calibration_v1` and verifies digest parity against the active study lock.
 
 import { isStudyStatusLaunchable } from './study-launch-validation';
-import { calibrationIssue } from './study-calibration';
+import { calibrationIssue, isPilotReceipt, PILOT_LIMIT } from './study-calibration';
 import type { StudyCalibrationReceipt, StudySpecRevision } from './study-types';
 export { selectLatestCalibrationReceipt, selectLatestMatchingCalibrationReceipt } from './study-calibration';
 
@@ -36,7 +36,8 @@ export interface Step9GateResult {
  * - Allows Step 9 with a warning when `overall_trust_status === 'warn'`, and cleanly on `'pass'`.
  */
 export function evaluateStep9Gate(
-  study: Pick<StudySpecRevision, 'study_id' | 'status' | 'value_card_digest' | 'study_lock_digest'>,
+  study: Pick<StudySpecRevision, 'study_id' | 'status' | 'value_card_digest' | 'study_lock_digest'> &
+    Partial<Pick<StudySpecRevision, 'claims_matrix'>>,
   latestReceipt: StudyCalibrationReceipt | null
 ): Step9GateResult {
   if (study.status === 'archived') {
@@ -59,13 +60,16 @@ export function evaluateStep9Gate(
       message: 'Seal Step 7 Study Lock before running Step 8 Trust Check or proceeding to Step 9.',
     };
   }
+  const pilot = study.claims_matrix?.measurement_mode === 'pilot';
   if (!latestReceipt?.recorded_at?.trim()) {
     return {
       allowed: false,
       withWarning: false,
       reason: 'no_calibration',
       trustBannerStatus: 'empty',
-      message: 'Run Step 8 Trust Check (cap-known-answer + single-window calibration) before Step 9 launch.',
+      message: pilot
+        ? 'Verify the reference and weak answers before the first readout.'
+        : 'Run Step 8 Trust Check (cap-known-answer + single-window calibration) before Step 9 launch.',
     };
   }
   if (
@@ -80,6 +84,18 @@ export function evaluateStep9Gate(
       trustBannerStatus: 'stale',
       message:
         'Latest calibration receipt does not match the current sealed study digests — Step 9 blocked until Step 8 is re-run.',
+    };
+  }
+  if (pilot || latestReceipt.calibration_id?.startsWith('pilot-')) {
+    const allowed = pilot && isPilotReceipt(latestReceipt, study.claims_matrix?.sealed_suite_digest ?? '');
+    return {
+      allowed,
+      withWarning: allowed,
+      reason: allowed ? 'trust_warn' : 'trust_failed',
+      trustBannerStatus: allowed ? 'warn' : 'fail',
+      message: allowed
+        ? PILOT_LIMIT
+        : 'The grader check does not match the chosen measurement. Check the sealed study and verification results.',
     };
   }
   const issue = calibrationIssue(latestReceipt);

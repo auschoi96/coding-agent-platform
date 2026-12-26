@@ -1259,6 +1259,29 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
       const saved = JSON.parse(writes[0].claims_matrix_json) as StudyClaimsMatrix;
       expect(saved.sealed_suite_digest).toMatch(/^[a-f0-9]{64}$/);
       expect(saved).toEqual({ ...matrix, sealed_suite_digest: saved.sealed_suite_digest });
+      const shortCard = { ...card, planned_attempts: 2 };
+      record.value_card_json = JSON.stringify(shortCard);
+      record.value_card_digest = computeValueCardDigest(shortCard);
+      const first = (mode: string, attempts: number) =>
+        dispatch('POST', '/api/cc/studies/sample/lock-study', {
+          headers: { 'content-type': 'application/json', 'x-cap-request': '1' },
+          body: {
+            expected_revision: 2,
+            expected_suite_digest,
+            measurement_mode: mode,
+            metrics,
+            claims_matrix: matrix,
+            environment: makeValidEnv(),
+            arms_plan: { ...makeValidArms(), attempts },
+          },
+        });
+      expect((await first('other', 2)).status).not.toBe(200);
+      expect((await first('pilot', 3)).status).not.toBe(200);
+      const short = await first('pilot', 2);
+      expect(short.status, JSON.stringify(short.body)).toBe(200);
+      const quick = JSON.parse(writes[writes.length - 1].claims_matrix_json) as StudyClaimsMatrix;
+      expect(quick).toEqual({ ...saved, measurement_mode: 'pilot' });
+      expect(validateClaimsMatrix(quick)).not.toHaveProperty('measurement_mode');
     }
   );
 

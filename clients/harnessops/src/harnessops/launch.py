@@ -63,6 +63,14 @@ def _history(client, root, study):
 def _check_history(client, root, study, preview, suite_digest=None):
     kind = preview["kind"]
     prior = _history(client, root, study)
+    pilot = (study.get("claims_matrix") or {}).get("measurement_mode") == "pilot"
+    if pilot and kind == "measurement":
+        if (
+            not suite_digest or len(prior) != 1 or prior[0].get("kind") != "known_answer"
+            or not prior[0].get("runId") or prior[0]["runId"] != preview.get("knownAnswerRun")
+            or preview.get("calibrationRun") is not None
+        ):
+            raise CliError("This first readout needs a matching successful grader check. Check eval status.")
     seen = set()
     for row in prior:
         _require(
@@ -79,8 +87,16 @@ def _check_history(client, root, study, preview, suite_digest=None):
             raise CliError(
                 "A submission already exists or is unresolved. Check eval status before continuing."
             )
-        if kind == "calibration" and row["kind"] == "known_answer":
+        if (kind == "calibration" or pilot) and row["kind"] == "known_answer":
             check = row.get("grader") or {}
+            if pilot and (
+                type(check.get("falsePasses")) is not int or check["falsePasses"] != 0
+                or not _money(check.get("upper"))
+                or (any("ontology_search" in arm.get("mcp_tools", "").split(",") for arm in study["arms_plan"].get("arms", []))
+                    and (row.get("access") or {}).get("state") != "verified")
+                or (study["arms_plan"].get("ontology_domain") and (row.get("access") or {}).get("state") != "verified")
+            ):
+                raise CliError("Evidence for the grader or trial access is incomplete. Check the known-answer run.")
             if suite_digest and check.get("suiteDigest") != suite_digest:
                 raise CliError(
                     "The known-answer check does not match the installed cases. "
@@ -206,6 +222,7 @@ def _card(prepared, client, study, request, kind):
     binding = card.get("study_binding")
     _require(
         isinstance(binding, dict)
+        and binding.get("measurement_mode") == (study.get("claims_matrix") or {}).get("measurement_mode")
         and all(binding.get(k) == v for k, v in _identity(study).items())
         and binding.get("study_run_kind")
         == ("measurement" if kind == "measurement" else "calibration")
@@ -323,6 +340,11 @@ def launch(args, client):
     )
     preview = detail.get("launch")
     _require(isinstance(preview, dict) and preview.get("kind") == kind)
+    pilot = study["claims_matrix"].get("measurement_mode") == "pilot"
+    _require((preview.get("pilot") is True) == pilot)
+    if pilot:
+        _require(kind in ("measurement", "known_answer") and "study_pilot" in getattr(client, "features", ()))
+        _require(study["arms_plan"]["attempts"] in (1, 2) and bool(study["claims_matrix"].get("sealed_suite_digest")))
     request = preview["request"]
     params = request["params"]
     known = kind == "known_answer"
@@ -360,6 +382,8 @@ def launch(args, client):
             and sorted(installed.get("installed", [])) == sorted(names)
         )
     history = _check_history(client, root, study, preview, suite_digest)
+    if pilot:
+        _require(suite_digest and (known or params.get("study_suite_digest") == suite_digest))
     if preview.get("control"):
         _require(kind == "calibration")
         pause = _stage_control(args, client, root, study, preview["control"], params)

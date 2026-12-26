@@ -271,6 +271,8 @@ export interface StudyClaimsMatrix {
   suite_name?: string | null;
   /** Computed from the installed task trees at measurement lock. Never accepted from draft input. */
   sealed_suite_digest?: string;
+  /** A reviewed, descriptive measurement. Only the server can add this at seal time. */
+  measurement_mode?: 'pilot';
   /** Server-maintained origin of an editable recipe copy. Never a proof receipt. */
   reused_suite?: string;
   rows: StudyClaimsMatrixRow[];

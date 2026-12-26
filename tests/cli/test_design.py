@@ -158,6 +158,35 @@ def test_fresh_copy_preserves_the_verifiable_design_and_never_dispatches(monkeyp
     assert json.loads(source)["arms_plan"] == client.study["arms_plan"]
 
 
+def test_reviewed_short_copy_checks_each_receipt_and_preserves_all_questions(monkeypatch):
+    client=Workspace()
+    source=client.study
+    source["value_card"].update(planned_attempts=5, claims=[{"claim_id":"A","estimand":"fixed_suite"}])
+    client.features={"study_pilot"}
+    original=client.post
+    def post(path, body):
+        if path.endswith("/studies"):
+            assert body["attempts"]==2
+            result=original(path,{k:v for k,v in body.items() if k!="attempts"})
+            result["study"]["value_card"]={**source["value_card"],"planned_attempts":2}
+            result["study"]["arms_plan"]={**source["arms_plan"],"attempts":2}
+        else:
+            result=original(path,body)
+            if path.endswith("/lock-study"):
+                assert body["measurement_mode"]=="pilot"
+                result["study"]["claims_matrix"]["measurement_mode"]="pilot"
+        return result
+    client.post=post
+    answers=iter(["create pilot-copy","reviewed source","lock criteria","seal plan"])
+    monkeypatch.setattr("builtins.input",lambda: next(answers))
+    assert reuse(settings(attempts=2),client)["state"]=="draft"
+    target=settings(study_id="pilot-copy", pilot=True)
+    assert lock(target,client)["state"]=="card_locked"
+    assert seal(target,client)["state"]=="study_locked"
+    assert source["value_card"]["planned_attempts"]==5 and "measurement_mode" not in source["claims_matrix"]
+    assert client.study["claims_matrix"]["rows"]==source["claims_matrix"]["rows"]
+
+
 def test_seal_is_bound_to_the_previous_review_even_if_a_replacement_is_proven(
     monkeypatch,
 ):

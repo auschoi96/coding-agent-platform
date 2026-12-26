@@ -2,6 +2,41 @@ import { it, expect } from 'vitest';
 import { makeCalibratedStudy, makeReceipt, SUITE_DIGEST } from '../shared/study-launch-fixture';
 import { launchPreview } from '@app/server/terminal-launch';
 
+it('previews a descriptive pilot only against a matching model-free receipt', () => {
+  const study = makeCalibratedStudy();
+  study.claims_matrix = { ...study.claims_matrix!, measurement_mode: 'pilot', sealed_suite_digest: SUITE_DIGEST };
+  study.value_card!.planned_attempts = 2;
+  study.arms_plan!.attempts = 2;
+  const proof = makeReceipt({
+    calibration_id: 'pilot-9001',
+    known_answer_job_run_id: 9001,
+    gate_cal_run_id: null,
+    aa_verdict: null,
+    known_bad_verdict: null,
+    known_good_verdict: null,
+    overall_trust_status: 'warn',
+  });
+  const preview = launchPreview(study, [proof], 'demo_cat', 'measurement', undefined);
+  expect(preview).toMatchObject({
+    pilot: true,
+    knownAnswerRun: '9001',
+    request: { studio_once: true, params: { attempts: 2 } },
+  });
+  expect(preview).not.toHaveProperty('calibrationRun');
+  expect(launchPreview(study, [], 'demo_cat', 'known_answer', undefined)).toMatchObject({ pilot: true });
+  expect(() => launchPreview(study, [], 'demo_cat', 'calibration', undefined)).toThrow();
+  for (const wrong of [
+    makeReceipt(),
+    { ...proof, known_answer_nop_pass: 1 },
+    { ...proof, aa_verdict: 'same' },
+    { ...proof, known_answer_fp_upper_bound: null },
+  ]) {
+    expect(() => launchPreview(study, [wrong], 'demo_cat', 'measurement', undefined)).toThrow();
+  }
+  delete study.claims_matrix.measurement_mode;
+  expect(() => launchPreview(study, [proof], 'demo_cat', 'measurement', undefined)).toThrow();
+});
+
 it('terminal previews share web checks, preserve the setup and cannot confirm anything', () => {
   const study = makeCalibratedStudy();
   const before = JSON.stringify(study);

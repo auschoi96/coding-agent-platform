@@ -28,6 +28,7 @@ import {
 const HEX64_RE = /^[0-9a-f]{64}$/i;
 
 export interface ResolvedStep9LaunchContext {
+  measurementMode?: 'pilot';
   studyId: string;
   studyRevision: number;
   valueCardDigest: string;
@@ -205,6 +206,7 @@ export function resolveStep9LaunchContext(
       studyLockDigest,
       studySuiteDigest,
       calibrationId: latestReceipt.calibration_id,
+      ...(study.claims_matrix?.measurement_mode === 'pilot' && { measurementMode: 'pilot' as const }),
       withWarning: gate.withWarning,
       suite,
       jobKey: armsPlan.job_key,
@@ -233,6 +235,8 @@ export function validatePreparedStudyBinding(
       error: 'Prepared launch card is missing required study_binding provenance; Confirm refused.',
     };
   }
+  if (binding.measurement_mode !== expected.measurementMode)
+    return { ok: false, error: 'The prepared measurement option changed. Reopen the saved study.' };
   if (binding.study_run_kind !== 'measurement') {
     return {
       ok: false,

@@ -2232,6 +2232,51 @@ def validate_study_args(a, arms=()) -> dict[str, str]:
     return labels
 
 
+def bind_study_pilot(a, arms, labels: dict[str, str]) -> None:
+    """Derive the pilot exclusion label before spend. Trials must stay isolated even if the gate never runs."""
+    if not labels or not (a.suite or "").startswith("envs/"):
+        return
+    from cap_harbor import study_receipts as receipts
+
+    table = re.fullmatch(r"([A-Za-z0-9_]{1,255}\.cap_evals)\.harbor_trials", a.results_table or "")
+    if not table:
+        raise ValueError("An installed study requires the Job's Harbor trials table")
+    from pyspark.sql import SparkSession, functions as F
+
+    spark = SparkSession.builder.getOrCreate()
+    spec = receipts.load_latest_study_spec(spark, F, table[1] + ".study_specs_v1", labels["study_id"])
+    if not spec:
+        raise ValueError("Could not verify the installed study before launch")
+    if spec.get("measurement_mode") != "pilot":
+        return
+    from cap_harbor import pilot_receipt
+
+    current = spec["pilot_setups"]["current"]
+    effort = spec["arms_plan"].get("reasoning_effort")
+    if (labels["study_run_kind"] != "measurement" or any(arm.reader_pair for arm in arms)
+            or a.suite != spec["suite_name"] or Path(a.code_dir).resolve() != pilot_receipt._CODE
+            or a.dataset or a.task_path or a.include or a.skills or a.mcp_servers or a.subagents_dir
+            or a.pre_registered_claim or a.measurement_group
+            or a.agent != current["harness"] or (current["model"] and a.model != current["model"])
+            or a.shipped_components != spec["shipped_components"] or (a.variant or None) != current["variant"]
+            or not 1 <= a.n_concurrent <= 4 or spec["n_concurrent"] not in (None, a.n_concurrent)
+            or (effort and a.agent_kwarg != [f"reasoning_effort={effort}"])
+            or receipts.pilot_setup_digest(json.loads(a.arms or "[]"), a.ontology_access) != spec["pilot_setup_digest"]):
+        raise ValueError("Studio pilot requires the sealed measurement setup")
+    checksums = pilot_receipt._installed(a)
+    check = receipts.verify_study_digests(
+        study_id=labels["study_id"], latest_spec=spec, observed_revision=labels["study_revision"],
+        observed_value_card_digest=labels["value_card_digest"], observed_study_lock_digest=labels["study_lock_digest"],
+        observed_suite_digest=labels["study_suite_digest"], actual_suite_digest=receipts.pilot_suite_digest(checksums.values()),
+        observed_run_kind=labels["study_run_kind"], observed_attempts=a.attempts,
+        observed_candidate_arms=[arm.name for arm in arms[1:]],
+    )
+    if check["status"] != "match" or sorted(checksums) != spec["task_slugs"]:
+        raise ValueError("Studio pilot does not match the sealed study or installed cases")
+    receipts.require_pilot_receipt(spark, F, table[1] + ".study_calibration_v1", spec)
+    labels["study_measurement_mode"] = "pilot"
+
+
 def measurement_identity(arm: str, run_id: str, multi: bool, study_labels: dict[str, str]) -> dict[str, str]:
     """Bind a current-only study to its own run, keeping ordinary standalone runs unchanged."""
     if multi or study_labels.get("study_run_kind") == "measurement":
@@ -2562,6 +2607,7 @@ def main(argv: list[str] | None = None) -> int:
     lookup_targets = {}
     try:
         study_labels = validate_study_args(a, arms)
+        bind_study_pilot(a, arms, study_labels)
         if arms[0].native_settings():
             from cap_harbor.native_study import validate_suite
             from gate import canaries_of

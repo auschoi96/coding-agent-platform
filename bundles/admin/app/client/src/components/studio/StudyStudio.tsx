@@ -84,6 +84,7 @@ import { ClaimsMatrixView } from './ClaimsMatrixView';
 import { MetricCatalogBuilder } from './MetricCatalogBuilder';
 import { Step7ArmsEditor } from './Step7ArmsEditor';
 import { Step9LaunchPanel } from './Step9LaunchPanel';
+import { FirstReadout } from './FirstReadout';
 import { StudyReadoutPanel } from './StudyReadoutPanel';
 import type { StudyReadoutLoadState } from './StudyReadoutView';
 import { incompleteLaunch, useStudySubmission } from '@/lib/study-submission';
@@ -263,7 +264,7 @@ function ManualStudyLock({
   study: StudySpecRevision;
   valid: boolean;
   busy: boolean;
-  onSeal: (digest: string) => void;
+  onSeal: (digest: string, mode?: 'pilot') => void;
 }) {
   const kit = useContext(KitContext);
   const listing = useJson<BenchmarkSuitesResponse>(valid ? setupSuiteUrl(study, kit?.target) : null, 120_000);
@@ -283,6 +284,9 @@ function ManualStudyLock({
             </Button>
           </span>
         ))}
+      {valid && digest && study.arms_plan && (
+        <FirstReadout study={study} plan={study.arms_plan} disabled={busy} onSelect={() => onSeal(digest, 'pilot')} />
+      )}
       <Button
         type="button"
         size="sm"
@@ -806,7 +810,7 @@ function StudioContent({
     }
   };
 
-  const handleReuseStudy = async (reuseStudyId: string, source: StudyReuseFrom): Promise<boolean> => {
+  const handleReuseStudy = async (reuseStudyId: string, source: StudyReuseFrom, attempts?: 1 | 2): Promise<boolean> => {
     if ((hasUnsavedEdits || chatDirty) && !window.confirm('Discard unsaved changes and reuse the saved revision?'))
       return false;
     setBusy(true);
@@ -814,6 +818,7 @@ function StudioContent({
     try {
       const res = await createStudy({
         study_id: reuseStudyId.trim(),
+        ...(attempts !== undefined && { attempts }),
         reuse_from: {
           study_id: source.study_id,
           revision_num: source.revision_num,
@@ -1155,7 +1160,7 @@ function StudioContent({
     }
   }
 
-  const handleSealStudy = async (reviewedPlan: StudyArmsPlan | undefined, suiteDigest: string) => {
+  const handleSealStudy = async (reviewedPlan: StudyArmsPlan | undefined, suiteDigest: string, mode?: 'pilot') => {
     if (!activeStudy || (chatDirty && !reviewedPlan)) return;
     setBusy(true);
     setServerError(null);
@@ -1163,6 +1168,7 @@ function StudioContent({
       const res = await sealStudyLock(activeStudy.study_id, {
         expected_revision: activeStudy.revision_num,
         expected_suite_digest: suiteDigest,
+        ...(mode && { measurement_mode: mode }),
         metrics: draftMetrics,
         claims_matrix: draftMatrix,
         environment: draftEnvironment,
@@ -1172,7 +1178,8 @@ function StudioContent({
         res.study.study_id !== activeStudy.study_id ||
         res.study.revision_num !== activeStudy.revision_num + 1 ||
         res.study.status !== 'study_locked' ||
-        res.study.claims_matrix?.sealed_suite_digest !== suiteDigest
+        res.study.claims_matrix?.sealed_suite_digest !== suiteDigest ||
+        res.study.claims_matrix?.measurement_mode !== mode
       ) {
         setServerError({ error: 'Could not confirm the locked test version. Reopen the study before continuing.' });
         return;
@@ -1498,7 +1505,7 @@ function StudioContent({
                 destinationConflict={pending?.issue === 'destinationConflict'}
                 unconfirmed={pending?.issue === 'unconfirmed'}
                 disabled={!visibleChat || busy || hasUnsavedEdits || !!proposalReview.conflict}
-                onSeal={(plan, digest) => void handleSealStudy(plan, digest)}
+                onSeal={(plan, digest, mode) => void handleSealStudy(plan, digest, mode)}
               />
             </SetupView>
           );
@@ -1924,7 +1931,7 @@ function StudioContent({
                   },
                 });
               }}
-              onSeal={(plan, digest) => void handleSealStudy(plan, digest)}
+              onSeal={(plan, digest, mode) => void handleSealStudy(plan, digest, mode)}
             />
           )}
           <details open={!guidedSetup && !guidedRun} className="group/interview">
@@ -3277,10 +3284,10 @@ function StudioContent({
                 </Button>
                 <ManualStudyLock
                   key={JSON.stringify([activeStudy.study_id, activeStudy.revision_num, draftMatrix.suite_name])}
-                  study={{ ...activeStudy, claims_matrix: draftMatrix }}
+                  study={{ ...activeStudy, claims_matrix: draftMatrix, arms_plan: draftArmsPlan }}
                   valid={canEdit && activeStudy.status === 'card_locked' && step7Validation.ok}
                   busy={busy || chatDirty}
-                  onSeal={(digest) => void handleSealStudy(undefined, digest)}
+                  onSeal={(digest, mode) => void handleSealStudy(undefined, digest, mode)}
                 />
                 {chatDirty && (
                   <span role="status" className="text-xs text-muted-foreground">

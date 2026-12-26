@@ -516,6 +516,7 @@ def status(args, client: Client, *, verified: set | None = None) -> dict:
             )
     snapshot = {
         **study,
+        **({"measurementMode": "pilot"} if (raw.get("claims_matrix") or {}).get("measurement_mode") == "pilot" else {}),
         "canEdit": can_edit,
         "operations": operations,
         "pendingRuns": pending,
@@ -638,8 +639,11 @@ def _next(snapshot: dict) -> tuple[str | None, str]:
             if known.get("grader", {}).get("state") != "eligible":
                 return (
                     None,
-                    "The grader report is missing. Check again before starting paid consistency.",
+                    "The grader report is missing. Check again before starting paid consistency."
+                    if snapshot.get("measurementMode") != "pilot" else "Verify the grader report before the first readout.",
                 )
+            if snapshot.get("measurementMode") == "pilot":
+                return None, f"Review the descriptive measurement with eval run {sid} --preview. No consistency run is required."
             return (
                 None,
                 f"Review consistency costs with eval calibrate {sid} --preview.",
