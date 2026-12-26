@@ -479,6 +479,32 @@ function setupReview() {
   return { onSeal, open };
 }
 
+it('keeps the task editor reachable until a protected benchmark is installed, then returns to its reader review', async () => {
+  const { onSeal } = setupReview();
+  const installed = respond;
+  const screen = (key: string) => (
+    <AgentSetup
+      key={key}
+      study={study}
+      disabled={false}
+      readerReview={<p>Review assigned readers</p>}
+      onSeal={onSeal}
+    />
+  );
+  respond = (path, value) => (path === setupUrl ? { ...value, suites: [], customTasks: [] } : value);
+  await act(async () => {
+    app.rerender(screen('before'));
+  });
+  expect(dom.container.textContent).not.toContain('Review assigned readers');
+  expect(dom.container.textContent).toMatch(/prepare|cases|test/i);
+  respond = installed;
+  await act(async () => {
+    app.rerender(screen('after'));
+  });
+  expect(dom.container.textContent).toContain('Review assigned readers');
+  expect(onSeal).not.toHaveBeenCalled();
+});
+
 it('asks once and locks only the normalized top-level domain from the reviewed proposal', async () => {
   const { open, onSeal } = setupReview();
   await open();

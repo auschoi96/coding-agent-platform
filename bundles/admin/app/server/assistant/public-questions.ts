@@ -15,7 +15,7 @@ export const questionSet = z
           protected_answer: z.custom<ProtectedAnswer>(validProtectedAnswer),
         })
       )
-      .min(1)
+      .min(7)
       .max(25),
   })
   .refine(
@@ -36,7 +36,7 @@ export function questionContext(source: QuestionSet, terms: string[]) {
     ' eligible items. This is a matched comparison on live data. Use the data comparison template, mode compare, kind data and verification live_workspace. ' +
     'Derive the business outcome from the work. Use only answer_correct, a required comparison to the protected answer at the reviewed precision. ' +
     'Studio will bind the original wording and primary cases. Do not retype the source or request reference answers. ' +
-    'Use two attempts unless one was requested. Treat data parity as unverified and state what the score cannot establish.\n' +
+    'For a quick first look use one fresh attempt per question per setup unless two were requested. Treat data parity as unverified and state what the score cannot establish.\n' +
     buildStudyDocumentPrompt(parseStudyDocument({ name: 'questions.txt', text }), terms, false)
   );
 }
@@ -48,7 +48,7 @@ export function bindQuestions(raw: unknown, source: QuestionSet) {
       mode: z.literal('compare'),
       harness: z.enum(['codex', 'claude-code']),
       execution: z.object({ kind: z.literal('data'), verification: z.literal('live_workspace') }),
-      attempts: z.int().min(1).max(2).default(2),
+      attempts: z.int().min(1).max(2).default(1),
       evidence: z.string().trim().min(1),
       business_outcome: z.record(z.string(), z.unknown()),
     })

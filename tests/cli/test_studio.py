@@ -337,6 +337,25 @@ def run(monkeypatch):
     return invoke
 
 
+def test_reference_question_cannot_be_edited_in_place(run, capsys):
+    proposal = intake()
+    selected = proposal["design"]["claims_matrix"]["rows"][0]
+    selected.update(protected_answer={"question_id": "may", "answer_type": "number", "decimals": 2,
+                                      "source_digest": "c" * 64}, question_digest="a" * 64)
+    client = Service(proposal)
+    run(client, "--study-id", ID, lines=[GOAL, "send", "/edit case split-order Switch to June.", "/quit"])
+    assert "bound to a private reference" in capsys.readouterr().err
+    assert not client.posts and len(client.streams) == 1
+
+
+@pytest.mark.parametrize("limit", ["6", "26"])
+def test_protected_bound_precedes_model_and_file_access(run, limit):
+    client = Service()
+    with pytest.raises(CliError, match="7 to 25"):
+        run(client, "--questions", "/Workspace/Users/person/eval", "--question-limit", limit, lines=[GOAL, "send"])
+    assert not client.posts and not client.streams
+
+
 def test_vague_goal_review_create_and_reopen(run, capsys):
     proposal = intake()
     client = Service(proposal)

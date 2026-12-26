@@ -482,6 +482,7 @@ def _edit(view: dict, instruction: str, new: bool) -> tuple[int, dict]:
         matches = [r for r in _matrix(matrix) if r["task_slug"] == identifier]
         _require(len(matches) == 1, "Use the case name shown by /show.")
         row = matches[0]
+        _require("protected_answer" not in row, "This question is bound to a private reference. Select a new version to change its wording.")
         _require(
             row["origin"] == "uploaded" and not row.get("lookup"),
             "Review this linked case in Studio.",

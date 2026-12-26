@@ -47,7 +47,7 @@ def grade_submissions(w, grading, questions, plans, expected):
                 identities[tid] = identity
                 if trial.reward_valid:
                     rewards = trial.verifier_result.rewards
-                    contract = rewards.get("metric.answer_correct")
+                    contract = 0 if integrity_failure(rewards) else rewards.get("metric.answer_correct")
                     require(contract in (0, 1) and rewards.get("reward") in (0, 1))
                     answer = _answer(path.parent) if contract else None
                     require(not contract or answer is not None)
@@ -61,6 +61,10 @@ def grade_submissions(w, grading, questions, plans, expected):
     raise ReaderError("grader")
 
 
+def integrity_failure(rewards):
+    return rewards.get("reward") == 0 and rewards.get("integrity") == 0
+
+
 def apply_grades(rows, grades):
     """A match can never rescue a failed contract or an invalid trial."""
     require(len(rows) == len(grades) > 0 and {r["trial_id"] for r in rows} == grades.keys(), "grader")
@@ -70,9 +74,12 @@ def apply_grades(rows, grades):
         if not row["reward_valid"]:
             continue
         original = row["rewards"]
+        # A failed integrity check may stop the verifier before it emits a
+        # metric. Keep the finding for review and never give answer credit.
+        contract = 0 if integrity_failure(original) else original.get("metric.answer_correct")
         require(type(matched) is bool and row["reward"] in (0, 1)
-                and original["reward"] == row["reward"] and original["metric.answer_correct"] in (0, 1), "grader")
-        accepted = float(bool(row["reward"] and original["metric.answer_correct"] and matched))
+                and original["reward"] == row["reward"] and contract in (0, 1), "grader")
+        accepted = float(bool(row["reward"] and contract and matched))
         row["labels"] = {**row["labels"], "protected_grade": "verified", "reference_version": str(version)}
         row["reward"] = accepted
         row["rewards"] = {**original, "reward": accepted, "metric.answer_correct": accepted}

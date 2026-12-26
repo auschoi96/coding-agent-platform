@@ -271,6 +271,7 @@ export interface StudyClaimsMatrixRow {
   lookup?: StudyLookup;
   /** Public question contract. Reference values and the location of the key stay with the operator. */
   protected_answer?: ProtectedAnswer;
+  question_digest?: string;
   report_only_metrics: string[];
   proof_status?: StudyTaskProofStatus | null;
 }
@@ -303,6 +304,7 @@ export function protectedQuestions(matrix: StudyClaimsMatrix | null | undefined)
   const rows = matrix?.rows;
   return (
     !!rows?.length &&
+    rows.length >= 7 &&
     rows.length <= 25 &&
     rows.every(
       (r) =>

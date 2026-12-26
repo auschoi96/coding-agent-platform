@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { bindQuestions, questionContext, questionSet } from '@app/server/assistant/public-questions';
 import { compileStudyDesign } from '@app/server/assistant/study-design';
 import { compileStudyTaskFiles, validateReusableDraft } from '@app/server/assistant/study-task-files';
-import { computeValueCardDigest, validateClaimsMatrix } from '@app/server/studies';
+import { computeValueCardDigest, validateClaimsMatrix, questionDigest } from '@app/server/studies';
 import { pilotEligible } from '@app/shared/study-calibration';
 import { protectedQuestions, type StudySpecRevision } from '@app/shared/study-types';
 import { offlineBlocker } from '@app/shared/studio-readiness';
@@ -11,8 +11,16 @@ import { readerPlan } from '@app/shared/studio-readers';
 const source = questionSet.parse({
   version: 1,
   total: 8,
-  questions: ['number', 'integer', 'string'].map((kind, i) => ({
-    prompt: ['What is the closing amount?', 'How many items were returned?', 'Which depot had the most returns?'][i],
+  questions: ['number', 'integer', 'string', 'integer', 'number', 'integer', 'string'].map((kind, i) => ({
+    prompt: [
+      'What is the closing amount?',
+      'How many items were returned?',
+      'Which depot had the most returns?',
+      'Count cancelled orders.',
+      'What were the service fees?',
+      'Count receipts.',
+      'Which city received the last order?',
+    ][i],
     protected_answer: {
       question_id: 'item-' + (i + 1),
       answer_type: kind,
@@ -47,6 +55,7 @@ function design(): StudySpecRevision {
   const compiled = compileStudyDesign(bindQuestions(proposal, source), subject, { requireBusinessOutcome: true });
   compiled.claims_matrix.rows.forEach((r, i) => {
     r.protected_answer = source.questions[i].protected_answer;
+    r.question_digest = questionDigest(r.prompt_goal, r.protected_answer);
   });
   return {
     ...compiled,
@@ -87,10 +96,12 @@ describe('public question selection', () => {
   });
   it('uses the selected originals and the agent’s outcome without changing an ordinary comparison', () => {
     const study = design();
+    expect(study.value_card?.planned_attempts).toBe(1);
+    expect(bindQuestions({ ...proposal, attempts: 2 }, source).attempts).toBe(2);
     const matrix = study.claims_matrix!;
     expect(study.value_card?.business_outcome).toMatchObject({
       measure: proposal.business_outcome.measure,
-      primary_cases: ['question-01', 'question-02', 'question-03'],
+      primary_cases: source.questions.map((_, i) => 'question-0' + (i + 1)),
     });
     expect(study.metrics?.map((m) => m.name)).toEqual(['answer_correct']);
     expect(matrix.rows.map((r) => r.prompt_goal)).toEqual(source.questions.map((q) => q.prompt));
@@ -102,6 +113,13 @@ describe('public question selection', () => {
     expect(pilotEligible(study.value_card, { ...plan, arms: [] }, matrix)).toBe(false);
     const stored = validateClaimsMatrix(matrix, new Set(['C1']), study.metrics!);
     expect(stored.rows).toEqual(matrix.rows);
+    const edited = structuredClone(matrix);
+    edited.rows[0].prompt_goal = 'Compute the opening amount instead.';
+    expect(() => validateClaimsMatrix(edited, new Set(['C1']), study.metrics!)).toThrow(/original question/);
+    expect(questionSet.safeParse({ ...source, questions: source.questions.slice(1) }).success).toBe(false);
+    const reordered = structuredClone(matrix);
+    reordered.rows[0].protected_answer = matrix.rows[1].protected_answer;
+    expect(() => validateClaimsMatrix(reordered, new Set(['C1']), study.metrics!)).toThrow(/original question/);
     delete matrix.rows[0].protected_answer;
     expect(() => validateClaimsMatrix(matrix, new Set(['C1']), study.metrics!)).toThrow();
     expect(pilotEligible(study.value_card, plan, matrix)).toBe(false);

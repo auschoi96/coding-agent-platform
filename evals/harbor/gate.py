@@ -5119,7 +5119,9 @@ def judge(a, spark, mlflow, F) -> dict:
                     window_end=max(ends),
                     replayed_servers=replayed_servers,
                     trials_have_gateway_rows=all_trials_have_gateway_rows,
-                    deadline=deadline,
+                    # Replay checks use the whole observation window, even
+                    # when no model usage was pending on the very first read.
+                    deadline=usage_wait_deadline(rows, a.wait_minutes),
                 )
                 escape_unchecked = not checked
             else:

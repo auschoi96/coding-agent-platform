@@ -61,6 +61,7 @@ import {
 import { inspectWheelZipBounded, MAX_ZIP_ARCHIVE_BYTES } from './bounded-zip';
 import type { SignDraftProposalInput } from './draft-confirm';
 import { studyResultsResponseV1 } from '../../shared/study-results';
+import { questionDigest } from '../studies';
 import { bindQuestions, type QuestionSet } from './public-questions';
 import { reviewedOutcome, compileStudyDesign, compileRemainingDesign, STUDY_DESIGN_GUIDE } from './study-design';
 import { getStudyTemplateAsset, STEP_4_GUIDE, STUDY_TEMPLATE_IDS } from './study-templates';
@@ -1155,6 +1156,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
               const source = deps.studyQuestions;
               proposal.design.claims_matrix.rows.forEach((r, i) => {
                 r.protected_answer = source.questions[i].protected_answer;
+                r.question_digest = questionDigest(r.prompt_goal, r.protected_answer);
               });
               proposal.design.purpose_brief.out_of_scope.push(
                 `This first readout measures ${source.questions.length} of ${source.total} original questions. It excludes alternative phrasings and controls. The result cannot establish coverage outside the selected questions or prove the data snapshots are equivalent.`

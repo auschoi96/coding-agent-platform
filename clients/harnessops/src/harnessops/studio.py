@@ -581,6 +581,8 @@ def studio(args, client) -> dict:
         raise CliError("Choose a public question set with --questions first.",code=2)
     if getattr(args,"questions",None) and (args.resume_id or args.suite or examples):
         raise CliError("Start a new comparison with the public question set and an optional brief.",code=2)
+    if getattr(args,"question_limit",None) is not None and not 7 <= args.question_limit <= 25:
+        raise CliError("Choose 7 to 25 originals. Each supplies two negative controls and at least 13 are needed.",code=2)
     if args.resume_id:
         if args.study_id or args.suite:
             raise CliError("Use resume ID on its own to return to an existing study.", code=2)
@@ -627,6 +629,8 @@ def studio(args, client) -> dict:
             if ws.config.host!=client.workspace_url or str(ws.get_workspace_id())!=client.workspace_id or _human(ws)!=client.user:
                 raise CliError("Check your selected workspace and identity.")
             session.questions=load_questions(ws,args.questions,args.question_limit if args.question_limit is not None else 7)
+        if not 7 <= len(session.questions["questions"]) <= 25:
+            raise CliError("Studio needs 7 to 25 eligible original questions to verify the grader before measuring. No model call was sent.")
         if not interactive(args):
             return {"state":"review","selected":len(session.questions["questions"]),"eligible":session.questions["total"],
                     "gradingAvailable":"protected_questions" in client.features,

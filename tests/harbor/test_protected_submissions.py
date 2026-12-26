@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import harbor_job
 import pytest
@@ -44,6 +45,26 @@ def test_missing_key_result_is_distinct_from_a_wrong_answer():
     for decisions in ({}, {"a": decision(None)}, {"a": decision(1)}):
         with pytest.raises(ReaderError):
             apply_grades([trial("a")], decisions)
+
+
+def test_preserves_failed_integrity_even_without_metrics():
+    record = trial("a", reward=0)
+    record["rewards"] = {"reward": 0, "integrity": 0}
+    apply_grades([record], {"a": decision(False)})
+    assert record["reward"] == 0
+    assert record["rewards"] == {"reward": 0, "metric.answer_correct": 0, "integrity": 0}
+    assert record["labels"]["protected_grade"] == "verified"
+
+
+def test_model_free_proof_cannot_enable_standalone_publication():
+    args = dict(task_path="/local", suite="", dataset="", results_table="", arms="", agent="oracle", attempts=1,
+                n_concurrent=1, shipped_components="none", rerun_excluded=False)
+    for agent in ("oracle", "nop"):
+        assert harbor_job.synthetic_contract_control(SimpleNamespace(**(args | {"agent": agent})), {})
+    for override in ({"agent": "codex"}, {"suite": "tasks.yaml"}, {"results_table": "results"},
+                     {"attempts": 2}, {"arms": "[]"}, {"task_path": ""}, {"rerun_excluded": True}):
+        assert not harbor_job.synthetic_contract_control(SimpleNamespace(**(args | override)), {})
+    assert not harbor_job.synthetic_contract_control(SimpleNamespace(**args), {"study_id": "example"})
 
 
 def test_bound_file_only(tmp_path):

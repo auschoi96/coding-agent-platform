@@ -361,6 +361,15 @@ export function computeValueCardDigest(card: StudyValueCard): string {
   return createHash('sha256').update(canonicalJsonStringify(card), 'utf8').digest('hex');
 }
 
+/** Bind immutable public wording to its selected question before the first
+ * save. The value card and plan seals cover all later transitions. */
+export function questionDigest(
+  prompt: string,
+  descriptor: NonNullable<StudyClaimsMatrix['rows'][number]['protected_answer']>
+) {
+  return createHash('sha256').update(canonicalJsonStringify({ prompt, descriptor }), 'utf8').digest('hex');
+}
+
 /**
  * Stage 2 Lock Digest (Step 7): deterministic SHA-256 over canonical
  * `{ value_card_digest, metrics_json, claims_matrix_json, environment_json, arms_plan_json }`.
@@ -695,6 +704,12 @@ export function validateClaimsMatrix(
     const lookup = lookupSpec.optional().safeParse(item.lookup);
     if (item.protected_answer !== undefined && !validProtectedAnswer(item.protected_answer))
       throw new StudyRefused('Invalid public question ID, answer type, precision or source version.', 400);
+    const question = item.protected_answer ? questionDigest(promptGoal, item.protected_answer) : undefined;
+    if (item.question_digest !== question)
+      throw new StudyRefused(
+        'The original question or scoring contract changed. Reopen the source and review a new selection.',
+        400
+      );
     if (item.lookup !== undefined && origin !== 'uploaded') {
       throw new StudyRefused(
         'Lookup cases need the saved-plan generator. Use examples as context and create the lookup cases from a reviewed brief without attaching sessions.'
@@ -755,7 +770,10 @@ export function validateClaimsMatrix(
       gating_reward_rule: gatingRule,
       ...(required !== undefined ? { required_metrics: [...required] } : {}),
       ...(lookup.data && { lookup: lookup.data }),
-      ...(item.protected_answer && { protected_answer: item.protected_answer }),
+      ...(item.protected_answer && {
+        protected_answer: item.protected_answer,
+        question_digest: question,
+      }),
       report_only_metrics: reportOnly,
       ...(isPlainObject(item.proof_status)
         ? {

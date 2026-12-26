@@ -5,7 +5,7 @@ description: Turn a customer outcome into representative cases and independently
 
 # Design an evaluation
 
-Suggest two attempts for fixed cases. A first readout checks graders and skips paid consistency. Use it with protected questions. Other reader studies and formal decisions need full confirmation. Never guarantee a price.
+Suggest two attempts for fixed cases or one for protected questions. A first readout checks graders and skips paid consistency. Other reader studies and formal decisions need full confirmation. Never guarantee a price.
 
 When a visible draft accompanies the request, work from it. Preserve the same projects, task slugs, inputs, output rules, agent, comparison and attempt count unless the user changes them. For an output-only revision remove installation or live requirements from the goals and checks. Retain the work itself, including held-out cases. If a case has no offline outcome, explain the gap instead of substituting a new project. A question about the proposal does not request a replacement.
 

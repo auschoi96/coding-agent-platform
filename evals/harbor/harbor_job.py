@@ -1002,6 +1002,13 @@ def preflight_mcp_cassettes(
     return verified
 
 
+def synthetic_contract_control(a, labels):
+    """Only an unscored, single-task format control can run without a reference."""
+    return bool(a.task_path and not (a.suite or a.dataset or a.results_table or a.arms or labels)
+                and a.agent in ("oracle", "nop") and a.attempts == 1 and a.n_concurrent == 1
+                and a.shipped_components == "none" and not a.rerun_excluded)
+
+
 def stage_canaries(
     code_dir: Path,
     *,
@@ -2758,7 +2765,9 @@ def main(argv: list[str] | None = None) -> int:
         task_path=getattr(a, "task_path", None),
         profile=loaded_profile,
         agent=a.agent,
-        **({"protected": True} if paired and getattr(a, "protected_questions", None) else {}),
+        **({"protected": True} if (
+            (paired and getattr(a, "protected_questions", None)) or synthetic_contract_control(a, study_labels)
+        ) else {}),
     )
     plans: list[ArmPlan] = []
     in_flight_exc = False

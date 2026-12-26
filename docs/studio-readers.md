@@ -32,7 +32,7 @@ Start a new conversation with `harnessops --profile team studio --questions /Wor
 
 The public folder needs a `suites/value.yaml` manifest and `tasks/<name>/task.toml` and `instruction.md` for each original. The reader accepts a bounded plain subset of the version 0.1.0 value suite format with one lowercase task name per list item. The task name, folder and question ID must agree. The task file identifies the pattern, type and decimal precision. An instruction separates the public question under `# Question` from the output contract under `## Answer`. Keep reference solutions and answer values out of the public sources. Studio reads only the manifest, task metadata and public instructions.
 
-The default sample takes one original question per pattern in sorted order, then repeats the rotation up to seven questions. Use `--question-limit` to choose a different bound up to 25. The selection is made before scoring. Controls, alternative phrasings and missing-fact questions need separate treatment. Do not count them as additional original questions. Use the same reporting snapshot, units, population and rounding convention on both sides. If the facts differ or the task is only answerable on one side, stop and review the source with the data owner.
+The default sample takes one original question per pattern in sorted order, then repeats the rotation up to seven questions. Use `--question-limit` to choose 7–25. Selection happens before scoring. Public questions and their scoring identities stay together. To change the wording, start from the revised source. Controls, alternative phrasings and missing-fact questions need separate treatment. Do not count them as additional original questions. Use the same reporting snapshot, units, population and rounding convention on both sides. If the facts differ or the task is only answerable on one side, stop and review the source with the data owner.
 
 In the private reader review, identify one managed Delta table with exactly these columns.
 
@@ -47,7 +47,7 @@ Register only dedicated existing readers for this path. Review the table and its
 
 Preparation compiles the public contracts without model calls. The initial proof uses synthetic positive, wrong-type and empty submissions. Each question supplies two scored negatives. Seven questions can meet the minimum of 13 negatives with zero false passes. At launch the runner verifies the actual reference version and independent controls before spending on trials. Both readers receive the same read-only tools and query helper with only their own catalog. Protected grading compares the submitted scalar to that same version, using exact integers, trimmed case-sensitive strings or half a unit of the last requested decimal place. An answer must pass both the submission checks and the protected comparison. Missing or changed references block publication.
 
-This first readout uses one or two attempts per question and omits the paid consistency test. It cannot promote a baseline. A correct value alone cannot establish correct reasoning, data parity, production savings or successful handling of missing facts.
+The protected first readout defaults to a single attempt per original question per setup. Ask for two attempts to observe repeatability. It omits the paid consistency test and cannot promote a baseline. A correct value alone cannot establish correct reasoning, data parity, production savings or successful handling of missing facts.
 
 ## Prepare an existing pair from terminal Studio
 

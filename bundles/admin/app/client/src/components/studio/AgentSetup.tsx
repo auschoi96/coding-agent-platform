@@ -46,6 +46,7 @@ import { RecoverDrafts } from './RecoverDrafts';
 
 interface Props {
   study: StudySpecRevision;
+  readerReview?: React.ReactNode;
   disabled: boolean;
   canPrepare?: boolean;
   suggestedPlan?: StudyArmsPlan;
@@ -69,6 +70,7 @@ export function AgentSetup(props: Props) {
   const state = check.state;
   const matrix = study.claims_matrix!;
   if (listing.loading && !listing.data) return <p role="status">Checking the saved benchmark…</p>;
+  if (!listing.error && check.state === 'ready' && props.readerReview !== undefined) return <>{props.readerReview}</>;
   if (!listing.error && listing.data && check.state === 'ready')
     return (
       <Configuration
