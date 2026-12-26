@@ -539,14 +539,14 @@ def _original_metadata(tomls, repo, slug, row):
         text = _verified_text(tomls[source])
         text = text.replace(f'name = "{repo}/{source}"', f'name = "{repo}/{slug}"')
         text = re.sub(r"^studio_lookup_(?:metric|digest) = .*\n", "", text, flags=re.MULTILINE)
-        text = re.sub(r"^studio_answer_(?:id|type|decimals|source) = .*\n", "", text, flags=re.MULTILINE)
+        text = re.sub(r"^studio_answer_(?:id|type|decimals|source_digest) = .*\n", "", text, flags=re.MULTILINE)
         if question := row.get("protected_answer"):
             marker = 'source_kind = "study-plan"\n'
             fields = (
                 f'studio_answer_id = "{question["question_id"]}"\n'
                 f'studio_answer_type = "{question["answer_type"]}"\n'
                 f'studio_answer_decimals = {question["decimals"]}\n'
-                f'studio_answer_source = "{question["source_digest"]}"\n'
+                f'studio_answer_source_digest = "{question["source_digest"]}"\n'
             )
             text = text.replace(marker, marker + fields)
         if lookup := row.get("lookup"):

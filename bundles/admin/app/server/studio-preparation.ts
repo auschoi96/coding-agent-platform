@@ -1,7 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import type { StudyTaskFilesProposal } from '../shared/assistant-types';
 import { editableCaseFile, sameStudioTask } from '../shared/studio-operations';
-import type { StudioFailureCategory, StudioTaskReference } from '../shared/studio-operations';
+import type { StudioDraftPreview, StudioFailureCategory, StudioTaskReference } from '../shared/studio-operations';
 import { legacyStudioTaskRepo, studioTaskRepo } from '../shared/studio-task-repo';
 import type { DraftStudioTask } from './assistant/routes';
 import {
@@ -12,7 +12,8 @@ import {
   unobservableDraft,
 } from './assistant/study-task-files';
 import { proposeObservationCopy } from './assistant/study-observation-copy';
-import { STUDY_CONFIG_VOLUME_SUBPATH } from '../shared/study-types';
+import { protectedQuestions, STUDY_CONFIG_VOLUME_SUBPATH, type StudySpecRevision } from '../shared/study-types';
+import { questionDigest } from './assistant/question-contract';
 import { createDefaultReadDenylistObo, type ReadDenylistObo } from './studies';
 import { makeDefaultOboVolumeReader, type TaskVolumeReader } from './benchmarks';
 import { mapWithConcurrency } from './changes';
@@ -77,12 +78,51 @@ export function isLegacyStudioTask(proposal: StudyTaskFilesProposal, studyId: st
   );
 }
 
+// Reproduce both packages from the locked public inputs. No file supplied
+// by the client is ever edited or trusted as a compiler template.
+export function questionUpdate(
+  study: StudySpecRevision,
+  ref: StudioTaskReference,
+  denylist: readonly string[] = []
+): StudioDraftPreview | null {
+  if (study.status !== 'card_locked' || !protectedQuestions(study.claims_matrix)) return null;
+  const row = study.claims_matrix?.rows.find((r) => r.task_slug === ref.taskSlug);
+  if (!row?.protected_answer || questionDigest(row.prompt_goal, row.protected_answer) !== row.question_digest)
+    return null;
+  const { files } = compileStudyTaskFiles(study, ref.taskSlug, null, denylist);
+  const checksum = (prior: boolean) =>
+    normalizeUploadedTaskFiles(
+      files.map(({ path, content }) => ({
+        path,
+        bytes: Buffer.from(
+          prior && path === 'task.toml'
+            ? content.replace(/^studio_answer_source_digest = /m, 'studio_answer_source = ')
+            : content
+        ),
+      }))
+    ).taskChecksum;
+  if (ref.taskChecksum !== checksum(true)) return null;
+  const proposedChecksum = checksum(false);
+  if (proposedChecksum === ref.taskChecksum) return null;
+  return {
+    studyId: study.study_id,
+    revision: study.revision_num,
+    taskSlug: ref.taskSlug,
+    stagingId: ref.stagingId,
+    taskChecksum: ref.taskChecksum,
+    instruction: files.find((f) => f.path === 'instruction.md')!.content,
+    files,
+    replacement: { proposedChecksum, changes: [] },
+  };
+}
+
 interface Dependencies {
   readDenylist?: ReadDenylistObo;
   draftStudioTask: DraftStudioTask;
   proveForStudio: ProveForStudio;
   findStudioProof?: StudioOperationsDeps['findStudioProof'];
   checkFailedStudioProof?: StudioOperationsDeps['checkFailedStudioProof'];
+  inspectStudioProof?: StudioOperationsDeps['inspectStudioProof'];
   unsubmittedForStudio?: StudioOperationsDeps['unsubmittedForStudio'];
   reader?: TaskVolumeReader;
   put?: ReturnType<typeof makeDefaultTaskVolumePutter>;
@@ -373,6 +413,11 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
     review,
     findStudioProof: deps.findStudioProof,
     checkFailedStudioProof: deps.checkFailedStudioProof,
+    inspectStudioProof: deps.inspectStudioProof,
+    async refreshQuestion({ req, study }, ref) {
+      const denylist = await readDenylist(req, `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`);
+      return questionUpdate(study, ref, denylist);
+    },
     unsubmittedForStudio: deps.unsubmittedForStudio,
     async execute(context) {
       const { command, signal, emit, study, actor, req, previousTasks, operationId } = context;

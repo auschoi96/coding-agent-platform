@@ -156,7 +156,7 @@ def _installed(a, report=None, *, questions=None):
             _require(question and not any(k.startswith("studio_lookup_") for k in metadata)
                      and type(markers.get("studio_answer_decimals")) is int and markers == {
                          "studio_answer_id": question["question_id"], "studio_answer_type": question["answer_type"],
-                         "studio_answer_decimals": question["decimals"], "studio_answer_source": question["source_digest"],
+                         "studio_answer_decimals": question["decimals"], "studio_answer_source_digest": question["source_digest"],
                      })
         else:
             _require(not markers)

@@ -24,14 +24,17 @@ export function questionMetadata(q: ProtectedAnswer) {
     'studio_answer_id = ' + JSON.stringify(q.question_id),
     'studio_answer_type = ' + JSON.stringify(q.answer_type),
     'studio_answer_decimals = ' + q.decimals,
-    'studio_answer_source = ' + JSON.stringify(q.source_digest),
+    'studio_answer_source_digest = ' + JSON.stringify(q.source_digest),
   ];
 }
 
 // All imports use the same numbered slugs and metric. Bind each one to
 // the exact delivered instructions as well as the public scoring contract.
 function digest(lines: string[], instructionHash: string) {
-  return sha256Hex(JSON.stringify([lines, instructionHash]));
+  // The saved comparison predates the explicit checksum label in task.toml.
+  // Preserve that public identity while requiring the new label on disk.
+  const original = lines.map((line) => line.replace(/^studio_answer_source_digest = /, 'studio_answer_source = '));
+  return sha256Hex(JSON.stringify([original, instructionHash]));
 }
 
 export function questionDigest(prompt: string, q: ProtectedAnswer) {
@@ -44,7 +47,13 @@ export function installedQuestionDigest(toml: string, instructionHash?: string) 
   const markers = toml.split(/\r?\n/).filter((line) => /^\s*(?:metadata\s*\.\s*)?["']?studio_answer_/.test(line));
   if (!markers.length) return undefined;
   const metadata = toml.split(/^\[metadata\]\r?$/m);
-  if (metadata.length !== 2 || markers.length !== 4 || !instructionHash) return null;
+  if (
+    metadata.length !== 2 ||
+    markers.length !== 4 ||
+    !markers[3].startsWith('studio_answer_source_digest = ') ||
+    !instructionHash
+  )
+    return null;
   const fields = metadata[1].split(/^[ \t]*\[/m, 1)[0].split(/\r?\n/);
   if (!markers.every((marker) => fields.includes(marker))) return null;
   return digest(markers, instructionHash);

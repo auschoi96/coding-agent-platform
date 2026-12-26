@@ -740,6 +740,40 @@ async function failedFixture(repo = 'studio-sample') {
   return { ...f, receipt, logs, checkFailedStudioProof };
 }
 
+it('identifies a sole public checksum rejection without making the package editable or exposing output', async () => {
+  const { receipt, logs, checkFailedStudioProof, state, services, check } = await failedFixture();
+  const { inspectStudioProof } = services();
+  const marker = logs.replace('failed_proof', 'rejected_integrity');
+  const error =
+    'RuntimeError: benchmark run failed (status=rejected_integrity) for example (' +
+    receipt.proofId +
+    '): presence of tests/verify.sh, tests/run_tests.py triggers the from-session template check ' +
+    '(rename those files if this is a standard hand-built task, or match the from-session template); ' +
+    'task.toml: potential secret detected (Hex High Entropy String)';
+  state.output = { logs: marker + '\n', error };
+  expect(await inspectStudioProof(req, receipt)).toBe('checksum');
+  expect(await checkFailedStudioProof(req, receipt)).toBe(false);
+  const view = await check({ taskChecksum: receipt.taskChecksum });
+  expect(view.body).toMatchObject({
+    studioCorrectable: false,
+    studioVerified: false,
+    generateSummary: { status: 'rejected_integrity' },
+  });
+  expect(JSON.stringify(view.body)).not.toContain('task.toml');
+  for (const changed of [
+    { logs: marker + '\n' + marker },
+    { logs: marker.replace('example', 'other') },
+    { logs_truncated: true },
+    { error: error + '; other finding' },
+    { error: error.replace(receipt.proofId, 'other') },
+    { error: '' },
+  ]) {
+    state.output = { logs: marker, error, ...changed };
+    expect(await inspectStudioProof(req, receipt)).not.toBe('checksum');
+    expect(await checkFailedStudioProof(req, receipt)).toBe(false);
+  }
+});
+
 it('allows correction from the exact failed task even when the parent reports INTERNAL_ERROR', async () => {
   const { receipt, logs, checkFailedStudioProof, state, outputs, sent, check } = await failedFixture();
   expect(await check({ taskChecksum: receipt.taskChecksum })).toMatchObject({

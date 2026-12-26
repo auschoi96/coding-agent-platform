@@ -1,7 +1,12 @@
 """Preparation, recovery and scoped verification of one revision of a benchmark."""
 
-from datetime import datetime, timedelta, timezone
 import re
+import sys
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
+from functools import partial
 
 from .design import benchmark, design_file, path_for
 from .errors import CliError
@@ -12,6 +17,7 @@ _UNCERTAIN = "Could not confirm the outcome. Inspect saved activity before conti
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _UPLOAD = re.compile(r"stg-[0-9a-f]{24}")
 _PROOF = re.compile(r"proof-[0-9a-f]{20}-[0-9a-f]{32}")
+_MAX_READS = 3
 
 
 def register(subparsers):
@@ -249,6 +255,27 @@ def _approval(study):
     }
 
 
+def _question_updates(snapshot, submitted):
+    updates = {}
+    if "questionUpdates" not in snapshot:
+        return updates
+    _require(isinstance(snapshot["questionUpdates"], list) and 1 <= len(snapshot["questionUpdates"]) <= 25)
+    rows = {row["task_slug"]: row for row in snapshot["study"]["claims_matrix"]["rows"]}
+    for update in snapshot.get("questionUpdates", []):
+        _require(isinstance(update, dict) and set(update) == {"proof", "proposedChecksum"})
+        proof = _reference(update["proof"], True)
+        name = proof["taskSlug"]
+        digest = update["proposedChecksum"]
+        _require(
+            name not in updates and proof == update["proof"] == submitted.get(name)
+            and rows.get(name, {}).get("protected_answer")
+            and isinstance(digest, str) and _DIGEST.fullmatch(digest)
+            and digest != proof["taskChecksum"]
+        )
+        updates[name] = digest
+    return updates
+
+
 def prepare(args, client):
     replacement = getattr(args, "replace_unconfirmed", None)
     if replacement and (args.minutes is not None or args.no_repair):
@@ -272,6 +299,25 @@ def prepare(args, client):
     study, prepared, submitted = _receipts(snapshot, sid)
     _require(_approval(pinned) == _approval(study))
     _idle(snapshot)
+    updates = _question_updates(snapshot, submitted)
+    if updates:
+        _require(not replacement and not args.retry_interrupted and not args.no_repair and args.minutes is None)
+        names = _selected([n for n in updates if n not in installed], args)
+        pause = review(
+            args, "Studio mislabeled a public source checksum. Save copies with the corrected label.",
+            {
+                **_approval(study),
+                "cases": names,
+                "scope": "Preserve all questions, original files and checks. No model, Sandbox or access change. Verify copies separately.",
+            },
+            "update " + str(len(names)) + " cases",
+        )
+        if pause:
+            return pause
+        for name in names:
+            _save_correction(client, study, submitted[name], {"proposedChecksum": updates[name]})
+            print(f"Updated {name} · fresh verification required", file=sys.stderr, flush=True)
+        return {"state": "saved", "studyId": sid, "cases": names, "next": f"eval prove {sid}"}
     if submitted or _latest(snapshot, "prove"):
         raise CliError(
             "Verification already began. Inspect the proof results with eval cases."
@@ -418,6 +464,21 @@ def prepare(args, client):
     )
 
 
+def _ordered_reads(read, items):
+    """Limit outstanding GETs as well as workers. Stop scheduling on early exit."""
+    if len(items) < 2:
+        yield from map(read, items)
+        return
+    with ThreadPoolExecutor(max_workers=_MAX_READS) as pool:
+        pending = deque()
+        for item in items:
+            if len(pending) == _MAX_READS:
+                yield pending.popleft().result()
+            pending.append(pool.submit(read, item))
+        for future in pending:
+            yield future.result()
+
+
 def _review_task(client, snapshot, ref):
     study = snapshot["study"]
     op = next(
@@ -549,10 +610,15 @@ def prove(args, client):
     tasks, resume, deferred, waiting = _proof_selection(
         snapshot, prepared, submitted, args
     )
-    if any(_review_task(client, snapshot, ref).get("unobservable") for ref in tasks):
-        raise CliError(
-            "A case has no observable result. Correct the case before proof."
-        )
+
+    def unobservable(ref):
+        return _review_task(client, snapshot, ref).get("unobservable")
+
+    with closing(_ordered_reads(unobservable, tasks)) as checks:
+        if any(checks):
+            raise CliError(
+                "A case has no observable result. Correct the case before proof."
+            )
     pause = review(
         args,
         "Verify just these packages in Sandboxes. Compute charges may apply.",
@@ -622,6 +688,12 @@ def _proof_status(client, proof):
             if (points.get(name) or {}).get("status") == "fail"
         ]
         return {**result, "state": "correctable", "failedChecks": failed}
+    if (
+        row.get("state") in ("TERMINATED", "INTERNAL_ERROR")
+        and row.get("result") in ("FAILED", "RUN_EXECUTION_ERROR")
+        and summary.get("status") == "rejected_integrity" and summary.get("proofPassed") is False
+    ):
+        return {**result, "state": "screened"}
     return result
 
 
@@ -630,11 +702,22 @@ def follow_proofs(client, experience, sid, verified):
     # submission and package. A replacement has a distinct cache key.
     _, prepared, submitted = _receipts(experience, sid)
     progress = {"verified": 0, "submitted": len(submitted)}
+    updates = _question_updates(experience, submitted)
+    if updates:
+        return (
+            progress, None,
+            f"File screening stopped {len(updates)} cases. Studio mislabeled the public source checksum. "
+            f"Use eval prepare {sid} to review corrected copies, then eval prove {sid}.",
+        )
     waiting = False
-    for name, proof in submitted.items():
-        key = tuple(sorted(proof.items()))
-        if key not in verified:
-            outcome = _proof_status(client, proof)
+    keys = {name: tuple(sorted(proof.items())) for name, proof in submitted.items()}
+    pending = [submitted[name] for name, key in keys.items() if key not in verified]
+    with closing(_ordered_reads(partial(_proof_status, client), pending)) as checks:
+        for name, key in keys.items():
+            if key in verified:
+                progress["verified"] += 1
+                continue
+            outcome = next(checks)
             if outcome["state"] == "running":
                 waiting = True
                 continue
@@ -644,6 +727,8 @@ def follow_proofs(client, experience, sid, verified):
                     None,
                     f"{name} failed verification. Inspect eval cases {sid} --case {name} before using eval correct.",
                 )
+            if outcome["state"] == "screened":
+                return progress, None, f"File screening stopped {name}. Review the original package before continuing."
             if outcome["state"] != "verified":
                 return (
                     progress,
@@ -651,7 +736,7 @@ def follow_proofs(client, experience, sid, verified):
                     f"Proof for {name} is unconfirmed. Check eval cases before taking action.",
                 )
             verified.add(key)
-        progress["verified"] += 1
+            progress["verified"] += 1
     if waiting:
         return progress, "proof", "Checking submitted packages. No new jobs will start."
     if not submitted or len(submitted) < len(prepared):
@@ -667,12 +752,14 @@ def cases(args, client):
     snapshot = client.get(path_for(args.study_id) + "/experience")
     study, prepared, proofs = _receipts(snapshot, args.study_id)
     result = {**_approval(study), "cases": []}
-    for name in _names(study):
-        if args.case and name != args.case:
-            continue
+    names = [name for name in _names(study) if not args.case or name == args.case]
+    pending = [proofs[name] for name in names if name in proofs]
+    statuses = _ordered_reads(partial(_proof_status, client), pending)
+    outcomes = {proof["taskSlug"]: status for proof, status in zip(pending, statuses, strict=True)}
+    for name in names:
         row = {"case": name, "saved": name in prepared}
-        if name in proofs:
-            row["proof"] = _proof_status(client, proofs[name])
+        if name in outcomes:
+            row["proof"] = outcomes[name]
         if name in prepared and args.case:
             row["files"] = _review_task(client, snapshot, prepared[name])["files"]
         if name not in prepared:
@@ -739,13 +826,18 @@ def correct(args, client):
     )
     if pause:
         return pause
+    _save_correction(client, study, proof, {"edits": [{"path": k, "content": v} for k, v in edits.items()]})
+    return {
+        "state": "saved",
+        "case": args.case,
+        "next": f"eval prove {sid} --case {args.case}",
+    }
+
+
+def _save_correction(client, study, proof, change):
     result = client.post(
-        path_for(sid) + "/corrections",
-        {
-            "revision": study["revision_num"],
-            "proof": proof,
-            "edits": [{"path": k, "content": v} for k, v in edits.items()],
-        },
+        path_for(study["study_id"]) + "/corrections",
+        {"revision": study["revision_num"], "proof": proof, **change},
     )
     op = result.get("operation")
     _require(
@@ -757,15 +849,11 @@ def correct(args, client):
     )
     ref = _reference(op["tasks"][0])
     _require(
-        ref["taskSlug"] == args.case
+        ref["taskSlug"] == proof["taskSlug"]
         and ref["stagingId"] != proof["stagingId"]
         and ref["taskChecksum"] != proof["taskChecksum"]
+        and ("proposedChecksum" not in change or ref["taskChecksum"] == change["proposedChecksum"])
     )
-    return {
-        "state": "saved",
-        "case": args.case,
-        "next": f"eval prove {sid} --case {args.case}",
-    }
 
 
 def recover(args, client):

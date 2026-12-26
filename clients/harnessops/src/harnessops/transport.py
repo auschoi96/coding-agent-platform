@@ -8,6 +8,7 @@ import re
 import shutil
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
+from threading import Lock
 from urllib.parse import urlsplit
 
 import requests
@@ -301,6 +302,7 @@ class Client:
         self.build_id = ""
         self.features: tuple[str, ...] = ()
         self._verified = None
+        self._auth_lock = Lock()
         self._headers()
 
     def _headers(self, *, write: bool = False) -> dict:
@@ -439,7 +441,11 @@ class Client:
             return obj
 
     def get(self, path: str, params: dict | None = None) -> dict:
-        return self._json(path, self._headers(), params=params)
+        # Serialize SDK refresh and identity/build checks. Each GET then uses
+        # its own verified headers and a fresh Session in _request.
+        with self._auth_lock:
+            headers = self._headers()
+        return self._json(path, headers, params=params)
 
     def upload(self, path: str, data: bytes, *, params: dict, headers: dict) -> dict:
         # The sole binary route accepts a reviewed local session export. Neither

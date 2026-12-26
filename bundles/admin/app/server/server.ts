@@ -166,9 +166,14 @@ createApp({
         app,
         asUser,
         { ...env, warehouse },
-        { draftConfirmStore, stagedSkillStore, spGet: get }
+        {
+          draftConfirmStore,
+          stagedSkillStore,
+          spGet: get,
+          verificationContext: (req, id, revision) => operations.verificationContext(req, id, revision),
+        }
       );
-      registerStudioOperations(
+      const operations = registerStudioOperations(
         app,
         asUser,
         { ...env, warehouse },
