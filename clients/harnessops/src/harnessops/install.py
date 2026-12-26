@@ -781,6 +781,10 @@ def _plan(card, detail):
         _require(_digest(stages[stage]) == _digest(expected), _PLAN)
         pairs[stage] = sorted([e.split(" ", 1)[1], "update"] for e in entries)
     # ops/cap_kit_ops/envelope.py canonical format 1 signs (key, action) pairs.
+    reader_scope = {}
+    if "readerScopeSha" in plan:
+        _require(_matches(_SHA, plan["readerScopeSha"]), _PLAN)
+        reader_scope["reader_scope_sha256"] = plan["readerScopeSha"]
     release = card["baseRelease"]
     _require(
         _digest(
@@ -790,6 +794,7 @@ def _plan(card, detail):
                 "base": [release, card["baseInputs"]],
                 "tree": [release, card["treeInputs"]],
                 "stages": pairs,
+                **reader_scope,
             }
         )
         == plan["envelopeSha"],

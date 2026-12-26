@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable
 from uuid import uuid4
 
-from databricks.sdk.errors import BadRequest, NotFound, PermissionDenied, Unauthenticated
+from databricks.sdk.errors import BadRequest, DeadlineExceeded, NotFound, PermissionDenied, Unauthenticated
 from databricks.sdk.service import catalog, iam, sql
 from google.protobuf.timestamp_pb2 import Timestamp
 
@@ -21,12 +21,14 @@ from cap_harbor.reader_policy import ReaderError, Request, require
 _GROUPS = "/api/2.0/account/scim/v2/Groups/"
 _UC = "/api/2.1/unity-catalog/"
 _PATCH = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
+_ASSIGNMENT_SECONDS = 30
+_PROPAGATION_SECONDS = 120
 
 
 def _uc(w, kind, name, app_id, *, effective=False):
     endpoint = "effective-permissions" if effective else "permissions"
     result = w.api_client.do("GET", f"{_UC}{endpoint}/{kind}/{name}", query={"principal": app_id})
-    require(isinstance(result, dict) and not result.get("next_page_token"), "access")
+    require(isinstance(result, dict) and not result.get("next_page_token") and not result.get("has_more"), "access")
     grants = set()
     for assignment in result.get("privilege_assignments", []):
         if not effective and assignment["principal"] != app_id:
@@ -48,31 +50,116 @@ def _change(w, kind, name, app_id, privilege, *, add, acknowledged=None):
     require((privilege in _uc(w, kind, name, app_id)) == add, "access" if add else "cleanup")
 
 
-def _warehouse(w, warehouse_id, app_id, *, effective=False, groups=()):
+def _warehouse_acl(w, warehouse_id):
     acl = w.warehouses.get_permissions(warehouse_id=warehouse_id).access_control_list
     require(isinstance(acl, list) and acl, "warehouse")
-    permissions = [p for entry in acl if entry.service_principal_name == app_id or (effective and entry.group_name in groups)
-                   for p in entry.all_permissions]
-    return {p.permission_level.value for p in permissions if effective or not p.inherited}
+    return acl
 
 
-def _set_warehouse(w, warehouse_id, app_id, *, add, acknowledged=None):
-    # PATCH with a single principal, never SET. An omitted level removes
-    # that direct ACL. Refuse drift to a different level before removal.
-    change = sql.WarehouseAccessControlRequest(service_principal_name=app_id,
-                                              permission_level=sql.WarehousePermissionLevel.CAN_USE if add else None)
+def _warehouse(w, warehouse_id, app_id, *, effective=False, groups=()):
+    levels = set()
+    for entry in _warehouse_acl(w, warehouse_id):
+        if entry.service_principal_name == app_id or (effective and entry.group_name in groups):
+            require(entry.all_permissions, "warehouse")
+            for permission in entry.all_permissions:
+                require(permission.permission_level is not None, "warehouse")
+                if effective or not (permission.inherited or permission.inherited_from_object):
+                    levels.add(permission.permission_level.value)
+    return levels
+
+
+def _group_warehouse(w, warehouse_id, name):
+    # A reader's other grants, or an inherited permission, cannot stand
+    # in for the single direct ACL provisioned by the kit.
+    matches = [entry for entry in _warehouse_acl(w, warehouse_id) if entry.group_name == name]
+    require(len(matches) == 1 and not matches[0].service_principal_name and not matches[0].user_name, "warehouse")
+    permissions = matches[0].all_permissions
+    require(permissions and len(permissions) == 1
+            and permissions[0].permission_level == sql.WarehousePermissionLevel.CAN_USE
+            and not permissions[0].inherited and not permissions[0].inherited_from_object, "warehouse")
+
+
+def _remove_legacy_warehouse(w, warehouse_id, app_id, acknowledged):
+    # Only a journal from an older controller can own a direct reader ACL.
+    change = sql.WarehouseAccessControlRequest(service_principal_name=app_id)
     w.warehouses.update_permissions(warehouse_id=warehouse_id, access_control_list=[change])
-    if acknowledged:
-        acknowledged()
-    require(_warehouse(w, warehouse_id, app_id) == ({"CAN_USE"} if add else set()), "warehouse" if add else "cleanup")
+    acknowledged()
+    require(not _warehouse(w, warehouse_id, app_id), "cleanup")
+
+
+def _account_members(w, group_id, name):
+    require(policy.ID.fullmatch(group_id))
+    group = w.api_client.do("GET", _GROUPS + group_id)
+    require(group["id"] == group_id and group["displayName"] == name and not group.get("roles")
+            and not group.get("groups") and not group.get("entitlements")
+            and not group.get("next_page_token") and not group.get("has_more"), "isolation")
+    members = {m["value"] for m in group.get("members", [])}
+    require(all(isinstance(member, str) and policy.ID.fullmatch(member) for member in members), "isolation")
+    return members
 
 
 def _in_group(w, group_id, name, member):
-    require(policy.ID.fullmatch(group_id) and policy.ID.fullmatch(member))
-    group = w.api_client.do("GET", _GROUPS + group_id)
-    require(group["id"] == group_id and group["displayName"] == name and not group.get("roles")
-            and not group.get("groups") and not group.get("entitlements"), "isolation")
-    return any(m["value"] == member for m in group.get("members", []))
+    require(policy.ID.fullmatch(member))
+    return member in _account_members(w, group_id, name)
+
+
+def _group_members(w, role):
+    """A name alone cannot bind a workspace ACL to an account group."""
+    account = _account_members(w, role["id"], role["name"])
+    # Match the terminal's USER assignment check. Workspace SCIM visibility
+    # by itself does not exclude an ADMIN assignment.
+    page = w.api_client.do("GET", "/api/2.0/preview/permissionassignments")
+    require(isinstance(page, dict) and not page.get("next_page_token") and not page.get("has_more")
+            and isinstance(page.get("permission_assignments"), list), "model")
+    assigned = False
+    for row in page["permission_assignments"]:
+        principal = row["principal"]
+        same_id = str(principal["principal_id"]) == role["id"]
+        if same_id or role["name"] in (principal.get("group_name"), principal.get("display_name")):
+            require(same_id and not assigned and row.get("permissions") == ["USER"] and not row.get("error")
+                    and not principal.get("user_name") and not principal.get("service_principal_name")
+                    and principal.get("group_name", role["name"]) == role["name"]
+                    and principal.get("display_name", role["name"]) == role["name"], "model")
+            assigned = True
+    if not assigned:
+        return None
+    try:
+        group = w.groups.get(id=role["id"])
+    except NotFound:
+        return None  # The account group may still be awaiting workspace assignment.
+    require(group.id == role["id"] and group.display_name == role["name"]
+            and (not group.meta or group.meta.resource_type in (None, "Group"))
+            and not group.roles and not group.groups
+            and all(e.value in {"workspace-access", "databricks-sql-access"} for e in group.entitlements or []), "model")
+    workspace = {member.value for member in group.members or []}
+    require(all(isinstance(member, str) and policy.ID.fullmatch(member) for member in workspace), "model")
+    return account, workspace
+
+
+def _wait_for_model(check, seconds, expires=None):
+    # One monotonic budget for both readers. Activation also has a wall-clock
+    # cutoff. Withdrawal must still be verified after the lease has expired.
+    issue = "cleanup" if expires is None else "model"
+    deadline = time.monotonic() + seconds
+    while (expires is None or time.time() < expires) and time.monotonic() < deadline:
+        try:
+            result = check()
+        except (DeadlineExceeded, TimeoutError):
+            raise ReaderError(issue) from None
+        remaining = deadline - time.monotonic()
+        if expires is not None:
+            remaining = min(remaining, expires - time.time())
+        require(remaining > 0, issue)
+        if result is not None:
+            return result
+        time.sleep(min(3, remaining))
+    raise ReaderError(issue)
+
+
+def assigned_group(w, role, warehouse_id, expires):
+    members = _wait_for_model(lambda: _group_members(w, role), _ASSIGNMENT_SECONDS, expires)
+    _group_warehouse(w, warehouse_id, role["name"])
+    return members
 
 
 def _membership(w, group_id, member, *, add):
@@ -171,8 +258,7 @@ class WorkspaceAccess:
             if item["pending"] == operation:
                 item["pending"] = None
                 self.persist()
-            raise ReaderError({"warehouse": "warehouse", "model": "model",
-                               "credential": "reader", "identity": "reader"}.get(operation, "access")) from None
+            raise ReaderError({"model": "model", "credential": "reader", "identity": "reader"}.get(operation, "access")) from None
 
     def _principal(self, spec, item, index):
         w = self.w
@@ -233,24 +319,49 @@ class WorkspaceAccess:
                                                  schema_name="cap_evals", value=created.secret, expire_time=expiry, comment=marker))
         _change(w, "secret", secret, self.eval_id, "READ_SECRET", add=True)
 
+    def _propagated(self, role, model):
+        # Membership can appear in account SCIM, workspace SCIM and UC at
+        # different times. Only retry missing visibility, never a changed ACL.
+        w = self.w
+        members = _group_members(w, role)
+        if members is None:
+            return None
+        _group_warehouse(w, self.warehouse_id, role["name"])
+        require(_uc(w, "model_service", model, role["name"]) == {"EXECUTE"}, "model")
+        for item in self.lease["items"]:
+            if not all(item["id"] in view for view in members):
+                return None
+            effective = _uc(w, "model_service", model, item["app"], effective=True)
+            require(effective <= {"READ_METADATA", "EXECUTE"}, "model")
+            if "EXECUTE" not in effective:
+                return None
+            require(_uc(w, "model_service", model, item["app"]) <= {"READ_METADATA"}, "model")
+        return True
+
     def provision(self, profile):
         """Diagnose both sides. Add only missing grants for the single approved service."""
         w = self.w
         policy.live(w)
-        require(profile["warehouse_id"] == self.warehouse_id and
-                w.warehouses.get(id=self.warehouse_id).name == "cap-evals", "warehouse")
+        require(profile["warehouse_id"] == self.warehouse_id, "warehouse")
+        warehouse = w.warehouses.get(id=self.warehouse_id)
+        require(warehouse.id == self.warehouse_id and warehouse.name == "cap-evals", "warehouse")
         require(not self.lease["items"] and self.lease["expires"] <= profile["expires_at"])
         scope = _scope(self.req, profile["model"])
         role = profile["model_group"]
         require(role["name"] == f"cap-study-model-{self.lease['workspace']}-{self.req.env}-{profile['model'].split('.')[-1]}"
                 and policy.ID.fullmatch(role["id"]), "model")
-        memberships = {}
+        expires = self.lease["expires"]
+        model = scope["model"][1]
+        original = assigned_group(w, role, self.warehouse_id, expires)
+        require(_uc(w, "model_service", model, role["name"]) == {"EXECUTE"}, "model")
         for index, spec in enumerate(profile["readers"]):
+            require(time.time() < expires, "timeout")
             item = {"added": [], "pending": None}
             self.lease["items"].append(item)
-            memberships[index] = self._principal(spec, item, index)
+            groups = self._principal(spec, item, index)
+            require(role["name"] not in groups and all(item["id"] not in view for view in original), "model")
             app_id = item["app"]
-            levels = _warehouse(w, self.warehouse_id, app_id, effective=True, groups=memberships[index])
+            levels = _warehouse(w, self.warehouse_id, app_id, effective=True, groups=groups)
             require(levels <= {"CAN_USE"}, "warehouse")
             missing = [] if levels else ["warehouse"]
             for key, (kind, resource, privilege) in scope.items():
@@ -258,17 +369,21 @@ class WorkspaceAccess:
                 require(not (have & {"MANAGE", "ALL_PRIVILEGES"}), "isolation")
                 # A pre-existing independent permission could outlive a
                 # service kill. Preserve it and decline this reader.
-                require(key != "model" or "EXECUTE" not in have, "model")
+                require(key != "model" or have <= {"READ_METADATA"}, "model")
                 if privilege not in have:
                     require(privilege not in _uc(w, kind, resource, app_id), "access")
                     missing.append(key)
             item["needed"] = missing
             self.persist()
 
-        for index, item in enumerate(self.lease["items"]):
+        for item in self.lease["items"]:
             app_id = item["app"]
             for key in item["needed"]:
-                require(time.time() < self.lease["expires"], "timeout")
+                # Retain the original diagnosis for Studio. The leased model
+                # membership supplies CAN_USE, so there is no reader ACL to own.
+                if key == "warehouse":
+                    continue
+                require(time.time() < expires, "timeout")
                 # Never confuse the on-disk intent with a receipt. A lost
                 # mutation response goes to review, not blanket revocation.
                 def acknowledged():
@@ -276,34 +391,34 @@ class WorkspaceAccess:
                     item["pending"] = None
                     self.persist()
 
-                if key == "warehouse":
-                    require(not _warehouse(w, self.warehouse_id, app_id, effective=True, groups=memberships[index]), "warehouse")
-                    with self._mutation(item, key):
-                        _set_warehouse(w, self.warehouse_id, app_id, add=True, acknowledged=acknowledged)
-                elif key == "model":
+                if key == "model":
                     # The group loses EXECUTE automatically when the model
                     # is killed, including while this lease is active.
-                    require(not _in_group(w, role["id"], role["name"], item["id"]), "model")
-                    require("EXECUTE" not in _uc(w, "model_service", scope["model"][1], app_id, effective=True), "model")
-                    require(_uc(w, "model_service", scope["model"][1], role["name"]) == {"EXECUTE"}, "model")
+                    views = _group_members(w, role)
+                    require(views is not None and all(item["id"] not in view for view in views), "model")
+                    _group_warehouse(w, self.warehouse_id, role["name"])
+                    require(_uc(w, "model_service", model, app_id, effective=True) <= {"READ_METADATA"}, "model")
+                    require(_uc(w, "model_service", model, role["name"]) == {"EXECUTE"}, "model")
+                    require(time.time() < expires, "model")
                     item["model_group"] = role
                     with self._mutation(item, key):
                         _membership(w, role["id"], item["id"], add=True)
+                        item["model_unconfirmed"] = True
                         acknowledged()
-                    require(_in_group(w, role["id"], role["name"], item["id"]), "model")
                 else:
                     kind, name, privilege = scope[key]
                     require(privilege not in _uc(w, kind, name, app_id), "access")
+                    require(time.time() < expires, "timeout")
                     with self._mutation(item, key):
                         _change(w, kind, name, app_id, privilege, add=True, acknowledged=acknowledged)
-            # Wait briefly for group propagation. A disabled or unresolved
-            # service is never repaired with a direct grant.
-            for attempt in range(8):
-                if "EXECUTE" in _uc(w, "model_service", scope["model"][1], app_id, effective=True):
-                    break
-                if attempt == 7:
-                    raise ReaderError("model")
-                time.sleep(2)
+
+        # Let both writes propagate together. Issue neither credential until
+        # both readers have verified membership and effective model access.
+        _wait_for_model(lambda: self._propagated(role, model), _PROPAGATION_SECONDS, expires)
+        for item in self.lease["items"]:
+            del item["model_unconfirmed"]
+        self.persist()
+        for index, item in enumerate(self.lease["items"]):
             self._credential(index, item)
 
     def _remove_secret(self, index, item):
@@ -351,7 +466,7 @@ class WorkspaceAccess:
         def issued():
             # Persist BEFORE sending. A crash, lost response or failed
             # readback cannot authorize revocation of a later admin grant.
-            require(key not in removals, "cleanup")
+            require(key not in removals and item.get("pending") != key, "cleanup")
             removals[key] = "sent"
             self.persist()
 
@@ -364,25 +479,67 @@ class WorkspaceAccess:
             if levels:
                 require(levels == {"CAN_USE"}, "cleanup")
                 issued()
-                _set_warehouse(self.w, self.warehouse_id, app, add=False, acknowledged=acknowledged)
+                _remove_legacy_warehouse(self.w, self.warehouse_id, app, acknowledged)
         elif key == "model":
+            # Once fenced, retries only observe. A member seen after a lost
+            # response might be a subsequent independent admin grant.
+            if key in removals:
+                require(removals[key] in ("sent", "acknowledged", "absent"), "cleanup")
+                return
             role = item["model_group"]
             args = (role["id"], role["name"], item["id"])
             if _in_group(self.w, *args):
                 issued()
                 _membership(self.w, role["id"], item["id"], add=False)
                 acknowledged()
-                require(not _in_group(self.w, *args), "cleanup")
+            else:
+                # Absence before first visibility can be a delayed add. Keep
+                # the journal open until observed or independently reconciled.
+                require(not item.get("model_unconfirmed"), "cleanup")
+                removals[key] = "absent"
+                self.persist()
         else:
             kind, name, privilege = _scope(self.req, self.lease["model"])[key]
             if privilege in _uc(self.w, kind, name, app):
                 issued()
                 _change(self.w, kind, name, app, privilege, add=False, acknowledged=acknowledged)
 
+    def _confirm_withdrawal(self, items):
+        role = items[0]["model_group"]
+        require(all(item["model_group"] == role for item in items), "cleanup")
+        model = _scope(self.req, self.lease["model"])["model"][1]
+        # An early cancellation may race the initial propagation. Require a
+        # second clean observation even if the first one shows no access.
+        clean = False
+
+        def withdrawn():
+            nonlocal clean
+            previous, clean = clean, False
+            views = _group_members(self.w, role)
+            if views is None or any(item["id"] in view for item in items for view in views):
+                return None
+            for item in items:
+                # Preserve independent grants. Never revoke a model privilege
+                # directly, or accept a missing assignment as proof of denial.
+                require(_uc(self.w, "model_service", model, item["app"]) <= {"READ_METADATA"}, "cleanup")
+                effective = _uc(self.w, "model_service", model, item["app"], effective=True)
+                require(effective <= {"READ_METADATA", "EXECUTE"}, "cleanup")
+                if "EXECUTE" in effective:
+                    return None
+            clean = True
+            return True if previous else None
+
+        _wait_for_model(withdrawn, _PROPAGATION_SECONDS)
+        for item in items:
+            item["added"].remove("model")
+            item.pop("model_unconfirmed", None)
+        self.persist()
+
     def release(self):
         """Try every independent removal. A retry never replays a completed removal."""
         policy.live(self.w)
         incomplete = False
+        withdrawing = []
         for index, item in enumerate(self.lease["items"]):
             if item.get("pending"):
                 incomplete = True
@@ -409,8 +566,18 @@ class WorkspaceAccess:
             for key in list(reversed(item["added"])):
                 try:
                     self._remove_grant(key, item)
+                    if key == "model":
+                        # Send both removals and attempt all other cleanup
+                        # before spending the shared budget on readbacks.
+                        withdrawing.append(item)
+                        continue
                     item["added"].remove(key)
                     self.persist()
                 except Exception:
                     incomplete = True
+        if withdrawing:
+            try:
+                self._confirm_withdrawal(withdrawing)
+            except Exception:
+                incomplete = True
         require(not incomplete, "cleanup")

@@ -277,7 +277,7 @@ class Service:
         self.staged.clear()
         self.verdicts.clear()
 
-    def planned(self):
+    def planned(self, reader_scope=None):
         self.drafted()
         stages = {s: [] for s in ("core", "admin", "terraform", "telemetry", "evals")}
         stages["evals"] = ["update resources.jobs.cap_harbor_codex"]
@@ -287,6 +287,7 @@ class Service:
             "base": [RELEASE, OLD],
             "tree": [RELEASE, NEW],
             "stages": {**stages, "evals": [["resources.jobs.cap_harbor_codex", "update"]]},
+            **({"reader_scope_sha256": reader_scope} if reader_scope else {}),
         }
         self.envelope_sha = digest(json.dumps(envelope, sort_keys=True, separators=(",", ":")))
         self.detail["change"]["status"] = "planned"
@@ -307,6 +308,7 @@ class Service:
                 for s, entries in stages.items()
             },
             "envelopeStages": stages,
+            **({"readerScopeSha": reader_scope} if reader_scope else {}),
         }
 
     def approved(self):
@@ -425,6 +427,19 @@ def install_cli(monkeypatch):
         lambda client, name: copy.deepcopy((service.study, service.prepared, service.submitted)),
     )
     return service, invoke
+
+
+def test_reader_scope_binding_for_existing_opted_in_warehouse(install_cli):
+    service, invoke = install_cli
+    service.planned(reader_scope="f" * 64)
+    assert invoke()["nextStep"] == "approve"
+    service.detail["plan"]["readerScopeSha"] = "e" * 64
+    with pytest.raises(CliError):
+        invoke("approve")
+    del service.detail["plan"]["readerScopeSha"]
+    with pytest.raises(CliError):
+        invoke("approve")
+    assert not service.posts
 
 
 def test_separate_draft_plan_approval_apply_and_read_only_reconnect(install_cli, capsys):

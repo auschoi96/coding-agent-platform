@@ -44,16 +44,30 @@ def terraform_pairs(changes: dict[str, str | None]) -> list[tuple[str, str]]:
     return sorted((address, kind) for address, kind in changes.items() if kind not in (None, "read"))
 
 
-def canonical(release: str, base: tuple[str, str], tree: tuple[str, str], stages: dict[str, list[tuple[str, str]]]) -> bytes:
+def reader_scope(groups: dict[str, str] | None, warehouse: dict | None) -> str | None:
+    """Bind the approved group identities and direct ACL across separate plans for the same change."""
+    if not groups and warehouse is None:
+        return None
+    data = json.dumps({"groups": groups or {}, "warehouse": warehouse}, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(data.encode()).hexdigest()
+
+
+def canonical(release: str, base: tuple[str, str], tree: tuple[str, str], stages: dict[str, list[tuple[str, str]]],
+              *, reader_scope_sha256: str | None = None) -> bytes:
     """The bytes the envelope's hash is of: sorted keys, no whitespace, ASCII, each stage's pairs sorted and unique."""
     body = {"format": FORMAT, "release": release, "base": list(base), "tree": list(tree),
             "stages": {stage: [list(p) for p in sorted({tuple(p) for p in pairs})] for stage, pairs in stages.items()}}
+    if reader_scope_sha256 is not None:
+        body["reader_scope_sha256"] = reader_scope_sha256
     return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
 
 
-def envelope(release: str, base: tuple[str, str], tree: tuple[str, str], stages: dict[str, list[tuple[str, str]]]) -> dict:
+def envelope(release: str, base: tuple[str, str], tree: tuple[str, str], stages: dict[str, list[tuple[str, str]]],
+             *, reader_scope_sha256: str | None = None) -> dict:
     """The `envelope` step's fields: the hash, what it binds, and each stage's changes as "<action> <key>" (keys and actions only)."""
-    return {"format": FORMAT, "sha256": hashlib.sha256(canonical(release, base, tree, stages)).hexdigest(), "release": release,
+    content = canonical(release, base, tree, stages, reader_scope_sha256=reader_scope_sha256)
+    return {"format": FORMAT, "sha256": hashlib.sha256(content).hexdigest(), "release": release,
+            **({"reader_scope_sha256": reader_scope_sha256} if reader_scope_sha256 is not None else {}),
             "base": list(base), "tree": list(tree),
             "stages": {stage: [f"{action} {key}" for key, action in sorted({tuple(p) for p in pairs})] for stage, pairs in stages.items()}}
 
@@ -72,6 +86,9 @@ def verify(step: dict) -> list[str]:
         problems.append(f"the envelope is format {step.get('format')!r}; this cap-deploy reads format {FORMAT}")
     if not isinstance(step.get("sha256"), str) or not SHA256.fullmatch(step["sha256"]):
         problems.append("the envelope has no SHA-256")
+    if "reader_scope_sha256" in step and (not isinstance(step["reader_scope_sha256"], str)
+                                          or not SHA256.fullmatch(step["reader_scope_sha256"])):
+        problems.append("the signed reader permission scope is invalid")
     for field in ("base", "tree"):
         value = step.get(field)
         if not (isinstance(value, list) and len(value) == 2 and all(isinstance(v, str) and SHA256.fullmatch(v) for v in value)):
@@ -86,7 +103,8 @@ def verify(step: dict) -> list[str]:
         problems.append("the envelope's stages aren't lists of \"<action> <key>\"")
     if problems:
         return problems
-    again = envelope(step["release"], tuple(step["base"]), tuple(step["tree"]), {s: pairs_of(step, s) for s in stages})
+    again = envelope(step["release"], tuple(step["base"]), tuple(step["tree"]), {s: pairs_of(step, s) for s in stages},
+                     reader_scope_sha256=step.get("reader_scope_sha256"))
     if again["sha256"] != step["sha256"]:
         problems.append("the envelope's SHA-256 isn't the hash of what it lists: it was changed after the plan wrote it")
     return problems

@@ -179,7 +179,9 @@ class Controller:
         # Job status. Revoking the profile must never strand an active lease.
         access = self._access(req, lease)
         lease["closing"] = True
-        if issue:
+        # The driver may report a generic handoff or approval error after
+        # seeing the controller close. Keep the original setup diagnosis.
+        if issue and not lease.get("issue"):
             lease["issue"] = issue
         try:
             access.persist()

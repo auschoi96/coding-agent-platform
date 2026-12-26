@@ -208,6 +208,22 @@ def test_no_score_on_failed_isolation_and_reconcile_after_lost_cleanup(pair, mon
     assert not any(p.inbox("kit") in name for name in s.w.files)
 
 
+def test_cleanup_retry_keeps_original_reader_failure_instead_of_secondary_handoff_error(pair):
+    pair.req.notice(pair.w, "open")
+    pair.controller.process()
+    pair.undo_blocked = True
+    pair.req.notice(pair.w, "model")
+    with pytest.raises(p.ReaderError):
+        pair.controller.process()
+    assert pair.state() == "attention"
+    pair.undo_blocked = False
+    pair.req.notice(pair.w, "approval")
+    pair.controller.process()
+    assert pair.state() == "blocked"
+    assert p.decode(pair.w.files[pair.req.status])["issue"] == "model"
+    assert pair.req.activation not in pair.w.files
+
+
 def test_interrupted_job_is_swept_without_approval_or_user_session(pair):
     s = pair
     s.req.notice(s.w, "open")

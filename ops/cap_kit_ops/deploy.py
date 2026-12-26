@@ -649,13 +649,200 @@ def put_inputs(
 
 def module_values(kit: Path, environment: str, commit: str, env: dict[str, str], runner) -> dict:
     # kit.yaml's top-level warehouse_id (the approvals are read on it) and workspace_id (the approvers group's name) too (PR-2b-3a).
+    # Keep the study policy out of BUNDLE_VAR_* overrides. Use the same decoded inputs and target-specific model inventory
+    # as bundle-vars, including the installed overlay or the change's replacement. Only the final values drive the render.
+    # Don't request any extra configuration for deployments without the opt-in.
+    # Ask Terraform to resolve ambiguous or escaped keys as well as explicit ones.
+    policy_path = kit / "config" / environment / "kit.yaml"
+    document = policy_path.read_bytes() if policy_path.is_file() else b""
+    study = ""
+    if b"study_reader_model_services" in document or b"\\" in document:
+        study = (", study = try(local.kit.terraform.study_reader_model_services, []) == [] ? null : "
+                 "{config = local.kit, killed = local.kill_switch_list, created = local.created}")
     expression = ("jsonencode({problems = local.problems, vars = local.vars, target = local.target, host = local.workspace_host, "
-                  "warehouse = try(tostring(local.kit.warehouse_id), \"\"), workspace_id = try(tostring(local.kit.workspace_id), \"\")})")
+                  "warehouse = try(tostring(local.kit.warehouse_id), \"\"), workspace_id = try(tostring(local.kit.workspace_id), \"\")"
+                  + study + "})")
     rc, out, err = runner(["terraform", f"-chdir={kit / MODULE}", "console", "-no-color", f"-var=environment={environment}",
                            f"-var=repo={kit}", f"-var=kit_commit={commit}"], env, kit, expression)
     if rc:
         refuse(f"terraform console on {MODULE} failed: {' '.join(scrub(err, [])[-5:])}")
     return json.loads(json.loads(out))
+
+
+def study_group_id(client, name: str) -> str:
+    """Require the same empty, isolated account group in both SCIM views. Assignment is an operator action."""
+    workspace = "/api/2.0/preview/scim/v2/Groups"
+    account = "/api/2.0/account/scim/v2/Groups"
+    try:
+        page = client.api_client.do("GET", workspace, query={"filter": f'displayName eq "{name}"', "attributes": "id,displayName"})
+        if (page.get("totalResults", 1) != 1 or page.get("startIndex", 1) != 1 or page.get("next_page_token")
+                or page.get("has_more") or not isinstance(page.get("Resources"), list) or len(page["Resources"]) != 1):
+            refuse(f"{name} must be one account group assigned to this workspace before enabling study access")
+        entry, = page["Resources"]
+        gid = entry["id"]
+        if entry["displayName"] != name or not re.fullmatch(r"[1-9][0-9]{0,18}", gid):
+            refuse(f"the workspace group does not exactly match {name}")
+        # Studio connects the group separately. Visibility alone cannot distinguish USER from ADMIN.
+        assignments = client.api_client.do("GET", "/api/2.0/preview/permissionassignments")
+        if (assignments.get("next_page_token") or assignments.get("has_more")
+                or not isinstance(assignments.get("permission_assignments"), list)):
+            refuse(f"cannot verify {name} from incomplete workspace assignments")
+        matches = []
+        for row in assignments["permission_assignments"]:
+            principal = row["principal"]
+            if str(principal["principal_id"]) == gid or name in (principal.get("group_name"), principal.get("display_name")):
+                matches.append(row)
+        if (len(matches) != 1 or str(matches[0]["principal"]["principal_id"]) != gid or matches[0].get("error")
+                or matches[0].get("permissions") != ["USER"]):
+            refuse(f"{name} needs exactly one USER assignment to this workspace before enabling study access")
+        # A list response can omit members. Only the workspace view may carry the two automatic access entitlements.
+        for root in (workspace, account):
+            group = client.api_client.do("GET", f"{root}/{gid}")
+            allowed = {"workspace-access", "databricks-sql-access"} if root == workspace else set()
+            entitlements = group.get("entitlements", [])
+            if (group["id"] != gid or group["displayName"] != name
+                    or group.get("meta", {}).get("resourceType") not in (None, "Group")
+                    or any(group.get(field, []) != [] for field in ("members", "roles", "groups"))
+                    or not isinstance(entitlements, list)
+                    or any(not isinstance(e, dict) or e.get("value") not in allowed for e in entitlements)):
+                refuse(f"{name} must be the same empty account and workspace group without roles, parent groups, "
+                       "account entitlements or extra workspace entitlements")
+        return gid
+    except Exception as error:
+        refuse(f"could not verify the assigned study group {name} as cap-ci ({type(error).__name__})")
+
+
+def study_warehouse_permissions(kit: Path, environment: str, values: dict, client) -> dict[str, str]:
+    """Resolve the approved group names and IDs without changing the verified release."""
+    policy = values.get("study")
+    if policy is None:
+        return {}
+    config = policy["config"]
+    if problems := changes._study_reader_access_problems(config):
+        refuse("; ".join(problems))
+    services = set(config["terraform"]["study_reader_model_services"]) - set(policy["killed"])
+    if not services:
+        return {}  # A kill or opt-out must not depend on the removed group's visibility or membership.
+    if not services.issubset(policy["created"]):
+        refuse("terraform.study_reader_model_services must name model services deployed by this core target")
+    workspace_id = values["workspace_id"]
+    try:
+        actual = str(client.get_workspace_id())
+    except Exception as error:
+        refuse(f"could not verify the study group workspace as cap-ci ({type(error).__name__})")
+    if not re.fullmatch(r"[1-9][0-9]{0,18}", workspace_id) or actual != workspace_id:
+        refuse("the study group workspace_id does not match the deployment workspace")
+    names = [f"cap-study-model-{workspace_id}-{environment}-{service}" for service in sorted(services)]
+    groups = {name: study_group_id(client, name) for name in names}
+    if len(set(groups.values())) != len(groups):
+        refuse("each dedicated study group must have a distinct SCIM ID")
+    say("study_warehouse_permissions", warehouse="cap-evals", level="CAN_USE", groups=groups)
+    return groups
+
+
+def _stopped_warehouse_grant(client, catalog, environment, workspace, warehouse, application, runner):
+    """Only a closed, failed run's last outstanding direct grant can be reconciled by the bundle."""
+    root = VOLUMES / catalog / OPS_SCHEMA / INPUTS_VOLUME / "_studio_readers" / environment
+    matches = []
+    for path in (root / "pending").glob("*.json"):
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", path.stem) or not path.is_file() or path.is_symlink():
+            refuse("cannot verify the pending reader cleanup")
+        lease = json.loads(path.read_bytes())
+        if not any(item.get("app") == application for item in lease["items"]):
+            continue
+        req = lease["request"]
+        if (lease.get("closing") is not True or lease.get("released") or lease.get("workspace") != workspace
+                or lease.get("warehouse") != warehouse or req.get("catalog") != catalog or req.get("env") != environment
+                or req.get("run") != path.stem or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", req["study"])
+                or any(item.get("pending") or item.get("marker") or item.get("credential") or item.get("temporary")
+                       for item in lease["items"])):
+            refuse("reader cleanup is not bound to a closed measurement")
+        packet = (root / "profiles" / (req["study"] + ".json")).read_bytes()
+        profile = json.loads(packet)
+        readers = [r.get("application_id") for r in profile["readers"]]
+        if (hashlib.sha256(packet).hexdigest() != req["pair"] or profile["workspace_id"] != workspace
+                or profile["study_id"] != req["study"] or profile["warehouse_id"] != warehouse
+                or len(readers) != 2 or len(set(readers)) != 2 or readers != [i["app"] for i in lease["items"]]):
+            refuse("the reader registration no longer matches the cleanup receipt")
+        for item in lease["items"]:
+            own = item["app"] == application
+            if item.get("added") != (["warehouse"] if own else []) or (
+                    own and ("warehouse" not in item["needed"] or item["removals"].get("warehouse") != "sent")):
+                refuse("cannot confirm Studio added only this remaining warehouse permission")
+        run = client.jobs.get_run(run_id=int(req["run"]))
+        if (run.run_id != int(req["run"]) or not run.job_id or not run.end_time
+                or client.jobs.get(job_id=run.job_id).run_as_user_name != runner):
+            refuse("the reader cleanup needs a terminated evaluation Job")
+        matches.append({"run": req["run"], "pair": req["pair"], "revision": req["revision"]})
+    if len(matches) != 1:
+        refuse("unrelated warehouse permission detected, review the direct grants before deploying")
+    return matches[0]
+
+
+def study_warehouse_scope(client, environment, installed, values, groups):
+    """Bind the exact direct ACL, not just the warehouse permissions resource key."""
+    try:
+        warehouse, = (w for w in client.warehouses.list() if w.name == "cap-evals")
+        wid = warehouse.id
+        if not re.fullmatch(r"[a-f0-9]{16}", wid):
+            refuse("cannot verify the study warehouse")
+        core = installed["vars"]["core"]
+        def retained(v):
+            return {("sp", v["ci_application_id"], "IS_OWNER"), ("sp", v["eval_application_id"], "CAN_USE"),
+                    ("sp", v["trial_application_id"], "CAN_USE"),
+                    ("group", v.get("command_center_group") or "admins", "CAN_USE")}
+
+        desired = retained(values["vars"]["core"]) | {("group", name, "CAN_USE") for name in groups}
+        existing = retained(core)
+        entries = client.warehouses.get_permissions(warehouse_id=wid).access_control_list
+        observed = set()
+        for row in entries:
+            for permission in row.all_permissions:
+                if permission.inherited or permission.inherited_from_object:
+                    continue
+                identities = [(kind, name) for kind, name in (("sp", row.service_principal_name),
+                              ("group", row.group_name), ("user", row.user_name)) if name]
+                (kind, name), = identities
+                grant = (kind, name, permission.permission_level.value)
+                if grant in observed:
+                    refuse("ambiguous direct warehouse permission")
+                observed.add(grant)
+        if not existing <= observed:
+            refuse("required warehouse ownership or access changed outside the kit")
+        actual = observed - existing
+        previous = installed.get("study") or {}
+        config = previous.get("config", {}).get("terraform", {})
+        known = set(config.get("study_reader_model_services", [])) - set(previous.get("killed", []))
+        allowed = set(groups) | {f"cap-study-model-{installed['workspace_id']}-{environment}-{s}" for s in known}
+        extra = actual - {("group", name, "CAN_USE") for name in allowed}
+        receipt = None
+        if extra:
+            (kind, app, permission), = extra
+            if kind != "sp" or permission != "CAN_USE" or not re.fullmatch(r"[0-9a-f-]{36}", app):
+                refuse("unexpected warehouse access, review the direct grants")
+            receipt = _stopped_warehouse_grant(client, core["catalog"], environment, installed["workspace_id"],
+                                               wid, app, core["eval_application_id"])
+        def stamp(acl):
+            return hashlib.sha256(json.dumps(sorted(acl), separators=(",", ":")).encode()).hexdigest()
+
+        return {"warehouse_id": wid, "current": stamp(observed), "desired": stamp(desired), "cleanup": receipt}
+    except Exception as error:
+        refuse(f"could not verify the approved warehouse permissions ({type(error).__name__})")
+
+
+def study_core_copy(core: Path, work: Path, groups: dict[str, str]) -> Path:
+    """Keep core's relative includes and workspace root intact. The evals wheel still reads the original MANIFEST."""
+    folder = shutil.copytree(core, work / "study" / "bundles" / "core")
+    # The checked-in template ends with the command center permission. Append to that list in place, retaining every
+    # original byte and substitution. Fail closed on template drift instead of relying on DAB sequence merge behavior.
+    path = folder / "resources/sql_warehouses.yml"
+    original = path.read_bytes()
+    end = b"\n        - level: CAN_USE\n          group_name: ${var.command_center_group}\n"
+    if not original.endswith(end) or original.count(end) != 1:
+        refuse("cap-evals warehouse permissions template changed, cannot append study groups safely")
+    extra = "".join(f"        - level: CAN_USE\n          group_name: {name}\n" for name in sorted(groups))
+    path.write_bytes(original + extra.encode("ascii"))
+    return folder
 
 
 def parsed(out: str, what: str) -> dict:
@@ -689,7 +876,8 @@ def bundle_plan(out: str, what: str) -> tuple[dict[str, int], list[str]]:
 
 def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict, client, host: str, bindir: Path, home: Path, work: Path,
                  runner, planned: dict | None = None, approved: dict | None = None, upgrade: bool = False,
-                 tally: dict | None = None, drift_out: list[str] | None = None) -> str:
+                 tally: dict | None = None, drift_out: list[str] | None = None, study_groups: dict[str, str] | None = None,
+                 recheck_warehouse=None) -> str:
     """One bundle, validated and planned; in bootstrap mode also deployed and re-planned. Returns the failed step, or "".
 
     Bootstrap mode, after the plan:
@@ -714,6 +902,8 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
     deploy uploads the bundle's files before it applies the plan (bundle/phases/deploy.go:188-214 @v1.26.0), so the bundle's root
     holds the release the approver signed, the command center's source included."""
     folder = kit / "bundles" / bundle
+    if bundle == "core" and study_groups:
+        folder = study_core_copy(folder, work, study_groups)
 
     def cli(step: str, *args: str) -> tuple[int, str]:
         token = mint(client)
@@ -752,6 +942,12 @@ def bundle_stage(bundle: str, mode: str, kit: Path, target: str, variables: dict
         refuse(f"{bundle}: a bootstrap's plan only creates. Unexpected: {others[0]}" + (f" (and {len(others) - 1} more)" if len(others) > 1 else "")
                + f". All of them: {'; '.join(others)}. A delete or recreate is never expected from a first deploy or the same release "
                "again, and an update means the workspace differs from the release")
+    # Even when core skips deployment, later stages can grant access to these names.
+    for name, gid in (study_groups or {}).items():
+        if study_group_id(client, name) != gid:
+            refuse(f"{name} changed identity during the core plan")
+    if recheck_warehouse:
+        recheck_warehouse()
     if not planned_changes and not upgrade:
         say(f"{bundle}_deploy", ok=True, skipped="nothing to create")
         return ""
@@ -1830,7 +2026,8 @@ def run_result(run: dict) -> tuple[str | None, str | None]:
     return state, result
 
 
-def approved_envelope(client, a, job_id: int, change) -> dict:
+def approved_envelope(client, a, job_id: int, change, *, study_groups: dict[str, str] | None = None,
+                      warehouse_scope: dict | None = None) -> dict:
     """apply mode's plan run, checked before its envelope is read (the owner): a run of this Job, TERMINATED SUCCESS, with job_parameters
     mode=plan and change=<id>, which started on this release. Then its envelope: well formed (envelope.verify), of every stage, create-only
     on the approvals table, and of this release, base and tree. The hash binds the pairs, so the run supplies the pairs the approval
@@ -1876,6 +2073,18 @@ def approved_envelope(client, a, job_id: int, change) -> dict:
             problems.append("the envelope's release, base or tree isn't this apply's")
     if problems:
         refuse(f"plan run {run_id}'s envelope can't be applied: " + "; ".join(problems))
+    # DAB permission changes identify groups by name. Bind the exact SCIM identities and ACL
+    # to the approval hash as well as the trusted plan output.
+    bindings = [{k: v for k, v in s.items() if k not in ("step", "t")}
+                for s in found if s.get("step") == "study_warehouse_permissions"]
+    expected = [{"warehouse": "cap-evals", "level": "CAN_USE", "groups": study_groups}] if study_groups else []
+    if bindings != expected:
+        refuse(f"plan run {run_id}'s study warehouse group record is missing, duplicated or changed. Re-plan and approve again")
+    scopes = [s.get("scope") for s in found if s.get("step") == "study_warehouse_scope"]
+    if scopes != ([warehouse_scope] if warehouse_scope else []):
+        refuse(f"plan run {run_id}'s verified direct warehouse permissions changed. Re-plan and approve again")
+    if step.get("reader_scope_sha256") != envelope.reader_scope(study_groups, warehouse_scope):
+        refuse(f"plan run {run_id}'s signed reader permissions changed. Re-plan and approve again")
     say("approved_plan", run=run_id, sha256=step["sha256"], changes={s: len(v) for s, v in step["stages"].items()})
     return step
 
@@ -2525,9 +2734,19 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             change, new_tree = planned_change(a, kit, before, record_at, catalog, work, clean_env(bindir, home, host), runner, installed,
                                               staged)
             values, ci = checked_values(" after the change")
-            if a.mode == "apply":
-                approved = approved_envelope(client, a, job_id, change)
-                approval_of(client, warehouse, catalog, before, a, change, approved)
+        study_groups = study_warehouse_permissions(kit, a.env, values, client) if "core" in stages and a.mode != "remove" else {}
+        warehouse_scope = None
+        if "core" in stages and a.mode in ("apply", "plan", "drift-check") and (study_groups or located.get("study")):
+            warehouse_scope = study_warehouse_scope(client, a.env, located, values, study_groups)
+            say("study_warehouse_scope", scope=warehouse_scope)
+
+        def recheck_warehouse():
+            if study_warehouse_scope(client, a.env, located, values, study_groups) != warehouse_scope:
+                refuse("warehouse access changed during planning, approve a fresh plan")
+
+        if a.mode == "apply":
+            approved = approved_envelope(client, a, job_id, change, study_groups=study_groups, warehouse_scope=warehouse_scope)
+            approval_of(client, warehouse, catalog, before, a, change, approved)
         target = values["target"]
         if a.mode == "remove" and (target == "dev" or a.env == "dev"):
             refuse("--mode remove never runs on the kit's own dev environment (target dev): it removes an adopter's install")
@@ -2593,7 +2812,9 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
                 continue
             failed = bundle_stage(bundle, stage_mode, kit, target, values["vars"].get(bundle, {}), client, host, bindir, home, work, runner,
                                   planned, approved, upgrade=a.mode == "apply" and change.tree[0] != change.base[0],
-                                  tally=stage, drift_out=planned_drift if planned is not None else None)
+                                  tally=stage, drift_out=planned_drift if planned is not None else None,
+                                  study_groups=study_groups if bundle == "core" else None,
+                                  recheck_warehouse=recheck_warehouse if warehouse_scope and bundle == "core" else None)
             if not failed and a.mode == "bootstrap" and bundle == "admin":
                 failed = app_ready(client, host, bindir, home, kit, values["vars"].get("admin", {}), runner)
             if failed:
@@ -2625,7 +2846,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             # What the approver signs (PR-2b-2): every stage planned, each one's pairs, and the hash binding them to the release, the
             # change's base and its tree. Approve mode (2b-3) takes only an envelope of every stage, read from its hashed stage names
             # (envelope.complete), never from a flag beside them.
-            fields = envelope.envelope(a.release, change.base, change.tree, {s: planned.get(s, []) for s in stages_run})
+            fields = envelope.envelope(a.release, change.base, change.tree, {s: planned.get(s, []) for s in stages_run},
+                                       reader_scope_sha256=envelope.reader_scope(study_groups, warehouse_scope))
             say("envelope", **fields)
             say("card", **plan_card(client, a, change, fields, planned_drift))
         if a.mode == "drift-check":  # a plan of what's installed: any count is a difference between the workspace and its release

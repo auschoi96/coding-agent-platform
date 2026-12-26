@@ -45,6 +45,10 @@ def register(subparsers):
         if name == "access":
             action = p.add_mutually_exclusive_group()
             action.add_argument(
+                "--connect-group", action="store_true",
+                help="Review workspace assignment for the empty, dedicated model group",
+            )
+            action.add_argument(
                 "--prepare-readers",
                 action="store_true",
                 help="Check existing readers and prepare a private registration request",
@@ -336,6 +340,10 @@ def access(args, client):
     root = path_for(args.study_id)
     study = checked_study(client.get(root), args.study_id)
     data = _readers(client, study)
+    if getattr(args, "connect_group", False):
+        from .reader_group import connect
+
+        return connect(args, client, study, data)
     if getattr(args, "register_readers", None) is not None:
         from .reader_request import register_readers
 

@@ -152,6 +152,7 @@ export interface Card {
 
 export interface Envelope {
   sha256: string;
+  readerScopeSha?: string;
   release: string;
   base: [string, string];
   tree: [string, string];
@@ -364,6 +365,7 @@ export function bindPlanRun(
   if (
     typeof e.sha256 !== 'string' ||
     !SHA.test(e.sha256) ||
+    ('reader_scope_sha256' in e && (typeof e.reader_scope_sha256 !== 'string' || !SHA.test(e.reader_scope_sha256))) ||
     e.release !== change.tree.release ||
     !pair(e.base) ||
     !pair(e.tree) ||
@@ -432,6 +434,7 @@ function envelopeOf(e: Step, sha: string): Envelope {
   if (isObj(e.stages)) for (const [stage, listed] of Object.entries(e.stages)) stages[stage] = texts(listed);
   return {
     sha256: sha,
+    ...(typeof e.reader_scope_sha256 === 'string' && { readerScopeSha: e.reader_scope_sha256 }),
     release: typeof e.release === 'string' ? e.release : '',
     base: pair(e.base),
     tree: pair(e.tree),

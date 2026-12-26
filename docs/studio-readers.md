@@ -126,7 +126,13 @@ unrelated privileges. The controller never changes grants on customer catalogs.
 Use a dedicated account group named
 `cap-study-model-<workspace_id>-<environment>-<service>` for the selected service, such as
 `coding_astra`. The controller needs permission to manage this group's membership. Keep this
-group and the readers out of broad workspace roles. Readers must have no existing direct or
+group and the readers out of broad workspace roles. Assign the empty group to the study workspace as a user.
+An administrator who owns the study and is a direct approver can review this assignment for an
+already opted-in service with `harnessops --profile team eval access orders --connect-group`.
+The command checks the group, service grant and workspace again after confirmation. It leaves
+existing assignments alone. It cannot add members, authorize measurement or grant data access.
+For a new installation assign the empty group to the workspace before enabling the opt-in.
+Readers must have no existing direct or
 inherited execution right on the selected model. Studio preserves existing grants and refuses
 incompatible readers.
 
@@ -135,8 +141,10 @@ Through the normal reviewed access process, opt in once by listing the published
 can be `study_reader_model_services: ["coding_astra"]`. The field defaults to an empty list.
 The service must remain published. The ordinary model audience is unchanged. Studio checks this
 binding during review and again at runtime.
-The controller may temporarily add a reader to this group. It cannot create a direct grant to a
-model service. Disabling the service through the normal kill switch also removes the group's access.
+The kit assigns the group warehouse use and model execution. The controller temporarily adds the approved
+readers as members. Disabling the service through the normal kill switch removes both permissions.
+Check `harnessops --profile team setup --study orders` before registration. Assignment and registration
+are separate from testing each reader's actual access.
 
 Start with the downloaded JSON. Replace the empty fields and set the deadline in UTC Unix seconds.
 This example shows one existing and one temporary reader. Replace every example ID and choose a
@@ -195,8 +203,8 @@ The signed-in owner's approval is recorded in the append-only app audit history 
 direct approver membership, the live parent task, the latest seal and the matching calibration.
 The assistant cannot submit an identity, a secret reference or a grant through chat.
 
-The controller adds only missing `CAN_USE` on the warehouse, `USE CATALOG` on the kit catalog,
-`USE SCHEMA` on `cap_gateway` and membership for `EXECUTE` on the selected model service. Driver credentials
+The controller adds only missing `USE CATALOG` on the kit catalog, `USE SCHEMA` on `cap_gateway` and
+temporary group membership for `CAN_USE` on the warehouse and `EXECUTE` on the selected model service. Driver credentials
 are short-lived and scoped to Sandbox operations, restricted SQL and read-only catalog access.
 Only the runner receives temporary secret access. Reader setup checks run in parallel once for
 the comparison. Zero-row SQL checks require a positive read on the assigned side and permission

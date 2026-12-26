@@ -1206,6 +1206,7 @@ export interface ChangePlanSnapshot {
   endedAt: number | null;
   approveBy: number | null;
   envelopeSha: string | null;
+  readerScopeSha?: string;
   flags: string[];
   remoteDrift: string[];
   stages: Record<string, StageCard> | null;
@@ -1281,6 +1282,7 @@ export async function readLatestPlanForChange(opts: {
     endedAt: b.ok ? b.endedMs : null,
     approveBy: b.ok ? b.endedMs + b.card.approve_hours * 3600 * 1000 : null,
     envelopeSha: b.ok ? b.envelope.sha256 : null,
+    ...(b.ok && b.envelope.readerScopeSha && { readerScopeSha: b.envelope.readerScopeSha }),
     flags: changeFlags,
     remoteDrift,
     stages: b.ok ? b.card.stages : null,
@@ -1624,6 +1626,7 @@ export function registerChanges(
       endedAt: b && b.ok ? b.endedMs : null,
       approveBy: b && b.ok ? b.endedMs + b.card.approve_hours * 3600 * 1000 : null,
       envelopeSha: b && b.ok ? b.envelope.sha256 : null,
+      ...(b?.ok && b.envelope.readerScopeSha && { readerScopeSha: b.envelope.readerScopeSha }),
       flags: changeFlags,
       ...(remoteDrift.length > 0 ? { remoteDrift } : {}),
       stages: b && b.ok ? b.card.stages : null,
