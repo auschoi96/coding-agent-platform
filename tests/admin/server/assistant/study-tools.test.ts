@@ -7,6 +7,7 @@ import {
 import { compileMetricTemplatesToTaskArtifacts, validateMetricTemplates } from '@app/server/metric-template';
 import { installedMetrics } from '@app/server/assistant/installed-metrics';
 import { taskPlanContext } from '@app/server/assistant/study-task-files';
+import { questionDigest } from '@app/server/assistant/question-contract';
 import { matchesInstalledMetrics } from '@app/shared/studio-metrics';
 import * as results from '@app/shared/study-results';
 import { READER_ARM, STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
@@ -436,6 +437,39 @@ describe('saved Studio case explanations', () => {
     expect(proposalText(large)).toMatch(/output limit|too large/i);
   });
 
+  it('validates the whole protected set but exposes only the selected public question and its precision', async () => {
+    const rows = matrix.rows.slice(0, 7).map((row, index) => {
+      const q = {
+        question_id: 'item-' + index,
+        answer_type: 'number' as const,
+        decimals: 2,
+        source_digest: 'a'.repeat(64),
+      };
+      return {
+        ...row,
+        lookup: undefined,
+        required_metrics: ['answer_correct'],
+        report_only_metrics: [],
+        gating_reward_rule: 'answer_correct == 1',
+        protected_answer: q,
+        question_digest: questionDigest(row.prompt_goal, q),
+      };
+    });
+    const read = () =>
+      open(
+        snapshot({
+          claims_matrix_json: JSON.stringify({ rows }),
+          metrics_json: JSON.stringify([{ ...gate, name: 'answer_correct' }]),
+        })
+      ).ask(getCase, { caseSlug: rows[2].task_slug });
+    const reply = await read();
+    expect(reply.isError).toBeUndefined();
+    expect(body(reply)).toMatchObject({ case: { task_slug: rows[2].task_slug, answer_type: 'number', decimals: 2 } });
+    expect(proposalText(reply)).not.toContain(rows[1].task_slug);
+    expect(proposalText(reply)).not.toMatch(/source_digest|question_digest|protected_answer|item-2/);
+    rows[4].prompt_goal = 'Replaced';
+    refused(await read());
+  });
   it('reads only the exact case and its metric definitions from a 14-case saved design', async () => {
     const { ask, runSql, readDenylistObo, otherRead } = open(snapshot({ claims_matrix_json: JSON.stringify(matrix) }));
     const reply = await ask(getCase, { caseSlug: selected.task_slug });

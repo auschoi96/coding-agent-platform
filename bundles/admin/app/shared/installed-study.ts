@@ -1,5 +1,11 @@
 import type { BenchmarkSuitesResponse } from './benchmark-types';
-import { canonicalJsonStringify, matchesRequiredRule, STUDY_ID_RE, type StudySpecRevision } from './study-types';
+import {
+  canonicalJsonStringify,
+  matchesRequiredRule,
+  STUDY_ID_RE,
+  type StudyClaimsMatrixRow,
+  type StudySpecRevision,
+} from './study-types';
 import { matchesInstalledMetrics } from './studio-metrics';
 import { sha256Utf8Hex } from './metric-lock';
 import { legacyStudioTaskRepo, studioTaskRepo } from './studio-task-repo';
@@ -45,6 +51,10 @@ type InstalledStudyTasks =
 
 const digest = (value: unknown) => typeof value === 'string' && /^[0-9a-f]{64}$/.test(value);
 
+function matchesQuestion(row: StudyClaimsMatrixRow, actual: string | null | undefined) {
+  return row.protected_answer ? digest(row.question_digest) && row.question_digest === actual : actual === undefined;
+}
+
 // The approved task set is the sorted, distinct Harbor checksums. Even
 // manual collector cases need a complete, unambiguous set at review time.
 // Collector scoring and lookup contracts are checked again on the server.
@@ -71,13 +81,16 @@ export function reviewedTaskDigest(matrix: StudySpecRevision['claims_matrix'], d
   )
     return null;
   const tasks = new Map(data.customTasks.map((t) => [t.taskRelPath, t]));
-  const needed = new Set(matrix.rows.map((r) => r.task_slug));
+  const needed = new Map(matrix.rows.map((r) => [r.task_slug, r]));
   const checksums = new Set<string>();
   if (tasks.size !== data.customTasks.length) return null;
   for (const member of suite.tasks) {
     const task = tasks.get(member);
+    const row = task && needed.get(task.taskSlug);
     if (
       !task ||
+      !row ||
+      !matchesQuestion(row, task.studioQuestionDigest) ||
       !needed.delete(task.taskSlug) ||
       task.proofStatus !== 'proven' ||
       task.oraclePassed !== true ||
@@ -136,6 +149,7 @@ export function installedStudyTasks(
     const task = tasks.get(path);
     const row = task && planned.get(task.taskSlug);
     if (!task || !row || installed.has(task.taskSlug)) return { state: 'different' };
+    if (!matchesQuestion(row, task.studioQuestionDigest)) return { state: 'different' };
     if (fork && (!repos.has(task.taskRepo) || path !== 'tasks/' + task.taskRepo + '/' + task.taskSlug))
       return { state: 'different' };
     if (

@@ -5,7 +5,7 @@ import { ChatSetup } from '@/lib/studio-setup';
 import { escapeInvisibleChars } from '@/lib/assistant';
 import { useJson } from '@/lib/kit';
 import type { StudioReadiness } from '../../../../shared/studio-readiness';
-import type { StudySpecRevision } from '../../../../shared/study-types';
+import { protectedQuestions, type StudySpecRevision } from '../../../../shared/study-types';
 
 interface Snapshot {
   studyId: string;
@@ -112,7 +112,7 @@ export function SavedReadiness({
     !loading && !error && data?.studyId === study.study_id && data.revision === study.revision_num
       ? data.readiness
       : null;
-  const separateReaders = study.purpose_brief?.execution?.kind === 'data';
+  const separateReaders = study.purpose_brief?.execution?.kind === 'data' && !protectedQuestions(study.claims_matrix);
   return (
     <div className="space-y-3">
       {current ? (

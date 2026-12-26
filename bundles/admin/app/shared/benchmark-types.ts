@@ -280,6 +280,8 @@ export interface CustomTaskEntry {
   studioAdoptionDigest?: string;
   /** Test-backed declarations for Studio. The installed grader and proof have their own checksums. */
   studioMetricsDigest?: string | null;
+  /** Hash of the public question contract and the installed instruction bytes. */
+  studioQuestionDigest?: string | null;
   taskRepo: string;
   taskSlug: string;
   taskRelPath: string;

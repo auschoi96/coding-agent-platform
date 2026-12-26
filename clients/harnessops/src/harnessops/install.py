@@ -296,6 +296,8 @@ def _installed(data, card, rows, metrics, prepared, *, applied_proofs):
                 and t.get("oraclePassed") is True
                 and t.get("nopFailed") is True
                 and _matches(_SHA, t.get("taskChecksum"))
+                and (not rows[slug].get("protected_answer") or _matches(_SHA, rows[slug].get("question_digest")))
+                and t.get("studioQuestionDigest") == rows[slug].get("question_digest")
                 and t.get("studioMetricsDigest") == metrics[slug],
                 _SUITE,
             )

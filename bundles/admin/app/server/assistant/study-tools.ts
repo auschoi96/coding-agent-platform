@@ -61,7 +61,7 @@ import {
 import { inspectWheelZipBounded, MAX_ZIP_ARCHIVE_BYTES } from './bounded-zip';
 import type { SignDraftProposalInput } from './draft-confirm';
 import { studyResultsResponseV1 } from '../../shared/study-results';
-import { questionDigest } from '../studies';
+import { questionDigest } from './question-contract';
 import { bindQuestions, type QuestionSet } from './public-questions';
 import { reviewedOutcome, compileStudyDesign, compileRemainingDesign, STUDY_DESIGN_GUIDE } from './study-design';
 import { getStudyTemplateAsset, STEP_4_GUIDE, STUDY_TEMPLATE_IDS } from './study-templates';
@@ -396,7 +396,13 @@ function savedCaseView(study: StudySpecRevision, slug?: string, offset?: number)
   if (!catalog.ok) throw new Error('Invalid metric definitions.');
   // Sealing derives the rule from the linked metrics. A read must never
   // silently repair a conflicting saved rule or present both as authoritative.
-  const [task] = validateClaimsMatrix({ rows: [row] }, undefined, catalog.value).rows;
+  // Imported questions form one bound set. Validate the whole set locally,
+  // but project only the requested question to the assistant.
+  const selected = rows.some((r) => r.protected_answer) ? rows : [row];
+  const task = validateClaimsMatrix({ rows: selected }, undefined, catalog.value).rows.find(
+    (r) => r.task_slug === slug
+  );
+  if (!task) throw new Error('Missing saved case.');
   if (task.required_metrics && task.gating_reward_rule !== row.gating_reward_rule)
     throw new Error('The saved rule disagrees with the linked metrics.');
   const required = task.required_metrics ?? catalog.value.filter((m) => m.kind === 'gating').map((m) => m.name);
@@ -418,6 +424,10 @@ function savedCaseView(study: StudySpecRevision, slug?: string, offset?: number)
       prompt_goal: task.prompt_goal,
       gating_reward_rule: task.gating_reward_rule,
       lookup: task.lookup,
+      ...(task.protected_answer && {
+        answer_type: task.protected_answer.answer_type,
+        decimals: task.protected_answer.decimals,
+      }),
     },
     required_metrics: metricDefinitions(required, true),
     report_only_metrics: metricDefinitions(task.report_only_metrics, false),

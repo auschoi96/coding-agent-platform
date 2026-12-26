@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { MAX_BATCH_IMPORT_TASKS } from '../../shared/benchmark-types';
 import type { StudyMetricTemplateSpec } from '../../shared/study-types';
 import { matchesInstalledScoring } from './installed-metrics';
+import { installedQuestionDigest, questionDigest } from './question-contract';
 import { unavailableStudioInventory, type StudioInventory } from '../../shared/studio-readiness';
 import { scanTextForSensitiveTerms, type StudyClaimsMatrix } from '../../shared/study-types';
 import { checkLookupDraft, lookupMetadata, lookupNotice } from './study-lookup';
@@ -249,7 +250,7 @@ export async function verifyInstalledLookups(
 ) {
   // The lookup-only check has no catalog. Sealing always supplies one and
   // requires a verified scoring match for every case, regardless of origin.
-  if (metrics === undefined && !matrix.rows.some((row) => row.lookup)) return;
+  if (metrics === undefined && !matrix.rows.some((row) => row.lookup || row.protected_answer)) return;
   const path = matrix.suite_name ?? '';
   const prefix = `envs/${input.target}/suites/`;
   if (!path.startsWith(prefix) || !path.endsWith('.yaml') || !SUITE_NAME_RE.test(path.slice(prefix.length, -5)))
@@ -283,6 +284,12 @@ export async function verifyInstalledLookups(
       throw new Error('Installed metrics differ from the study.');
     const toml = await snap.read(task + 'task.toml', 64 * 1024);
     definitions.set(member.slice(6), toml);
+    const question = row.protected_answer ? questionDigest(row.prompt_goal, row.protected_answer) : undefined;
+    if (
+      question !== row.question_digest ||
+      installedQuestionDigest(toml, snap.index.get(task + 'instruction.md')) !== question
+    )
+      throw new Error('Installed question or answer contract differs from the study.');
     const expected = row.lookup ? lookupMetadata(row.lookup) : [];
     const actual = toml.split(/\r?\n/).filter((line) => /^\s*studio_lookup_/.test(line));
     if (

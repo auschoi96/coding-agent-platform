@@ -41,6 +41,7 @@ import {
 import { hasContinuousMetricInMetricsJson } from '../shared/pilot-shakedown';
 import { isStudioTaskRepo } from '../shared/studio-task-repo';
 import { installedMetrics } from './assistant/installed-metrics';
+import { installedQuestionDigest } from './assistant/question-contract';
 import { ActionRefused } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
 import {
@@ -2038,6 +2039,7 @@ export async function listBenchmarkSuitesAndTasks(opts: {
     const entry: CustomTaskEntry = {
       ...(verified?.adoptionDigest && { studioAdoptionDigest: verified.adoptionDigest }),
       studioMetricsDigest: index && taskName === key ? installedMetrics(metrics) : null,
+      studioQuestionDigest: installedQuestionDigest(toml, bucket.files.get('instruction.md')),
       taskRepo: bucket.taskRepo,
       taskSlug: bucket.taskSlug,
       taskRelPath,

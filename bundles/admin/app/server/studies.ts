@@ -31,6 +31,7 @@ import { studioDispatchIds } from './studio-proof';
 import { legacyStudioTaskRepo, studioTaskRepo } from '../shared/studio-task-repo';
 import { lookupPlanError, lookupSpec } from './assistant/study-lookup';
 import { assertCurrentInstallation, verifyInstalledLookups } from './assistant/studio-discovery';
+import { questionDigest } from './assistant/question-contract';
 import { sameStudioTask } from '../shared/studio-operations';
 import { parseStudioExecution, studioSetupError } from '../shared/studio-readiness';
 import { studyResultsResponseV1 } from '../shared/study-results';
@@ -359,15 +360,6 @@ async function readRegistrationMarker(
  */
 export function computeValueCardDigest(card: StudyValueCard): string {
   return createHash('sha256').update(canonicalJsonStringify(card), 'utf8').digest('hex');
-}
-
-/** Bind immutable public wording to its selected question before the first
- * save. The value card and plan seals cover all later transitions. */
-export function questionDigest(
-  prompt: string,
-  descriptor: NonNullable<StudyClaimsMatrix['rows'][number]['protected_answer']>
-) {
-  return createHash('sha256').update(canonicalJsonStringify({ prompt, descriptor }), 'utf8').digest('hex');
 }
 
 /**

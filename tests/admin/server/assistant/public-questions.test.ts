@@ -2,7 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { bindQuestions, questionContext, questionSet } from '@app/server/assistant/public-questions';
 import { compileStudyDesign } from '@app/server/assistant/study-design';
 import { compileStudyTaskFiles, validateReusableDraft } from '@app/server/assistant/study-task-files';
-import { computeValueCardDigest, validateClaimsMatrix, questionDigest } from '@app/server/studies';
+import { computeValueCardDigest, validateClaimsMatrix } from '@app/server/studies';
+import { installedQuestionDigest, questionDigest } from '@app/server/assistant/question-contract';
+import { sha256Hex } from '@app/server/input-edits';
+import { installedStudyTasks, reviewedTaskDigest } from '@app/shared/installed-study';
+import { plannedMetrics } from '@app/shared/studio-metrics';
+import type { BenchmarkSuitesResponse } from '@app/shared/benchmark-types';
 import { pilotEligible } from '@app/shared/study-calibration';
 import { protectedQuestions, type StudySpecRevision } from '@app/shared/study-types';
 import { offlineBlocker } from '@app/shared/studio-readiness';
@@ -124,6 +129,57 @@ describe('public question selection', () => {
     expect(() => validateClaimsMatrix(matrix, new Set(['C1']), study.metrics!)).toThrow();
     expect(pilotEligible(study.value_card, plan, matrix)).toBe(false);
     expect(offlineBlocker(study)).toMatch(/separate data readers/);
+  });
+  it('rejects an installed suite with the same slugs and metrics from another import before seal', () => {
+    const study = design();
+    const matrix = study.claims_matrix!;
+    matrix.suite_name = 'envs/prod/suites/orders.yaml';
+    const customTasks = matrix.rows.map((row) => {
+      const { files } = compileStudyTaskFiles(study, row.task_slug, null);
+      const file = (path: string) => files.find((item) => item.path === path)!.content;
+      const taskName = 'studio-orders/' + row.task_slug;
+      const stamp = installedQuestionDigest(file('task.toml'), sha256Hex(file('instruction.md')));
+      expect(stamp).toBe(row.question_digest);
+      return {
+        taskName,
+        taskSlug: row.task_slug,
+        taskRepo: 'studio-orders',
+        taskRelPath: 'tasks/' + taskName,
+        proofStatus: 'proven' as const,
+        oraclePassed: true,
+        nopFailed: true,
+        taskChecksum: sha256Hex(taskName),
+        lastOracleAt: null,
+        lastNopAt: null,
+        suites: [matrix.suite_name!],
+        studioMetricsDigest: plannedMetrics(row, study.metrics),
+        studioQuestionDigest: stamp,
+      };
+    });
+    const data: BenchmarkSuitesResponse = {
+      activeEvalSuite: 'suites/calibrated.yaml',
+      installInputsDigest: 'b'.repeat(64),
+      customTasks,
+      problem: null,
+      proofQueryError: null,
+      suites: [
+        {
+          suitePath: matrix.suite_name,
+          suiteName: 'orders',
+          group: 'targeted',
+          isActiveDefault: false,
+          tasks: customTasks.map((t) => t.taskRelPath),
+          isEditable: true,
+          unprovenTasks: [],
+        },
+      ],
+    };
+    expect(installedStudyTasks(study, data).state).toBe('ready');
+    for (const changed of [customTasks[1].studioQuestionDigest, undefined, null]) {
+      customTasks[0].studioQuestionDigest = changed;
+      expect(installedStudyTasks(study, data).state).toBe('different');
+      expect(reviewedTaskDigest(matrix, data)).toBeNull();
+    }
   });
   it('compiles exactly the fixed contract for each scalar and refuses altered copies', () => {
     const study = design();

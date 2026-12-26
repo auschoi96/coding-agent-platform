@@ -911,6 +911,67 @@ describe('Studio conversation', () => {
     expect(find('study-design-preview')?.textContent).not.toMatch(/0 proven|planned evaluation attempts/);
   });
 
+  it.each([true, false])('only resumes guided data preparation for a protected question set (%s)', async (imported) => {
+    const saved: StudySpecRevision = {
+      ...study,
+      status: 'card_locked',
+      current_step: 5,
+      assistant_session_id: null,
+      purpose_brief: { ...goal.payload, execution: { kind: 'data', harness: 'codex', verification: 'live_workspace' } },
+      environment: { mode: 'default_ubuntu' },
+      metrics: [
+        {
+          name: 'answer_correct',
+          description: 'Matches the reference',
+          kind: 'gating',
+          source: 'tests',
+          range: [0, 1],
+          direction: 'higher_is_better',
+          unit: null,
+          schema_version: 1,
+          template_id: 'tests',
+        },
+      ],
+      claims_matrix: {
+        rows: Array.from({ length: 7 }, (_, i) => ({
+          claim_id: 'C1',
+          claims_covered: ['C1'],
+          task_slug: 'question-' + i,
+          origin: 'uploaded',
+          work_type: 'Business question',
+          prompt_goal: 'What was the total for week ' + i + '?',
+          required_metrics: ['answer_correct'],
+          report_only_metrics: [],
+          gating_reward_rule: 'answer_correct == 1',
+          ...(imported && {
+            protected_answer: {
+              question_id: 'total-' + i,
+              answer_type: 'integer' as const,
+              decimals: 0,
+              source_digest: 'a'.repeat(64),
+            },
+            question_digest: 'b'.repeat(64),
+          }),
+        })),
+      },
+    };
+    const readiness = assessStudioReadiness(saved);
+    expect(readiness.canPrepare).toBe(imported);
+    // Even an overly permissive snapshot cannot unlock the offline path for ordinary live data.
+    chat.mockResolvedValueOnce(
+      Response.json({
+        studyId: saved.study_id,
+        revision: saved.revision_num,
+        readiness: { ...readiness, canPrepare: true },
+      })
+    );
+    const activity = (
+      <SavedReadiness study={saved}>{(allowed) => allowed && <button>Prepare questions</button>}</SavedReadiness>
+    );
+    await mount({ study: saved, activity });
+    expect(Boolean(find('Prepare questions'))).toBe(imported);
+  });
+
   it('withholds approval for a stale saved revision and preserves input through a recheck', async () => {
     const snapshot = {
       studyId: study.study_id,

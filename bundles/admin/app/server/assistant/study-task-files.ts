@@ -21,6 +21,7 @@ import { MAX_TASK_FILES, normalizeUploadedTaskFiles } from '../tasks-staging';
 import verifierFiles from './study-task-verifier.json';
 import observationVerifier from './study-observation-verifier.json';
 import { hasUnobservableCheck } from './observable-checks';
+import { questionInstruction, questionMetadata } from './question-contract';
 import { checkLookupDraft, LookupDraftError, lookupNotice, lookupMetadata, lookupPlanError } from './study-lookup';
 
 const MAX_DRAFT_BYTES = 96 * 1024;
@@ -51,26 +52,12 @@ export type StudioTaskDraft = z.infer<z.ZodObject<typeof studyTaskDraftSchema>>;
 export function questionDraft(task: StudyClaimsMatrixRow): StudioTaskDraft {
   const q = task.protected_answer;
   if (!q) throw new Error('A protected question contract is required.');
-  const { question_id: id, answer_type: kind, decimals } = q;
+  const { question_id: id, answer_type: kind } = q;
   const value = kind === 'string' ? 'example' : kind === 'integer' ? 42 : 12.5;
   const submit = (answer: unknown) =>
     "#!/bin/bash\nset -eu\ncat > answer.json <<'ANSWER'\n" + JSON.stringify({ question_id: id, answer }) + '\nANSWER\n';
-  const type =
-    kind === 'number'
-      ? 'a JSON number rounded to ' + decimals + ' decimal places'
-      : kind === 'integer'
-        ? 'a JSON integer'
-        : 'a nonempty JSON string';
   return {
-    instruction: [
-      task.prompt_goal,
-      'Use the assigned catalog only. Read /tmp/studio-source.json for its name. Use the available read-only Ontology search or asset information tool to find relevant sources, then query the assigned data with python3 query.py followed by a quoted SELECT statement. Use the built-in access. Do not inspect credentials or other catalogs.',
-      'Write /app/answer.json as one JSON object with exactly two fields. Set question_id to ' +
-        JSON.stringify(id) +
-        ' and answer to ' +
-        type +
-        '. Use the units in the question without appending unit text. If evidence is unavailable do not guess.',
-    ].join('\n\n'),
+    instruction: questionInstruction(task.prompt_goal, q),
     starterFiles: [{ path: 'query.py', content: QUESTION_QUERY }],
     solution: submit(value),
     weakSolution: submit(null),
@@ -387,14 +374,7 @@ export function compileStudyTaskFiles(
         'tags = ["study-plan", "synthetic"]',
         'source_kind = "study-plan"',
         ...(task.lookup ? lookupMetadata(task.lookup) : []),
-        ...(task.protected_answer
-          ? [
-              'studio_answer_id = ' + JSON.stringify(task.protected_answer.question_id),
-              'studio_answer_type = ' + JSON.stringify(task.protected_answer.answer_type),
-              'studio_answer_decimals = ' + task.protected_answer.decimals,
-              'studio_answer_source = ' + JSON.stringify(task.protected_answer.source_digest),
-            ]
-          : []),
+        ...(task.protected_answer ? questionMetadata(task.protected_answer) : []),
         'license = "MIT"',
         '',
         '[verifier]',
