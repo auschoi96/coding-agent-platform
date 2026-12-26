@@ -71,6 +71,7 @@ import {
   validateByoRuntimeIntake,
   validateByoRuntimePin,
   validateStudyCardInput,
+  primaryCasesMatch,
   validRequiredMetrics,
   type StudyArmsPlan,
   type StudyByoConfigStageResult,
@@ -558,12 +559,9 @@ export function assertStudyAttemptText(attempts: number, brief: StudyPurposeBrie
 }
 
 function assertOutcomeCases(card: StudyValueCard | null, matrix: StudyClaimsMatrix | null) {
-  const included = card?.business_outcome?.primary_cases;
-  if (!included) return;
-  const byName = new Map(matrix?.rows.map((row) => [row.task_slug, row]));
-  if (included.some((name) => !byName.get(name)?.required_metrics?.length)) {
+  if (card?.business_outcome && !primaryCasesMatch(card.business_outcome, matrix)) {
     throw new StudyRefused(
-      'Each primary case needs a matching task and a required check. Review the business measure and case list together.',
+      'Use distinct primary business cases with required checks. Keep controls and alternate phrasings outside the measure.',
       400
     );
   }
@@ -2323,6 +2321,7 @@ export function registerStudyRoutes(
             ? validateClaimsMatrix(source.claims_matrix, undefined, metrics?.value ?? [])
             : null;
           if (matrix) delete matrix.measurement_mode;
+          assertOutcomeCases(card?.value ?? null, matrix);
           if (matrix) for (const row of matrix.rows) delete row.proof_status;
           if (matrix?.suite_name) matrix.reused_suite = matrix.suite_name;
           // A reader pair and its approval belong to the original study. Reuse the

@@ -157,7 +157,7 @@ const DEFAULT_VALUE_CARD: StudyValueCard = {
     },
   ],
   non_productivity_caveat: 'Results cover the tested work and recorded checks only.',
-  planned_attempts: 5,
+  planned_attempts: 2,
 };
 
 function initialCard(study: StudySpecRevision | null): StudyValueCard {
@@ -194,7 +194,7 @@ const DEFAULT_MATRIX: StudyClaimsMatrix = {
 
 const DEFAULT_ARMS_PLAN: StudyArmsPlan = {
   job_key: 'cap_harbor_regression',
-  attempts: 5,
+  attempts: 2,
   n_concurrent: 2,
   arms: [],
 };
@@ -1245,7 +1245,7 @@ function StudioContent({
       byoIntake?.driver_argv_json?.trim() ||
       '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]';
     const nextPlan = buildCanonicalByoStudyArmsPlan({
-      attempts: draftArmsPlan.attempts || 5,
+      attempts: draftArmsPlan.attempts || DEFAULT_ARMS_PLAN.attempts,
       n_concurrent: draftArmsPlan.n_concurrent ?? 2,
       current_model: draftArmsPlan.current_model ?? null,
       instructions_file: pin?.instructions_file ?? byoIntake?.instructions_file,

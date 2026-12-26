@@ -921,7 +921,12 @@ describe('StudyReadoutView customer metrics', () => {
       arms_plan: { ...study.arms_plan!, attempts: 2, arms: [{ name: 'candidate' }] },
       claims_matrix: {
         sealed_suite_digest: LOCK_DIGEST,
-        rows: names.map((task_slug) => ({ ...study.claims_matrix!.rows[0], task_slug, required_metrics: ['latency'] })),
+        rows: names.map((task_slug) => ({
+          ...study.claims_matrix!.rows[0],
+          task_slug,
+          prompt_goal: 'Check export ' + task_slug,
+          required_metrics: ['latency'],
+        })),
       },
       value_card: {
         ...study.value_card!,

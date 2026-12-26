@@ -92,6 +92,43 @@ describe('compileStudyDesign', () => {
       expect(() => compileStudyDesign({ ...raw, business_outcome: { ...outcome, ...field } }, subject)).toThrow();
   });
 
+  it('keeps a no-lookup control out of the business denominator regardless of the work label', () => {
+    const tasks = [
+      task,
+      {
+        ...task,
+        slug: 'other',
+        work: 'purchase reconciliation',
+        goal: 'Reconcile warehouse purchases against the current calendar.',
+        lookup: {
+          metric: totals.name,
+          source: 'Closing calendar version 3',
+          rule: 'Include only completed returns at the cutoff.',
+          alternative: 'Include all requests.',
+        },
+      },
+    ];
+    expect(() => compileStudyDesign({ ...input, mode: 'compare', tasks, business_outcome: outcome }, subject)).toThrow(
+      /primary_cases/
+    );
+  });
+
+  it('preserves a reviewed target through follow-up edits without accepting a new target from the model', () => {
+    const context = { previousTarget: 80, customerMessage: 'Clarify the scope.' };
+    const revise = (business_outcome: unknown, customerMessage = context.customerMessage) =>
+      compileStudyDesign({ ...input, business_outcome, evidence: 'Updated refund scope.' }, subject, {
+        ...context,
+        customerMessage,
+      }).value_card.business_outcome;
+    expect(revise(outcome)?.target_percent).toBe(80);
+    expect(revise({ ...outcome, target_percent: 80 })?.target_percent).toBe(80);
+    expect(() => revise({ ...outcome, target_percent: 92 })).toThrow(/target_percent/);
+    expect(revise(outcome, 'Do not drop my target.')?.target_percent).toBe(80);
+    expect(revise({ ...outcome, target_percent: 80 }, 'Remove my acceptance target.')).not.toHaveProperty(
+      'target_percent'
+    );
+  });
+
   it('binds absolute targets to the current customer request and a citation, never to a proposed summary alone', () => {
     const raw = {
       ...input,

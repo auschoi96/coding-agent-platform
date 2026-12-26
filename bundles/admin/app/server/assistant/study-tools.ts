@@ -61,7 +61,7 @@ import {
 import { inspectWheelZipBounded, MAX_ZIP_ARCHIVE_BYTES } from './bounded-zip';
 import type { SignDraftProposalInput } from './draft-confirm';
 import { studyResultsResponseV1 } from '../../shared/study-results';
-import { assertCustomerTarget, compileStudyDesign, compileRemainingDesign, STUDY_DESIGN_GUIDE } from './study-design';
+import { reviewedOutcome, compileStudyDesign, compileRemainingDesign, STUDY_DESIGN_GUIDE } from './study-design';
 import { getStudyTemplateAsset, STEP_4_GUIDE, STUDY_TEMPLATE_IDS } from './study-templates';
 import { reviewStudyQuality } from '../../shared/study-quality';
 import {
@@ -1143,6 +1143,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             proposal.design = compileStudyDesign(deps.visibleDraft?.prepare(raw.design) ?? raw.design, subject, {
               published: deps.published,
               requireBusinessOutcome: !deps.visibleDraft || deps.visibleDraft.hasBusinessOutcome,
+              previousTarget: deps.visibleDraft?.previousTarget,
               customerMessage: deps.customerMessage,
             });
           }
@@ -1290,9 +1291,12 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             throw new Error(
               'Keep the same primary cases when revising the wording. Review scope changes in the design.'
             );
-          const target = check.value.business_outcome?.target_percent;
-          if (target !== undefined && target !== latest.value_card?.business_outcome?.target_percent)
-            assertCustomerTarget(target, deps.customerMessage);
+          if (check.value.business_outcome)
+            check.value.business_outcome = reviewedOutcome(
+              check.value.business_outcome,
+              savedOutcome?.target_percent,
+              deps.customerMessage
+            );
           proposal = { ...base, step: 3, field: 'value_card', before: latest.value_card, payload: check.value };
         } else if (args.step === 4) {
           const check = validateMetricTemplates(parsed, {

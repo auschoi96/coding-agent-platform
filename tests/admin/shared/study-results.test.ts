@@ -57,7 +57,7 @@ describe('business acceptance, with a frozen set of original cases', () => {
       origin: 'uploaded' as const,
       work_type: 'order',
       claims_covered: ['C1'],
-      prompt_goal: 'Check the order.',
+      prompt_goal: 'Check order ' + task_slug,
       gating_reward_rule: 'quantity == 1',
       required_metrics: ['quantity'],
       report_only_metrics: [],
@@ -185,6 +185,25 @@ describe('business acceptance, with a frozen set of original cases', () => {
     }
     const stale = { ...draft, claims_matrix: { ...matrix, rows: matrix.rows.slice(0, 1) } };
     expect(studyResultsResponseV1(stale, readout(observation())).results?.businessOutcome).toBeUndefined();
+    const control = {
+      ...draft,
+      claims_matrix: {
+        ...matrix,
+        rows: [
+          matrix.rows[0],
+          {
+            ...matrix.rows[1],
+            lookup: {
+              metric: 'quantity',
+              source: 'stock ledger',
+              rule: 'count reserved quantities',
+              alternative: 'count all records',
+            },
+          },
+        ],
+      },
+    };
+    expect(studyResultsResponseV1(control, readout(observation())).results?.businessOutcome).toBeUndefined();
   });
   it('validates work units, scope, targets, untrusted claims and input text before the card lock', () => {
     expect(validateBusinessOutcome(outcome)).toEqual(outcome);

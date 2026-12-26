@@ -291,6 +291,29 @@ export interface StudyClaimsMatrix {
   rows: StudyClaimsMatrixRow[];
 }
 
+/** A source-dependent study uses the other tasks as controls. A free-text
+ * work label cannot override this role. Use the same test before and after lock. */
+export function primaryCasesMatch(outcome: StudyBusinessOutcome, matrix: StudyClaimsMatrix | null) {
+  const rows = matrix?.rows ?? [];
+  const byName = new Map(rows.map((row) => [row.task_slug, row]));
+  const hasLookups = rows.some((row) => row.lookup);
+  const goals = new Set<string>();
+  if (byName.size !== rows.length) return false;
+  return outcome.primary_cases.every((name) => {
+    const task = byName.get(name);
+    if (
+      !task?.required_metrics?.length ||
+      (hasLookups && !task.lookup) ||
+      /^(control|diagnostic|paraphrase|rephrase|repeat|permission check)$/i.test(task.work_type.trim())
+    )
+      return false;
+    const goal = task.prompt_goal.toLowerCase().trim().replace(/\s+/g, ' ');
+    if (!goal || goals.has(goal)) return false;
+    goals.add(goal);
+    return true;
+  });
+}
+
 export function validRequiredMetrics(
   required: unknown,
   reportOnly: readonly string[],

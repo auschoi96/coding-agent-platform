@@ -14,6 +14,7 @@ import {
 } from './study-results-readout';
 import {
   isSafeObservedName,
+  primaryCasesMatch,
   validateBusinessOutcome,
   type StudyArmsPlan,
   type StudyObservedSetup,
@@ -532,6 +533,7 @@ function businessReadout(study: ReportStudy, group: ReturnType<typeof measuremen
   if (
     !outcome ||
     !matrix?.sealed_suite_digest ||
+    !primaryCasesMatch(outcome, matrix) ||
     !plan ||
     !current ||
     !current.observedSetup ||
@@ -544,12 +546,7 @@ function businessReadout(study: ReportStudy, group: ReturnType<typeof measuremen
   )
     return;
   const primary = new Set(outcome.primary_cases);
-  const expected = new Map(matrix.rows.map((row) => [row.task_slug, row]));
-  if (
-    expected.size !== matrix.rows.length ||
-    [...primary].some((name) => !expected.get(name)?.required_metrics?.length)
-  )
-    return;
+  const expected = new Set(matrix.rows.map((row) => row.task_slug));
   const validTrials = (count: AcceptedCounts) =>
     count.trials === plan.attempts &&
     Number.isSafeInteger(count.passed) &&

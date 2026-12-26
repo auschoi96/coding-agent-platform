@@ -177,6 +177,7 @@ export function visibleDraftContext(raw: unknown, denylist: string[], message?: 
   return {
     prompt,
     hasBusinessOutcome: draft.business_outcome !== undefined,
+    previousTarget: draft.business_outcome?.target_percent,
     hasLookup: draft.tasks.some((t) => t.lookup !== undefined),
     // Count even a failed access check or malformed call. Never replay one after
     // a later validation error. A correction may only revisit the original ID.

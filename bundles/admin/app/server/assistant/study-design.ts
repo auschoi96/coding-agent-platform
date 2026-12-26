@@ -5,6 +5,7 @@ import {
   MAX_STUDY_CLAIMS,
   STUDY_CLAIM_ID_RE,
   validateBusinessOutcome,
+  primaryCasesMatch,
   validateStudyCardInput,
   type StudyClaimsMatrix,
   type StudyDesign,
@@ -78,6 +79,27 @@ export function assertCustomerTarget(target: number, message = '', evidence?: st
     );
 }
 
+export function reviewedOutcome(
+  proposal: StudyBusinessOutcome,
+  previousTarget?: number,
+  message = '',
+  evidence?: string
+) {
+  const result = { ...proposal };
+  if (
+    /^(?:please\s+)?(?:remove|drop|clear)\s+(?:(?:my|the|our|this)\s+)?(?:acceptance\s+)?target[.!]?$/i.test(
+      message.trim()
+    )
+  ) {
+    delete result.target_percent;
+  } else if (result.target_percent === undefined && previousTarget !== undefined) {
+    result.target_percent = previousTarget;
+  } else if (result.target_percent !== undefined && result.target_percent !== previousTarget) {
+    assertCustomerTarget(result.target_percent, message, evidence);
+  }
+  return result;
+}
+
 const outcomeRepair =
   'Propose design.business_outcome from the work yourself. Give a concrete decision, singular business unit, specific measure of accepted deliverables, guardrail, evidence_needed for wider impact and primary_cases with the original task slugs. Do not ask the customer for a metric.';
 const checkName = z.string().regex(/^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/);
@@ -118,7 +140,12 @@ const designSpec = z.strictObject({
 export function compileStudyDesign(
   raw: unknown,
   subject: StudySubjectInput,
-  context: { published?: StudioInventory['published']; requireBusinessOutcome?: boolean; customerMessage?: string } = {}
+  context: {
+    published?: StudioInventory['published'];
+    requireBusinessOutcome?: boolean;
+    customerMessage?: string;
+    previousTarget?: number;
+  } = {}
 ): StudyDesign {
   const parsed = designSpec.safeParse(raw);
   if (!parsed.success) {
@@ -147,21 +174,6 @@ export function compileStudyDesign(
       )
     )
       throw new Error(outcomeRepair);
-    if (outcome.target_percent !== undefined)
-      assertCustomerTarget(outcome.target_percent, context.customerMessage, evidence);
-    const originals = new Set(outcome.primary_cases);
-    const eligible = tasks.filter((task) => originals.has(task.slug));
-    if (
-      originals.size !== outcome.primary_cases.length ||
-      eligible.length !== originals.size ||
-      eligible.some((task) =>
-        /^(?:control|diagnostic|paraphrase|rephrase|repeat|permission check)$/i.test(task.work)
-      ) ||
-      new Set(eligible.map((task) => task.goal.toLowerCase().replace(/\s+/g, ' '))).size !== originals.size
-    )
-      throw new Error(
-        'Use each original business task slug once in business_outcome.primary_cases. Exclude repeats, controls and diagnostics.'
-      );
   }
 
   // Match Step 4. Test gates require every linked test to pass and have no collector threshold.
@@ -204,7 +216,9 @@ export function compileStudyDesign(
       sequence_order: i + 1,
     })),
     planned_attempts: attempts,
-    ...(outcome && { business_outcome: outcome }),
+    ...(outcome && {
+      business_outcome: reviewedOutcome(outcome, context.previousTarget, context.customerMessage, evidence),
+    }),
     non_productivity_caveat: 'Results cover the tested work and recorded checks only.',
   });
   if (!card.ok) throw new Error(card.errors.join(' '));
@@ -215,6 +229,10 @@ export function compileStudyDesign(
     subject,
     card.value.claims.map((claim) => claim.claim_id)
   );
+  if (outcome && !primaryCasesMatch(outcome, matrix))
+    throw new Error(
+      'Use each original business task slug once in business_outcome.primary_cases. Exclude repeats, controls and diagnostics.'
+    );
   const issue = lookupPlanError(purpose, matrix.rows, !current);
   if (issue) throw new Error(issue);
   return {
