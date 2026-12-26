@@ -2073,8 +2073,8 @@ def approved_envelope(client, a, job_id: int, change, *, study_groups: dict[str,
             problems.append("the envelope's release, base or tree isn't this apply's")
     if problems:
         refuse(f"plan run {run_id}'s envelope can't be applied: " + "; ".join(problems))
-    # DAB permissions identify groups by name. Match the exact SCIM identities from this same verified task output
-    # before accepting a fresh resolution of those names. Keep this check separate from the signed envelope format.
+    # DAB permission changes identify groups by name. Bind the exact SCIM identities and ACL
+    # to the approval hash as well as the trusted plan output.
     bindings = [{k: v for k, v in s.items() if k not in ("step", "t")}
                 for s in found if s.get("step") == "study_warehouse_permissions"]
     expected = [{"warehouse": "cap-evals", "level": "CAN_USE", "groups": study_groups}] if study_groups else []
@@ -2083,6 +2083,8 @@ def approved_envelope(client, a, job_id: int, change, *, study_groups: dict[str,
     scopes = [s.get("scope") for s in found if s.get("step") == "study_warehouse_scope"]
     if scopes != ([warehouse_scope] if warehouse_scope else []):
         refuse(f"plan run {run_id}'s verified direct warehouse permissions changed. Re-plan and approve again")
+    if step.get("reader_scope_sha256") != envelope.reader_scope(study_groups, warehouse_scope):
+        refuse(f"plan run {run_id}'s signed reader permissions changed. Re-plan and approve again")
     say("approved_plan", run=run_id, sha256=step["sha256"], changes={s: len(v) for s, v in step["stages"].items()})
     return step
 
@@ -2844,7 +2846,8 @@ def main(argv: list[str] | None = None, *, client=None, runner=run, downloader=d
             # What the approver signs (PR-2b-2): every stage planned, each one's pairs, and the hash binding them to the release, the
             # change's base and its tree. Approve mode (2b-3) takes only an envelope of every stage, read from its hashed stage names
             # (envelope.complete), never from a flag beside them.
-            fields = envelope.envelope(a.release, change.base, change.tree, {s: planned.get(s, []) for s in stages_run})
+            fields = envelope.envelope(a.release, change.base, change.tree, {s: planned.get(s, []) for s in stages_run},
+                                       reader_scope_sha256=envelope.reader_scope(study_groups, warehouse_scope))
             say("envelope", **fields)
             say("card", **plan_card(client, a, change, fields, planned_drift))
         if a.mode == "drift-check":  # a plan of what's installed: any count is a difference between the workspace and its release

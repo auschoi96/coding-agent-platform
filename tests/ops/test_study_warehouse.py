@@ -274,13 +274,34 @@ def plan_output(deploy, records):
            "job_parameters": [{"name": "mode", "value": "plan"}, {"name": "change", "value": args.change_id}]}
     stages = {stage: [] for stage in deploy.STAGES}
     stages["core"] = [(KEY, "update")]
-    envelope = deploy.envelope.envelope(args.release, change.base, change.tree, stages)
+    groups = next((s.get("groups") for s in records if s["step"] == "study_warehouse_permissions"), None)
+    scope = next((s.get("scope") for s in records if s["step"] == "study_warehouse_scope"), None)
+    envelope = deploy.envelope.envelope(args.release, change.base, change.tree, stages,
+                                        reader_scope_sha256=deploy.envelope.reader_scope(groups, scope))
     lines = [{"step": "start", "mode": "plan", "release": args.release, "env": args.env},
              *records, {"step": "envelope", **envelope}]
     output = {"logs": "\n".join(map(json.dumps, lines))}
     api = Mock()
     api.do.side_effect = [run, output]
     return (SimpleNamespace(api_client=api), args, 90, change), envelope, output
+
+
+def test_replanning_same_actions_cannot_reuse_approval_after_a_group_or_acl_change(kit):
+    deploy = kit["deploy"]
+    def plan(group, acl):
+        records = [{"step": "study_warehouse_permissions", "warehouse": "cap-evals",
+                    "level": "CAN_USE", "groups": {ASTRA: group}},
+                   {"step": "study_warehouse_scope", "scope": {"current": acl}}]
+        args, approved, _ = plan_output(deploy, records)
+        assert deploy.approved_envelope(*args, study_groups={ASTRA: group}, warehouse_scope={"current": acl}) == approved
+        return approved
+
+    original = plan("52", "a" * 64)
+    for changed in [plan("53", "a" * 64), plan("52", "b" * 64)]:
+        assert original["stages"] == changed["stages"] and original["sha256"] != changed["sha256"]
+        assert deploy.envelope.verify({**changed, "sha256": original["sha256"]})
+        for bad in (None, "not-a-hash", original["reader_scope_sha256"]):
+            assert deploy.envelope.verify({**changed, "reader_scope_sha256": bad})
 
 
 @pytest.mark.parametrize("recreated", [False, True])
