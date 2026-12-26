@@ -310,6 +310,11 @@ function describeMeasurement(study: ReadoutScope, measurement: ReturnType<typeof
   const { group, current, comparison, paired, mcp, readers } = measurement;
   if (readers === 'invalid') return UNVERIFIED_READERS;
   if (readers === 'pending') return 'Both reader results are needed before comparing current and modeled data.';
+  if (group.some((r) => r.integrityReview === true))
+    return (
+      (study.arms_plan?.report_pair ? 'The requested direct comparison is unavailable. ' : '') +
+      'An integrity review is pending. Open the measurement in Evals and review the flagged attempts before interpreting scores. A flag alone does not establish a violation.'
+    );
   const startup = group.find((r) => r.observedSetup?.startupFailure);
   if (startup?.observedSetup?.startupFailure) {
     const cause =
@@ -817,7 +822,7 @@ export function studyResultsResponseV1(study: ReportStudy, readout: StudyReadout
   if (!results.runs.some((r) => r.pair || r.evidence?.passRate != null))
     return empty(
       'withheld',
-      latest.group.some((r) => r.observedSetup?.startupFailure)
+      latest.group.some((r) => r.observedSetup?.startupFailure || r.integrityReview === true)
         ? summary
         : 'No verified score is available. Review run status, coverage and integrity checks.'
     );

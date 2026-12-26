@@ -92,7 +92,7 @@ def _check_history(client, root, study, preview, suite_digest=None):
             if pilot and (
                 type(check.get("falsePasses")) is not int or check["falsePasses"] != 0
                 or not _money(check.get("upper"))
-                or (any("ontology_search" in arm.get("mcp_tools", "").split(",") for arm in study["arms_plan"].get("arms", []))
+                or (any(not arm.get("reader_pair") and "ontology_search" in arm.get("mcp_tools", "").split(",") for arm in study["arms_plan"].get("arms", []))
                     and (row.get("access") or {}).get("state") != "verified")
                 or (study["arms_plan"].get("ontology_domain") and (row.get("access") or {}).get("state") != "verified")
             ):

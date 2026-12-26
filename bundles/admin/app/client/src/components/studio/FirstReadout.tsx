@@ -15,8 +15,7 @@ export function FirstReadout({
   onSelect: () => void;
 }) {
   const matrix = study.claims_matrix;
-  if (!matrix || study.purpose_brief?.execution?.kind === 'data' || !pilotEligible(study.value_card, plan, matrix))
-    return null;
+  if (!matrix || !pilotEligible(study.value_card, plan, matrix)) return null;
   const setups = 1 + plan.arms.filter((arm) => arm.name !== 'current').length;
   const perSetup = matrix.rows.length * plan.attempts;
   return (

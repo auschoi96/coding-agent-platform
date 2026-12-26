@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,7 @@ from typing import Any
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.service import jobs
 
-from cap_harbor import arms, known_answer as ka, reader_policy as policy, study_receipts as receipts
+from cap_harbor import known_answer as ka, reader_policy as policy, study_receipts as receipts
 from cap_harbor.adopt_benchmark import _read_task_name
 from cap_harbor.draft_change import compute_harbor_task_checksum
 
@@ -44,6 +45,7 @@ class Pilot:
     run: tuple[int, int, int]
     binding: dict
     checksums: dict[str, str]
+    questions: dict | None = None
 
 
 def _live(w, a, catalog, argv):
@@ -106,7 +108,7 @@ def _live(w, a, catalog, argv):
     return run.job_id, run.run_id, task.run_id
 
 
-def _study(spark, a, catalog, binding, checksums):
+def _study(spark, a, catalog, binding, checksums=None):
     # Keep the exact stored canonical JSON strings in the lock, including
     # decimal formatting. A second row at the latest revision is ambiguous.
     rows = spark.sql(
@@ -119,27 +121,24 @@ def _study(spark, a, catalog, binding, checksums):
     row = rows[0]
     # Use the same seal, fixed-suite, attempt and arm checks as measurement.
     # This Job has no measurement trials or gate verdicts to supply.
-    spec = receipts._pilot_spec(row)
+    spec = receipts._pilot_spec(row, catalog + ".cap_evals.study_specs_v1")
     _require(row["study_id"] == binding["study_id"] and row["status"] == "study_locked"
              and type(row["revision_num"]) is int and row["revision_num"] == binding["study_revision"]
              and row["value_card_digest"] == binding["value_card_digest"]
              and row["study_lock_digest"] == binding["study_lock_digest"]
              and policy.decode(row["claims_matrix_json"])["suite_name"] == a.suite
-             and spec["task_slugs"] == sorted(checksums)
-             and receipts.pilot_suite_digest(checksums.values()) == spec["sealed_suite_digest"] == binding["study_suite_digest"])
-    if row["purpose_brief_json"]:
-        _require(policy.decode(row["purpose_brief_json"]).get("execution", {}).get("kind") != "data")
+             and spec["sealed_suite_digest"] == binding["study_suite_digest"])
     plan = policy.decode(row["arms_plan_json"])
-    candidates = plan["arms"]
-    scope = ""
-    if len(candidates) == 1 and plan.get("shipped_components") == "none" and (
-        candidates[0].get("mcp_servers") == arms.ONTOLOGY_SERVER and candidates[0].get("mcp_tools") == arms.ONTOLOGY_TOOLS
-    ):
-        scope = policy.sha(plan["ontology_domain"].lower().encode()) if "ontology_domain" in plan else "tools"
-    _require(scope == a.ontology_access)
+    _require(receipts.pilot_setup_digest(plan["arms"], a.ontology_access) == spec["pilot_setup_digest"])
+    questions = spec.get("protected_questions")
+    if checksums is None:
+        checksums = _installed(a, questions=questions)
+    _require(spec["task_slugs"] == sorted(checksums)
+             and receipts.pilot_suite_digest(checksums.values()) == spec["sealed_suite_digest"])
+    return checksums, questions
 
 
-def _installed(a, report=None):
+def _installed(a, report=None, *, questions=None):
     from cap_harbor.benchmark_gen import _uses_studio_observation_pair
 
     tasks, _ = ka.resolve_suite_tasks(_CODE, a.suite, require_all=True)
@@ -149,6 +148,18 @@ def _installed(a, report=None):
         repo = path.parent.name
         _require(policy.STUDY.fullmatch(repo) and policy.STUDY.fullmatch(slug) and slug not in checksums
                  and path == _CODE / "tasks" / repo / slug and _read_task_name(path) == f"{repo}/{slug}")
+        metadata = tomllib.loads((path / "task.toml").read_text(encoding="utf-8")).get("metadata", {})
+        _require(isinstance(metadata, dict))
+        markers = {k: v for k, v in metadata.items() if k.startswith("studio_answer_")}
+        if questions:
+            question = questions.get(slug)
+            _require(question and not any(k.startswith("studio_lookup_") for k in metadata)
+                     and type(markers.get("studio_answer_decimals")) is int and markers == {
+                         "studio_answer_id": question["question_id"], "studio_answer_type": question["answer_type"],
+                         "studio_answer_decimals": question["decimals"], "studio_answer_source": question["source_digest"],
+                     })
+        else:
+            _require(not markers)
         checksums[slug] = compute_harbor_task_checksum(path)
         if report is None:
             continue
@@ -169,7 +180,7 @@ def _installed(a, report=None):
                 _require(ka._read_harbor_checksum_from_run(directory) == checksums[slug])
             index += 1
     _require(report is None or index == len(report["results"]))
-    _require(checksums and len(set(checksums.values())) == len(checksums))
+    _require(checksums and len(set(checksums.values())) == len(checksums) and (not questions or questions.keys() == checksums.keys()))
     return checksums
 
 
@@ -195,9 +206,8 @@ def prepare(a, argv) -> Pilot:
         from pyspark.sql import SparkSession
 
         spark = SparkSession.builder.getOrCreate()
-        checksums = _installed(a)
-        _study(spark, a, catalog, binding, checksums)
-        return Pilot(w, spark, catalog, tuple(argv), run, binding, checksums)
+        checksums, questions = _study(spark, a, catalog, binding)
+        return Pilot(w, spark, catalog, tuple(argv), run, binding, checksums, questions)
     except Exception:
         pass
     raise RuntimeError("Could not verify the sealed pilot and known-answer Job.") from None
@@ -221,7 +231,7 @@ def _record(pilot, a, report):
     summary = ka.summarize_known_answer(saved["results"], saved["excluded"], suite_digest=digest)
     _require(all(saved[k] == v for k, v in summary.items()) and not summary["errors"] and not summary["fp"]
              and ka.calibration_precheck(saved)["state"] == "eligible")
-    _require(_installed(a, saved) == pilot.checksums)
+    _require(_installed(a, saved, questions=pilot.questions) == pilot.checksums)
     receipt = receipts.build_calibration_receipt(
         calibration_id=f"pilot-{run_id}", study_id=binding["study_id"], study_lock_digest=binding["study_lock_digest"],
         value_card_digest=binding["value_card_digest"], suite_digest=digest, digest_status="match",

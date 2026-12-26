@@ -229,6 +229,12 @@ describe('business acceptance, with a frozen set of original cases', () => {
 });
 
 describe('versioned study results', () => {
+  it('explains a human review hold without exposing findings or presenting a score', () => {
+    const held = studyResultsResponseV1(study, readout({ ...run, verdict: 'incomplete', integrityReview: true }));
+    expect(held).toMatchObject({ state: 'withheld', results: null });
+    expect(held.summary).toContain('integrity review is pending');
+    expect(held.summary).not.toContain('%');
+  });
   it.each(['unavailable', 'query_failed'] as const)('never copies a private %s reason into a summary', (state) => {
     const response = studyResultsResponseV1(study, { state, studyId: study.study_id, reason: 'private data\n\x1B[2J' });
     expect(response).toEqual({

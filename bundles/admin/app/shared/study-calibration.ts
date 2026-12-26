@@ -1,4 +1,5 @@
 import type { StudyCalibrationReceipt, StudySpecRevision } from './study-types';
+import { protectedQuestions } from './study-types';
 
 /** A real grader check is enough for a descriptive pilot. Missing consistency data
  * stays null and cannot be mistaken for a completed comparison of controls. */
@@ -79,14 +80,16 @@ export function pilotEligible(
     matrix?.rows?.length &&
     matrix.suite_name?.startsWith('envs/') &&
     Array.isArray(plan.arms) &&
-    !plan.arms.some(
-      (a) =>
-        a.reader_pair ||
-        a.name === 'current' ||
-        a.name === 'aa-null' ||
-        a.name === 'known-bad' ||
-        a.name === 'known-good-oracle-hint'
-    )
+    (protectedQuestions(matrix)
+      ? plan.arms.length === 1 && !!plan.arms[0].reader_pair && plan.arms[0].name === 'modeled-data'
+      : !plan.arms.some(
+          (a) =>
+            a.reader_pair ||
+            a.name === 'current' ||
+            a.name === 'aa-null' ||
+            a.name === 'known-bad' ||
+            a.name === 'known-good-oracle-hint'
+        ))
   );
 }
 

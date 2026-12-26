@@ -1370,7 +1370,16 @@ function StudioContent({
         setActiveStep(5);
         setMode('manual');
       }}
-      onSeal={current.status === 'card_locked' ? (plan, digest) => void handleSealStudy(plan, digest) : undefined}
+      onSeal={
+        current.status === 'card_locked'
+          ? (plan, digest) =>
+              void handleSealStudy(
+                plan,
+                digest,
+                current.claims_matrix?.rows.some((row) => row.protected_answer) ? 'pilot' : undefined
+              )
+          : undefined
+      }
     />
   );
   const runPanels = current && (

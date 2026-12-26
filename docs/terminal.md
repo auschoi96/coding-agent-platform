@@ -115,7 +115,7 @@ The browser offers **Lock first readout** for eligible plans. The grader still h
 reference, reject negative controls, and satisfy the false-pass bound. Access and integrity checks
 still apply. Review the paid measurement separately. A first readout skips the paid consistency run.
 It describes these specific cases, gives limited evidence of repeatability and cannot promote a
-baseline. Distinct readers require full confirmation. A spending reservation can differ from the
+baseline. Distinct readers require full confirmation unless using the protected question workflow. A spending reservation can differ from the
 invoice. Job compute, Sandboxes, shared SQL and app usage may have separate charges.
 
 For example, 14 cases with two attempts on two setups use 56 measurement trials. Full confirmation
@@ -125,7 +125,7 @@ before drawing conclusions about other work.
 
 ## Full confirmation
 
-For a comparison of current and modeled data, run `eval access STUDY_ID` first. If no pair is registered,
+For a comparison of current and modeled data, run `eval access STUDY_ID` first. For a new comparison with public questions and a managed private key, see [protected scoring](studio-readers.md#compare-an-existing-public-question-set). That path seals a first readout and skips `calibrate`. If no pair is registered,
 use `/readers` in terminal Studio or `eval access STUDY_ID --prepare-readers` for a private review.
 The [operator registration guide](studio-readers.md#prepare-an-existing-pair-from-terminal-studio)
 explains who may submit it through `--register-readers`. Keep identities and protected reference names

@@ -152,6 +152,17 @@ def acquire(w, a, study_labels, arms):
             check_pair(clients, warehouse_id=profile["warehouse_id"], witnessed_keys=True,
                        tables=tuple(tuple(r["tables"]) for r in profile["readers"]),
                        protected=tuple(profile["protected"]), domains=tuple(r["domain"] for r in profile["readers"]))
+            grading = None
+            questions = getattr(a, "protected_questions", None)
+            require(bool(questions) == ("grading" in profile), "grader")
+            if questions:
+                from pyspark.sql import SparkSession
+
+                from cap_harbor.protected_answers import pin_reference
+
+                event = "grader"
+                version = pin_reference(SparkSession.builder.getOrCreate(), profile, questions, w=w)
+                grading = profile, version
             require(_verify(w, req, params) == profile and policy.decode(policy.read(w, req.activation)) == ticket)
             require(_binding(w, a, study_labels, arms) == (req, params, runner))
             require(time.time() < ticket["expires"], "timeout")
@@ -164,7 +175,9 @@ def acquire(w, a, study_labels, arms):
         print(f"CAP_READER_ACCESS_V1 verified seconds={int(time.monotonic() - started)}", flush=True)
         event = "close"
         try:
-            yield ReaderIdentities(creds, ticket["expires"], clients)
+            identities = ReaderIdentities(creds, ticket["expires"], clients)
+            identities.grading = grading
+            yield identities
         except ReaderError as exc:
             event = exc.issue
             raise

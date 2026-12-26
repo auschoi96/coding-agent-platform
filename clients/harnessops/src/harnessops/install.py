@@ -527,8 +527,8 @@ def _check_members(entry, expected):
 
 
 def _original_metadata(tomls, repo, slug, row):
-    # Studio's generated metadata varies only by name and optional lookup
-    # declaration. For a clipped preview, use a visible sibling as a template
+    # Studio's generated metadata varies by name and public source markers.
+    # For a clipped preview, use a visible sibling as a template
     # only if the resulting bytes exactly match the other file's manifest hash.
     entry = tomls[slug]
     if entry.get("truncated") is True:
@@ -537,6 +537,16 @@ def _original_metadata(tomls, repo, slug, row):
         text = _verified_text(tomls[source])
         text = text.replace(f'name = "{repo}/{source}"', f'name = "{repo}/{slug}"')
         text = re.sub(r"^studio_lookup_(?:metric|digest) = .*\n", "", text, flags=re.MULTILINE)
+        text = re.sub(r"^studio_answer_(?:id|type|decimals|source) = .*\n", "", text, flags=re.MULTILINE)
+        if question := row.get("protected_answer"):
+            marker = 'source_kind = "study-plan"\n'
+            fields = (
+                f'studio_answer_id = "{question["question_id"]}"\n'
+                f'studio_answer_type = "{question["answer_type"]}"\n'
+                f'studio_answer_decimals = {question["decimals"]}\n'
+                f'studio_answer_source = "{question["source_digest"]}"\n'
+            )
+            text = text.replace(marker, marker + fields)
         if lookup := row.get("lookup"):
             marker = 'source_kind = "study-plan"\n'
             fields = f'studio_lookup_metric = "{lookup["metric"]}"\nstudio_lookup_digest = "{_digest(lookup)}"\n'

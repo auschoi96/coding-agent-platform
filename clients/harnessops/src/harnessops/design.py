@@ -355,9 +355,15 @@ def access(args, client):
         or data.get("plan") != study["arms_plan"]
     ):
         raise CliError("Review the sealed study and the registered access pair first.")
+    grading = any("protected_answer" in r for r in (study.get("claims_matrix") or {}).get("rows", ()))
+    if data.get("protectedGrading") is not (True if grading else None):
+        raise CliError("Check the registered grader against the sealed questions before approving.")
     pause = review(
         args,
-        "Approve temporary access for one measurement. This does not launch it.",
+        "Approve temporary access for one measurement. This does not launch it." + (
+            " Include parent usage and SELECT on the one registered reference for cap-eval only. "
+            "Studio removes added privileges after scoring." if grading else ""
+        ),
         data,
         "approve access",
     )
@@ -365,7 +371,8 @@ def access(args, client):
         return pause
     result = client.post(
         root + "/reader-access",
-        {"revision": study["revision_num"], "pair": data["pair"], "approve": True},
+        {"revision": study["revision_num"], "pair": data["pair"], "approve": True,
+         **({"protectedGrading": True} if grading else {})},
     )
     if (
         result.get("state") != "approved"
@@ -432,17 +439,20 @@ def seal(args, client):
                 "Use the exact published domain name only with an Ontology tool setup."
             )
         plan = {**plan, "ontology_domain": domain}
-    pilot = getattr(args, "pilot", False)
+    protected = data and readers.get("protectedGrading") is True and all(
+        row.get("protected_answer") for row in study["claims_matrix"]["rows"]
+    )
+    pilot = getattr(args, "pilot", False) or protected
     if pilot:
         card = study.get("value_card") or {}
         if (
-            data or "study_pilot" not in getattr(client, "features", ())
+            (data and not protected) or "study_pilot" not in getattr(client, "features", ())
             or not study["claims_matrix"]["suite_name"].startswith("envs/")
             or type(plan.get("attempts")) is not int or plan["attempts"] not in (1, 2)
             or card.get("planned_attempts") != plan["attempts"]
             or not card.get("claims")
             or any(c.get("estimand") != "fixed_suite" for c in card["claims"])
-            or any(a.get("reader_pair") for a in plan["arms"])
+            or any(a.get("reader_pair") for a in plan["arms"]) != protected
         ):
             raise CliError("First readout needs one or two attempts on fixed, verified cases. Use full confirmation for separate readers.")
     pause = review(

@@ -3715,6 +3715,11 @@ def utc(dt) -> datetime:
     return parse_utc_timestamp(dt)
 
 
+def usage_wait_deadline(pending, wait_minutes):
+    """A newer, fully reconciled trial must not restart an older attempt's wait."""
+    return max(utc(row.finished_at or row.recorded_at) for row in pending) + timedelta(minutes=wait_minutes)
+
+
 def load_prices(path: Path) -> dict:
     """prices.yaml, checked: each model a mapping with finite non-negative numeric input, cache_read and output ($ per million tokens),
     a kind (fitted on billing, or a published/contracted list price) and a source."""
@@ -4185,7 +4190,7 @@ def main() -> None:
     p.add_argument("--trigger", default="", help="The Job run's trigger type ({{job.trigger.type}}): periodic for the nightly canary")
     p.add_argument("--experiment", required=True)
     p.add_argument("--baseline-run-ids", default="", help="Space-separated run IDs; empty picks the last 3 unflagged runs in the slot, back to the newest accepted one")
-    p.add_argument("--wait-minutes", type=int, default=45, help="How long after the last trial to wait for its gateway usage rows")
+    p.add_argument("--wait-minutes", type=int, default=45, help="How long to wait for each trial's gateway usage after it finishes")
     p.add_argument("--max-context-increase", type=float,
                    help="A regression when the 95%% interval of input tokens per trial is wholly above this rise; default: the suite's "
                         "profile, else 0.10 (+10%%)")
@@ -4463,11 +4468,18 @@ def judge(a, spark, mlflow, F) -> dict:
     rows = usage([a.run_id])
     if not rows:
         raise NotJudged(f"No trials for {a.run_id} in {a.usage_view}")
-    deadline = utc(max(r.finished_at or r.recorded_at for r in rows)) + timedelta(minutes=a.wait_minutes)
-    while (pending := [r for r in rows if not landed(r)]) and datetime.now(timezone.utc) < deadline:
+    # Wait only on unmatched attempts. Missing evidence remains missing, including
+    # for cost, route verification and MCP reconciliation, even after timeout.
+    while pending := [r for r in rows if not landed(r)]:
+        deadline = usage_wait_deadline(pending, a.wait_minutes)
+        remaining = (deadline - datetime.now(timezone.utc)).total_seconds()
+        if remaining <= 0 or a.wait_minutes <= 0:
+            break
         print(f"waiting for gateway rows: {len(pending)} of {len(rows)} trials, until {deadline:%H:%M} UTC")
-        time.sleep(120)
+        time.sleep(min(120, remaining))
         rows = usage([a.run_id])
+        if not rows:
+            raise NotJudged(f"Missing usage after refresh for {a.run_id}")
 
     # The usage view's columns were fixed when it was created, so read the newer ones (SIGNALS) from the table.
     def signals(run_ids):

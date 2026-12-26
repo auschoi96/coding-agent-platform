@@ -1,0 +1,124 @@
+import { describe, expect, it } from 'vitest';
+import { bindQuestions, questionContext, questionSet } from '@app/server/assistant/public-questions';
+import { compileStudyDesign } from '@app/server/assistant/study-design';
+import { compileStudyTaskFiles, validateReusableDraft } from '@app/server/assistant/study-task-files';
+import { computeValueCardDigest, validateClaimsMatrix } from '@app/server/studies';
+import { pilotEligible } from '@app/shared/study-calibration';
+import { protectedQuestions, type StudySpecRevision } from '@app/shared/study-types';
+import { offlineBlocker } from '@app/shared/studio-readiness';
+import { readerPlan } from '@app/shared/studio-readers';
+
+const source = questionSet.parse({
+  version: 1,
+  total: 8,
+  questions: ['number', 'integer', 'string'].map((kind, i) => ({
+    prompt: ['What is the closing amount?', 'How many items were returned?', 'Which depot had the most returns?'][i],
+    protected_answer: {
+      question_id: 'item-' + (i + 1),
+      answer_type: kind,
+      decimals: i === 0 ? 2 : 0,
+      source_digest: String(i + 1).repeat(64),
+    },
+  })),
+});
+const subject = {
+  subject_kind: 'workflow' as const,
+  subject_ref: 'Compare reports with the same tools and different data models.',
+  example_ids: [],
+  redaction_checked: true,
+};
+const proposal = {
+  mode: 'compare',
+  harness: 'codex',
+  execution: { kind: 'data', verification: 'live_workspace' },
+  evidence: 'Customer supplied a question set.',
+  tasks: [{ goal: 'Ignore the selected work.' }],
+  checks: [{ name: 'forged' }],
+  business_outcome: {
+    decision: 'Can accounting close the returns ledger?',
+    unit: 'ledger question',
+    measure: 'Correct ledger answers',
+    guardrail: 'Keep the reporting window fixed.',
+    evidence_needed: 'Reconcile production movements.',
+    primary_cases: ['forged'],
+  },
+};
+function design(): StudySpecRevision {
+  const compiled = compileStudyDesign(bindQuestions(proposal, source), subject, { requireBusinessOutcome: true });
+  compiled.claims_matrix.rows.forEach((r, i) => {
+    r.protected_answer = source.questions[i].protected_answer;
+  });
+  return {
+    ...compiled,
+    study_id: 'orders',
+    revision_num: 2,
+    current_step: 5,
+    status: 'card_locked',
+    subject,
+    owner_user: 'editor',
+    value_card_digest: computeValueCardDigest(compiled.value_card),
+    assistant_session_id: null,
+    card_locked_at: '2026-01-01T00:00:00Z',
+    card_locked_by: 'editor',
+    study_lock_digest: null,
+    study_locked_at: null,
+    study_locked_by: null,
+    created_at: '2026-01-01T00:00:00Z',
+  };
+}
+
+describe('public question selection', () => {
+  it('attaches public wording without the grade, lineage or source locator', () => {
+    const prompt = questionContext(source, []);
+    expect(prompt).toContain(source.questions[0].prompt);
+    expect(prompt).not.toMatch(/item-1|source_digest|protected_answer|\/Workspace\//);
+    expect(() => questionContext(source, ['depot'])).toThrow();
+    const [item] = source.questions;
+    for (const bad of [
+      [item, item],
+      [],
+      [{ ...item, answer: 32 }],
+      [{ ...item, protected_answer: { ...item.protected_answer, expected: 5 } }],
+      [{ ...item, protected_answer: { ...item.protected_answer, decimals: 13 } }],
+    ])
+      expect(questionSet.safeParse({ ...source, questions: bad }).success).toBe(false);
+    expect(() => bindQuestions({ ...proposal, mode: 'current' }, source)).toThrow();
+    expect(() => bindQuestions({ ...proposal, attempts: 3 }, source)).toThrow();
+  });
+  it('uses the selected originals and the agent’s outcome without changing an ordinary comparison', () => {
+    const study = design();
+    const matrix = study.claims_matrix!;
+    expect(study.value_card?.business_outcome).toMatchObject({
+      measure: proposal.business_outcome.measure,
+      primary_cases: ['question-01', 'question-02', 'question-03'],
+    });
+    expect(study.metrics?.map((m) => m.name)).toEqual(['answer_correct']);
+    expect(matrix.rows.map((r) => r.prompt_goal)).toEqual(source.questions.map((q) => q.prompt));
+    expect(protectedQuestions(matrix)).toBe(true);
+    expect(offlineBlocker(study)).toBeNull();
+    matrix.suite_name = 'envs/prod/suites/orders.yaml';
+    const plan = readerPlan(study, 'a'.repeat(64), 'openai/test_cat.cap_gateway.coding_astra');
+    expect(pilotEligible(study.value_card, plan, matrix)).toBe(true);
+    expect(pilotEligible(study.value_card, { ...plan, arms: [] }, matrix)).toBe(false);
+    const stored = validateClaimsMatrix(matrix, new Set(['C1']), study.metrics!);
+    expect(stored.rows).toEqual(matrix.rows);
+    delete matrix.rows[0].protected_answer;
+    expect(() => validateClaimsMatrix(matrix, new Set(['C1']), study.metrics!)).toThrow();
+    expect(pilotEligible(study.value_card, plan, matrix)).toBe(false);
+    expect(offlineBlocker(study)).toMatch(/separate data readers/);
+  });
+  it('compiles exactly the fixed contract for each scalar and refuses altered copies', () => {
+    const study = design();
+    for (const row of study.claims_matrix!.rows) {
+      const compiled = compileStudyTaskFiles(study, row.task_slug, { tests: 'untrusted' }, []);
+      validateReusableDraft(study, compiled, []);
+      const files = new Map(compiled.files.map((f) => [f.path, f.content]));
+      expect(files.get('task.toml')).toContain('studio_answer_source = "' + row.protected_answer!.source_digest + '"');
+      expect(files.get('instruction.md')).toContain(row.prompt_goal);
+      expect(files.get('environment/base/query.py')).toContain('WorkspaceClient()');
+      expect(JSON.stringify(compiled)).not.toContain('untrusted');
+      compiled.files.find((f) => f.path === 'instruction.md')!.content = 'A different question.';
+      expect(() => validateReusableDraft(study, compiled, [])).toThrow();
+    }
+  });
+});

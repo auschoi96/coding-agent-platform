@@ -61,6 +61,7 @@ import {
 import { inspectWheelZipBounded, MAX_ZIP_ARCHIVE_BYTES } from './bounded-zip';
 import type { SignDraftProposalInput } from './draft-confirm';
 import { studyResultsResponseV1 } from '../../shared/study-results';
+import { bindQuestions, type QuestionSet } from './public-questions';
 import { reviewedOutcome, compileStudyDesign, compileRemainingDesign, STUDY_DESIGN_GUIDE } from './study-design';
 import { getStudyTemplateAsset, STEP_4_GUIDE, STUDY_TEMPLATE_IDS } from './study-templates';
 import { reviewStudyQuality } from '../../shared/study-quality';
@@ -154,6 +155,7 @@ type TextToolResult = {
 export interface StudyToolDeps {
   evidenceOnly?: boolean;
   customerMessage?: string;
+  studyQuestions?: QuestionSet;
   selectedExampleIds?: string[];
   published?: StudioInventory['published'];
   catalog: string;
@@ -1140,12 +1142,24 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           if ('design' in raw) {
             if (subject.subject_kind !== 'workflow' || subject.byo_runtime)
               throw new Error('A combined design is only available for workflow studies.');
-            proposal.design = compileStudyDesign(deps.visibleDraft?.prepare(raw.design) ?? raw.design, subject, {
+            const input = deps.studyQuestions
+              ? bindQuestions(raw.design, deps.studyQuestions)
+              : (deps.visibleDraft?.prepare(raw.design) ?? raw.design);
+            proposal.design = compileStudyDesign(input, subject, {
               published: deps.published,
               requireBusinessOutcome: !deps.visibleDraft || deps.visibleDraft.hasBusinessOutcome,
               previousTarget: deps.visibleDraft?.previousTarget,
               customerMessage: deps.customerMessage,
             });
+            if (deps.studyQuestions) {
+              const source = deps.studyQuestions;
+              proposal.design.claims_matrix.rows.forEach((r, i) => {
+                r.protected_answer = source.questions[i].protected_answer;
+              });
+              proposal.design.purpose_brief.out_of_scope.push(
+                `This first readout measures ${source.questions.length} of ${source.total} original questions. It excludes alternative phrasings and controls. The result cannot establish coverage outside the selected questions or prove the data snapshots are equivalent.`
+              );
+            }
           }
           const serialized = canonicalJsonStringify(proposal);
           if (

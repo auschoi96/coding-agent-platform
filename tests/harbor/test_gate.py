@@ -2027,3 +2027,16 @@ def test_end_to_end_gate_main_no_trajectory_candidate_oracle_infra_named_and_rol
     capsys.readouterr()
     assert cap_e[0]["verdict"] == "no_detectable_change"
     assert cap_e[0]["baseline_run_ids"] == ["job-clean-base"]
+def test_usage_wait_is_bounded_by_the_last_unmatched_attempt():
+    from datetime import datetime, timezone
+
+    def at(hour, minute):
+        return datetime(2026, 1, 1, hour, minute, tzinfo=timezone.utc)
+
+    early = SimpleNamespace(finished_at=at(8, 17), recorded_at=at(8, 52))
+    late = SimpleNamespace(finished_at=at(8, 52), recorded_at=at(8, 53))
+    missing_time = SimpleNamespace(finished_at=None, recorded_at=at(8, 51))
+    assert gate.usage_wait_deadline([early, late], 45) == at(9, 37)
+    assert gate.usage_wait_deadline([early], 45) == at(9, 2)
+    assert gate.usage_wait_deadline([early, missing_time], 45) == at(9, 36)
+    assert gate.usage_wait_deadline([late], 0) == at(8, 52)

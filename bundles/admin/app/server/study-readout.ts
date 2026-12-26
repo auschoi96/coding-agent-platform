@@ -28,6 +28,7 @@ import { studyPairSchema, type StudyPairResult } from '../shared/study-pair';
 
 interface LockedIdentity {
   pilotSuite?: string;
+  protectedGrading?: true;
   studyId: string;
   revision: number;
   lockDigest: string;
@@ -109,6 +110,11 @@ HAVING COUNT(DISTINCT t.trial_id) = COUNT(*)
                  AND t.labels['study_run_kind'] = 'measurement'
                  AND ((:measurement_mode = '' AND t.labels['study_measurement_mode'] IS NULL)
                    OR (:measurement_mode = 'pilot' AND t.labels['study_measurement_mode'] = 'pilot'))
+                 AND (CASE WHEN :reader_pair <> '' AND :measurement_mode = 'pilot'
+                           THEN CASE WHEN t.reward_valid THEN t.labels['protected_grade']='verified' AND
+                                  regexp_like(t.labels['reference_version'], '^(0|[1-9][0-9]{0,18})$')
+                                ELSE t.labels['protected_grade'] IS NULL END
+                           ELSE t.labels['protected_grade'] IS NULL END)
                  AND t.labels['study_id'] = :study_id
                  AND t.labels['study_revision'] = :revision
                  AND t.labels['study_lock_digest'] = :lock_digest
@@ -603,6 +609,9 @@ function runSummary(
     runId,
     comparison,
     ...(evidence ? { evidence } : {}),
+    ...((row[28] === '1' || row[26]?.split(',').includes('awaiting_integrity_review')) && {
+      integrityReview: true as const,
+    }),
     verdict,
     costUsd: !suppressed && amount !== null && Number.isFinite(amount) && amount >= 0 ? amount : null,
   };
@@ -962,7 +971,18 @@ function addComparisonMetrics(comparisons: VerifiedComparisons, results: string[
 export async function readStudyEvidence(
   oboRunSql: SqlRunner,
   catalog: string,
-  { studyId, revision, lockDigest, cardDigest, armsPlan, reportPair, baselineOnly, metrics, pilotSuite }: LockedIdentity
+  {
+    studyId,
+    revision,
+    lockDigest,
+    cardDigest,
+    armsPlan,
+    reportPair,
+    baselineOnly,
+    metrics,
+    pilotSuite,
+    protectedGrading,
+  }: LockedIdentity
 ): Promise<StudyReadoutResponse> {
   const unverifiedReaders = {
     state: 'unavailable',
@@ -984,6 +1004,7 @@ export async function readStudyEvidence(
     return unverifiedReaders;
   const identity = { study_id: studyId, lock_digest: lockDigest, card_digest: cardDigest };
   const pilot = pilotSuite !== undefined;
+  if (!!protectedGrading !== (pilot && !!readerPlan)) return unverifiedReaders;
   // Use the same latest receipt as launch. Never fall back past a failing calibration.
   const receipts = await oboRunSql(
     `SELECT suite_digest, overall_trust_status, recorded_at
@@ -997,8 +1018,7 @@ export async function readStudyEvidence(
   if (pilot && !receipts.length && READER_PIN.test(pilotSuite)) return { state: 'confirmed_empty', studyId };
   if (
     !recorded ||
-    (pilot &&
-      (readerPlan || trust !== 'warn' || suite !== pilotSuite || !pilotReceiptFromRow(evidence, receiptId, suite))) ||
+    (pilot && (trust !== 'warn' || suite !== pilotSuite || !pilotReceiptFromRow(evidence, receiptId, suite))) ||
     receipts[1]?.[2] === recorded ||
     !/^[a-f0-9]{64}$/.test(suite) ||
     !['pass', 'warn'].includes(trust)

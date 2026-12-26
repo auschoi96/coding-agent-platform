@@ -21,7 +21,7 @@ from databricks.sdk.service import jobs
 
 from cap_harbor.study_receipts import _valid_reader_plan
 
-ISSUES = ("reader", "warehouse", "model", "tools", "isolation", "access", "approval", "cleanup", "timeout", "handoff")
+ISSUES = ("reader", "warehouse", "model", "tools", "isolation", "access", "approval", "cleanup", "timeout", "handoff", "grader")
 ID = re.compile(r"[1-9][0-9]{0,18}")
 PIN = re.compile(r"[a-f0-9]{64}")
 STUDY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -129,8 +129,14 @@ def run_params(run):
 def validate_profile(raw, workspace, catalog, env, study_id, *, now=None):
     """Keep in sync with server/studio-readers.ts. Reject unknown fields and partial permissions."""
     policy = decode(raw.decode("utf-8"))
-    require(set(policy) == {"version", "workspace_id", "study_id", "suite", "model", "warehouse_id", "expires_at",
-                            "minutes", "readers", "protected"})
+    require(set(policy) - {"grading"} == {"version", "workspace_id", "study_id", "suite", "model", "warehouse_id", "expires_at",
+                                          "minutes", "readers", "protected"})
+    if "grading" in policy:
+        grading = policy["grading"]
+        require(isinstance(grading, dict) and set(grading) == {"table_id"} and is_uuid(grading["table_id"])
+                and grading["table_id"].strip("0-") and isinstance(policy["protected"], list)
+                and len(policy["protected"]) == 1 and isinstance(policy["readers"], list)
+                and all(isinstance(r, dict) and "application_id" in r for r in policy["readers"]), "grader")
     require(ID.fullmatch(workspace) and policy["workspace_id"] == workspace and KIT_CATALOG.fullmatch(catalog)
             and ENV.fullmatch(env) and STUDY.fullmatch(study_id) and policy["study_id"] == study_id
             and type(policy["version"]) is int and policy["version"] == 1)
@@ -314,5 +320,19 @@ def verify_study(w, req, params, spark):
                 .orderBy(F.col("recorded_at").desc()).limit(2).collect())
     require(receipts and (len(receipts) == 1 or receipts[0].recorded_at != receipts[1].recorded_at))
     owner = check_seal(req, params, latest[0], receipts[0])
+    matrix = decode(latest[0]["claims_matrix_json"])
+    if "grading" in profile or matrix.get("measurement_mode") == "pilot":
+        from cap_harbor import study_receipts
+
+        require("grading" in profile and matrix.get("measurement_mode") == "pilot"
+                and matrix.get("sealed_suite_digest") == params["study_suite_digest"]
+                and study_receipts.protected_questions(matrix), "grader")
+        receipt = receipts[0]
+        require(receipt["overall_trust_status"] == "warn" and type(receipt["known_answer_job_run_id"]) is int
+                and receipt["calibration_id"] == f"pilot-{receipt['known_answer_job_run_id']}"
+                and receipt["known_answer_reference_pass"] == 1 and receipt["known_answer_nop_pass"] == 0
+                and 0 <= receipt["known_answer_fp_upper_bound"] <= 0.25
+                and all(receipt[k] is None for k in ("gate_cal_run_id", "aa_verdict", "known_good_verdict", "known_bad_verdict")),
+                "grader")
     require(read(w, req.approval, limit=2048) == encode(req.consent(owner)))
     return profile, owner

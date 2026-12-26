@@ -35,6 +35,7 @@ export function registerTerminal(
           'launch',
           'reader_registration',
           'study_pilot',
+          'protected_questions',
           ...(config.conversation ? ['studio'] : []),
         ],
       });

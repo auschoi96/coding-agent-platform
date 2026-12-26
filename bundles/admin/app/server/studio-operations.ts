@@ -16,7 +16,13 @@ import type {
   StudioProofReference,
   StudioTaskReference,
 } from '../shared/studio-operations';
-import { STUDY_ID_RE, STUDY_TASK_SLUG_RE, studyTaskDraftMetrics, type StudySpecRevision } from '../shared/study-types';
+import {
+  STUDY_ID_RE,
+  STUDY_TASK_SLUG_RE,
+  protectedQuestions,
+  studyTaskDraftMetrics,
+  type StudySpecRevision,
+} from '../shared/study-types';
 import { ActionRefused, resolveCurrentUserObo } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
 import { extractCallerUserId } from './assistant/routes';
@@ -796,9 +802,12 @@ export function registerStudioOperations(
         return { operation: journal.operation(operationId), replayed: false };
       // Only this POST's explicit approval can authorize the whole selection.
       // Ordinary asynchronous browser requests still stop after one case.
-      const chunk = !batch && checkpoint && command.kind === 'prepare' && (command.taskSlugs?.length ?? 0) > 1;
+      const compileSelection =
+        command.kind === 'prepare' && !command.refreshTaskNames && protectedQuestions(study.claims_matrix);
+      const chunk =
+        !batch && !compileSelection && checkpoint && command.kind === 'prepare' && (command.taskSlugs?.length ?? 0) > 1;
       const dispatch =
-        command.kind !== 'prepare' || batch
+        command.kind !== 'prepare' || batch || compileSelection
           ? command
           : command.refreshTaskNames
             ? { ...command, taskSlugs: slugsOf(command).filter((slug) => legacy.has(slug)) }

@@ -666,6 +666,8 @@ def _next(snapshot: dict) -> tuple[str | None, str]:
     publication = snapshot["results"]
     if publication:
         if publication["state"] == "withheld":
+            if "integrity review is pending" in (publication.get("summary") or "").lower():
+                return None, "Open this measurement in Evals to review flagged attempts. Keep the current run while review is pending."
             return (
                 None,
                 "Resolve the evidence review in Studio before interpreting scores.",
