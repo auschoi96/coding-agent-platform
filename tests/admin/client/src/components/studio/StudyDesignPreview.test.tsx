@@ -79,6 +79,27 @@ function render(changes: Partial<StudyDesign> = {}) {
 }
 
 describe('StudyDesignPreview', () => {
+  it('leads with the decision, acceptance scope and evidence gaps without assuming a target', () => {
+    const outcome = {
+      decision: 'Can billing use the export?',
+      unit: 'weekly export',
+      measure: 'Duplicate-free exports',
+      primary_cases: ['split_shipments'],
+      guardrail: 'Retain every order <img src=x>\u200b',
+      evidence_needed: 'Check invoice corrections against billing records.',
+    };
+    const html = render({ value_card: { ...draft.value_card, business_outcome: outcome } });
+    const [first] = html.split('Required checks');
+    expect(first).toContain(outcome.decision);
+    expect(first).toContain(outcome.measure);
+    expect(first).toContain('one weekly export');
+    expect(first).toContain('1 primary case');
+    expect(first).toContain('split_shipments');
+    expect(first).toContain('Retain every order &lt;img src=x&gt;&lt;U+200B&gt;');
+    expect(first).toContain(outcome.evidence_needed);
+    expect(first).not.toMatch(/<img|\u200b|target|\$|%/i);
+  });
+
   it('summarizes the goal, checks and scope with criteria, tasks and evidence in one closed disclosure', () => {
     const html = render();
     const [summary, review] = html.split('<details>');

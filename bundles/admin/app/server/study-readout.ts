@@ -1173,6 +1173,25 @@ export async function readStudyEvidence(
       // Older usage views and callers without telemetry access retain the main report.
     }
   }
+  if (baselineOnly) {
+    // Reuse the task counts already returned by the gate query. Never infer
+    // acceptance counts by multiplying a rounded percentage by trial count.
+    runs.forEach((run, index) => {
+      const evidence = run.evidence;
+      if (!evidence?.runtimeDigest || evidence.unpinned || !['measured', 'no_baseline'].includes(run.verdict)) return;
+      const counts = verifiedCounts({ row: rows[index], run, evidence });
+      if (
+        !counts ||
+        counts.size !== evidence.tasks.length ||
+        evidence.tasks.some((task) => counts.get(task.name)?.checksum !== task.checksum)
+      )
+        return;
+      for (const task of evidence.tasks) {
+        const count = counts.get(task.name);
+        if (count) task.standaloneOutcome = { passed: count.passed, trials: count.trials };
+      }
+    });
+  }
   addPairedOutcomes(comparisons);
   return { state: 'partial', studyId, runs };
 }

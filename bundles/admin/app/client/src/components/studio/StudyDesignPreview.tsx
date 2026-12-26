@@ -5,6 +5,7 @@ import { setupDescription } from '../../../../shared/studio-provision';
 import { reviewStudyQuality } from '../../../../shared/study-quality';
 import type { StudyClaimSpec, StudyDesign, StudyMetricTemplateSpec } from '../../../../shared/study-types';
 import { LookupCounts, LookupGuidance, LookupReference } from './LookupReview';
+import { BusinessOutcome } from './BusinessOutcome';
 
 function label(name: string) {
   return escapeInvisibleChars(name.replaceAll('_', ' '));
@@ -122,6 +123,7 @@ export function StudyDesignPreview({ design, readiness }: { design: StudyDesign;
         <p className="text-xs font-medium text-muted-foreground">Draft · {mode}</p>
         <p className="line-clamp-2 font-semibold group-has-[details[open]]/design:line-clamp-none">{goal}</p>
       </div>
+      <BusinessOutcome outcome={card.business_outcome} />
       <dl className="grid gap-2 sm:grid-cols-2">
         <CheckSummary title="Required checks" checks={required} />
         <CheckSummary title="Report-only" checks={metrics.filter((metric) => metric.kind !== 'gating')} />
@@ -231,6 +233,14 @@ export function StudyDesignPreview({ design, readiness }: { design: StudyDesign;
               const covered = checks.filter(({ claim }) => task.claims_covered.includes(claim.claim_id));
               return (
                 <div key={task.task_slug} className="border-l-2 border-border pl-3">
+                  {card.business_outcome && (
+                    <p className="text-xs text-muted-foreground">
+                      {card.business_outcome.primary_cases.includes(task.task_slug)
+                        ? 'Primary case'
+                        : 'Outside the measure'}{' '}
+                      · {escapeInvisibleChars(task.task_slug)}
+                    </p>
+                  )}
                   {lookups.length > 0 && (
                     <p className="text-xs text-muted-foreground">
                       {task.lookup ? 'Lookup case' : 'Control case'} · {label(task.task_slug)}

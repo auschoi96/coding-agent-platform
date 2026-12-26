@@ -1,10 +1,11 @@
 """Translate reviewed Studio proposals to draft fields. The service compiles and validates the design."""
 
 import json
+import re
 from copy import deepcopy
 from dataclasses import dataclass, field
 
-from .errors import CliError
+from .errors import CliError, safe_text
 from .intake import MAX_TEXT_BYTES, body_bytes, check_text
 from .review import study_id
 
@@ -61,6 +62,56 @@ def _require(condition, message=_INVALID):
         raise CliError(message)
 
 
+def checked_outcome(card, rows=None) -> dict | None:
+    """Check the optional card before showing it, including in JSON reviews."""
+    if not card or "business_outcome" not in card:
+        return None
+    outcome = card["business_outcome"]
+    fields = {"decision": 500, "unit": 100, "measure": 240, "guardrail": 500, "evidence_needed": 500}
+    invalid = "Check the business outcome, its primary cases and any percentage target in Studio."
+    _require(isinstance(outcome, dict) and set(outcome) <= fields.keys() | {"primary_cases", "target_percent"}, invalid)
+    for name, limit in fields.items():
+        value = outcome.get(name)
+        check_text(value)
+        _require(len(value) <= limit and value.isprintable() and safe_text(value) == value.strip(), invalid)
+    cases = outcome.get("primary_cases")
+    _require(
+        isinstance(cases, list) and cases
+        and all(isinstance(slug, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", slug) for slug in cases)
+        and len(set(cases)) == len(cases),
+        invalid,
+    )
+    for slug in cases:
+        check_text(slug)
+    if rows:
+        slugs = [row.get("task_slug") for row in rows]
+        _require(len(set(slugs)) == len(slugs) and set(cases) <= set(slugs), invalid)
+    if "target_percent" in outcome:
+        target = outcome["target_percent"]
+        _require(type(target) in (int, float) and 0 <= target <= 100, invalid)
+    return outcome
+
+
+def outcome_lines(outcome: dict) -> list[str]:
+    cases = outcome["primary_cases"]
+    lines = [
+        f"Business decision · {outcome['decision']}",
+        f"  Acceptance measure · {outcome['measure']}",
+        f"  Unit · {outcome['unit']}",
+        f"  Primary cases ({len(cases)}) · {', '.join(cases)}",
+        "  Each primary case has equal weight. An accepted attempt passes all required checks.",
+        "  Repeats and diagnostics add no work items.",
+    ]
+    if "target_percent" in outcome:
+        lines.append(f"  Acceptance target · {outcome['target_percent']}%")
+    return [
+        *lines,
+        f"  Must not regress · {outcome['guardrail']}",
+        f"  Outside evidence needed · {outcome['evidence_needed']}",
+        "  Human effort and financial impact require separate evidence.",
+    ]
+
+
 @dataclass(frozen=True)
 class Draft:
     study_id: str
@@ -100,7 +151,9 @@ def _check_cases(matrix: dict, card: dict, metrics: list) -> None:
     kinds = {metric["name"]: metric["kind"] for metric in metrics}
     _require(claims and len(kinds) == len(metrics) and "gating" in kinds.values())
     covered = set()
-    for row in _matrix(matrix):
+    rows = _matrix(matrix)
+    checked_outcome(card, rows)
+    for row in rows:
         required = row["required_metrics"]
         reported = row["report_only_metrics"]
         _require(
@@ -190,6 +243,7 @@ def _intake(proposal: dict, selected: list[str], requested_id: str | None) -> Dr
 def _structure(card: dict) -> dict:
     return {
         **card,
+        "business_outcome": (card.get("business_outcome") or {}).get("primary_cases"),
         "non_productivity_caveat": "",
         "claims": [
             {k: v for k, v in c.items() if k not in _TEXT_FIELDS.values()}
@@ -280,6 +334,7 @@ def _criteria_changes(study: dict, card: dict) -> dict:
         _LOCKED,
     )
     _require(study.get("purpose_brief") and card.get("claims"))
+    checked_outcome(card, (study.get("claims_matrix") or {}).get("rows"))
     count = card.get("planned_attempts")
     _require(
         count is None or (type(count) is int and 1 <= count <= 5),
@@ -319,6 +374,11 @@ def _step(proposal: dict, study: dict, step: int) -> Draft:
     )
     payload = proposal["payload"]
     _require(payload and isinstance(payload, list if step == 4 else dict))
+    if step == 3 and "business_outcome" not in payload:
+        # A wording edit from an older assistant may omit the optional field.
+        previous = checked_outcome(study[key])
+        if previous:
+            payload = {**payload, "business_outcome": previous}
     _require(not same(payload, proposal["before"]), _NO_CHANGE)
     _require(
         not study.get("study_lock_digest")
@@ -546,6 +606,8 @@ def visible_design(draft: Draft) -> dict:
                 for row in design["claims_matrix"]["rows"]
             ],
         }
+        if outcome := checked_outcome(card, design["claims_matrix"]["rows"]):
+            visible["business_outcome"] = outcome
         check_text(json.dumps(visible, ensure_ascii=False, allow_nan=False))
         _require(
             body_bytes(visible) <= MAX_TEXT_BYTES,

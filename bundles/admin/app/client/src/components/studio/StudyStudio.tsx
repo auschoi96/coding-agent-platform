@@ -102,6 +102,7 @@ import { studioText } from '@/lib/studio-language';
 import { prepareMissingTests, StudioDestinationConflictError, type AcceptedOperation } from '@/lib/studio-operations';
 import { StudioInterview } from './StudioInterview';
 import { CriteriaSummary } from './StudioProposalSummary';
+import { BusinessOutcome } from './BusinessOutcome';
 import { useStudyProposalHandoff } from '@/lib/study-proposal-handoff';
 import { StudioExamples, StudioTasks } from './StudioBenchmarks';
 import { StudyStepRail } from './StudyStepRail';
@@ -156,7 +157,7 @@ const DEFAULT_VALUE_CARD: StudyValueCard = {
     },
   ],
   non_productivity_caveat: 'Results cover the tested work and recorded checks only.',
-  planned_attempts: 5,
+  planned_attempts: 2,
 };
 
 function initialCard(study: StudySpecRevision | null): StudyValueCard {
@@ -193,7 +194,7 @@ const DEFAULT_MATRIX: StudyClaimsMatrix = {
 
 const DEFAULT_ARMS_PLAN: StudyArmsPlan = {
   job_key: 'cap_harbor_regression',
-  attempts: 5,
+  attempts: 2,
   n_concurrent: 2,
   arms: [],
 };
@@ -1244,7 +1245,7 @@ function StudioContent({
       byoIntake?.driver_argv_json?.trim() ||
       '["/opt/cap-byo-venv/bin/python","-I","/etc/cap-byo-agent/config/driver.py"]';
     const nextPlan = buildCanonicalByoStudyArmsPlan({
-      attempts: draftArmsPlan.attempts || 5,
+      attempts: draftArmsPlan.attempts || DEFAULT_ARMS_PLAN.attempts,
       n_concurrent: draftArmsPlan.n_concurrent ?? 2,
       current_model: draftArmsPlan.current_model ?? null,
       instructions_file: pin?.instructions_file ?? byoIntake?.instructions_file,
@@ -1763,6 +1764,9 @@ function StudioContent({
               </aside>
             )}
             <div key="thread" hidden={!inChat} className="min-w-0 space-y-3 lg:col-start-1 lg:row-start-1">
+              {current?.value_card_digest && runStep < 10 && (
+                <BusinessOutcome outcome={current.value_card?.business_outcome} />
+              )}
               {inChat && serverError && (
                 <p role="alert" className="text-sm text-destructive">
                   {studioText([serverError.error, serverError.nextAction].filter(Boolean).join(' '))}
@@ -1899,6 +1903,9 @@ function StudioContent({
             <p role="alert" className="text-sm text-destructive">
               {serverError.error} {serverError.nextAction}
             </p>
+          )}
+          {current?.value_card_digest && runStep < 8 && (
+            <BusinessOutcome outcome={current.value_card?.business_outcome} />
           )}
           {guidedSetup && dataStudy && readerAccess}
           {guidedSetup && !dataStudy && (
@@ -3378,6 +3385,7 @@ function StudioContent({
       />
 
       <StudyStepRail busy={busy} study={activeStudy} activeStep={activeStep} onSelectStep={setActiveStep} />
+      {activeStep > 3 && activeStep < 10 && <BusinessOutcome outcome={activeStudy.value_card?.business_outcome} />}
       {pendingCardEdit && (
         <p role="status" className="text-sm">
           Finish or dismiss the changes in chat before editing another section. Your criteria are still open there.

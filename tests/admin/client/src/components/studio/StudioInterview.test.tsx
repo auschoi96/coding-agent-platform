@@ -935,6 +935,40 @@ describe('Studio conversation', () => {
     expect(handlers('studio-message').value).toBe('Keep my draft');
   });
 
+  it('keeps the proposed outcome editable in chat and saves only the reviewed fields and original cases', async () => {
+    const outcome = {
+      decision: 'Can finance publish the weekly report?',
+      unit: 'weekly report',
+      measure: 'Accurate weekly reports',
+      guardrail: 'Preserve all account totals.',
+      evidence_needed: 'Check corrections in published reports.',
+      primary_cases: ['report'],
+    };
+    const design = { ...reportDesign, value_card: { ...reportDesign.value_card, business_outcome: outcome } };
+    const proposal = { studyId: 'reports', subject: study.subject, design, persisted: false };
+    await mount();
+    chat.mockResolvedValueOnce(reply('Review.', { type: 'study_intake_proposal', proposal }));
+    await send('Review weekly reports.');
+    expect(find('study-design-preview')?.textContent).toContain(outcome.decision);
+    await click('studio-edit-design');
+    const fields = nodes(find('studio-inline-editor'));
+    const measure = 'Reports ready for publication';
+    change(fields.find((n) => n.tagName === 'TEXTAREA' && handlers(n).value === outcome.measure)!, measure);
+    change(fields.find((n) => n.tagName === 'INPUT')!, '87.5');
+    change(fields.find((n) => n.tagName === 'TEXTAREA' && handlers(n).value === 'Totals match')!, 'Totals reconcile.');
+    await click('Review edits');
+    expect(find('study-design-preview')?.textContent).toContain(measure);
+    expect(find('study-design-preview')?.textContent).toContain('87.5%');
+    expect(handlers('studio-create-proposal').disabled).toBe(true);
+    change('studio-intake-check', '');
+    await click('studio-save-only');
+    expect(props.onCreate.mock.calls[0][0].design?.value_card).toMatchObject({
+      claims: [{ claim_text: 'Totals reconcile.' }],
+      business_outcome: { ...outcome, measure, target_percent: 87.5 },
+    });
+    expect(chat).toHaveBeenCalledTimes(1);
+  });
+
   it('requires fresh consent after a design edit and saves the exact reviewed proposal', async () => {
     const design = reportDesign;
     const intake = { studyId: 'anomalies', subject: study.subject, design, persisted: false };

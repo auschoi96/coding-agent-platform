@@ -25,6 +25,14 @@ ASTRA = "synthetic.cap_gateway.coding_astra"
 ONTOLOGY = "system.ai.genie_one_mcp"
 TOOLS = "ontology_get_asset_info,ontology_list_domains,ontology_search"
 SUITE = f"envs/prod/suites/{ID}.yaml"
+OUTCOME = {
+    "decision": "Can billing use the monthly export without duplicate charges?",
+    "unit": "monthly order export",
+    "measure": "Complete, duplicate-free exports",
+    "guardrail": "Every fulfilled order is included.",
+    "evidence_needed": "Actual billing errors require invoice corrections and reviews.",
+    "primary_cases": ["split-order"],
+}
 
 
 def intake():
@@ -375,8 +383,104 @@ def test_vague_goal_review_create_and_reopen(run, capsys):
     assert len(client.streams) == len(client.posts) == 1
 
 
+def test_business_outcome_from_goal_through_local_edits_resume_and_detail(run, monkeypatch, capsys):
+    proposal = intake()
+    proposal["design"]["value_card"]["business_outcome"] = deepcopy(OUTCOME)
+    rows = proposal["design"]["claims_matrix"]["rows"]
+    rows.append({**rows[0], "task_slug": "control", "work_type": "diagnostic", "prompt_goal": "Check empty input."})
+    client = Service(proposal, None)
+    run(client, lines=[
+        GOAL, "send", "/edit attempts 2", "/edit pass C1 One row per order.",
+        "/edit limits Only orders in this export.", "Explain the checks.", "send", "/save", f"create {ID}",
+    ])
+    first = capsys.readouterr().err.split("Use /edit to revise", 1)[0]
+    assert first.index(OUTCOME["measure"]) < first.index("Required · unique_rows")
+    assert "Acceptance target" not in first and "Primary cases (1) · split-order\n" in first
+    assert "2 cases · 5 attempts" in first and "diagnostics" in first
+    assert client.study["value_card"]["business_outcome"] == OUTCOME
+    assert client.study["value_card"]["planned_attempts"] == 2
+    run(client, "resume", ID, lines=["/show", "/quit"])
+    reopened = capsys.readouterr().err
+    monkeypatch.setattr(cli, "Client", lambda **_: client)
+    command = ["--profile", "synthetic", "eval", "design", ID]
+    assert cli.main(command) == 0
+    detail = capsys.readouterr().out
+    for text in (first, reopened, detail):
+        for key in ("decision", "unit", "measure", "guardrail", "evidence_needed"):
+            assert OUTCOME[key] in text
+        assert "excluded-inventory" not in text and "private-tool" not in text
+    assert detail.count(OUTCOME["measure"]) == 1
+    assert cli.main([*command, "--format", "json"]) == 0
+    assert json.loads(capsys.readouterr().out)["successCriteria"]["business_outcome"] == OUTCOME
+    assert len(client.streams) == 2 and len(client.posts) == 1
+    visible = client.streams[1]["studyDraft"]
+    assert visible["business_outcome"] == OUTCOME
+    assert "excluded-inventory" not in str(visible) and "Section 2" not in str(visible)
+
+
+def test_ordinary_criteria_edit_preserves_explicit_target_even_if_reply_omits_outcome(run, capsys):
+    study = saved()
+    outcome = {**OUTCOME, "target_percent": 87.5}
+    study["value_card"]["business_outcome"] = outcome
+    revision = revised(study)
+    del revision["payload"]["business_outcome"]
+    client = Service(revision, study=study)
+    run(client, "resume", ID, lines=["Clarify order IDs.", "send", "/save", f"save {ID} r8"])
+    assert capsys.readouterr().err.count("Acceptance target · 87.5%") == 2
+    assert client.posts[0][1]["value_card"]["business_outcome"] == outcome
+    assert "business_outcome" not in revision["payload"]
+
+
+@pytest.mark.parametrize("change", [
+    {"measure": "private-marker\n/save"}, {"unit": "\x1b[2Jprivate-marker"},
+    {"decision": "password=private-marker"}, {"guardrail": {"private-marker": True}},
+    {"evidence_needed": "someone@private-marker.internal"}, {"answer": "private-marker"},
+    {"primary_cases": []}, {"primary_cases": ["missing"]}, {"primary_cases": ["split-order"] * 2},
+    {"target_percent": True}, {"target_percent": -0.1}, {"target_percent": 101},
+])
+def test_invalid_business_outcome_never_displayed_or_saved(run, change, capsys):
+    proposal = intake()
+    proposal["design"]["value_card"]["business_outcome"] = {**OUTCOME, **change}
+    client = Service(proposal)
+    with pytest.raises(CliError) as caught:
+        run(client, lines=[GOAL, "send", "/save", f"create {ID}"])
+    assert not client.posts and "private-marker" not in capsys.readouterr().err + str(caught.value)
+
+
+def test_saved_outcome_rejects_private_fields_before_detail_or_reuse(monkeypatch, capsys):
+    study = saved()
+    study["value_card"]["business_outcome"] = {**OUTCOME, "answer": "private-marker"}
+    client = Service(study=study)
+    monkeypatch.setattr(cli, "Client", lambda **_: client)
+    for command in (["design", ID], ["design", ID, "--format", "json"], ["reuse", ID, "--as", "copy"]):
+        assert cli.main(["--profile", "synthetic", "eval", *command]) == 1
+        out, err = capsys.readouterr()
+        assert not out and "private-marker" not in err
+    assert not client.posts
+
+
+def test_reuse_does_not_confirm_a_copy_that_lost_the_measure(monkeypatch, capsys):
+    client = Service()
+    client.source = copied_source()
+    client.source["value_card"]["business_outcome"] = deepcopy(OUTCOME)
+    post = client.post
+
+    def incomplete_copy(path, payload):
+        result = post(path, payload)
+        del result["study"]["value_card"]["business_outcome"]
+        return result
+
+    client.post = incomplete_copy
+    monkeypatch.setattr("builtins.input", lambda: f"create {ID}")
+    args = cli.build_parser().parse_args(["--profile", "synthetic", "eval", "reuse", "earlier", "--as", ID])
+    with pytest.raises(CliError, match="copied business outcome"):
+        args.handler(args, client)
+    assert len(client.posts) == 1 and OUTCOME["measure"] in capsys.readouterr().err
+
+
 def test_document_selection_and_registered_examples(run, capsys):
     draft = intake()
+    draft["design"]["value_card"]["business_outcome"] = deepcopy(OUTCOME)
     draft["subject"].update(example_ids=["trace-8", "session-1"], example_source="summary")
     doc = '{"case":"Example ID: private-attachment", "amount": 25.00, "amount": 36.00}\r\n'
     with TemporaryDirectory(dir=Path(__file__).parent) as folder:
@@ -402,6 +506,7 @@ def test_document_selection_and_registered_examples(run, capsys):
     assert request["studyExampleIds"] == ["trace-8", "session-1"]
     assert "private-attachment" not in request["message"] and "private-attachment" not in str(client.posts)
     err = capsys.readouterr().err
+    assert OUTCOME["measure"] in err and client.study["value_card"]["business_outcome"] == OUTCOME
     assert "25.00" in err and "36.00" in err and str(path) not in err
     assert err.index("Local document preview") < err.index("share document") < err.index("paid Studio turn")
 
@@ -668,10 +773,13 @@ def test_recheck_after_action_specific_review(run, mode):
 
 
 @pytest.mark.parametrize(
-    "mode", ["conflict", "drop", "different_revision", "different_case", "different_owner"]
+    "mode", ["conflict", "drop", "different_revision", "different_case", "different_owner", "lost_outcome"]
 )
 def test_missing_or_mismatched_save_receipt_is_not_retried(run, mode):
-    client = Service(intake())
+    proposal = intake()
+    if mode == "lost_outcome":
+        proposal["design"]["value_card"]["business_outcome"] = deepcopy(OUTCOME)
+    client = Service(proposal)
     post = client.post
 
     def interrupted(path, payload):
@@ -686,6 +794,8 @@ def test_missing_or_mismatched_save_receipt_is_not_retried(run, mode):
             response["study"]["owner_user"] = "another@example.org"
         if mode == "different_case":
             response["study"]["claims_matrix"]["rows"][0]["prompt_goal"] = "Changed"
+        if mode == "lost_outcome":
+            del response["study"]["value_card"]["business_outcome"]
         return response
 
     client.post = interrupted
@@ -1445,6 +1555,7 @@ def test_real_cli_reuse_then_review_and_edit_without_chat_or_lock(monkeypatch):
 
     client = Service()
     client.source = copied_source()
+    client.source["value_card"]["business_outcome"] = deepcopy(OUTCOME)
     source = deepcopy(client.source)
     stdout, stderr = Terminal(), Terminal()
     monkeypatch.setattr(sys, "stdout", stdout)
@@ -1452,7 +1563,7 @@ def test_real_cli_reuse_then_review_and_edit_without_chat_or_lock(monkeypatch):
     monkeypatch.setattr(cli, "Client", lambda **_: client)
     monkeypatch.setattr(sys, "stdin", Terminal(f"create {ID}\n"))
     assert cli.main(["--profile", "synthetic", "eval", "reuse", "earlier", "--as", ID]) == 0
-    assert client.study == fresh_copy()
+    assert client.study == fresh_copy(source)
     stderr.truncate(0)
     stderr.seek(0)
     monkeypatch.setattr(
@@ -1479,6 +1590,7 @@ def test_real_cli_reuse_then_review_and_edit_without_chat_or_lock(monkeypatch):
     }
     assert patch["expected_revision"] == 2 and patch["current_step"] == 3
     claim = patch["value_card"]["claims"][0]
+    assert patch["value_card"]["business_outcome"] == OUTCOME
     assert claim["claim_text"] == patch["metrics"][0]["description"] == "Each order has one row."
     assert patch["purpose_brief"]["pillars"][0]["description"] == claim["claim_text"]
     assert claim["ground_truth_ref"] == "Compare with an independent export."

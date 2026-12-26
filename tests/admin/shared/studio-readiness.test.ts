@@ -333,7 +333,7 @@ describe('Execution and evidence in a fresh evaluation', () => {
     study.purpose_brief!.execution!.kind = 'sdk';
     expect(proposedSdkComparison(study)).toMatchObject({
       job_key: 'cap_harbor_regression',
-      attempts: 5,
+      attempts: study.value_card!.planned_attempts,
       shipped_components: 'none',
       arms: [
         {

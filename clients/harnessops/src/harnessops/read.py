@@ -5,6 +5,7 @@ import sys
 import time
 
 from .errors import CliError, safe_text
+from .intake import check_text
 from .transport import Client, HttpError
 
 _STUDIES = "/api/cc/studies"
@@ -184,8 +185,51 @@ def _export(client: Client, study_id: str) -> dict:
 def results(args, client: Client) -> dict:
     envelope = _export(client, args.study_id)
     if args.format == "json" and envelope["state"] == "ready":
-        return envelope["results"]
+        export = envelope["results"]
+        if "businessOutcome" in export:
+            _check_business_report(export["businessOutcome"])
+        return export
     return envelope
+
+
+def _check_business_report(report) -> None:
+    """Only aggregate evidence belongs in this part of the public JSON export."""
+    fields = {
+        "measure", "unit", "primaryCases", "otherCases", "targetPercent", "current",
+        "candidate", "deltaPoints", "higher", "lower", "tied",
+    }
+    if set(_record(report)) != fields:
+        raise CliError(_INVALID)
+    for key, limit in (("measure", 240), ("unit", 100)):
+        label = report[key]
+        check_text(label)
+        if len(label) > limit or not label.isprintable() or safe_text(label) != label.strip():
+            raise CliError(_INVALID)
+    primary = _count(report["primaryCases"], 1)
+    _count(report["otherCases"])
+    target = report["targetPercent"]
+    if target is not None and (type(target) not in (int, float) or not 0 <= target <= 100):
+        raise CliError(_INVALID)
+    for key in ("current", "candidate"):
+        setup = report[key]
+        if key == "candidate" and setup is None:
+            continue
+        if set(_record(setup)) != {"accepted", "attempts", "rate", "meetsTarget", "modelCostPerAcceptanceUsd"}:
+            raise CliError(_INVALID)
+        rate, met, cost = setup["rate"], setup["meetsTarget"], setup["modelCostPerAcceptanceUsd"]
+        if (
+            _count(setup["accepted"]) > _count(setup["attempts"], primary)
+            or type(rate) not in (int, float) or not 0 <= rate <= 1
+            or (met is not None and (target is None or type(met) is not bool))
+            or (cost is not None and (type(cost) not in (int, float) or not 0 <= cost < float("inf")))
+        ):
+            raise CliError(_INVALID)
+    delta = report["deltaPoints"]
+    if delta is not None and (report["candidate"] is None or type(delta) not in (int, float) or not -100 <= delta <= 100):
+        raise CliError(_INVALID)
+    for key in ("higher", "lower", "tied"):
+        if report[key] is not None and (report["candidate"] is None or _count(report[key]) > primary):
+            raise CliError(_INVALID)
 
 
 def render_results(result: dict) -> str:
@@ -195,13 +239,42 @@ def render_results(result: dict) -> str:
         "withheld": "Review the evidence in Studio before interpreting scores.",
         "unavailable": "Check study status and access.",
     }[result["state"]]
-    lines = [
-        f"{result['studyId']} · revision {result['revision']} · results {result['state']}",
-        result["summary"],
-    ]
-    if result["state"] == "ready":
-        lines.extend(_metric_lines(result["results"]))
+    lines = [f"{result['studyId']} · revision {result['revision']} · results {result['state']}"]
+    export = result["results"] if result["state"] == "ready" else None
+    if export and "businessOutcome" in export:
+        _check_business_report(export["businessOutcome"])
+        lines.extend(_business_lines(export["businessOutcome"]))
+    lines.append(result["summary"])
+    if export:
+        lines.extend(_metric_lines(export))
     return "\n".join([*lines, hint])
+
+
+def _business_lines(report):
+    """Display the shared report, without deriving a rate or target from run metrics."""
+    yield f"Acceptance measure · {report['measure']} · Unit · {report['unit']}"
+    yield f"  Primary cases · {report['primaryCases']} · Other cases excluded · {report['otherCases']}"
+    yield "  Each primary case has equal weight. Accepted attempts pass all required checks."
+    if report["targetPercent"] is not None:
+        yield f"  Acceptance target · {report['targetPercent']}% · For review only. No automatic promotion."
+    for key in ("current", "candidate"):
+        setup = report[key]
+        if setup is None:
+            continue
+        line = f"  {key.title()} · {setup['rate']:.1%} · {setup['accepted']}/{setup['attempts']} attempts accepted"
+        if report["targetPercent"] is not None:
+            status = {True: "target met", False: "below target", None: "target status unavailable"}
+            line += " · " + status[setup["meetsTarget"]]
+        yield line
+        cost = setup["modelCostPerAcceptanceUsd"]
+        amount = "unknown" if cost is None else f"USD {cost:.4g}"
+        yield f"    Recorded model cost per acceptance · {amount}"
+    if report["deltaPoints"] is not None:
+        yield f"  Acceptance change · {report['deltaPoints']:+.1f} percentage points"
+    if report["candidate"] is not None:
+        counts = [f"{report[key]} {key}" for key in ("higher", "lower", "tied") if report[key] is not None]
+        if counts:
+            yield "  Primary cases · " + " · ".join(counts)
 
 
 def _metric_lines(export):

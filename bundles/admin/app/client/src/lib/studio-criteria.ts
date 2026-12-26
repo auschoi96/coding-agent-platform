@@ -14,10 +14,12 @@ import {
 } from './studies';
 
 // Keep the original experiment and the order linking each criterion to a named check.
-// Only the three pieces of criterion text and the explanatory limits can be edited here.
+// The customer can clarify the business decision or target in review. Keep the
+// denominator fixed when the edit is limited to the saved criteria.
 function criteriaStructure(card: StudyValueCard) {
   return canonicalJsonStringify({
     ...card,
+    business_outcome: card.business_outcome?.primary_cases,
     non_productivity_caveat: '',
     claims: card.claims.map((claim) => ({ ...claim, claim_text: '', ground_truth_ref: '', falsifier_rule: '' })),
   });
@@ -45,7 +47,10 @@ export function criteriaRevision(study: StudySpecRevision, proposed: StudyValueC
     if (linked && FORBIDDEN_UNICODE_RE.test(claim.claim_text.trim()))
       return { problem: `Use a single line of plain text for the pass condition for ${claim.claim_id}.` };
   }
-  const normalized = validateStudyCardInput(proposed);
+  const normalized = validateStudyCardInput({
+    ...(before.business_outcome && { business_outcome: before.business_outcome }),
+    ...proposed,
+  });
   if (!normalized.ok || !validateStep3ValueCardClient(proposed).ok)
     return { problem: 'Check the wording for sensitive details, unsupported claims and invalid values before saving.' };
   const card = normalized.value;

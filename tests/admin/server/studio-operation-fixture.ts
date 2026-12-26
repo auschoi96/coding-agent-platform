@@ -174,6 +174,7 @@ export function fixture(defaultCheckpoint = false) {
         {
           mode: 'current',
           harness: 'codex',
+          attempts: 5,
           evidence: secret,
           checks: [
             {

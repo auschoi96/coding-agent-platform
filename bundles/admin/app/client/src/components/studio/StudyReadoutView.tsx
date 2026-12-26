@@ -48,6 +48,7 @@ import {
   summarizePartialReadoutCosts,
 } from '@/lib/use-study-readout';
 import type { StudyReadoutRun, StudySpecRevision } from '../../../../shared/study-types';
+import type { StudyResultsV1 } from '../../../../shared/study-results';
 
 export type StudyReadoutLoadState =
   | { kind: 'loading' }
@@ -263,9 +264,38 @@ function ClaimCoverage({ study, run }: { study: StudySpecRevision; run: StudyRea
   );
 }
 
+type Outcome = NonNullable<StudyResultsV1['businessOutcome']>;
+
+// Only the aggregate projection is suitable for the downloaded report.
+function outcomeLines(result: Outcome) {
+  const { primaryCases, otherCases, targetPercent, deltaPoints, higher, lower, tied } = result;
+  const score = (label: string, value: Outcome['current']) => {
+    const { modelCostPerAcceptanceUsd: cost, meetsTarget } = value;
+    const target =
+      targetPercent == null || meetsTarget == null ? '' : meetsTarget ? ' · Target met' : ' · Below target';
+    const price = cost == null ? 'unavailable' : '$' + cost.toLocaleString('en-US', { maximumSignificantDigits: 4 });
+    return `${label} · ${readoutPercent(value.rate)} · ${value.accepted} of ${value.attempts} attempts accepted${target} · Recorded model cost per acceptance · ${price}`;
+  };
+  const lines = [score('Current', result.current)];
+  if (result.candidate) {
+    lines.push(score('Candidate', result.candidate));
+    if (deltaPoints != null)
+      lines.push(`Candidate minus current · ${deltaPoints > 0 ? '+' : ''}${deltaPoints.toFixed(1)} percentage points`);
+    if (higher != null && lower != null && tied != null)
+      lines.push(`Primary cases · ${higher} higher · ${lower} lower · ${tied} tied`);
+  }
+  if (targetPercent != null)
+    lines.push(`Your target · ${targetPercent}%. Meeting it does not change the accepted baseline.`);
+  lines.push(
+    `Work item · ${escapeInvisibleChars(result.unit)} · ${primaryCases} primary ${primaryCases === 1 ? 'case' : 'cases'} · ${otherCases} other ${otherCases === 1 ? 'case' : 'cases'} excluded`,
+    'An attempt counts as accepted when all required checks pass. Each primary case has equal weight across its full set of attempts.'
+  );
+  return lines;
+}
+
 function textReport(
   summary: string,
-  results: NonNullable<ReturnType<typeof studyResultsV1>>,
+  results: StudyResultsV1,
   comparisons: ReturnType<typeof setupComparisons>,
   active: ReturnType<typeof setupComparisons>[number] | undefined
 ) {
@@ -273,6 +303,9 @@ function textReport(
   const lines = [
     `Study results · Revision ${results.revision}`,
     '',
+    ...(results.businessOutcome
+      ? [escapeInvisibleChars(results.businessOutcome.measure), ...outcomeLines(results.businessOutcome), '']
+      : []),
     summary,
     ...(results.readerComparison ? [results.readerComparison] : []),
     ...(notice ? [notice.guidance] : []),
@@ -511,12 +544,19 @@ export function StudyReadoutView({
   }
 
   const costSummary = summarizePartialReadoutCosts(loadState.runs);
-  const results = studyResultsV1(study, loadState);
   const pilot = study.claims_matrix?.measurement_mode === 'pilot';
   const summary = guided || pilot ? measurementSummary(study, loadState.runs, focusRun) : '';
   const ordered = focusRun
     ? [...loadState.runs].sort((a, b) => Number(b.comparison === focusRun) - Number(a.comparison === focusRun))
     : loadState.runs;
+  // The shared projection describes the first measurement. Keep it aligned with the selected run.
+  const projected = studyResultsV1(study, { kind: 'partial', runs: ordered });
+  const results =
+    focusRun && ordered[0]?.comparison !== focusRun && projected?.businessOutcome
+      ? { ...projected, businessOutcome: undefined }
+      : projected;
+  const outcome = results?.businessOutcome;
+  const design = study.value_card?.business_outcome;
   const comparisons = setupComparisons(study, ordered);
   const active = focusRun ? comparisons.find((c) => c.id === focusRun) : comparisons[0];
   const downloadResults = (asText = false) => {
@@ -622,6 +662,26 @@ export function StudyReadoutView({
           </div>
         </CardHeader>
         <CardContent className="space-y-4">
+          {outcome && (
+            <section
+              aria-label="Business outcome"
+              className="space-y-1 rounded-lg border border-border bg-card p-4 text-sm [overflow-wrap:anywhere]"
+            >
+              {design && <p>Delivery decision · {escapeInvisibleChars(design.decision)}</p>}
+              <h2 className="text-base font-semibold">{escapeInvisibleChars(outcome.measure)}</h2>
+              {outcomeLines(outcome).map((line) => (
+                <p key={line} className="tabular-nums">
+                  {line}
+                </p>
+              ))}
+              {design && (
+                <>
+                  <p>Must not regress · {escapeInvisibleChars(design.guardrail)}</p>
+                  <p>Evidence still needed · {escapeInvisibleChars(design.evidence_needed)}</p>
+                </>
+              )}
+            </section>
+          )}
           <McpNotice mcp={active?.mcp} inHeadline={guided} />
           {study.purpose_brief?.summary && (
             <h2 className="text-base font-medium">Study goal · {escapeInvisibleChars(study.purpose_brief.summary)}</h2>

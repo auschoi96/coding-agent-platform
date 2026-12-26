@@ -430,6 +430,7 @@ export async function streamAssistantChat(params: StreamChatParams): Promise<voi
     mode: design.arms_plan?.baseline_only ? 'current' : 'compare',
     execution: studioExecution(design),
     attempts: design.value_card.planned_attempts ?? design.arms_plan?.attempts,
+    ...(design.value_card.business_outcome && { business_outcome: design.value_card.business_outcome }),
     checks: design.metrics.map(({ name, description, kind }, i) => ({
       name,
       description,

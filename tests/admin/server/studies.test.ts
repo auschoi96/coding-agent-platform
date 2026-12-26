@@ -1785,6 +1785,14 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
         attempts: 4,
         execution: { kind: 'tool', target: 'Inventory API', verification: 'live_workspace' },
         evidence: 'Daily report request',
+        business_outcome: {
+          decision: 'Is the inventory report ready for purchasing?',
+          unit: 'inventory report',
+          measure: 'Reports with complete item totals',
+          guardrail: 'Do not exclude back orders.',
+          evidence_needed: 'Actual shortages require purchase and fulfillment records.',
+          primary_cases: ['check-totals'],
+        },
         checks: [
           {
             name: 'check_rows',
@@ -1804,6 +1812,14 @@ describe('P1-1 Study Studio store and G1/G2/G3/G6 validators', () => {
         body: { study_id: 'daily', subject: { ...subject, redaction_checked: checked }, design: data },
       });
     expect((await save(design, false)).status).toBe(400);
+    const outcome = design.value_card.business_outcome!;
+    for (const change of [{ primary_cases: ['other'] }, { target_percent: 107 }, { decision: 'restricted-example' }]) {
+      const rejected = await save({
+        ...design,
+        value_card: { ...design.value_card, business_outcome: { ...outcome, ...change } },
+      });
+      expect(rejected.status).toBe(400);
+    }
     const mismatch = await save({ ...design, arms_plan: { ...design.arms_plan, attempts: 2 } });
     expect(mismatch.status).toBe(400);
     expect((mismatch.body as { error: string }).error).toMatch(/arms_plan.attempts to 4/);

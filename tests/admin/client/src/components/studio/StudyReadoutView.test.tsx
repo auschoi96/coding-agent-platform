@@ -887,10 +887,10 @@ describe('StudyReadoutView customer metrics', () => {
     }
   });
 
-  async function downloadReport(runs: StudyReadoutRun[], json = false) {
+  async function downloadReport(runs: StudyReadoutRun[], json = false, spec = study) {
     const capture = json ? captureDownload : captureReport;
     capture.mockClear();
-    renderToStaticMarkup(<StudyReadoutView guided study={study} loadState={{ kind: 'partial', runs }} />);
+    renderToStaticMarkup(<StudyReadoutView guided study={spec} loadState={{ kind: 'partial', runs }} />);
     const link = { click: vi.fn(), download: '', href: '' };
     const createObjectURL = vi.fn<(blob: Blob) => string>().mockReturnValue('blob:report');
     const revokeObjectURL = vi.fn();
@@ -907,6 +907,106 @@ describe('StudyReadoutView customer metrics', () => {
       vi.unstubAllGlobals();
     }
   }
+
+  it('uses projected acceptance and case counts in the UI and text report without exporting the private design', async () => {
+    const names = ['private-a', 'private-b'];
+    const tasks = names.map((name, i) => ({
+      name,
+      checksum: String(i).repeat(64),
+      metrics: ['latency'],
+      pairedOutcome: { currentTrials: 2, trials: 2, currentPassed: i ? 2 : 0, passed: i ? 1 : 2 },
+    }));
+    const spec = makeStudy({
+      metrics: study.metrics,
+      arms_plan: { ...study.arms_plan!, attempts: 2, arms: [{ name: 'candidate' }] },
+      claims_matrix: {
+        sealed_suite_digest: LOCK_DIGEST,
+        rows: names.map((task_slug) => ({
+          ...study.claims_matrix!.rows[0],
+          task_slug,
+          prompt_goal: 'Check export ' + task_slug,
+          required_metrics: ['latency'],
+        })),
+      },
+      value_card: {
+        ...study.value_card!,
+        planned_attempts: 2,
+        business_outcome: {
+          measure: 'Correct exports',
+          unit: 'weekly export',
+          decision: 'Private release decision',
+          guardrail: 'Private guardrail',
+          evidence_needed: 'Private correction records',
+          primary_cases: names,
+          target_percent: 75,
+        },
+      },
+    });
+    const evidence = {
+      ...candidate.evidence,
+      runtimeDigest: CARD_DIGEST,
+      tasks,
+      baselineRate: 0.5,
+      passRate: 0.75,
+      delta: 0.25,
+    };
+    const runs = [
+      { ...control, observedSetup: { ...isolated, noPriorBaseline: true as const } },
+      { ...candidate, costUsd: 0.075, observedSetup: isolated, evidence },
+    ];
+    const html = renderToStaticMarkup(<StudyReadoutView study={spec} loadState={{ kind: 'partial', runs }} />);
+    const report = await downloadReport(runs, false, spec);
+    for (const view of [html, report]) {
+      expect(view).toContain('Correct exports');
+      expect(view).toContain('Current · 50.0% · 2 of 4 attempts accepted · Below target');
+      expect(view).toContain('Candidate · 75.0% · 3 of 4 attempts accepted · Target met');
+      expect(view).toContain('Recorded model cost per acceptance · unavailable');
+      expect(view).toContain('Recorded model cost per acceptance · $0.025');
+      expect(view).toContain('2 primary cases · 0 other cases excluded');
+      expect(view).toContain('+25.0 percentage points');
+      expect(view).toContain('1 higher · 1 lower · 0 tied');
+      expect(view).toContain('Meeting it does not change the accepted baseline');
+    }
+    expect(html).toContain('Private guardrail');
+    expect(html).toContain('Private correction records');
+    expect(report).not.toMatch(/private/i);
+    expect(render(candidate, spec)).not.toContain('Correct exports');
+    spec.arms_plan = { ...spec.arms_plan!, arms: [], baseline_only: true };
+    const outcome = spec.value_card!.business_outcome!;
+    delete outcome.target_percent;
+    outcome.primary_cases = [names[0]];
+    const first = await downloadReport(
+      [
+        {
+          ...control,
+          observedSetup: isolated,
+          verdict: 'measured',
+          costUsd: 2,
+          evidence: {
+            ...evidence,
+            arm: 'current',
+            baselineRate: null,
+            delta: null,
+            passRate: 0.5,
+            low: null,
+            high: null,
+            tasks: tasks.map(({ name, checksum, metrics }, i) => ({
+              name,
+              checksum,
+              metrics,
+              standaloneOutcome: { passed: i ? 2 : 0, trials: 2 },
+            })),
+          },
+        },
+      ],
+      false,
+      spec
+    );
+    expect(first).toContain('Current · 0.0% · 0 of 2 attempts accepted');
+    expect(first).toContain('1 primary case · 1 other case excluded');
+    expect(first).toContain('Recorded model cost per acceptance · unavailable');
+    expect(first).not.toMatch(/target|Candidate minus current|cases · \d+ higher/i);
+  });
 
   function ontologyComparison() {
     const usage = { knownTrials: 70, usedTrials: 0, services: [] };

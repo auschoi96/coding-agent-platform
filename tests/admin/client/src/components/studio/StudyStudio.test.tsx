@@ -1035,6 +1035,14 @@ describe('StudyStudio interactive editing and navigation', () => {
 
   it('lets the user review and explicitly lock saved criteria without a matrix or any automatic preparation', async () => {
     const study = partialWorkflow();
+    study.value_card!.business_outcome = {
+      decision: 'Can we switch the report to the migrated query?',
+      measure: 'Matching query results',
+      unit: 'migrated query',
+      primary_cases: ['join-orders'],
+      guardrail: 'Preserve column types.',
+      evidence_needed: 'Confirm performance on production volumes.',
+    };
     const locked = {
       ...study,
       revision_num: 2,
@@ -1054,6 +1062,7 @@ describe('StudyStudio interactive editing and navigation', () => {
     try {
       await act(async () => {});
       expect(node('studio-activity')?.textContent).toContain('The migrated rows match.');
+      expect(node('studio-activity')?.textContent).toContain('Matching query results');
       expect(node('studio-activity')?.textContent).toContain(study.value_card!.claims[0].ground_truth_ref);
       expect(node('studio-continue')).toBeUndefined();
       expect(writes).toEqual([]);
@@ -1072,6 +1081,7 @@ describe('StudyStudio interactive editing and navigation', () => {
         ],
       ]);
       expect(node('studio-choice-0')?.textContent).toContain('Draft checks for me');
+      expect(dom.container.textContent).toContain('Confirm performance on production volumes.');
       expect(node('studio-lock-saved-criteria')).toBeUndefined();
     } finally {
       mounted.unmount();
@@ -1248,6 +1258,16 @@ describe('StudyStudio interactive editing and navigation', () => {
     async (scenario) => {
       const study = completeWorkflow();
       const inherited = scenario === 'inherited';
+      if (scenario === 'linked') {
+        study.value_card!.business_outcome = {
+          decision: 'Can the migrated query replace the original?',
+          measure: 'Correct query results',
+          unit: 'migrated query',
+          primary_cases: [study.claims_matrix!.rows[0].task_slug],
+          guardrail: 'Preserve column types.',
+          evidence_needed: 'Check production latency.',
+        };
+      }
       const freshSuite = 'envs/prod/suites/' + study.study_id + '.yaml';
       if (!inherited) study.claims_matrix!.suite_name = freshSuite;
       const revised = structuredClone(study.value_card!);
@@ -1260,7 +1280,9 @@ describe('StudyStudio interactive editing and navigation', () => {
         delete revised.non_productivity_caveat;
       }
       if (scenario === 'proof') study.claims_matrix!.rows[0].proof_status = makeValidMatrix().rows[0].proof_status;
-      const { writes, patches } = mockCriteriaReview(study, revised, scenario);
+      const reply = structuredClone(revised);
+      delete reply.business_outcome;
+      const { writes, patches } = mockCriteriaReview(study, reply, scenario);
       const dom = installTestDom();
       const consent = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
       Object.assign(dom.windowTarget, { confirm: consent });
@@ -1303,7 +1325,10 @@ describe('StudyStudio interactive editing and navigation', () => {
         }
 
         await clickBtn(node('study-proposal-review-btn'));
-        const field = findAll(node('studio-inline-editor')!, (n) => n.tagName === 'TEXTAREA')[0];
+        const field = findAll(
+          node('studio-inline-editor')!,
+          (n) => n.tagName === 'TEXTAREA' && propsOf(n)?.value === revised.claims[0].claim_text
+        )[0];
         const description = 'Each migrated row matches, including column types.';
         act(() => propsOf(field)!.onChange!({ currentTarget: { value: description } }));
         expect(approve()).toBeUndefined();

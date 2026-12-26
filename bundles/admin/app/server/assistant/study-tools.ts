@@ -60,7 +60,8 @@ import {
 } from '../volume-stream';
 import { inspectWheelZipBounded, MAX_ZIP_ARCHIVE_BYTES } from './bounded-zip';
 import type { SignDraftProposalInput } from './draft-confirm';
-import { compileStudyDesign, compileRemainingDesign, STUDY_DESIGN_GUIDE } from './study-design';
+import { studyResultsResponseV1 } from '../../shared/study-results';
+import { reviewedOutcome, compileStudyDesign, compileRemainingDesign, STUDY_DESIGN_GUIDE } from './study-design';
 import { getStudyTemplateAsset, STEP_4_GUIDE, STUDY_TEMPLATE_IDS } from './study-templates';
 import { reviewStudyQuality } from '../../shared/study-quality';
 import {
@@ -152,6 +153,7 @@ type TextToolResult = {
 
 export interface StudyToolDeps {
   evidenceOnly?: boolean;
+  customerMessage?: string;
   selectedExampleIds?: string[];
   published?: StudioInventory['published'];
   catalog: string;
@@ -869,6 +871,12 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           )
             return await progress();
           if (readout.state !== 'partial') return ok(deps.wrap, 'study_results', readout);
+          // The projection describes the newest group only. An older matching
+          // group among the rows cannot establish the current business result.
+          const businessOutcome =
+            measurement?.runId && readout.runs[0]?.comparison === 'job-' + measurement.runId
+              ? studyResultsResponseV1(latest, readout).results?.businessOutcome
+              : undefined;
           const first = readout.runs.find((r) => r.originalReference || r.referenceAfterExclusion);
           const recent = measurement
             ? readout.runs.filter((r) => r.comparison === 'job-' + measurement.runId)
@@ -884,6 +892,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             revision: latest.revision_num,
             baselineOnly: Boolean(latest.arms_plan?.baseline_only),
             totalRuns: readout.runs.length,
+            ...(businessOutcome && { businessOutcome }),
             trialAccess: measurement?.access,
             ...(measurement && { selectedMeasurement: 'job-' + measurement.runId }),
             scope:
@@ -1124,11 +1133,18 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
           if (subject.byo_runtime && subject.subject_kind !== 'byo_agent_runtime')
             throw new Error('Use the custom runtime type.');
           const proposal: StudyIntakeProposal = { studyId, subject, persisted: false };
+          if (subject.subject_kind === 'workflow' && !('design' in raw))
+            throw new Error(
+              'Include the complete workflow design with business_outcome, checks and tasks in one proposal.'
+            );
           if ('design' in raw) {
             if (subject.subject_kind !== 'workflow' || subject.byo_runtime)
               throw new Error('A combined design is only available for workflow studies.');
             proposal.design = compileStudyDesign(deps.visibleDraft?.prepare(raw.design) ?? raw.design, subject, {
               published: deps.published,
+              requireBusinessOutcome: !deps.visibleDraft || deps.visibleDraft.hasBusinessOutcome,
+              previousTarget: deps.visibleDraft?.previousTarget,
+              customerMessage: deps.customerMessage,
             });
           }
           const serialized = canonicalJsonStringify(proposal);
@@ -1189,7 +1205,7 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             'byo_execution_brief',
             'execution',
           ],
-          3: ['claims', 'non_productivity_caveat', 'planned_attempts'],
+          3: ['claims', 'non_productivity_caveat', 'planned_attempts', 'business_outcome'],
           5: ['suite_name', 'rows'],
           6: [
             'mode',
@@ -1260,8 +1276,27 @@ export function createStudyAssistantTools(deps: StudyToolDeps) {
             payload: validatePurposeBrief(parsed),
           };
         } else if (args.step === 3) {
-          const check = validateStudyCardInput(parsed);
+          const savedOutcome = latest.value_card?.business_outcome;
+          const check = validateStudyCardInput(
+            savedOutcome && parsed && typeof parsed === 'object'
+              ? { business_outcome: savedOutcome, ...parsed }
+              : parsed
+          );
           if (!check.ok) throw new Error(`G1/G2 validation failed: ${check.errors.join(' ')}`);
+          if (
+            savedOutcome &&
+            canonicalJsonStringify(savedOutcome.primary_cases) !==
+              canonicalJsonStringify(check.value.business_outcome?.primary_cases)
+          )
+            throw new Error(
+              'Keep the same primary cases when revising the wording. Review scope changes in the design.'
+            );
+          if (check.value.business_outcome)
+            check.value.business_outcome = reviewedOutcome(
+              check.value.business_outcome,
+              savedOutcome?.target_percent,
+              deps.customerMessage
+            );
           proposal = { ...base, step: 3, field: 'value_card', before: latest.value_card, payload: check.value };
         } else if (args.step === 4) {
           const check = validateMetricTemplates(parsed, {

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { escapeInvisibleChars as safe } from '@/lib/format';
 import type { StudyClaimsMatrixRow, StudyMetricTemplateSpec, StudySpecRevision } from '../../../../shared/study-types';
 import { LookupCounts, LookupGuidance, LookupReference } from './LookupReview';
+import { BusinessOutcome } from './BusinessOutcome';
 
 function applies(metric: StudyMetricTemplateSpec, task: StudyClaimsMatrixRow) {
   return metric.kind === 'gating'
@@ -61,6 +62,7 @@ export function BusinessBenchmark({
         </span>
       </summary>
       <div className="space-y-5 border-t p-4">
+        <BusinessOutcome outcome={study.value_card?.business_outcome} />
         {study.claims_matrix?.suite_name && (
           <p className="text-xs text-muted-foreground">Suite · {safe(study.claims_matrix.suite_name)}</p>
         )}

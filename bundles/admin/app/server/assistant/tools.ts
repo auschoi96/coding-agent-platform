@@ -267,6 +267,7 @@ export interface AssistantToolDeps {
   readLaunchHistory?: StudyToolDeps['readLaunchHistory'];
   visibleDraft?: StudyToolDeps['visibleDraft'];
   selectedExampleIds?: StudyToolDeps['selectedExampleIds'];
+  customerMessage?: StudyToolDeps['customerMessage'];
   published?: StudyToolDeps['published'];
   revisionOnly?: boolean;
   attachedDocument?: boolean;
@@ -2995,6 +2996,7 @@ export function createAssistantTools(deps: AssistantToolDeps): AssistantToolsLis
     readLaunchHistory: deps.readLaunchHistory,
     visibleDraft: deps.visibleDraft,
     selectedExampleIds: deps.selectedExampleIds,
+    customerMessage: deps.customerMessage,
     published: deps.published,
     onStudyIntake: deps.onStudyIntake,
     onStudyProposal: deps.onStudyProposal,

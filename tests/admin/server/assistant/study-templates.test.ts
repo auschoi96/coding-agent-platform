@@ -16,7 +16,17 @@ function example(id: string) {
   const intake = validateStudySubject(subject);
   expect(subject).toEqual(intake);
   expect(intake).toMatchObject({ example_ids: [], subject_kind: 'workflow' });
-  const draft = compileStudyDesign(design, intake);
+  const draft = compileStudyDesign(design, intake, { requireBusinessOutcome: true });
+  const business = draft.value_card.business_outcome!;
+  for (const field of [
+    business.decision,
+    business.unit,
+    business.measure,
+    business.guardrail,
+    business.evidence_needed,
+  ])
+    expect(field.trim()).not.toBe('');
+  expect(draft.value_card.business_outcome).not.toHaveProperty('target_percent');
   expect(findProductivityClaimViolations(JSON.stringify(draft))).toEqual([]);
   expect(design).toMatchObject({ attempts: draft.value_card.planned_attempts, evidence: /^Synthetic / });
   expect(draft.claims_matrix.suite_name).toBeNull();
@@ -50,6 +60,7 @@ describe('Studio workflow templates', () => {
     expect(data.readiness.canPrepare).toBe(false);
     expect(data.draft.arms_plan).toBeNull();
     expect(data.draft.value_card.claims[0].claim_text).toContain('half a cent');
+    expect(data.draft.value_card.business_outcome?.primary_cases).toEqual(['many-to-one', 'close-held-out']);
     expect(reviewStudyQuality(data.draft).notes.join(' ')).toContain('reader isolation');
     expect(studioInstructions('Score business questions with an answer key')).toContain('withdrawn-close');
     expect(studioInstructions('Compare original and modeled portfolio data')).toContain('portfolio_exposure_v1');
@@ -175,7 +186,7 @@ describe('Studio workflow templates', () => {
     expect(readiness).toMatchObject({
       canPrepare: true,
       execution: { kind: 'offline', verification: 'offline' },
-      attempts: 3,
+      attempts: 2,
       setups: 1,
     });
     expect(draft.claims_matrix.rows).toMatchObject([
@@ -214,9 +225,9 @@ describe('Studio workflow templates', () => {
     expect(readiness).toMatchObject({
       canPrepare: true,
       execution: { kind: 'offline', verification: 'offline' },
-      trials: 5,
+      trials: 2,
     });
-    expect(draft.arms_plan).toMatchObject({ baseline_only: true, arms: [], attempts: 5 });
+    expect(draft.arms_plan).toMatchObject({ baseline_only: true, arms: [], attempts: 2 });
     expect(draft.value_card.claims.every((claim) => claim.pre_registered_claim === 'baseline')).toBe(true);
     expect(draft.claims_matrix.rows).toMatchObject([
       { gating_reward_rule: 'covered_minutes == 1', report_only_metrics: ['input_preserved'] },

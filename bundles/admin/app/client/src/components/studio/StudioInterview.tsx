@@ -438,6 +438,18 @@ export function StudioInterview({
             event.proposal.expectedRevision === study.revision_num
           ) {
             pending = event.proposal;
+            // A wording-only reply can omit the optional outcome. Keep it visible
+            // for review and preserve the original revision and before-state checks.
+            if (
+              pending.step === 3 &&
+              study.value_card?.business_outcome &&
+              pending.payload.business_outcome === undefined
+            ) {
+              pending = {
+                ...pending,
+                payload: { ...pending.payload, business_outcome: study.value_card.business_outcome },
+              };
+            }
           } else if (event.type === 'done') {
             done = true;
             setSession(event.sessionId);
