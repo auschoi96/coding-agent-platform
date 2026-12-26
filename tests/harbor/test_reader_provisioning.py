@@ -413,8 +413,148 @@ def test_drift_during_propagation_never_issues_either_credential(w, monkeypatch,
     with pytest.raises(ReaderError, match=issue):
         w.access().provision(w.profile)
     assert not any("/credentials/" in path for _, path in w.events)
-    w.access().release()
+    if w.assignment["permissions"] != ["USER"] or w.effective or (RIGHT, MODEL, "EXECUTE") in w.direct:
+        with pytest.raises(ReaderError, match="cleanup"):
+            w.access().release()
+        assert all(item["added"] == ["model"] for item in w.lease["items"])
+    else:
+        w.access().release()
     assert not w.model_members
+
+
+@pytest.mark.parametrize("lag", ["account", "workspace", "effective"])
+def test_withdrawal_waits_for_both_readers_after_expiry(w, monkeypatch, lag):
+    w.direct.add((LEFT, MODEL, "READ_METADATA"))
+    w.access().provision(w.profile)
+    w.now = w.lease["expires"] + 10
+    start = w.now
+    original = w.do
+
+    def delayed(method, path, **kwargs):
+        reply = original(method, path, **kwargs)
+        if method == "GET" and not w.model_members and w.now < start + 18:
+            if lag == "account" and path == grants._GROUPS + "600":
+                reply["members"] = [{"value": "101"}]
+            if lag == "workspace" and path.endswith("/preview/scim/v2/Groups/600"):
+                reply["members"] = [{"value": "102"}]
+            if lag == "effective" and path.endswith("effective-permissions/" + MODEL) and kwargs["query"]["principal"] == RIGHT:
+                reply["privilege_assignments"][0]["privileges"].append({"privilege": "EXECUTE"})
+        return reply
+
+    monkeypatch.setattr(w, "do", delayed)
+    w.access().release()
+    assert start + 18 <= w.now < start + grants._PROPAGATION_SECONDS
+    assert not w.model_members and w.direct == {(LEFT, MODEL, "READ_METADATA")}
+    assert all(not item["added"] for item in w.lease["items"])
+    assert sum(path == grants._GROUPS + "600" for _, path in w.events) == 4
+
+
+@pytest.mark.parametrize("lag", ["workspace", "effective", "unassigned"])
+def test_withdrawal_timeout_keeps_journal_and_retry_is_read_only(w, lag):
+    w.access().provision(w.profile)
+    if lag == "workspace":
+        w.workspace_group["members"] = [{"value": "102"}]
+    elif lag == "effective":
+        w.effective.add((RIGHT, MODEL, "EXECUTE"))
+    else:
+        w.assignment_at = 9999
+    start = w.now
+    with pytest.raises(ReaderError, match="cleanup"):
+        w.access().release()
+    assert w.now - start == grants._PROPAGATION_SECONDS
+    assert not w.model_members and not w.direct and not w.secrets
+    assert all(i["added"] == ["model"] and i["removals"]["model"] == "acknowledged"
+               for i in json.loads(w.journal[-1])["items"])
+    writes = w.events.copy()
+    w.workspace_group.pop("members", None)
+    w.effective.clear()
+    w.assignment_at = w.now
+    w.access().release()
+    assert w.events == writes and all(not i["added"] for i in w.lease["items"])
+
+
+@pytest.mark.parametrize("loss", ["response", "readback", "already_absent"])
+def test_uncertain_removal_never_revokes_a_later_admin_membership(w, monkeypatch, loss):
+    w.access().provision(w.profile)
+    if loss == "already_absent":
+        w.model_members.remove("101")
+    original = w.do
+    failed = False
+
+    def lost(method, path, **kwargs):
+        nonlocal failed
+        reply = original(method, path, **kwargs)
+        if not failed and ((loss == "response" and method == "PATCH" and path == grants._GROUPS + "600")
+                           or (loss != "response" and path.endswith("/preview/scim/v2/Groups/600"))):
+            failed = True
+            raise TimeoutError(PRIVATE)
+        return reply
+
+    monkeypatch.setattr(w, "do", lost)
+    with pytest.raises(ReaderError, match="cleanup"):
+        w.access().release()
+    assert failed and not w.model_members
+    first = json.loads(w.journal[-1])["items"][0]
+    assert first["added"] == ["model"]
+    assert first["removals"]["model"] == {"response": "sent", "readback": "acknowledged", "already_absent": "absent"}[loss]
+    writes = w.events.copy()
+    w.model_members.add("101")
+    with pytest.raises(ReaderError, match="cleanup"):
+        w.access().release()
+    assert w.model_members == {"101"} and w.events == writes
+    w.model_members.clear()
+    w.access().release()
+    assert w.events == writes
+
+
+@pytest.mark.parametrize("fault", ["account", "workspace", "uc", "late"])
+def test_incomplete_or_late_proof_cannot_clear_the_journal(w, monkeypatch, fault):
+    w.access().provision(w.profile)
+    original = w.do
+
+    def ambiguous(method, path, **kwargs):
+        reply = original(method, path, **kwargs)
+        if method == "GET" and not w.model_members:
+            if fault == "account" and path == grants._GROUPS + "600":
+                reply["has_more"] = True
+            if fault == "workspace" and path.endswith("/preview/scim/v2/Groups/600"):
+                reply["members"] = [{"value": None}]
+            if path.endswith("effective-permissions/" + MODEL):
+                if fault == "uc":
+                    reply["next_page_token"] = "more"
+                elif fault == "late":
+                    w.now += grants._PROPAGATION_SECONDS
+        return reply
+
+    monkeypatch.setattr(w, "do", ambiguous)
+    with pytest.raises(ReaderError, match="cleanup"):
+        w.access().release()
+    assert all(i["added"] == ["model"] for i in json.loads(w.journal[-1])["items"])
+    writes = w.events.copy()
+    monkeypatch.setattr(w, "do", original)
+    w.access().release()
+    assert w.events == writes
+
+
+def test_cancelled_before_propagation_does_not_trust_first_empty_read(w, monkeypatch):
+    w.workspace_at = w.effective_at = 9999
+    w.lease["expires"] = 105
+    with pytest.raises(ReaderError, match="model"):
+        w.access().provision(w.profile)
+    assert all(i["model_unconfirmed"] for i in w.lease["items"])
+    original = grants.time.sleep
+
+    def delayed_visibility(seconds):
+        original(seconds)
+        if w.now == 108:
+            w.effective.add((LEFT, MODEL, "EXECUTE"))
+        if w.now >= 117:
+            w.effective.clear()
+
+    monkeypatch.setattr(grants.time, "sleep", delayed_visibility)
+    w.access().release()
+    assert w.now >= 117 and not w.model_members
+    assert all("model_unconfirmed" not in i and not i["added"] for i in w.lease["items"])
 
 
 @pytest.mark.parametrize("state", ["sent", "acknowledged", "pending", "drift"])

@@ -28,7 +28,7 @@ _PROPAGATION_SECONDS = 120
 def _uc(w, kind, name, app_id, *, effective=False):
     endpoint = "effective-permissions" if effective else "permissions"
     result = w.api_client.do("GET", f"{_UC}{endpoint}/{kind}/{name}", query={"principal": app_id})
-    require(isinstance(result, dict) and not result.get("next_page_token"), "access")
+    require(isinstance(result, dict) and not result.get("next_page_token") and not result.get("has_more"), "access")
     grants = set()
     for assignment in result.get("privilege_assignments", []):
         if not effective and assignment["principal"] != app_id:
@@ -91,8 +91,11 @@ def _account_members(w, group_id, name):
     require(policy.ID.fullmatch(group_id))
     group = w.api_client.do("GET", _GROUPS + group_id)
     require(group["id"] == group_id and group["displayName"] == name and not group.get("roles")
-            and not group.get("groups") and not group.get("entitlements"), "isolation")
-    return {m["value"] for m in group.get("members", [])}
+            and not group.get("groups") and not group.get("entitlements")
+            and not group.get("next_page_token") and not group.get("has_more"), "isolation")
+    members = {m["value"] for m in group.get("members", [])}
+    require(all(isinstance(member, str) and policy.ID.fullmatch(member) for member in members), "isolation")
+    return members
 
 
 def _in_group(w, group_id, name, member):
@@ -128,24 +131,29 @@ def _group_members(w, role):
             and (not group.meta or group.meta.resource_type in (None, "Group"))
             and not group.roles and not group.groups
             and all(e.value in {"workspace-access", "databricks-sql-access"} for e in group.entitlements or []), "model")
-    return account, {member.value for member in group.members or []}
+    workspace = {member.value for member in group.members or []}
+    require(all(isinstance(member, str) and policy.ID.fullmatch(member) for member in workspace), "model")
+    return account, workspace
 
 
-def _wait_for_model(check, seconds, expires):
-    # Use one monotonic budget for both readers. A delayed response cannot
-    # authorize activation after the wall-clock lease or approval expires.
+def _wait_for_model(check, seconds, expires=None):
+    # One monotonic budget for both readers. Activation also has a wall-clock
+    # cutoff. Withdrawal must still be verified after the lease has expired.
+    issue = "cleanup" if expires is None else "model"
     deadline = time.monotonic() + seconds
-    while time.time() < expires and time.monotonic() < deadline:
+    while (expires is None or time.time() < expires) and time.monotonic() < deadline:
         try:
             result = check()
         except (DeadlineExceeded, TimeoutError):
-            raise ReaderError("model") from None
-        remaining = min(deadline - time.monotonic(), expires - time.time())
-        require(remaining > 0, "model")
+            raise ReaderError(issue) from None
+        remaining = deadline - time.monotonic()
+        if expires is not None:
+            remaining = min(remaining, expires - time.time())
+        require(remaining > 0, issue)
         if result is not None:
             return result
         time.sleep(min(3, remaining))
-    raise ReaderError("model")
+    raise ReaderError(issue)
 
 
 def assigned_group(w, role, warehouse_id, expires):
@@ -473,28 +481,65 @@ class WorkspaceAccess:
                 issued()
                 _remove_legacy_warehouse(self.w, self.warehouse_id, app, acknowledged)
         elif key == "model":
+            # Once fenced, retries only observe. A member seen after a lost
+            # response might be a subsequent independent admin grant.
+            if key in removals:
+                require(removals[key] in ("sent", "acknowledged", "absent"), "cleanup")
+                return
             role = item["model_group"]
             args = (role["id"], role["name"], item["id"])
             if _in_group(self.w, *args):
                 issued()
                 _membership(self.w, role["id"], item["id"], add=False)
                 acknowledged()
-                require(not _in_group(self.w, *args), "cleanup")
             else:
                 # Absence before first visibility can be a delayed add. Keep
                 # the journal open until observed or independently reconciled.
-                require(not item.get("model_unconfirmed") or key in removals, "cleanup")
-            item.pop("model_unconfirmed", None)
+                require(not item.get("model_unconfirmed"), "cleanup")
+                removals[key] = "absent"
+                self.persist()
         else:
             kind, name, privilege = _scope(self.req, self.lease["model"])[key]
             if privilege in _uc(self.w, kind, name, app):
                 issued()
                 _change(self.w, kind, name, app, privilege, add=False, acknowledged=acknowledged)
 
+    def _confirm_withdrawal(self, items):
+        role = items[0]["model_group"]
+        require(all(item["model_group"] == role for item in items), "cleanup")
+        model = _scope(self.req, self.lease["model"])["model"][1]
+        # An early cancellation may race the initial propagation. Require a
+        # second clean observation even if the first one shows no access.
+        clean = False
+
+        def withdrawn():
+            nonlocal clean
+            previous, clean = clean, False
+            views = _group_members(self.w, role)
+            if views is None or any(item["id"] in view for item in items for view in views):
+                return None
+            for item in items:
+                # Preserve independent grants. Never revoke a model privilege
+                # directly, or accept a missing assignment as proof of denial.
+                require(_uc(self.w, "model_service", model, item["app"]) <= {"READ_METADATA"}, "cleanup")
+                effective = _uc(self.w, "model_service", model, item["app"], effective=True)
+                require(effective <= {"READ_METADATA", "EXECUTE"}, "cleanup")
+                if "EXECUTE" in effective:
+                    return None
+            clean = True
+            return True if previous else None
+
+        _wait_for_model(withdrawn, _PROPAGATION_SECONDS)
+        for item in items:
+            item["added"].remove("model")
+            item.pop("model_unconfirmed", None)
+        self.persist()
+
     def release(self):
         """Try every independent removal. A retry never replays a completed removal."""
         policy.live(self.w)
         incomplete = False
+        withdrawing = []
         for index, item in enumerate(self.lease["items"]):
             if item.get("pending"):
                 incomplete = True
@@ -521,8 +566,18 @@ class WorkspaceAccess:
             for key in list(reversed(item["added"])):
                 try:
                     self._remove_grant(key, item)
+                    if key == "model":
+                        # Send both removals and attempt all other cleanup
+                        # before spending the shared budget on readbacks.
+                        withdrawing.append(item)
+                        continue
                     item["added"].remove(key)
                     self.persist()
                 except Exception:
                     incomplete = True
+        if withdrawing:
+            try:
+                self._confirm_withdrawal(withdrawing)
+            except Exception:
+                incomplete = True
         require(not incomplete, "cleanup")

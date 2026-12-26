@@ -91,6 +91,21 @@ def test_no_retry_or_replacement_of_a_lost_write(link):
     assert link.run()["state"] == "assigned" and len(link.calls) == 1
 
 
+def test_reader_setup_accepts_only_the_dedicated_groups_own_warehouse_use():
+    right = NS(inherited=False, inherited_from_object=None, permission_level=NS(value="CAN_USE"))
+    entry = NS(group_name="role", user_name=None, service_principal_name=None, all_permissions=[right])
+    api = NS(list=lambda: [NS(id="sql", name="cap-evals")],
+             get_permissions=lambda warehouse_id: NS(access_control_list=[entry]))
+    ws = NS(warehouses=api)
+    assert groups.warehouse_ready(ws, "role")
+    assert not groups.warehouse_ready(ws, "other")
+    right.inherited = True
+    assert not groups.warehouse_ready(ws, "role")
+    right.inherited = False
+    right.permission_level.value = "CAN_MANAGE"
+    assert not groups.warehouse_ready(ws, "role")
+
+
 @pytest.mark.parametrize("change", ["member", "admin", "drift", "role", "unpublished", "owner", "other model"])
 def test_no_unsafe_or_changed_assignment(link, change, monkeypatch):
     if change == "member":

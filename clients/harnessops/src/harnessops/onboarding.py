@@ -390,7 +390,7 @@ def _delegated(report, client, study, catalog, ws=None):
             access = _try(lambda: client.get(path + "/reader-access"))
             state = (access or {}).get("state")
             if ws and access and state in {"available", "missing", "approved", "blocked", "attention", "released"}:
-                from .reader_group import _inspect as group_setup
+                from .reader_group import _inspect as group_setup, warehouse_ready
 
                 assignment = _try(lambda: group_setup(ws, client, saved, access))
                 report.add(
@@ -399,6 +399,18 @@ def _delegated(report, client, study, catalog, ws=None):
                     f"Have a workspace admin review eval access {study} --connect-group. "
                     "An account group or a model grant alone cannot establish workspace access.",
                 )
+                if assignment and assignment["assigned"]:
+                    report.add(
+                        "study", "Dedicated group can use the evaluation warehouse",
+                        _try(lambda: warehouse_ready(ws, assignment["groupName"])),
+                        "Review the kit's warehouse permissions before registration. Keep user grants separate.",
+                    )
+            if state in {"attention", "blocked", "released", "cleaning"} and access.get("studyId") == study and access.get("revision") == saved["revision_num"]:
+                report.add(
+                    "study", "Reader access ready for another measurement", False,
+                    f"Check eval access {study}. Resolve any remaining cleanup before using a fresh study for another measurement.",
+                )
+                return services
             report.add(
                 "study",
                 "Registered pair for this revision",

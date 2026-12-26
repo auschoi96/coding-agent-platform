@@ -16,6 +16,20 @@ _CHANGED = "The study, workspace assignment or dedicated group changed. Review r
 _UNKNOWN = "Could not verify the assignment. Check eval access with --connect-group before continuing."
 
 
+def warehouse_ready(ws, name):
+    """The workspace assignment alone does not give a reader its SQL entitlement."""
+    warehouse, = [wh for wh in ws.warehouses.list() if wh.name == "cap-evals"]
+    if warehouse.name != "cap-evals" or not warehouse.id:
+        raise CliError(_CHANGED)
+    acl = ws.warehouses.get_permissions(warehouse_id=warehouse.id).access_control_list
+    matches = [row for row in acl if row.group_name == name]
+    if len(matches) != 1 or matches[0].service_principal_name or matches[0].user_name:
+        return False
+    rights = matches[0].all_permissions
+    return bool(rights and len(rights) == 1 and not rights[0].inherited and not rights[0].inherited_from_object
+                and rights[0].permission_level.value == "CAN_USE")
+
+
 def assigned(ws, group_id, name):
     """Never replace an assignment, including an existing administrator role."""
     page = ws.api_client.do("GET", _ASSIGNMENTS)
