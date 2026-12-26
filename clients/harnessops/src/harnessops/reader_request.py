@@ -75,9 +75,9 @@ def _plan(args, client, registration, sid, fields, expiry):
         ):
             raise CliError(_CHANGED)
         current, modeled, protected, minutes = fields
-        return build_reader_plan(
+        result = build_reader_plan(
             ws,
-            registration,
+            {key: value for key, value in registration.items() if key != "protectedGrading"},
             sid,
             current,
             modeled,
@@ -86,6 +86,25 @@ def _plan(args, client, registration, sid, fields, expiry):
             expires_at=expiry,
             now=int(time.time()),
         )
+        if registration.get("protectedGrading") is True:
+            profile, report = result
+            if len(protected) != 1:
+                raise CliError("Select one managed reference table for protected scoring.")
+            info = ws.tables.get(full_name=protected[0])
+            columns = {column.name: column.type_text.lower() for column in info.columns or () if column.type_text}
+            if (
+                info.full_name != protected[0] or not info.table_id or not info.table_type or not info.data_source_format
+                or info.table_type.value != "MANAGED" or info.data_source_format.value != "DELTA"
+                or len(info.columns or ()) != 4
+                or columns != {"question_id": "string", "answer": "string", "unit": "string", "prec": "int"}
+            ):
+                raise CliError("Use a managed Delta reference with question_id, answer, unit (strings) and prec (integer).")
+            profile["grading"] = {"table_id": info.table_id}
+            report["graderAccess"] = (
+                "After approval the controller adds only missing parent usage and SELECT on this one table to cap-eval. "
+                "Neither reader receives it. Cleanup removes the added access."
+            )
+        return result
 
 
 def _private_copy(sid, body):
@@ -123,6 +142,13 @@ def _scope(client, study, access):
         or access.get("revision") != study.get("revision_num")
         or access.get("studyId") != sid
     ):
+        raise CliError(_CHANGED)
+    rows = (study.get("claims_matrix") or {}).get("rows", [])
+    if any("protected_answer" in row for row in rows):
+        if not all("protected_answer" in row for row in rows) or access.get("protectedGrading") is not True:
+            raise CliError(_CHANGED)
+        registration = {**registration, "protectedGrading": True}
+    elif access.get("protectedGrading") is not None:
         raise CliError(_CHANGED)
     return sid, path, registration
 

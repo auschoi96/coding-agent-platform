@@ -269,8 +269,55 @@ export interface StudyClaimsMatrixRow {
   required_metrics?: string[];
   /** Reviewer context for a case that depends on a published rule. Never part of the trial brief. */
   lookup?: StudyLookup;
+  /** Public question contract. Reference values and the location of the key stay with the operator. */
+  protected_answer?: ProtectedAnswer;
+  question_digest?: string;
   report_only_metrics: string[];
   proof_status?: StudyTaskProofStatus | null;
+}
+
+export interface ProtectedAnswer {
+  question_id: string;
+  answer_type: 'integer' | 'number' | 'string';
+  decimals: number;
+  source_digest: string;
+}
+
+export function validProtectedAnswer(value: unknown): value is ProtectedAnswer {
+  return (
+    isPlainObject(value) &&
+    Object.keys(value).length === 4 &&
+    typeof value.question_id === 'string' &&
+    STUDY_TASK_SLUG_RE.test(value.question_id) &&
+    typeof value.source_digest === 'string' &&
+    /^[a-f0-9]{64}$/.test(value.source_digest) &&
+    typeof value.decimals === 'number' &&
+    Number.isInteger(value.decimals) &&
+    (value.answer_type === 'number'
+      ? value.decimals >= 0 && value.decimals <= 12
+      : (value.answer_type === 'integer' || value.answer_type === 'string') && value.decimals === 0)
+  );
+}
+
+/** Unmarked data comparisons keep their existing proof and consistency requirements. */
+export function protectedQuestions(matrix: StudyClaimsMatrix | null | undefined): boolean {
+  const rows = matrix?.rows;
+  return (
+    !!rows?.length &&
+    rows.length >= 7 &&
+    rows.length <= 25 &&
+    rows.every(
+      (r) =>
+        validProtectedAnswer(r.protected_answer) &&
+        !r.lookup &&
+        r.origin === 'uploaded' &&
+        r.required_metrics?.length === 1 &&
+        r.required_metrics[0] === 'answer_correct' &&
+        r.report_only_metrics?.length === 0 &&
+        r.gating_reward_rule === 'answer_correct == 1'
+    ) &&
+    new Set(rows.map((r) => r.protected_answer!.question_id)).size === rows.length
+  );
 }
 
 export interface StudyLookup {
@@ -678,6 +725,7 @@ export function isSafeObservedName(value: string): boolean {
 }
 
 export interface StudyReadoutRun {
+  integrityReview?: true;
   observedSetup?: StudyObservedSetup;
   originalReference?: true;
   /** An earlier matched run is unavailable or no longer eligible. */

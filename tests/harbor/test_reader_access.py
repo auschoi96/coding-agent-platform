@@ -93,12 +93,18 @@ def test_approved_profile_is_closed_and_bound_to_study_workspace_and_scope():
 
     assert parse(profile) == profile
     left, right = profile["readers"]
+    grading = {"table_id": "c77c6e7c-16ef-4e79-b45b-518eb50f90af"}
+    assert parse(profile | {"grading": grading})["grading"] == grading
     temporary = {"label": "alternate", "tables": ["temporary.sales.test"], "domain": "tools", "temporary_group_id": "51"}
     assert parse(profile | {"readers": [temporary, right]})
     for overrides in [
         {"workspace_id": "234"}, {"study_id": "different"}, {"suite": "envs/qa/suites/example.yaml"}, {"minutes": True},
         {"minutes": 241}, {"expires_at": int(time.time()) + 1200}, {"model": "openai/other.cap_gateway.coding_astra"},
         {"protected": []}, {"protected": ["left.sales.private"]}, {"protected": ["kit.cap_evals.private"]},
+        {"grading": {"table_id": "00000000-0000-0000-0000-000000000000"}},
+        {"grading": {"table_id": "unknown"}}, {"grading": {**grading, "answer": "forbidden"}},
+        {"grading": grading, "protected": ["private.sales.test", "private.sales.other"]},
+        {"grading": grading, "readers": [temporary, right]},
         {"readers": [left, left]}, {"readers": [left, right | {"application_id": LEFT}]},
         {"readers": [left, right | {"tables": ["left.sales.another"]}]},
         {"readers": [left | {"label": "cap-orders-current"}, right]},

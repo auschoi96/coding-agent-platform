@@ -11,6 +11,7 @@ import {
   STUDY_ID_RE,
   STUDY_TASK_SLUG_RE,
   studyTaskDraftMetrics,
+  type StudyClaimsMatrixRow,
   type StudySpecRevision,
 } from '../../shared/study-types';
 import { checkPlainYamlProblems, parseJsonStrict, parsePlainKitYaml } from '../input-edits';
@@ -20,6 +21,7 @@ import { MAX_TASK_FILES, normalizeUploadedTaskFiles } from '../tasks-staging';
 import verifierFiles from './study-task-verifier.json';
 import observationVerifier from './study-observation-verifier.json';
 import { hasUnobservableCheck } from './observable-checks';
+import { questionInstruction, questionMetadata } from './question-contract';
 import { checkLookupDraft, LookupDraftError, lookupNotice, lookupMetadata, lookupPlanError } from './study-lookup';
 
 const MAX_DRAFT_BYTES = 96 * 1024;
@@ -43,6 +45,75 @@ export const studyTaskDraftSchema = {
 };
 
 export type StudioTaskDraft = z.infer<z.ZodObject<typeof studyTaskDraftSchema>>;
+
+// A reviewed public question is data. Never execute a solution, grader or
+// package from the source folder. The structural proof uses synthetic answers.
+// The protected equality check runs inside the trusted Job before publication.
+export function questionDraft(task: StudyClaimsMatrixRow): StudioTaskDraft {
+  const q = task.protected_answer;
+  if (!q) throw new Error('A protected question contract is required.');
+  const { question_id: id, answer_type: kind } = q;
+  const value = kind === 'string' ? 'example' : kind === 'integer' ? 42 : 12.5;
+  const submit = (answer: unknown) =>
+    "#!/bin/bash\nset -eu\ncat > answer.json <<'ANSWER'\n" + JSON.stringify({ question_id: id, answer }) + '\nANSWER\n';
+  return {
+    instruction: questionInstruction(task.prompt_goal, q),
+    starterFiles: [{ path: 'query.py', content: QUESTION_QUERY }],
+    solution: submit(value),
+    weakSolution: submit(null),
+    tests: [
+      'import json',
+      'import unittest',
+      'from pathlib import Path',
+      '',
+      'class Submission(unittest.TestCase):',
+      '    def test_answer(self):',
+      '        raw = Path("answer.json")',
+      '        self.assertTrue(raw.is_file() and not raw.is_symlink())',
+      '        self.assertLessEqual(raw.stat().st_size, 4096)',
+      '        data = json.loads(raw.read_text(encoding="utf-8"))',
+      '        self.assertEqual(set(data), {"question_id", "answer"})',
+      '        self.assertEqual(data["question_id"], ' + JSON.stringify(id) + ')',
+      '        answer = data["answer"]',
+      kind === 'string'
+        ? '        self.assertTrue(type(answer) is str and answer.strip())'
+        : kind === 'integer'
+          ? '        self.assertIs(type(answer), int)'
+          : '        self.assertIn(type(answer), (int, float))',
+      '',
+    ].join('\n'),
+    metricTests: [{ name: 'answer_correct', tests: ['checks.test_task.Submission.test_answer'] }],
+  };
+}
+
+const QUESTION_QUERY = `"""Run one read-only query under this Sandbox's assigned reader."""
+import json
+import re
+import sys
+from pathlib import Path
+from databricks.sdk import WorkspaceClient
+from databricks.sdk.service.sql import ExecuteStatementRequestOnWaitTimeout
+
+def query(statement):
+    if not re.match(r"(?i)^(select|with)\\b", statement.strip()) or ";" in statement:
+        raise ValueError("Use one SELECT query.")
+    scope = json.loads(Path("/tmp/studio-source.json").read_text())
+    result = WorkspaceClient().statement_execution.execute_statement(
+        warehouse_id=scope["warehouse"], catalog=scope["catalog"],
+        statement=statement, row_limit=100, wait_timeout="45s",
+        on_wait_timeout=ExecuteStatementRequestOnWaitTimeout.CANCEL,
+    )
+    if not result.status or result.status.state.value != "SUCCEEDED":
+        raise ValueError("Check the query, catalog and column names.")
+    return {"columns": [column.name for column in result.manifest.schema.columns],
+            "rows": result.result.data_array or [], "truncated": bool(result.manifest.truncated)}
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(query(sys.argv[1])))
+    except Exception:
+        sys.exit("Query unavailable. Check the SELECT statement and assigned scope.")
+`;
 
 export function correctMapping(
   original: StudioTaskDraft,
@@ -209,8 +280,8 @@ export function compileStudyTaskFiles(
   raw: unknown,
   denylist: readonly string[] = []
 ): StudyTaskFilesProposal {
-  const draft = z.strictObject(studyTaskDraftSchema).parse(raw);
   const { task, metrics, optionalBuildPackage: pkg } = taskPlanContext(study, taskSlug);
+  const draft = z.strictObject(studyTaskDraftSchema).parse(task.protected_answer ? questionDraft(task) : raw);
   const issue = lookupPlanError(
     study.purpose_brief,
     study.claims_matrix!.rows,
@@ -303,6 +374,7 @@ export function compileStudyTaskFiles(
         'tags = ["study-plan", "synthetic"]',
         'source_kind = "study-plan"',
         ...(task.lookup ? lookupMetadata(task.lookup) : []),
+        ...(task.protected_answer ? questionMetadata(task.protected_answer) : []),
         'license = "MIT"',
         '',
         '[verifier]',

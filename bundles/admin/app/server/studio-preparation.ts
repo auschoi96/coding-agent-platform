@@ -4,7 +4,13 @@ import { editableCaseFile, sameStudioTask } from '../shared/studio-operations';
 import type { StudioFailureCategory, StudioTaskReference } from '../shared/studio-operations';
 import { legacyStudioTaskRepo, studioTaskRepo } from '../shared/studio-task-repo';
 import type { DraftStudioTask } from './assistant/routes';
-import { taskPlanContext, validateReusableDraft, TaskHookError, unobservableDraft } from './assistant/study-task-files';
+import {
+  compileStudyTaskFiles,
+  taskPlanContext,
+  validateReusableDraft,
+  TaskHookError,
+  unobservableDraft,
+} from './assistant/study-task-files';
 import { proposeObservationCopy } from './assistant/study-observation-copy';
 import { STUDY_CONFIG_VOLUME_SUBPATH } from '../shared/study-types';
 import { createDefaultReadDenylistObo, type ReadDenylistObo } from './studies';
@@ -407,6 +413,11 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
 
       let failed = false;
       const selection = command.taskSlugs ?? [];
+      const fixedQuestions = study.claims_matrix?.rows.some((row) => row.protected_answer);
+      const restrictions = fixedQuestions
+        ? await readDenylist(req, `/Volumes/${env.catalog}/${STUDY_CONFIG_VOLUME_SUBPATH}`)
+        : [];
+      if (fixedQuestions && !Array.isArray(restrictions)) throw new Error('Could not screen the public questions.');
       const budget = { repairs: command.batch?.maxRepairs ?? selection.length };
       const hash = sha256Hex(study.study_id);
       const repo = studioTaskRepo(study.study_id, hash);
@@ -442,7 +453,11 @@ export function studioPreparation(asUser: AsUser, env: KitEnv, deps: Dependencie
           continue;
         }
         await emit({ phase: 'preparing', taskSlug });
-        const result = replacement ? { draft: replacement } : await draftWhenAvailable(deps, context, taskSlug, budget);
+        const result = fixedQuestions
+          ? { draft: compileStudyTaskFiles(study, taskSlug, null, restrictions) }
+          : replacement
+            ? { draft: replacement }
+            : await draftWhenAvailable(deps, context, taskSlug, budget);
         signal.throwIfAborted();
         if ('category' in result) {
           const { category } = result;

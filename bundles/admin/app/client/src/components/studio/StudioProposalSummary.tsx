@@ -247,11 +247,17 @@ function criteria(
 function cases(matrix: StudyClaimsMatrix, change: (matrix: StudyClaimsMatrix) => void) {
   return matrix.rows.map((row, i) => (
     <div key={row.task_slug}>
-      {field(`Task ${i + 1} · ${row.work_type.replaceAll('_', ' ')}`, row.prompt_goal, (prompt_goal) =>
-        change({
-          ...matrix,
-          rows: matrix.rows.map((scenario, index) => (index === i ? { ...scenario, prompt_goal } : scenario)),
-        })
+      {row.protected_answer ? (
+        <p>
+          Original question {i + 1} · {row.prompt_goal}
+        </p>
+      ) : (
+        field(`Task ${i + 1} · ${row.work_type.replaceAll('_', ' ')}`, row.prompt_goal, (prompt_goal) =>
+          change({
+            ...matrix,
+            rows: matrix.rows.map((scenario, index) => (index === i ? { ...scenario, prompt_goal } : scenario)),
+          })
+        )
       )}
     </div>
   ));

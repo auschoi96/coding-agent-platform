@@ -7,6 +7,7 @@ import { ENV_NAME_RE, parseJsonStrict } from './input-edits';
 import { PLAIN_CATALOG_RE, type ApiCall } from './install-record';
 import { readerModelEnabled } from './assistant/studio-discovery';
 import { VolumeReadError } from './volume-stream';
+import { protectedQuestions } from '../shared/study-types';
 
 // Approvers and cap-eval can READ the policy and lease journal. Neither can
 // change them. A separate create-only OBO file records the human decision.
@@ -52,6 +53,7 @@ const enrollment = z.strictObject({
   minutes: z.int().min(15).max(240),
   readers: z.tuple([side, side]),
   protected: tables,
+  grading: z.strictObject({ table_id: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/) }).optional(),
 });
 const grants = z.array(z.enum(['warehouse', 'catalog', 'schema', 'model'])).max(4);
 const progress = z.strictObject({
@@ -61,7 +63,19 @@ const progress = z.strictObject({
   revision: z.int().positive(),
   state: z.enum(['preparing', 'checking', 'running', 'cleaning', 'released', 'attention', 'blocked']),
   issue: z
-    .enum(['reader', 'warehouse', 'model', 'tools', 'isolation', 'access', 'approval', 'cleanup', 'timeout', 'handoff'])
+    .enum([
+      'reader',
+      'warehouse',
+      'model',
+      'tools',
+      'isolation',
+      'access',
+      'grader',
+      'approval',
+      'cleanup',
+      'timeout',
+      'handoff',
+    ])
     .optional(),
   seconds: z.int().nonnegative().optional(),
   needed: z.tuple([grants, grants]).optional(),
@@ -96,6 +110,7 @@ export async function readerProfile(env: ReaderEnv, studyId: string, read: ReadR
     profile.warehouse_id !== env.warehouse ||
     left.tables.length + right.tables.length + profile.protected.length > 64 ||
     new Set(profile.protected).size !== profile.protected.length ||
+    (profile.grading && profile.protected.length !== 1) ||
     !profile.suite.startsWith('envs/' + env.target + '/suites/') ||
     !/^[a-z0-9][a-z0-9_-]{0,63}\.yaml$/.test(profile.suite.slice(('envs/' + env.target + '/suites/').length)) ||
     catalogs.size !== 2 ||
@@ -197,6 +212,8 @@ export async function reviewReaders(
       }
     }
     const { profile, pair } = await readerProfile(env, study.study_id, read);
+    if (!!profile.grading !== protectedQuestions(study.claims_matrix))
+      return { ...ref, state: 'changed', issue: 'grader' };
     const suite = study.claims_matrix?.suite_name ?? 'envs/' + env.target + '/suites/' + study.study_id + '.yaml';
     const model =
       study.purpose_brief.execution.harness === 'codex'
@@ -216,6 +233,7 @@ export async function reviewReaders(
     const details = {
       ...ref,
       pair,
+      ...(profile.grading && { protectedGrading: true as const }),
       plan,
       suite: profile.suite,
       readers: profile.readers.map(describe) as [ReaderSide, ReaderSide],
@@ -266,6 +284,7 @@ export async function reviewReaders(
         ...ref,
         state: 'missing',
         modelPolicy,
+        ...(protectedQuestions(study.claims_matrix) && { protectedGrading: true }),
         registration: { workspace: env.workspaceId, warehouse: env.warehouse, model, suite },
       };
     }

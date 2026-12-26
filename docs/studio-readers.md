@@ -1,6 +1,6 @@
 # Compare data representations with separate readers
 
-Use full confirmation for this comparison. The shorter first readout does not cover separate readers.
+Use full confirmation for an existing comparison. For a public question set with a separate managed reference, use the protected first readout described below.
 Use this option to ask whether the same agent answers the same business questions more accurately
 with a modeled representation of the same underlying data. Keep the model, tools, budget, reporting
 date, population, currency, reference answers and pass rules fixed. Review any question only one
@@ -25,6 +25,29 @@ question when describing coverage.
    and the final cleanup status. A failed access check is a setup failure. The study must have evidence
    for both readers before it can report a comparison. A second measurement requires a new approval
    on a new study. Your first result and installed benchmark stay in place.
+
+## Compare an existing public question set
+
+Start a new conversation with `harnessops --profile team studio --questions /Workspace/Users/me/project/eval`. Describe what the team needs to decide. Studio proposes the business measure, shows the selected work and asks you to review it before saving. It uses the existing reader registration, proof, installation and launch controls.
+
+The public folder needs a `suites/value.yaml` manifest and `tasks/<name>/task.toml` and `instruction.md` for each original. The reader accepts a bounded plain subset of the version 0.1.0 value suite format with one lowercase task name per list item. The task name, folder and question ID must agree. The task file identifies the pattern, type and decimal precision. An instruction separates the public question under `# Question` from the output contract under `## Answer`. Keep reference solutions and answer values out of the public sources. Studio reads only the manifest, task metadata and public instructions.
+
+The default sample takes one original question per pattern in sorted order, then repeats the rotation up to seven questions. Use `--question-limit` to choose 7–25. Selection happens before scoring. Public questions and their scoring identities stay together. To change the wording, start from the revised source. Controls, alternative phrasings and missing-fact questions need separate treatment. Do not count them as additional original questions. Use the same reporting snapshot, units, population and rounding convention on both sides. If the facts differ or the task is only answerable on one side, stop and review the source with the data owner.
+
+In the private reader review, identify one managed Delta table with exactly these columns.
+
+| Column | Type | Meaning |
+|---|---|---|
+| `question_id` | STRING | One unique ID for each selected original |
+| `answer` | STRING | Independent expected value as text |
+| `unit` | STRING | Stated business unit |
+| `prec` | INT | Decimal places, zero for text or integers |
+
+Register only dedicated existing readers for this path. Review the table and its identity in the private operator prompt. An ordinary registration cannot authorize private grading. The operator needs authority over the objects. The controller needs permission to add and revoke the agreed privileges. Never give either reader the reference. The approved runner receives only missing parent usage and SELECT on that table for the measurement. The controller records the changes and checks revocation after the run. An uncertain removal requires administrator review.
+
+Preparation compiles the public contracts without model calls. The initial proof uses synthetic positive, wrong-type and empty submissions. Each question supplies two scored negatives. Seven questions can meet the minimum of 13 negatives with zero false passes. At launch the runner verifies the actual reference version and independent controls before spending on trials. Both readers receive the same read-only tools and query helper with only their own catalog. Protected grading compares the submitted scalar to that same version, using exact integers, trimmed case-sensitive strings or half a unit of the last requested decimal place. An answer must pass both the submission checks and the protected comparison. Missing or changed references block publication.
+
+The protected first readout defaults to a single attempt per original question per setup. Ask for two attempts to observe repeatability. It omits the paid consistency test and cannot promote a baseline. A correct value alone cannot establish correct reasoning, data parity, production savings or successful handling of missing facts.
 
 ## Prepare an existing pair from terminal Studio
 

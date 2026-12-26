@@ -53,6 +53,7 @@ const diagnosis = {
   tools: 'The required read-only Ontology tools could not be verified.',
   isolation: 'Studio could not verify that each reader sees only its assigned data.',
   access: 'The required data access could not be verified.',
+  grader: 'Studio could not verify the protected reference. Check its version, approved table and question IDs.',
   approval: 'The approval is missing or no longer valid for this measurement.',
   cleanup: 'Removal of temporary access has not been verified.',
   timeout: 'The time limit was reached. Verify cleanup before continuing.',
@@ -200,6 +201,12 @@ function Scope({ profile }: { profile: Profile }) {
       </p>
       <div>
         <h4 className="font-semibold">Studio adds only missing permissions</h4>
+        {profile.protectedGrading && (
+          <p>
+            The evaluation runner also needs temporary catalog and schema usage and SELECT on the one registered answer
+            table. Neither reader receives those permissions. Studio verifies cleanup after the measurement.
+          </p>
+        )}
         <ul className="list-disc pl-5">
           {READER_PERMISSIONS.map((permission) => (
             <li key={permission}>{permission}</li>
@@ -334,8 +341,14 @@ function Seal({ study, disabled, onSeal, profile }: Props & { profile: Profile }
         profile={profile}
         action={() => onSeal?.(plan, check.suiteDigest)}
       >
-        Seal comparison plan
+        {profile.protectedGrading ? 'Lock first readout' : 'Seal comparison plan'}
       </LockButton>
+      {profile.protectedGrading && (
+        <p>
+          Studio checks the submission format with synthetic controls and matches answers privately in the measurement.
+          It skips paid consistency trials. This readout cannot authorize promotion.
+        </p>
+      )}
     </div>
   );
 }
@@ -492,7 +505,12 @@ function ReaderPanel(props: Props) {
       const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-CAP-Request': '1', 'X-Requested-With': 'fetch' },
-        body: JSON.stringify({ revision: study.revision_num, pair: available.pair, approve: true }),
+        body: JSON.stringify({
+          revision: study.revision_num,
+          pair: available.pair,
+          approve: true,
+          protectedGrading: available.protectedGrading,
+        }),
         signal: controller.signal,
       });
       if (!response.ok) {

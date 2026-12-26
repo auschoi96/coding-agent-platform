@@ -6,6 +6,7 @@ import {
   readerModelEnabled,
 } from '@app/server/assistant/studio-discovery';
 import { lookupMetadata, lookupNotice } from '@app/server/assistant/study-lookup';
+import { questionDigest, questionInstruction, questionMetadata } from '@app/server/assistant/question-contract';
 import { compileStudyDesign } from '@app/server/assistant/study-design';
 import { getStudyTemplateAsset } from '@app/server/assistant/study-templates';
 import { compileMetricTemplatesToTaskArtifacts, validateMetricTemplate } from '@app/server/metric-template';
@@ -309,6 +310,42 @@ describe('current Studio inventory', () => {
       ])
         await expect(verifyInstalledLookups(changed, manual, false, catalog)).rejects.toThrow();
     }
+  });
+  it('compares the installed public contract and exact brief against the saved question before sealing', async () => {
+    const q = { question_id: 'closing', answer_type: 'number' as const, decimals: 2, source_digest: 'a'.repeat(64) };
+    const prompt = 'What was the closing amount?';
+    const row = {
+      claim_id: 'C1',
+      task_slug: example,
+      origin: 'uploaded' as const,
+      work_type: 'report',
+      claims_covered: ['C1'],
+      prompt_goal: prompt,
+      gating_reward_rule: 'answer_correct == 1',
+      required_metrics: ['answer_correct'],
+      report_only_metrics: [],
+      protected_answer: q,
+      question_digest: questionDigest(prompt, q),
+    };
+    const matrix = { suite_name: 'envs/prod/suites/clients.yaml', rows: [row] };
+    const make = (lines = questionMetadata(q), instruction = questionInstruction(prompt, q)) =>
+      fixture({
+        [suiteRoot + 'clients.yaml']: yaml(example),
+        [taskRoot + example + '/task.toml']:
+          '[task]\nname = "examples/' + example + '"\n[metadata]\n' + lines.join('\n') + '\n',
+        [taskRoot + example + '/instruction.md']: instruction,
+      }).deps;
+    await verifyInstalledLookups(make(), matrix, true);
+    for (const changed of [
+      make([], prompt),
+      make(undefined, 'Different question'),
+      make(questionMetadata({ ...q, question_id: 'opening' })),
+      make(questionMetadata({ ...q, answer_type: 'integer' })),
+      make(questionMetadata({ ...q, decimals: 3 })),
+      make(questionMetadata({ ...q, source_digest: 'b'.repeat(64) })),
+      make([...questionMetadata(q), 'studio_answer_id = "duplicate"']),
+    ])
+      await expect(verifyInstalledLookups(changed, matrix, true)).rejects.toThrow(/question/);
   });
   it('matches the reviewed rule to the installed task and rejects stale or contradictory lookups', async () => {
     const lookup = {

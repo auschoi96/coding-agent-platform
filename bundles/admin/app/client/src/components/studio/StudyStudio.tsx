@@ -91,6 +91,7 @@ import { incompleteLaunch, useStudySubmission } from '@/lib/study-submission';
 import { GuidedSetup } from './GuidedSetup';
 import { SavedDraftActions, SavedReadiness } from './SavedReadiness';
 import { ReaderAccess } from './ReaderAccess';
+import { protectedQuestions } from '../../../../shared/study-types';
 import { assessStudioReadiness, studioExecution, type StudioReadiness } from '../../../../shared/studio-readiness';
 import { codexDefaults } from '../../../../shared/studio-provision';
 import { criteriaRevision } from '@/lib/studio-criteria';
@@ -1338,6 +1339,7 @@ function StudioContent({
       ? current
       : null;
   const dataStudy = current?.purpose_brief?.execution?.kind === 'data';
+  const publicQuestions = dataStudy && protectedQuestions(current?.claims_matrix);
   const waitingForRun = measurement?.scope === measurementScope ? measurement.runId : undefined;
   // Pass the exact confirmed run so that later cancellation can supersede
   // its receipt even when the reader controller never starts.
@@ -1370,7 +1372,16 @@ function StudioContent({
         setActiveStep(5);
         setMode('manual');
       }}
-      onSeal={current.status === 'card_locked' ? (plan, digest) => void handleSealStudy(plan, digest) : undefined}
+      onSeal={
+        current.status === 'card_locked'
+          ? (plan, digest) =>
+              void handleSealStudy(
+                plan,
+                digest,
+                current.claims_matrix?.rows.some((row) => row.protected_answer) ? 'pilot' : undefined
+              )
+          : undefined
+      }
     />
   );
   const runPanels = current && (
@@ -1484,14 +1495,15 @@ function StudioContent({
           : null;
       const criteriaOnly = draft && !draft.claims_matrix?.rows.length;
       function savedActions(eligible: boolean, readiness?: StudioReadiness) {
-        const canPrepare = eligible && current?.purpose_brief?.execution?.kind !== 'data';
+        const canPrepare = eligible && (!dataStudy || publicQuestions);
         const pending = visibleChat && preparation?.key === activeCalKey ? preparation : undefined;
-        if (guidedSetup && dataStudy) return readerAccess;
+        if (guidedSetup && dataStudy && !publicQuestions) return readerAccess;
         if (guidedSetup)
           return (
             <SetupView key={readinessKey} visible={visibleChat}>
               <AgentSetup
                 study={guidedSetup}
+                readerReview={publicQuestions ? readerAccess : undefined}
                 suggestedPlan={readiness?.suggestedPlan}
                 inventory={readiness?.inventory}
                 canPrepare={canPrepare}
@@ -1907,7 +1919,19 @@ function StudioContent({
           {current?.value_card_digest && runStep < 8 && (
             <BusinessOutcome outcome={current.value_card?.business_outcome} />
           )}
-          {guidedSetup && dataStudy && readerAccess}
+          {guidedSetup &&
+            dataStudy &&
+            (publicQuestions ? (
+              <AgentSetup
+                key={activeCalKey}
+                study={guidedSetup}
+                disabled={!inChat || busy || hasUnsavedEdits || !!proposalReview.conflict}
+                readerReview={readerAccess}
+                onSeal={(plan, digest) => void handleSealStudy(plan, digest, 'pilot')}
+              />
+            ) : (
+              readerAccess
+            ))}
           {guidedSetup && !dataStudy && (
             <GuidedSetup
               key={JSON.stringify([kit?.user, activeCalKey])}

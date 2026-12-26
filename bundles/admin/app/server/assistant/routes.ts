@@ -89,6 +89,7 @@ import { redactSecrets, wrapUntrustedData } from './hooks';
 import { readReviewedSuite, suiteReference } from '../studio-suites';
 import type { StudioSuiteReference } from '../../shared/studio-suites';
 import { parseStudyDocument, buildStudyDocumentPrompt } from './study-document';
+import { questionSet, questionContext, type QuestionSet } from './public-questions';
 import { discoverStudioAssets } from './studio-discovery';
 import { selectedExampleContext, selectedExamples } from './studio-examples';
 import { readOntologyService } from './studio-ontology';
@@ -165,6 +166,7 @@ export interface ValidatedChatRequest {
   expectedLastMessageId?: string;
   expectedHistoryVersion?: string;
   studySuite?: StudioSuiteReference;
+  studyQuestions?: QuestionSet;
   studyExampleIds?: string[];
   studyDraft?: unknown;
   studyDocument?: ReturnType<typeof parseStudyDocument>;
@@ -343,6 +345,16 @@ export function validateChatRequest(
 
   let studyDocument: ValidatedChatRequest['studyDocument'];
   const context = pageCtx.value?.studio;
+  const questions = questionSet.optional().safeParse(raw.studyQuestions);
+  if (
+    !questions.success ||
+    (questions.data &&
+      (context !== 'new' ||
+        raw.studySuite !== undefined ||
+        raw.studyExampleIds !== undefined ||
+        raw.studyTaskSlug !== undefined))
+  )
+    return { ok: false, error: 'Use a reviewed set of public questions in a new data comparison.' };
   const { expectedLastMessageId, expectedHistoryVersion } = raw;
   if (
     (expectedLastMessageId !== undefined &&
@@ -407,6 +419,7 @@ export function validateChatRequest(
       ...(expectedHistoryVersion !== undefined && { expectedHistoryVersion }),
       ...(studyDocument ? { studyDocument } : {}),
       ...(studySuite && { studySuite }),
+      ...(questions.data && { studyQuestions: questions.data }),
       ...(studyExampleIds.length ? { studyExampleIds } : {}),
       ...(raw.studyDraft !== undefined ? { studyDraft: raw.studyDraft } : {}),
       ...(studyTaskSlug ? { studyTaskSlug } : {}),
@@ -1207,7 +1220,9 @@ export function registerAssistantRoutes(
       let userPrompt = validated.value.message;
       const exampleIds = validated.value.studyExampleIds ?? [];
       const selectedSuite = validated.value.studySuite;
-      const attached = Boolean(validated.value.studyDocument || exampleIds.length || selectedSuite);
+      const attached = Boolean(
+        validated.value.studyDocument || validated.value.studyQuestions || exampleIds.length || selectedSuite
+      );
       const slug = validated.value.studyTaskSlug;
       let taskDraft: StudyToolDeps['taskDraft'];
       if (slug && studio && studio !== 'new') {
@@ -1254,6 +1269,7 @@ export function registerAssistantRoutes(
           return;
         }
         try {
+          if (validated.value.studyQuestions) userPrompt += questionContext(validated.value.studyQuestions, terms);
           if (validated.value.studyDocument)
             userPrompt +=
               '\n\n' + buildStudyDocumentPrompt(validated.value.studyDocument, terms, Boolean(selectedSuite));
@@ -1409,7 +1425,11 @@ export function registerAssistantRoutes(
         studio,
         attachedDocument: attached,
         ...(studio === 'new' && { selectedExampleIds: exampleIds }),
-        ...(studio && { published: inventory.published, customerMessage: validated.value.message }),
+        ...(studio && {
+          published: inventory.published,
+          customerMessage: validated.value.message,
+          studyQuestions: validated.value.studyQuestions,
+        }),
         visibleDraft: draftContext,
         taskDraft,
         onStudyTaskProposal: (proposal) => {

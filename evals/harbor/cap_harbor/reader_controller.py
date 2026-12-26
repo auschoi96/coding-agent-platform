@@ -24,7 +24,7 @@ from databricks.sdk.service import jobs
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from cap_harbor import reader_policy as policy
+from cap_harbor import grader_access, reader_policy as policy
 from cap_harbor.reader_grants import WorkspaceAccess, model_group
 from cap_harbor.reader_policy import ReaderError, Request, require
 
@@ -186,7 +186,11 @@ class Controller:
             self._status(req, lease, "cleaning")
         finally:
             try:
-                access.release()
+                try:
+                    if lease.get("protected_grading"):
+                        grader_access.release(self.w, self.args.eval_id, lease, access.persist)
+                finally:
+                    access.release()
             except Exception:
                 self._status(req, lease, "attention", "cleanup")
                 raise ReaderError("cleanup") from None
@@ -213,15 +217,25 @@ class Controller:
         if any(spec.get("application_id") in active for spec in profile["readers"]):
             policy.write(self.w, req.status, req.status_record("blocked", issue="reader"))
             return
+        grading = "grading" in profile
+        if grading and self.args.eval_id in active:
+            policy.write(self.w, req.status, req.status_record("blocked", issue="grader"))
+            return
         now = int(time.time())
         lease = {"request": asdict(req), "started": now, "expires": now + profile["minutes"] * 60, "warehouse": self.args.warehouse,
                  "workspace": profile["workspace_id"], "model": profile["model"], "items": []}
+        if grading:
+            lease["protected_grading"] = True
         policy.write(self.w, f"{self.root}/pending/{req.run}.json", lease)
         try:
             policy.write(self.w, req.status, req.status_record("preparing"))
             self._prepare(req, profile)
             policy.arm_watch(self.w, req.catalog)
-            self._access(req, lease).provision(profile)
+            access = self._access(req, lease)
+            access.provision(profile)
+            if grading:
+                require(not _terminal(self.w, req.run) and time.time() < lease["expires"], "timeout")
+                grader_access.acquire(self.w, profile, self.args.eval_id, lease, access.persist)
             # A cancelled or changed study cannot receive a late activation.
             same, checked = _authorize(self.w, self.args, run_id)
             self._prepare(same, checked)
@@ -233,6 +247,8 @@ class Controller:
             policy.write(self.w, req.activation, {"version": 1, "run": run_id, "pair": req.pair, "lock": req.lock,
                                                   "expires": lease["expires"], "readers": ids})
             active.update(ids)
+            if grading:
+                active.add(self.args.eval_id)
         except Exception as exc:
             issue = exc.issue if isinstance(exc, ReaderError) else "access"
             self.finish(req, lease, issue)
@@ -283,6 +299,8 @@ class Controller:
                     self.finish(req, lease, "handoff")
                 else:
                     active.update(item["app"] for item in lease["items"])
+                    if lease.get("protected_grading"):
+                        active.add(self.args.eval_id)
                     if "running" in signals:
                         self._access(req, lease).persist()
                         self._status(req, lease, "running")

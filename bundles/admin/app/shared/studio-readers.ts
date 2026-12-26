@@ -30,6 +30,7 @@ export interface ReaderReview {
     | 'attention'
     | 'blocked';
   pair?: string;
+  protectedGrading?: true;
   readers?: [ReaderSide, ReaderSide];
   plan?: StudyArmsPlan;
   suite?: string;
@@ -48,6 +49,7 @@ export interface ReaderReview {
     | 'model'
     | 'tools'
     | 'isolation'
+    | 'grader'
     | 'access'
     | 'approval'
     | 'cleanup'

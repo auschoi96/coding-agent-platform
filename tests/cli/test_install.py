@@ -740,6 +740,16 @@ def test_only_uninstalled_remainder_with_matching_scoring_and_proofs(install_cli
     assert report["nextStep"] == "draft"
     assert [t["taskSlug"] for t in report["tasks"]] == ["south"]
     assert report["changeId"] != CHANGE
+    north = next(row for row in service.study["claims_matrix"]["rows"] if row["task_slug"] == "north")
+    north.update(protected_answer={"question_id": "original"}, question_digest=NEW)
+    task = service.installed["north"]
+    for stale in (None, OLD):
+        task["studioQuestionDigest"] = stale
+        with pytest.raises(CliError):
+            invoke("draft")
+    task["studioQuestionDigest"] = NEW
+    assert invoke()["nextStep"] == "draft"
+    del north["protected_answer"], north["question_digest"], task["studioQuestionDigest"]
     for k, value in (("oraclePassed", False), ("nopFailed", False), ("studioMetricsDigest", OLD)):
         task = service.installed["north"]
         saved = task[k]

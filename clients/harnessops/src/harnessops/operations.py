@@ -367,6 +367,18 @@ def prepare(args, client):
         raise CliError(
             "Continue the interrupted cases first using --case, then select new cases."
         )
+    if any("protected_answer" in row for row in study["claims_matrix"]["rows"]):
+        if not all("protected_answer" in row for row in study["claims_matrix"]["rows"]) or retries:
+            raise CliError("Verify the original question selection. No drafting was started.")
+        pause = review(
+            args, "Prepare the reviewed questions without model calls",
+            {**_approval(study), "cases": names,
+             "proof": "Verify submission format with synthetic controls. During measurement the private grader verifies each answer against the pinned reference."},
+            "prepare " + str(len(names)) + " cases",
+        )
+        if pause:
+            return pause
+        return _send(client, study, {"kind": "prepare", "taskSlugs": names}, previous)
     batch = {
         "criteriaDigest": study["value_card_digest"],
         "maxDrafts": len(names),

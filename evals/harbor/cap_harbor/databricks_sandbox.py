@@ -758,6 +758,15 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             await self._upload_environment_dir_after_start()
             if native and not agent:
                 return
+            if native and native.reader_pair and (source := os.environ.get("CAP_STUDIO_SOURCE")):
+                if not re.fullmatch(r'\{"catalog":"[a-z][a-z0-9_]{0,127}","warehouse":"[a-f0-9]{16}"\}', source):
+                    raise SandboxBuildFailedError("Invalid Studio reader scope")
+                check, _, _ = await self._raw(
+                    "python3 -c 'from databricks.sdk import WorkspaceClient' >/dev/null 2>&1"
+                    f" && (umask 077; set -C; printf '%s\\n' {shlex.quote(source)} > /tmp/studio-source.json)"
+                )
+                if check != 0:
+                    raise SandboxBuildFailedError("Studio reader SQL runtime unavailable")
             if not native:
                 await self._install_mcp_replay()
             await self._install_claude_settings()

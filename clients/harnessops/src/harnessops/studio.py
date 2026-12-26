@@ -86,6 +86,9 @@ def _attachments(parser, prefix=""):
 def register(studio_parser):
     studio_parser.epilog = "Start with a goal in ordinary language. Use /help inside Studio for local controls."
     target = studio_parser.add_mutually_exclusive_group()
+    studio_parser.add_argument("--questions", action=_Single, metavar="WORKSPACE_FOLDER",
+                               help="Use an existing public question set in a matched data comparison")
+    studio_parser.add_argument("--question-limit",type=int,metavar="N",help="Original questions to sample before scoring (default 7)")
     target.add_argument("--study-id", type=_id, action=_Single, help="Request this ID for a new study")
     target.add_argument(
         "--suite", type=_id, action=_Single, help="Discuss a current installed benchmark by name"
@@ -276,6 +279,11 @@ def _review_turn(args, payload):
     if "studySuite" in payload:
         suite = payload["studySuite"]
         info["installedBenchmark"] = {"name": suite["suiteName"], "version": suite["versionDigest"]}
+    if "studyQuestions" in payload:
+        source=payload["studyQuestions"]
+        info["selectedQuestions"]=[q["prompt"] for q in source["questions"]]
+        info["eligibleQuestions"]=source["total"]
+        info["scoring"]="Protected reference match only. Check the source, reporting period and comparability before confirmation."
     if "studyDocument" in payload:
         info["reviewedDocument"] = payload["studyDocument"]["name"]
     if "studyExampleIds" in payload:
@@ -295,6 +303,7 @@ class _Interview:
     conversation: Conversation | None = None
     document: dict | None = None
     suite: dict | None = None
+    questions: dict | None = None
     draft: Draft | None = None
     previous: Draft | None = None
 
@@ -351,6 +360,8 @@ class _Interview:
             payload["sessionId"] = self.conversation.session_id
         if self.suite:
             payload["studySuite"] = self.suite
+        if self.questions and not self.study:
+            payload["studyQuestions"]=self.questions
         selected = _select_examples(self.examples, message)
         if self.step > 7 and selected:
             raise CliError("Use examples during design, before the run lock.")
@@ -566,6 +577,12 @@ class _Interview:
 def studio(args, client) -> dict:
     filename = args.file
     examples = args.example_id
+    if getattr(args,"question_limit",None) is not None and not getattr(args,"questions",None):
+        raise CliError("Choose a public question set with --questions first.",code=2)
+    if getattr(args,"questions",None) and (args.resume_id or args.suite or examples):
+        raise CliError("Start a new comparison with the public question set and an optional brief.",code=2)
+    if getattr(args,"question_limit",None) is not None and not 7 <= args.question_limit <= 25:
+        raise CliError("Choose 7 to 25 originals. Each supplies two negative controls and at least 13 are needed.",code=2)
     if args.resume_id:
         if args.study_id or args.suite:
             raise CliError("Use resume ID on its own to return to an existing study.", code=2)
@@ -583,7 +600,7 @@ def studio(args, client) -> dict:
             raise CliError("Attachments are available during design only.", code=2)
     elif not studio_enabled(client):
         raise CliError(DISABLED)
-    elif not interactive(args):
+    elif not interactive(args) and not getattr(args,"questions",None):
         return review(
             args,
             _PAID,
@@ -600,6 +617,25 @@ def studio(args, client) -> dict:
         session.suite = suite_reference(client, args.suite)
         _say(f"Installed benchmark · {args.suite} · version {session.suite['versionDigest']}")
         _say("Discuss this version and its metrics. The benchmark stays unchanged.")
+    if getattr(args,"questions",None):
+        from contextlib import closing
+        from .questions import load_questions
+        from .transport import _WorkspaceAdapter, _workspace, _human, _sdk_call
+
+        if interactive(args) and "protected_questions" not in client.features:
+            raise CliError("Update Studio to support a protected question set.")
+        with _sdk_call(), closing(_WorkspaceAdapter()) as adapter:
+            ws=_workspace(args.profile,adapter)
+            if ws.config.host!=client.workspace_url or str(ws.get_workspace_id())!=client.workspace_id or _human(ws)!=client.user:
+                raise CliError("Check your selected workspace and identity.")
+            session.questions=load_questions(ws,args.questions,args.question_limit if args.question_limit is not None else 7)
+        if not 7 <= len(session.questions["questions"]) <= 25:
+            raise CliError("Studio needs 7 to 25 eligible original questions to verify the grader before measuring. No model call was sent.")
+        if not interactive(args):
+            return {"state":"review","selected":len(session.questions["questions"]),"eligible":session.questions["total"],
+                    "gradingAvailable":"protected_questions" in client.features,
+                    "next":"Review the public questions in interactive Studio. No answers were read and nothing was sent to a model."}
+        _say(f"Selected {len(session.questions['questions'])} of {session.questions['total']} original questions before scoring. Review the wording before sending.")
     if filename is not None:
         session.document = read_document(filename)
         decision = _attach(args, session.document)

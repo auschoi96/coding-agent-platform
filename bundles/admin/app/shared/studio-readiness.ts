@@ -1,5 +1,6 @@
 import {
   matchesRequiredRule,
+  protectedQuestions,
   studyTaskDraftMetrics,
   validateByoRuntimeIntake,
   validateByoRuntimePin,
@@ -165,7 +166,18 @@ function executionFor(study: StudyScope, preparing: boolean): StudioExecution {
 // to launch a run or a restriction on manual benchmarks.
 export function offlineBlocker(study: StudyScope): string | null {
   const { kind, verification } = executionFor(study, true);
-  if (kind === 'data') return DATA_COMPARISON_BLOCKER;
+  if (kind === 'data') {
+    if (
+      protectedQuestions(study.claims_matrix) &&
+      study.purpose_brief?.execution?.verification === 'live_workspace' &&
+      study.metrics?.length === 1 &&
+      study.metrics[0].source === 'tests' &&
+      study.metrics[0].name === 'answer_correct' &&
+      study.metrics[0].kind === 'gating'
+    )
+      return null;
+    return DATA_COMPARISON_BLOCKER;
+  }
   if (verification === 'clean_install')
     return 'The offline tests cannot install dependencies or follow customer setup commands on a clean machine.';
   if (verification === 'live_workspace')
@@ -196,7 +208,7 @@ export function assessStudioReadiness(
   const blocker = offlineBlocker(study);
   const reasons: string[] = [];
   if (blocker && !readersAssigned) reasons.push(blocker);
-  if (readersAssigned && inventory.readers?.state === 'available')
+  if (readersAssigned && inventory.readers?.state === 'available' && !protectedQuestions(study.claims_matrix))
     reasons.push('Reader assignment found. Review the benchmark and access before measurement.');
   if (!taskCount) reasons.push('There are no cases to verify yet.');
   // Only the installed suite listing can identify the exact remaining batch.

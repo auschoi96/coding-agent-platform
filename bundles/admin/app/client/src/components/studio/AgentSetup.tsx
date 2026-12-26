@@ -46,6 +46,7 @@ import { RecoverDrafts } from './RecoverDrafts';
 
 interface Props {
   study: StudySpecRevision;
+  readerReview?: React.ReactNode;
   disabled: boolean;
   canPrepare?: boolean;
   suggestedPlan?: StudyArmsPlan;
@@ -69,6 +70,7 @@ export function AgentSetup(props: Props) {
   const state = check.state;
   const matrix = study.claims_matrix!;
   if (listing.loading && !listing.data) return <p role="status">Checking the saved benchmark…</p>;
+  if (!listing.error && check.state === 'ready' && props.readerReview !== undefined) return <>{props.readerReview}</>;
   if (!listing.error && listing.data && check.state === 'ready')
     return (
       <Configuration
@@ -660,8 +662,13 @@ function Preparation({
     outstanding,
     retries,
   ]);
+  const boundQuestions = study.claims_matrix?.rows.some((r) => r.protected_answer);
   const offerBatch =
-    !proofRequested && study.status === 'card_locked' && !!study.value_card_digest && outstanding.length > 0;
+    !boundQuestions &&
+    !proofRequested &&
+    study.status === 'card_locked' &&
+    !!study.value_card_digest &&
+    outstanding.length > 0;
   const inBackground = offerBatch && !refreshNames && background?.scope === batchScope;
   const batchCases =
     inBackground && !background.retry ? outstanding.filter((name) => !retries.includes(name)) : outstanding;
@@ -957,8 +964,10 @@ function Preparation({
           {!inBackground && (
             <p>
               I’ll prepare and save {remaining.length} {remaining.length === 1 ? 'test' : 'tests'} in your workspace.
-              Drafting uses model credits. Keep this tab open to continue between cases. You can review each case before
-              verification.
+              {boundQuestions
+                ? 'Studio builds the answer checks from the reviewed questions without model calls. Reference matching runs privately during measurement.'
+                : 'Drafting uses model credits.'}{' '}
+              Keep this tab open to continue between cases. You can review each case before verification.
             </p>
           )}
           {offerBatch && (

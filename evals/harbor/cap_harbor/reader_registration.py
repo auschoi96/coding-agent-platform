@@ -348,6 +348,14 @@ def _study(spark, args, packet, owner):
             and row["study_lock_digest"] in (None, "")
             and policy.decode(row["claims_matrix_json"])["suite_name"] == profile["suite"])
     execution = policy.decode(row["purpose_brief_json"])["execution"]
+    matrix = policy.decode(row["claims_matrix_json"])
+    if "grading" in profile or any("protected_answer" in task for task in matrix.get("rows", [])):
+        from cap_harbor.study_receipts import protected_questions
+
+        # The operator reviews a draft. The server writes the mode only at seal.
+        require("grading" in profile and "measurement_mode" not in matrix and
+                all("application_id" in reader for reader in profile["readers"])
+                and protected_questions({**matrix, "measurement_mode": "pilot"}), "grader")
     codex = execution["harness"] == "codex"
     expected = f"openai/{args.catalog}.cap_gateway.coding_astra" if codex else f"anthropic/{args.catalog}.cap_gateway.coding_default"
     require(execution["kind"] == "data" and execution["verification"] == "live_workspace"
@@ -457,6 +465,29 @@ def _authorize(w, spark, args, binding, packet, delivery):
     require(binding.creator in (args.ci_id, owner))
     require(profile["expires_at"] <= committed / 1000 + 86400, "timeout")
     identities = _operator(w, args, workspace, owner, user_id)
+    if "grading" in profile:
+        # No implicit access based on a supplied table name or a reader's rights.
+        # Only an operator who can delegate this particular resource may enroll it.
+        protected = profile["protected"][0]
+        table = w.tables.get(full_name=protected)
+        require(table.full_name == protected and table.table_id == profile["grading"]["table_id"]
+                and table.table_type.value == "MANAGED" and table.data_source_format.value == "DELTA"
+                and {c.name: c.type_text.lower() for c in table.columns} ==
+                {"question_id": "string", "answer": "string", "unit": "string", "prec": "int"}, "grader")
+        store_owner = w.metastores.summary().owner
+        # Workspace administration alone is not authority over another
+        # owner's table. Do not infer delegation from a built-in group name.
+        administrator = False
+        if store_owner == "account users":
+            account = w.api_client.do("GET", "/api/2.0/account/scim/v2/Users/" + user_id)
+            administrator = (account.get("id") == user_id and account.get("userName") == owner
+                             and account.get("active") is True
+                             and any(role.get("value") == "account_admin" for role in account.get("roles", [])))
+        if store_owner != owner and not administrator:
+            chain = [("catalog", protected.split(".")[0]), ("schema", protected.rsplit(".", 1)[0]), ("table", protected)]
+            for kind, name in chain:
+                info = w.catalogs.get(name) if kind == "catalog" else w.schemas.get(name) if kind == "schema" else table
+                require(info.owner == owner or "MANAGE" in grants._uc(w, kind, name, owner, effective=True), "grader")
     codex = _study(spark, args, packet, owner)
     _runner(w, args, codex)
     role = _model_group(w, args, profile["model"])

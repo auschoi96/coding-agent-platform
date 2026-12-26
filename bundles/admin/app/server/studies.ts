@@ -31,6 +31,7 @@ import { studioDispatchIds } from './studio-proof';
 import { legacyStudioTaskRepo, studioTaskRepo } from '../shared/studio-task-repo';
 import { lookupPlanError, lookupSpec } from './assistant/study-lookup';
 import { assertCurrentInstallation, verifyInstalledLookups } from './assistant/studio-discovery';
+import { questionDigest } from './assistant/question-contract';
 import { sameStudioTask } from '../shared/studio-operations';
 import { parseStudioExecution, studioSetupError } from '../shared/studio-readiness';
 import { studyResultsResponseV1 } from '../shared/study-results';
@@ -72,6 +73,8 @@ import {
   validateByoRuntimePin,
   validateStudyCardInput,
   primaryCasesMatch,
+  validProtectedAnswer,
+  protectedQuestions,
   validRequiredMetrics,
   type StudyArmsPlan,
   type StudyByoConfigStageResult,
@@ -603,6 +606,19 @@ function initialWorkflowDesign(raw: unknown, subject: StudySubjectInput, studyId
   const matrix = validateClaimsMatrix(raw.claims_matrix, claimIds, metrics.value);
   assertOutcomeCases(card.value, matrix);
   if (
+    protectedQuestions(matrix) &&
+    (brief.execution?.kind !== 'data' ||
+      brief.execution.verification !== 'live_workspace' ||
+      !card.value.business_outcome ||
+      card.value.business_outcome.primary_cases.length !== matrix.rows.length ||
+      ![1, 2].includes(card.value.planned_attempts ?? 0))
+  ) {
+    throw new StudyRefused(
+      'Review the complete selected questions on the same two data sources with one or two attempts.',
+      400
+    );
+  }
+  if (
     matrix.suite_name ||
     matrix.rows.some(
       (r) => r.proof_status || !claimIds.has(r.claim_id) || r.claims_covered.some((c) => !claimIds.has(c))
@@ -678,6 +694,14 @@ export function validateClaimsMatrix(
       );
     }
     const lookup = lookupSpec.optional().safeParse(item.lookup);
+    if (item.protected_answer !== undefined && !validProtectedAnswer(item.protected_answer))
+      throw new StudyRefused('Invalid public question ID, answer type, precision or source version.', 400);
+    const question = item.protected_answer ? questionDigest(promptGoal, item.protected_answer) : undefined;
+    if (item.question_digest !== question)
+      throw new StudyRefused(
+        'The original question or scoring contract changed. Reopen the source and review a new selection.',
+        400
+      );
     if (item.lookup !== undefined && origin !== 'uploaded') {
       throw new StudyRefused(
         'Lookup cases need the saved-plan generator. Use examples as context and create the lookup cases from a reviewed brief without attaching sessions.'
@@ -738,6 +762,10 @@ export function validateClaimsMatrix(
       gating_reward_rule: gatingRule,
       ...(required !== undefined ? { required_metrics: [...required] } : {}),
       ...(lookup.data && { lookup: lookup.data }),
+      ...(item.protected_answer && {
+        protected_answer: item.protected_answer,
+        question_digest: question,
+      }),
       report_only_metrics: reportOnly,
       ...(isPlainObject(item.proof_status)
         ? {
@@ -765,6 +793,18 @@ export function validateClaimsMatrix(
   }
 
   const suiteName = typeof raw.suite_name === 'string' && raw.suite_name.trim() ? raw.suite_name.trim() : null;
+  if (
+    rows.some((r) => r.protected_answer) &&
+    (!protectedQuestions({ rows }) ||
+      catalog?.length !== 1 ||
+      catalog[0].name !== 'answer_correct' ||
+      catalog[0].kind !== 'gating' ||
+      catalog[0].source !== 'tests')
+  )
+    throw new StudyRefused(
+      'Every selected question needs the same independent answer check and a distinct original ID.',
+      400
+    );
   return { ...(suiteName ? { suite_name: suiteName } : {}), rows };
 }
 
@@ -1545,6 +1585,7 @@ export async function readVerifiedStudyResults(
     lockDigest: study_lock_digest,
     cardDigest: value_card_digest,
     ...(claims_matrix.measurement_mode === 'pilot' && { pilotSuite: claims_matrix.sealed_suite_digest ?? '' }),
+    ...(protectedQuestions(claims_matrix) && { protectedGrading: true }),
     armsPlan: arms_plan,
     reportPair: arms_plan.report_pair,
     baselineOnly: arms_plan.baseline_only,
@@ -2015,7 +2056,8 @@ export function registerStudyRoutes(
     if (!approving) return review;
     if (
       !isPlainObject(req.body) ||
-      Object.keys(req.body).length !== 3 ||
+      Object.keys(req.body).length !== (review.protectedGrading ? 4 : 3) ||
+      req.body.protectedGrading !== review.protectedGrading ||
       req.body.approve !== true ||
       req.body.revision !== study.revision_num ||
       !review.pair ||
@@ -2447,6 +2489,17 @@ export function registerStudyRoutes(
         } else if (body.metrics !== undefined && claimsMatrix?.rows.some((row) => row.required_metrics !== undefined)) {
           claimsMatrix = validateClaimsMatrix(claimsMatrix, undefined, metrics ?? []);
         }
+        if (
+          protectedQuestions(latest.claims_matrix) &&
+          (canonicalJsonStringify(latest.claims_matrix?.rows) !== canonicalJsonStringify(claimsMatrix?.rows) ||
+            purposeBrief?.execution?.kind !== 'data' ||
+            !valueCard?.business_outcome ||
+            valueCard.business_outcome.primary_cases.length !== claimsMatrix?.rows.length)
+        )
+          throw new StudyRefused(
+            'Keep the selected questions and the matched sources. Start a new selection to change the benchmark.',
+            409
+          );
         assertOutcomeCases(valueCard, claimsMatrix);
         preserveReusedWork(latest, claimsMatrix, metrics, valueCard, env.target);
         const armsPlan =
@@ -2724,11 +2777,22 @@ export function registerStudyRoutes(
             );
           }
         }
+        if (
+          protectedQuestions(claimsMatrix) &&
+          (latest.purpose_brief?.execution?.kind !== 'data' ||
+            body.measurement_mode !== 'pilot' ||
+            !armsPlan.arms[0]?.reader_pair ||
+            canonicalJsonStringify(latest.claims_matrix?.rows) !== canonicalJsonStringify(claimsMatrix.rows))
+        )
+          throw new StudyRefused(
+            'Use the registered pair and lock a first readout of the same reviewed questions.',
+            400
+          );
         if (body.measurement_mode !== undefined) {
           if (
             body.measurement_mode !== 'pilot' ||
             !pilotEligible(latest.value_card, armsPlan, claimsMatrix) ||
-            latest.purpose_brief?.execution?.kind === 'data' ||
+            (latest.purpose_brief?.execution?.kind === 'data') !== protectedQuestions(claimsMatrix) ||
             !claimsMatrix.sealed_suite_digest ||
             claimsMatrix.sealed_suite_digest !== body.expected_suite_digest ||
             body.expected_revision !== latest.revision_num

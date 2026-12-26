@@ -41,7 +41,7 @@ Choose one starting command. Each new message can incur model charges. Studio sh
 
 Describe the work in your own words. For example, “Can our purchasing team use these orders to restock stores?” Studio proposes the decision, what counts as one work item, a measure of acceptable orders, the original cases that count, a critical condition to protect and the evidence still needed. Review those items alongside the individual checks. If you have an absolute acceptance target, state it directly. A target is optional.
 
-New designs default to two attempts per case. A saved plan or an explicit request can specify a different count. For a first readout, keep the original questions separate from controls, paraphrases and retries. Confirm that each primary case represents one work item before locking the criteria.
+New designs default to two attempts per case. A protected question set starts with one per setup. A saved plan or an explicit request can specify a different count. For a first readout, keep the original questions separate from controls, paraphrases and retries. Confirm that each primary case represents one work item before locking the criteria.
 
 With complete graded attempts on the sealed cases, Studio reports the fraction that met every required check for each primary item, weighted equally across items. For a matched pair it also reports the percentage point difference and how many items improved, regressed or tied. Diagnostic cases remain subject to their checks. A target applies to the observed rate on the selected cases and cannot authorize rollout. A first measurement alone cannot establish improvement.
 
@@ -115,7 +115,7 @@ The browser offers **Lock first readout** for eligible plans. The grader still h
 reference, reject negative controls, and satisfy the false-pass bound. Access and integrity checks
 still apply. Review the paid measurement separately. A first readout skips the paid consistency run.
 It describes these specific cases, gives limited evidence of repeatability and cannot promote a
-baseline. Distinct readers require full confirmation. A spending reservation can differ from the
+baseline. Distinct readers require full confirmation unless using the protected question workflow. A spending reservation can differ from the
 invoice. Job compute, Sandboxes, shared SQL and app usage may have separate charges.
 
 For example, 14 cases with two attempts on two setups use 56 measurement trials. Full confirmation
@@ -125,7 +125,7 @@ before drawing conclusions about other work.
 
 ## Full confirmation
 
-For a comparison of current and modeled data, run `eval access STUDY_ID` first. If no pair is registered,
+For a comparison of current and modeled data, run `eval access STUDY_ID` first. For a new comparison with public questions and a managed private key, see [protected scoring](studio-readers.md#compare-an-existing-public-question-set). That path seals a first readout and skips `calibrate`. If no pair is registered,
 use `/readers` in terminal Studio or `eval access STUDY_ID --prepare-readers` for a private review.
 The [operator registration guide](studio-readers.md#prepare-an-existing-pair-from-terminal-studio)
 explains who may submit it through `--register-readers`. Keep identities and protected reference names

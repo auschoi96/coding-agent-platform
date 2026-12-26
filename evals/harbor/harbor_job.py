@@ -1002,6 +1002,13 @@ def preflight_mcp_cassettes(
     return verified
 
 
+def synthetic_contract_control(a, labels):
+    """Only an unscored, single-task format control can run without a reference."""
+    return bool(a.task_path and not (a.suite or a.dataset or a.results_table or a.arms or labels)
+                and a.agent in ("oracle", "nop") and a.attempts == 1 and a.n_concurrent == 1
+                and a.shipped_components == "none" and not a.rerun_excluded)
+
+
 def stage_canaries(
     code_dir: Path,
     *,
@@ -1009,6 +1016,7 @@ def stage_canaries(
     task_path: str | None = None,
     profile: dict | None = None,
     agent: str = "claude-code",
+    protected: bool = False,
 ) -> tuple[Path | None, str | None, str | None, dict[str, str]]:
     """Stage canary tasks into a private 0700 temp directory outside /tmp/harbor-jobs with a fresh per-run 32-hex secret.
 
@@ -1045,8 +1053,18 @@ def stage_canaries(
         name, _ = _task_name_and_category(src_dir)
         return dst, name, token_hex
 
+    def check_grade(task):
+        # A public contract alone cannot grade an answer. A standalone run
+        # of this installed suite would otherwise record format as accuracy.
+        config = task / "task.toml"
+        if config.is_file():
+            raw = config.read_text(encoding="utf-8")
+            if "studio_answer_" in raw and not protected:
+                raise ValueError("Use the sealed first readout with its approved readers and private reference.")
+
     if task_path:
         src = Path(task_path).resolve()
+        check_grade(src)
         is_canary, _ = _is_canary_task(src, profile, canaries_fn)
         if not is_canary:
             return None, suite, task_path, {}
@@ -1076,6 +1094,7 @@ def stage_canaries(
             p = (Path(code_dir) / entry["path"]).resolve()
             resolved_paths.append(p)
             if p.is_dir():
+                check_grade(p)
                 is_canary, _ = _is_canary_task(p, profile, canaries_fn)
                 if is_canary:
                     canary_indices.append(idx)
@@ -2253,7 +2272,9 @@ def bind_study_pilot(a, arms, labels: dict[str, str]) -> None:
 
     current = spec["pilot_setups"]["current"]
     effort = spec["arms_plan"].get("reasoning_effort")
-    if (labels["study_run_kind"] != "measurement" or any(arm.reader_pair for arm in arms)
+    questions = spec.get("protected_questions")
+    if (labels["study_run_kind"] != "measurement" or bool(questions) != any(arm.reader_pair for arm in arms)
+            or (questions and (len(arms) != 2 or not all(arm.reader_pair for arm in arms)))
             or a.suite != spec["suite_name"] or Path(a.code_dir).resolve() != pilot_receipt._CODE
             or a.dataset or a.task_path or a.include or a.skills or a.mcp_servers or a.subagents_dir
             or a.pre_registered_claim or a.measurement_group
@@ -2263,7 +2284,7 @@ def bind_study_pilot(a, arms, labels: dict[str, str]) -> None:
             or (effort and a.agent_kwarg != [f"reasoning_effort={effort}"])
             or receipts.pilot_setup_digest(json.loads(a.arms or "[]"), a.ontology_access) != spec["pilot_setup_digest"]):
         raise ValueError("Studio pilot requires the sealed measurement setup")
-    checksums = pilot_receipt._installed(a)
+    checksums = pilot_receipt._installed(a, questions=questions) if questions else pilot_receipt._installed(a)
     check = receipts.verify_study_digests(
         study_id=labels["study_id"], latest_spec=spec, observed_revision=labels["study_revision"],
         observed_value_card_digest=labels["value_card_digest"], observed_study_lock_digest=labels["study_lock_digest"],
@@ -2275,6 +2296,8 @@ def bind_study_pilot(a, arms, labels: dict[str, str]) -> None:
         raise ValueError("Studio pilot does not match the sealed study or installed cases")
     receipts.require_pilot_receipt(spark, F, table[1] + ".study_calibration_v1", spec)
     labels["study_measurement_mode"] = "pilot"
+    if questions:
+        a.protected_questions = questions
 
 
 def measurement_identity(arm: str, run_id: str, multi: bool, study_labels: dict[str, str]) -> dict[str, str]:
@@ -2342,6 +2365,7 @@ def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
 
     with reader_runtime.acquire(w, a, study_labels, arms) as identities:
         reader = _ReaderExecution(getattr(identities, "expires_at", None))
+        reader.grading = getattr(identities, "grading", None)
         if (not isinstance(identities, dict) or len(identities) != 2 or identities.keys() != {arm.name for arm in arms}
                 or any(not isinstance(entry, tuple) or len(entry) != 2
                        or any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in entry)
@@ -2376,6 +2400,16 @@ def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
                 reader.journals[name] = (journal, fd)
                 envs[name] = build_harbor_env(w.config.host.rstrip("/"), client_id, secret_file, a.code_dir)
                 envs[name][READER_LEASE_DIR] = str(journal.path)
+                if reader.grading:
+                    profile, _ = reader.grading
+                    side = profile["readers"][0 if name == "current" else 1]
+                    if side["application_id"] != client_id:
+                        raise ReaderError("reader")
+                    # Each subprocess receives only its own public catalog, never
+                    # the opposing catalog, the key, or the other side's scope.
+                    envs[name]["CAP_STUDIO_SOURCE"] = json.dumps({
+                        "catalog": side["tables"][0].split(".")[0], "warehouse": profile["warehouse_id"],
+                    }, separators=(",", ":"))
                 reader_ids[name] = hashlib.sha256(client_id.encode()).hexdigest()
             yield envs, reader_ids, reader
             reader.remaining()
@@ -2731,6 +2765,9 @@ def main(argv: list[str] | None = None) -> int:
         task_path=getattr(a, "task_path", None),
         profile=loaded_profile,
         agent=a.agent,
+        **({"protected": True} if (
+            (paired and getattr(a, "protected_questions", None)) or synthetic_contract_control(a, study_labels)
+        ) else {}),
     )
     plans: list[ArmPlan] = []
     in_flight_exc = False
@@ -2757,6 +2794,7 @@ def main(argv: list[str] | None = None) -> int:
             check_matching_settings(*plans)
         reader_ids = {}
         reader = None
+        grades = None
         with ExitStack() as auth:
             if paired:
                 envs, reader_ids, reader = auth.enter_context(
@@ -2837,6 +2875,12 @@ def main(argv: list[str] | None = None) -> int:
                     raise RuntimeError("STUDIO_ONTOLOGY_LOOKUP_UNVERIFIED")
             else:
                 outcomes = run_arms(plans, lambda plan: run_arm(plan, a, env, scrub_values, model_mismatches))
+            if paired and getattr(a, "protected_questions", None):
+                from cap_harbor.protected_submissions import grade_submissions
+
+                reader.remaining()
+                grades = grade_submissions(w, reader.grading, a.protected_questions, plans, lookup_targets)
+                reader.remaining()
         if canary_stage_dir is not None:
             shutil.rmtree(canary_stage_dir, ignore_errors=True)
         if paired and any(o.error or o.mismatches or o.returncode or o.resumed for o in outcomes.values()):
@@ -2906,6 +2950,10 @@ def main(argv: list[str] | None = None) -> int:
                 recorded = append(spark, a.results_table, rows, fresh=True)
                 print(f"{plan.prefix}recorded {recorded} of {len(rows)} trials in {a.results_table}")
             if paired:
+                if grades is not None:
+                    from cap_harbor.protected_submissions import apply_grades
+
+                    apply_grades(paired_rows, grades)
                 _publish_reader_pair(a, plans, paired_rows, local, spark)
         if failed:
             raise RuntimeError("; ".join(failed))

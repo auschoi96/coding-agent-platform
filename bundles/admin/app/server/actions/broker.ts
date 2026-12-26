@@ -98,6 +98,7 @@ import {
   type StudyEnvironmentSpec,
   type StudyMetricTemplateSpec,
   type StudyValueCard,
+  protectedQuestions,
 } from '../../shared/study-types';
 import {
   defaultStudioEnvironment,
@@ -2205,7 +2206,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
       !opts.evidence ||
       !claimsMatrix.sealed_suite_digest ||
       !pilotEligible(valueCard, armsPlan, claimsMatrix) ||
-      purpose?.execution?.kind === 'data' ||
+      (purpose?.execution?.kind === 'data') !== protectedQuestions(claimsMatrix) ||
       (opts.mode === 'eval' &&
         (!opts.evalParams || opts.evalParams.calibration_mode || opts.study_run_kind !== 'measurement')))
   )
