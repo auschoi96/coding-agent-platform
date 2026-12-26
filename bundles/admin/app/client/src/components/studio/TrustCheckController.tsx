@@ -55,7 +55,8 @@ function ScopedTrustCheck({
   onMeasurementStarted,
   catalog,
 }: TrustCheckControllerProps & { catalog?: string }) {
-  const studioOnce = useStudioOnce(guided);
+  const pilot = study.claims_matrix?.measurement_mode === 'pilot';
+  const studioOnce = useStudioOnce(guided || pilot);
   const workspaceUrl = useContext(KitContext)?.workspaceUrl;
   const activity = useStudyActivity(
     study,
@@ -80,7 +81,13 @@ function ScopedTrustCheck({
   const [stopped, setStopped] = useState(false);
   const followGuidedRun =
     state.kind === 'confirmed' && state.guided && state.launchKind === 'calibration' && !incompleteLaunch(state.result);
-  const recovered = activity.calibration?.status === 'succeeded' ? activity.calibration.runId : undefined;
+  const recovered = pilot
+    ? knownAnswerCompleted
+      ? activity.known?.runId
+      : undefined
+    : activity.calibration?.status === 'succeeded'
+      ? activity.calibration.runId
+      : undefined;
   const manualCalibration = state.kind === 'confirmed' && !state.guided && state.launchKind === 'calibration';
   const runId = manualCalibration
     ? undefined
@@ -177,10 +184,11 @@ function ScopedTrustCheck({
       notice
     );
   }
-  const expectedRun = guided ? (stopped ? runId : undefined) : recovered;
+  const expectedRun = guided || pilot ? (stopped ? runId : undefined) : recovered;
   if (expectedRun && loadState.kind === 'ready') {
     const latest = selectLatestMatchingCalibrationReceipt(study, loadState.calibrations);
-    if (latest?.gate_cal_run_id?.replace(/^job-/, '') !== expectedRun.replace(/^job-/, '')) {
+    const match = pilot ? String(latest?.known_answer_job_run_id) : latest?.gate_cal_run_id?.replace(/^job-/, '');
+    if (match !== expectedRun.replace(/^job-/, '')) {
       return (
         <ActivityNotice
           message="The matching check result hasn’t arrived yet. An earlier result cannot clear this run."
@@ -204,7 +212,7 @@ function ScopedTrustCheck({
       onLaunchKnownAnswer={launch.onLaunchKnownAnswer}
       workers={workers}
       onWorkersChange={setWorkers}
-      onLaunchCalibration={recovered ? undefined : launch.onLaunchCalibration}
+      onLaunchCalibration={pilot || recovered ? undefined : launch.onLaunchCalibration}
       onProceedStep9={onProceedStep9}
     />
   );
@@ -212,7 +220,7 @@ function ScopedTrustCheck({
   return (
     <div className="space-y-3" data-testid="trust-check-controller">
       {check}
-      {runId && !stopped && (guided || followGuidedRun) ? (
+      {runId && !stopped && (pilot || guided || followGuidedRun) ? (
         <CalibrationFollowUp
           runId={runId}
           study={study}
@@ -274,7 +282,10 @@ function CalibrationFollowUp({
   const latest = selectLatestMatchingCalibrationReceipt(study, receipts);
   // Jobs returns the raw run id. The gate writes job-{{job.run_id}} in bundles/evals/resources/jobs.yml.
   const jobId = runId.replace(/^job-/, '');
-  const matched = Boolean(jobId && latest?.gate_cal_run_id?.replace(/^job-/, '') === jobId);
+  const pilot = study.claims_matrix?.measurement_mode === 'pilot';
+  const matched = Boolean(
+    jobId && (pilot ? String(latest?.known_answer_job_run_id) : latest?.gate_cal_run_id?.replace(/^job-/, '')) === jobId
+  );
   const eligible =
     matched &&
     Boolean(latest?.calibration_id?.trim()) &&
@@ -323,7 +334,9 @@ function CalibrationFollowUp({
     <div className="space-y-2 text-sm" data-testid="trust-check-waiting">
       <p role="status">
         {watching
-          ? 'Waiting for the consistency result. I’ll check for up to 15 minutes and open measurement review if it passes.'
+          ? pilot
+            ? 'Checking the saved grader result before opening measurement review.'
+            : 'Waiting for the consistency result. I’ll check for up to 15 minutes and open measurement review if it passes.'
           : 'The matching result hasn’t arrived yet. Check again when the run finishes.'}
       </p>
       {loadState.kind === 'error' && (

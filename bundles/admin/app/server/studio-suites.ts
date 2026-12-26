@@ -386,6 +386,7 @@ async function addResults(
     FROM latest WHERE suite = :suite AND recency = 1 AND copies = 1 AND valid_trials > 0
       AND gated_at IS NOT NULL AND trim(run_id) <> ''
       AND coalesce(variant, '') NOT LIKE 'shakedown%'
+      AND labels['card.study_measurement_mode'] IS NULL
       AND ((NOT exists(map_keys(labels), k -> startswith(k, 'card.study_')))
         OR (coalesce(labels['card.study_id'],'') <> '' AND labels['card.study_run_kind'] = 'measurement'
           AND labels['card.study_evidence_status'] = 'eligible' AND labels['card.study_suite_digest'] = suite_digest))

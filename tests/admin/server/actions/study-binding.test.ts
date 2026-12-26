@@ -184,6 +184,7 @@ function makeSealedStudy(
 }
 
 interface CalReceiptFixture {
+  pilot?: (string | null)[];
   calibration_id: string;
   suite_digest: string;
   overall_trust_status: string;
@@ -326,6 +327,7 @@ function createStudyHarness(
           cal.suite_digest,
           cal.overall_trust_status,
           cal.recorded_at ?? '2026-12-13T12:00:00Z',
+          ...(cal.pilot?.map((value) => value ?? '') ?? []),
         ])
       );
     }
@@ -959,6 +961,96 @@ describe('Once-only Studio launches', () => {
     });
     return { putStudioClaim, saved };
   }
+
+  function pilotHarness() {
+    const installed = installedSuite();
+    const sealed = makeSealedStudy({ suite_name: installed.suite, attempts: 2, baselineOnly: true });
+    sealed.claims_matrix.measurement_mode = 'pilot';
+    sealed.claims_matrix.sealed_suite_digest = CAL_SUITE_DIGEST;
+    sealed.study_lock_digest = computeStudyLockDigest(sealed);
+    const { putStudioClaim } = storage();
+    const receipt = {
+      calibration_id: 'pilot-532',
+      suite_digest: CAL_SUITE_DIGEST,
+      overall_trust_status: 'warn',
+      pilot: ['532', '0.232', '1', '0', null, null, null, null],
+    };
+    const h = createStudyHarness({ getStudy: () => sealed, installed, putStudioClaim, getCalibration: () => receipt });
+    const known = { ...check, params: { ...check.params, suite: installed.suite } };
+    const run = {
+      ...measurement,
+      params: {
+        ...measurement.params,
+        suite: installed.suite,
+        arms: [],
+        attempts: 2,
+        study_suite_digest: CAL_SUITE_DIGEST,
+      },
+    };
+    return { ...h, known, run, sealed, receipt, putStudioClaim };
+  }
+  it('derives the pilot grader binding from the exact authenticated setup and ignores no human controls', async () => {
+    const h = pilotHarness();
+    const p = await h.callRoute(prepare, h.known);
+    expect(p.status, JSON.stringify(p.body.error)).toBe(200);
+    expect(h.runNowCalls).toHaveLength(0);
+    const result = await h.callRoute(confirm, { confirm_token: p.body.confirm_token, studio_once: true });
+    expect(result.status, JSON.stringify(result.body.error)).toBe(200);
+    const job = h.runNowCalls[0].job_parameters as Record<string, string>;
+    expect(JSON.parse(job.study_pilot)).toEqual({
+      study_id: h.sealed.study_id,
+      study_revision: h.sealed.revision_num,
+      study_lock_digest: h.sealed.study_lock_digest,
+      value_card_digest: h.sealed.value_card_digest,
+      study_suite_digest: CAL_SUITE_DIGEST,
+    });
+    expect(job).not.toHaveProperty('suite_digest');
+    expect(h.putStudioClaim).toHaveBeenCalledTimes(1);
+  });
+  it('measures directly after a real check while refusing repeated or forged control evidence', async () => {
+    const h = pilotHarness();
+    expect(
+      (await h.callRoute(prepare, { ...calibration, params: { ...calibration.params, suite: h.run.params.suite } }))
+        .status
+    ).not.toBe(200);
+    const ok = await h.callRoute(prepare, h.run);
+    expect(ok.status, JSON.stringify(ok.body.error)).toBe(200);
+    expect(ok.body.card).toMatchObject({ study_binding: { measurement_mode: 'pilot' } });
+    expect(h.runNowCalls).toHaveLength(0);
+    const result = await h.callRoute(confirm, {
+      confirm_token: ok.body.confirm_token,
+      studio_once: true,
+      acknowledge_unknown_cost: true,
+    });
+    expect(result.status, JSON.stringify(result.body.error)).toBe(200);
+    expect(h.runNowCalls).toHaveLength(1);
+    expect(h.runNowCalls[0].job_parameters).toMatchObject({ study_run_kind: 'measurement', attempts: '2' });
+  });
+  it.each(['run', 'empty', 'missing', 'substitution', 'upper', 'verdict'])(
+    'rechecks pilot evidence on confirmation (%s)',
+    async (field) => {
+      const h = pilotHarness();
+      const p = await h.callRoute(prepare, h.run);
+      expect(p.status, JSON.stringify(p.body.error)).toBe(200);
+      if (field === 'run') {
+        h.receipt.pilot[0] = '533';
+        h.receipt.calibration_id = 'pilot-533';
+      }
+      if (field === 'empty') h.receipt.pilot[3] = '1';
+      if (field === 'missing') h.receipt.pilot[1] = '';
+      if (field === 'substitution') h.receipt.pilot[4] = 'job-42';
+      if (field === 'upper') h.receipt.pilot[1] = '0.4';
+      if (field === 'verdict') h.receipt.overall_trust_status = 'pass';
+      const result = await h.callRoute(confirm, {
+        confirm_token: p.body.confirm_token,
+        studio_once: true,
+        acknowledge_unknown_cost: true,
+      });
+      expect(result.status).toBe(409);
+      expect(h.putStudioClaim).not.toHaveBeenCalled();
+      expect(h.runNowCalls).toHaveLength(0);
+    }
+  );
 
   describe.each([
     ['known-answer', check],

@@ -10,7 +10,7 @@ import {
   REPEATABILITY_NOTICE,
 } from '../shared/trust-check-actions';
 import { MAX_EVAL_CONCURRENT } from '../shared/action-types';
-import { selectLatestMatchingCalibrationReceipt } from '../shared/study-calibration';
+import { PILOT_LIMIT, selectLatestMatchingCalibrationReceipt } from '../shared/study-calibration';
 import { ActionRefused } from './actions/refusal';
 
 // This projection neither stages files nor prepares a signed confirmation. The
@@ -34,14 +34,30 @@ export function launchPreview(
     throw refuse('Only the consistency check accepts a worker count from 1 to ' + MAX_EVAL_CONCURRENT + '.');
   }
   const cases = new Set(study.claims_matrix?.rows.map((row) => row.task_slug)).size;
+  const pilot = study.claims_matrix?.measurement_mode === 'pilot';
+  if (pilot && kind === 'calibration')
+    throw refuse(
+      'This first readout uses a grader check. Choose a full study on a new draft to run consistency checks.'
+    );
   if (kind === 'measurement') {
     const ready = resolveStep9LaunchContext(study, calibrations, true, catalog);
     if (!ready.ok) throw refuse(ready.reason);
     return {
       kind,
       cases,
-      calibrationRun: selectLatestMatchingCalibrationReceipt(study, calibrations)?.gate_cal_run_id,
-      caution: ready.context.withWarning ? 'The latest calibration passed with a warning. Review the receipt.' : null,
+      ...(pilot
+        ? {
+            pilot: true,
+            knownAnswerRun: String(
+              selectLatestMatchingCalibrationReceipt(study, calibrations)?.known_answer_job_run_id
+            ),
+          }
+        : { calibrationRun: selectLatestMatchingCalibrationReceipt(study, calibrations)?.gate_cal_run_id }),
+      caution: pilot
+        ? PILOT_LIMIT
+        : ready.context.withWarning
+          ? 'The latest calibration passed with a warning. Review the receipt.'
+          : null,
       request: {
         action_name: 'launch_eval_run',
         params: buildStep9MeasurementRequest(ready.context),
@@ -50,7 +66,12 @@ export function launchPreview(
     };
   }
   if (kind === 'known_answer') {
-    return { kind, cases, request: { ...buildKnownAnswerPrepareRequest(study), studio_once: true } };
+    return {
+      kind,
+      cases,
+      ...(pilot && { pilot: true }),
+      request: { ...buildKnownAnswerPrepareRequest(study), studio_once: true },
+    };
   }
   if (kind !== 'calibration') throw refuse('Choose a known-answer check, calibration or measurement.');
   const needsFile = calibrationControl(study) === 'plan-only';

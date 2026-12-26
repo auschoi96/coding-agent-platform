@@ -142,6 +142,7 @@ export type CreateStudyPayload =
   | {
       study_id: string;
       reuse_from: StudyReuseFrom;
+      attempts?: 1 | 2;
       subject?: never;
       assistant_session_id?: never;
     };
@@ -151,6 +152,7 @@ export function createStudy(payload: CreateStudyPayload): Promise<StudyMutationR
     'reuse_from' in payload && payload.reuse_from
       ? {
           study_id: payload.study_id,
+          ...(payload.attempts !== undefined && { attempts: payload.attempts }),
           reuse_from: {
             study_id: payload.reuse_from.study_id,
             revision_num: payload.reuse_from.revision_num,
@@ -245,6 +247,7 @@ export function sealStudyLock(
   payload: {
     expected_revision?: number;
     expected_suite_digest: string;
+    measurement_mode?: 'pilot';
     metrics: StudyMetricTemplateSpec[];
     claims_matrix: StudyClaimsMatrix;
     environment: StudyEnvironmentSpec;

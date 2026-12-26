@@ -62,7 +62,7 @@ describe('terminal protocol', () => {
       user: 'user@example.org',
       workspaceId: '543',
       buildId: 'new-build',
-      features: ['studies', 'results', 'operations', 'launch', 'reader_registration'],
+      features: ['studies', 'results', 'operations', 'launch', 'reader_registration', 'study_pilot'],
     });
   });
 

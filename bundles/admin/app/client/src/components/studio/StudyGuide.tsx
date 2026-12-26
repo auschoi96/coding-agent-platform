@@ -22,7 +22,7 @@ export interface StudyGuideProps {
   onDismissReusedNotice?: () => void;
   onSelectStep?: (step: number) => void;
   onResumeStudy: (study: StudySpecRevision) => void;
-  onReuseStudy: (newStudyId: string, source: StudyReuseFrom) => Promise<boolean>;
+  onReuseStudy: (newStudyId: string, source: StudyReuseFrom, attempts?: 1 | 2) => Promise<boolean>;
 }
 
 export function StudyGuide({
@@ -47,6 +47,14 @@ export function StudyGuide({
   }>({ forKey: '', source: null, newId: '' });
   const reuseSource = reuseState.forKey === studyKey ? reuseState.source : null;
   const reuseNewId = reuseState.forKey === studyKey ? reuseState.newId : '';
+  const [shortCopy, setShortCopy] = useState(false);
+  const canShorten = Boolean(
+    reuseSource?.claims_matrix?.suite_name?.startsWith('envs/') &&
+      reuseSource?.arms_plan &&
+      reuseSource.arms_plan.attempts > 2 &&
+      !reuseSource.arms_plan.arms.some((arm) => arm.reader_pair) &&
+      reuseSource.value_card?.claims.every((c) => c.estimand === 'fixed_suite')
+  );
 
   const [pendingResumeConfirm, setPendingResumeConfirm] = useState<{
     forKey: string;
@@ -72,10 +80,14 @@ export function StudyGuide({
 
   const handleConfirmReuse = async () => {
     if (!reuseSource || !reuseValidation.ok) return;
-    const ok = await onReuseStudy(reuseNewId.trim(), {
+    const from = {
       study_id: reuseSource.study_id,
       revision_num: reuseSource.revision_num,
-    });
+    };
+    const ok =
+      canShorten && shortCopy
+        ? await onReuseStudy(reuseNewId.trim(), from, 2)
+        : await onReuseStudy(reuseNewId.trim(), from);
     if (ok) {
       setReuseState({ forKey: studyKey, source: null, newId: '' });
     }
@@ -213,6 +225,7 @@ export function StudyGuide({
                           disabled={busy}
                           onClick={() => {
                             setReuseState({ forKey: studyKey, source: s, newId: '' });
+                            setShortCopy(false);
                           }}
                         >
                           <Copy className="mr-1 size-3" aria-hidden="true" />
@@ -274,6 +287,18 @@ export function StudyGuide({
                   environment, and arms. Locks, proof, session, prior calibration, and result links are cleared. Review
                   pins and paths for the new release before saving or sealing.
                 </p>
+                {canShorten && (
+                  <label className="flex items-start gap-2 text-sm">
+                    <input
+                      type="checkbox"
+                      disabled={busy}
+                      checked={shortCopy}
+                      onChange={(e) => setShortCopy(e.target.checked)}
+                    />
+                    Use two attempts per setup in the new draft. Keep the questions and checks. You can choose a first
+                    readout when locking the plan.
+                  </label>
+                )}
                 {!reuseValidation.ok && reuseNewId.trim() !== '' && (
                   <Alert variant="destructive" data-testid="guide-reuse-errors">
                     <AlertTitle>Invalid new study ID</AlertTitle>

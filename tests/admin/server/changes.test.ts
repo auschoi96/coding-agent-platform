@@ -1253,6 +1253,27 @@ describe('bundles/admin/app/server/changes.ts unit test suite', () => {
               : undefined;
         };
 
+        it('keeps a descriptive first readout out of release approvals', async () => {
+          mockGateRow([
+            'improvement',
+            null,
+            '2026-12-03 19:00:00',
+            '[]',
+            'inconclusive',
+            null,
+            null,
+            null,
+            null,
+            null,
+            null,
+            'pilot',
+          ]);
+          const res = await approve('job-e9');
+          expect(res.status).toBe(409);
+          expect((res.body as { error: string }).error).toContain('first readout');
+          expect(inserted()).toHaveLength(0);
+        });
+
         it('blocks (409) when card.verdict = broken and card.broken_kinds contains hack, inserting nothing', async () => {
           mockGateRow([
             'regression',

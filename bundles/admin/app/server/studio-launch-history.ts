@@ -53,6 +53,7 @@ import {
   verifyStudyAccess,
 } from './studies';
 import { observedRounds } from './studio-rounds';
+import { pilotJobParameter } from '../shared/study-calibration';
 import { accessReport, ontologyAccessScope } from './studio-access';
 
 type Env = KitEnv & { warehouse: string };
@@ -590,6 +591,15 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       ...(refusedReservations.length ? { refusedReservations } : {}),
     },
     suite: claims_matrix.suite_name,
+    ...(claims_matrix.measurement_mode === 'pilot' && {
+      pilot: pilotJobParameter(
+        id,
+        study.revision_num,
+        value_card_digest,
+        study_lock_digest,
+        claims_matrix.sealed_suite_digest ?? ''
+      ),
+    }),
     cases: claims_matrix.rows.length,
     job: arms_plan.job_key,
     plan: arms_plan,
@@ -675,6 +685,8 @@ async function statusOf(
     });
     if (
       params.dry_run !== 'false' ||
+      (params.study_pilot || undefined) !== history.pilot ||
+      (history.pilot && (params.check_id || params.suite_digest || params.sandbox_check || params.diagnose_lookup)) ||
       hash !== action.hash ||
       (history.paired &&
         (params.arms ||
@@ -691,7 +703,8 @@ async function statusOf(
     params.study_lock_digest !== identity.studyLockDigest ||
     params.value_card_digest !== identity.valueCardDigest ||
     params.study_run_kind !== kind ||
-    ((history.paired || kind === 'calibration') && !matched) ||
+    ((history.paired || kind === 'calibration' || history.pilot) && !matched) ||
+    (history.pilot && kind === 'calibration') ||
     params.measurement_group
   )
     throw new Error('Different study');

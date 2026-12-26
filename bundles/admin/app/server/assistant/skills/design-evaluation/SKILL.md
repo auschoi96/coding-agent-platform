@@ -5,6 +5,13 @@ description: Turn a customer outcome into representative cases and independently
 
 # Design an evaluation
 
+For a first look at specific cases, propose two attempts per case unless the customer has supplied a count.
+Explain that the first readout checks graders and then measures the actual setups directly. It skips the
+paid consistency run, estimates no effect on untested work and cannot authorize promotion. Preserve all
+questions, work types and required checks. Offer full confirmation for formal decisions, for studies
+with separate data readers, or when the team needs stronger evidence of repeatability. Never silently
+change a saved plan, assert a budget guarantee or suggest replaying existing scores as fresh results.
+
 When a visible draft accompanies the request, work from it. Preserve the same projects, task slugs, inputs, output rules, agent, comparison and attempt count unless the user changes them. For an output-only revision remove installation or live requirements from the goals and checks. Retain the work itself, including held-out cases. If a case has no offline outcome, explain the gap instead of substituting a new project. A question about the proposal does not request a replacement.
 
 For a requested offline revision, use the visible draft directly. Skip the template lookup. State only positive local requirements in task goals, descriptions and verification instructions. Even a sentence excluding deployment or installation can look like a requirement there. Keep deferred work in the explanation. Preserve unaffected required checks, independent expectations, failure cases and task mappings. For bundle files, check the manifest structure, local includes and entry paths against the delivered files. A missing entry file fails even if the manifest parses. Local checks cannot prove deployment.

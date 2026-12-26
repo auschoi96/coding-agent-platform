@@ -771,6 +771,11 @@ def main() -> None:
                 params = {x.name: x.value if x.value is not None else x.default for x in run.job_parameters or []}
             except Exception as e:  # noqa: BLE001 - a run outside the Jobs' history (local, expired) keeps its trials, without a suite
                 print(run_id, f"no Job run parameters ({type(e).__name__})")
+        # A generic backfill has neither the sealed identity nor the ability to verify
+        # study receipts. It cannot safely regenerate a pilot or full study as plain trials.
+        if any(params.get(key) for key in ("study_id", "study_run_kind", "study_lock_digest", "study_suite_digest")):
+            print(run_id, "skipped: study trials must be published by their original verified Job")
+            continue
         # The rows come from the installed Harbor's models and error policy, so a run another Harbor version made would be graded by
         # rules it didn't run under (v0.26.0 grades a non-zero agent exit that the pin excluded).
         ran = harbor_build(Path(a.volume) / run_id).get("harbor_version")

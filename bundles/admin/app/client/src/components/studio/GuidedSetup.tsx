@@ -12,6 +12,7 @@ import { useGuidedPlan } from './useGuidedPlan';
 import { BenchmarksPage } from '@/pages/Benchmarks';
 import { StudioTasks } from './StudioBenchmarks';
 import { Step7ComponentsReview } from './Step7ComponentsReview';
+import { FirstReadout } from './FirstReadout';
 import { useTaskDraft } from './useTaskDraft';
 
 // Check the applied suite, not self-reported proof checkboxes. The broker
@@ -25,7 +26,7 @@ interface Props {
   busy: boolean;
   hasEdits: boolean;
   onEdit: (step: number) => void;
-  onSeal: (plan: StudyArmsPlan, suiteDigest: string) => void;
+  onSeal: (plan: StudyArmsPlan, suiteDigest: string, mode?: 'pilot') => void;
   prepare?: boolean;
   onPrepared?: () => void;
   onAttach: (ids: string[]) => void;
@@ -464,6 +465,14 @@ export function GuidedSetup({ study, busy, hasEdits, onEdit, onSeal, onAttach, p
         </div>
       )}
       <div className="flex flex-wrap gap-2">
+        {canSeal && plan && check.state === 'ready' && (
+          <FirstReadout
+            study={study}
+            plan={plan}
+            disabled={disabled}
+            onSelect={() => onSeal(plan, check.suiteDigest, 'pilot')}
+          />
+        )}
         {canSeal && (
           <Button
             data-testid="guided-seal"

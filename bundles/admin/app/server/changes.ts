@@ -2286,7 +2286,7 @@ export function registerChanges(
                 "try_element_at(labels, 'card.verdict'), try_element_at(labels, 'card.broken_kinds'), " +
                 "try_element_at(labels, 'card.incomplete_kinds'), try_element_at(labels, 'card.review_provenance'), " +
                 "try_element_at(labels, 'card.mcp_replay'), try_element_at(labels, 'card.hack_class'), " +
-                "try_element_at(labels, 'card.behavior_hack_count') " +
+                "try_element_at(labels, 'card.behavior_hack_count'), try_element_at(labels, 'card.study_measurement_mode') " +
                 'FROM IDENTIFIER(:gates) WHERE run_id = :run ' +
                 'QUALIFY row_number() OVER (PARTITION BY run_id ORDER BY gated_at DESC) = 1',
               { gates, run: verdictId }
@@ -2308,6 +2308,13 @@ export function registerChanges(
             );
           }
           const cell = (v: string | null | undefined): string | null => (typeof v === 'string' ? v : null);
+          if (row[11] != null) {
+            throw new Refused(
+              'A first readout cannot support release approval.',
+              409,
+              'Run full confirmation to obtain a decision for this change.'
+            );
+          }
           const cardHackClass = cell(row[9]);
           const cardBehaviorHackCount = cell(row[10]);
           const blocked = evaluateLinkedVerdictBlock(verdictId, {

@@ -40,6 +40,7 @@ import { installedStudyTasks } from '../../../../shared/installed-study';
 import { OntologyDomainField } from './Step7ArmsEditor';
 import { StudioTaskAdoption, recoverInstallation } from './StudioTaskAdoption';
 import { PrepareTaskSuite, TaskFilePreview } from './PrepareTaskSuite';
+import { FirstReadout } from './FirstReadout';
 import { useGuidedPlan } from './useGuidedPlan';
 import { RecoverDrafts } from './RecoverDrafts';
 
@@ -50,7 +51,7 @@ interface Props {
   suggestedPlan?: StudyArmsPlan;
   inventory?: StudioInventory;
   onReviewCases?: () => void;
-  onSeal: (plan: StudyArmsPlan, suiteDigest: string) => void;
+  onSeal: (plan: StudyArmsPlan, suiteDigest: string, mode?: 'pilot') => void;
   starting?: boolean;
   initialPreparation?: AcceptedOperation;
   destinationConflict?: boolean;
@@ -74,7 +75,9 @@ export function AgentSetup(props: Props) {
         {...props}
         key={check.suiteDigest}
         disabled={disabled || listing.loading}
-        onSeal={(plan) => props.onSeal(plan, check.suiteDigest)}
+        onSeal={(plan, mode) =>
+          mode ? props.onSeal(plan, check.suiteDigest, mode) : props.onSeal(plan, check.suiteDigest)
+        }
       />
     );
   if (!listing.error && listing.data && (state === 'partial' || state === 'missing')) {
@@ -111,7 +114,7 @@ export function AgentSetup(props: Props) {
   );
 }
 
-type ReviewedProps = Omit<Props, 'onSeal'> & { onSeal: (plan: StudyArmsPlan) => void };
+type ReviewedProps = Omit<Props, 'onSeal'> & { onSeal: (plan: StudyArmsPlan, mode?: 'pilot') => void };
 
 function Configuration({ study, ...props }: ReviewedProps) {
   const context = useContext(ChatSetup);
@@ -311,7 +314,7 @@ function SetupReview({
         {tasks} verified {tasks === 1 ? 'case' : 'cases'} × {plan.attempts}{' '}
         {plan.attempts === 1 ? 'attempt' : 'attempts'} × {configurations.length}{' '}
         {configurations.length === 1 ? 'setup' : 'setups'} · {tasks * plan.attempts * configurations.length} planned
-        trials before calibration.
+        measurement trials.
       </p>
       <p>
         {plan.shipped_components === 'none'
@@ -344,6 +347,7 @@ function SetupReview({
         </p>
       )}
       <SetupLock
+        study={study}
         key={ontology ? JSON.stringify([source, plan]) : 'standard'}
         plan={plan}
         disabled={disabled || workspace.loading || setup.working}
@@ -360,11 +364,15 @@ function SetupReview({
 }
 
 function SetupLock({
+  study,
   plan,
   disabled,
   validate,
   onSeal,
-}: Pick<ReviewedProps, 'disabled' | 'onSeal'> & { plan: StudyArmsPlan; validate: (plan: StudyArmsPlan) => boolean }) {
+}: Pick<ReviewedProps, 'disabled' | 'onSeal' | 'study'> & {
+  plan: StudyArmsPlan;
+  validate: (plan: StudyArmsPlan) => boolean;
+}) {
   const [edit, setEdit] = useState<StudyArmsPlan>();
   const reviewed = edit ?? plan;
   const invalid = !!edit && !validate(edit);
@@ -380,6 +388,14 @@ function SetupLock({
         </details>
       )}
       <p>Locking this setup preserves the comparison. You’ll review costs before a paid run.</p>
+      <FirstReadout
+        study={study}
+        plan={reviewed}
+        disabled={disabled || invalid}
+        onSelect={() => {
+          if (!disabled && !invalid) onSeal(reviewed, 'pilot');
+        }}
+      />
       <Button
         data-testid="guided-seal"
         disabled={disabled || invalid}

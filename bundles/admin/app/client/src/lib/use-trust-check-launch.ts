@@ -110,6 +110,7 @@ function verifyCheck(study: StudySpecRevision, prepared: PrepareActionResponse, 
     !binding ||
     binding.study_id !== study.study_id ||
     binding.study_revision !== study.revision_num ||
+    binding.measurement_mode !== study.claims_matrix?.measurement_mode ||
     binding.study_run_kind !== 'calibration' ||
     binding.value_card_digest !== study.value_card_digest ||
     binding.study_lock_digest !== study.study_lock_digest ||

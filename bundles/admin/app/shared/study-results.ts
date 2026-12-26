@@ -1,6 +1,7 @@
 // One Step 10 interpretation and aggregate JSON export for all clients.
 // Callers supply the verified readout for a single visible study revision.
 import { METRIC_NAME_RE } from './metric-spec-contract';
+import { PILOT_LIMIT } from './study-calibration';
 import { READER_ARM, STUDIO_MCP_TOOLS } from './studio-arm-pins';
 import {
   READOUT_UNAVAILABLE,
@@ -94,7 +95,8 @@ function explainTie(matched: ReturnType<typeof matchedTasks>, suggestRetest: boo
     : note;
 }
 
-type ReadoutScope = Pick<StudySpecRevision, 'arms_plan' | 'revision_num'>;
+type ReadoutScope = Pick<StudySpecRevision, 'arms_plan' | 'revision_num'> &
+  Partial<Pick<StudySpecRevision, 'claims_matrix'>>;
 
 export function hasReaderPlan(plan: ReadoutScope['arms_plan']) {
   return !!plan && ('reader_pair' in plan || plan.arms?.some((arm) => 'reader_pair' in arm));
@@ -298,6 +300,11 @@ export function measurementSummary(study: StudySpecRevision, runs: StudyReadoutR
 }
 
 function summarizeMeasurement(study: ReadoutScope, measurement: ReturnType<typeof measurements>[number]) {
+  const summary = describeMeasurement(study, measurement);
+  return study.claims_matrix?.measurement_mode === 'pilot' ? summary + ' ' + PILOT_LIMIT : summary;
+}
+
+function describeMeasurement(study: ReadoutScope, measurement: ReturnType<typeof measurements>[number]) {
   const { group, current, comparison, paired, mcp, readers } = measurement;
   if (readers === 'invalid') return UNVERIFIED_READERS;
   if (readers === 'pending') return 'Both reader results are needed before comparing current and modeled data.';
@@ -541,6 +548,12 @@ function projectStudyReport(study: ReportStudy, state: ReadoutState) {
   const results = {
     version: 1 as const,
     revision: study.revision_num,
+    ...(study.claims_matrix?.measurement_mode === 'pilot' && {
+      measurementMode: 'pilot' as const,
+      limitations: PILOT_LIMIT,
+      consistencyChecked: false,
+      eligibleForPromotion: false,
+    }),
     ...(groups.some((g) => g.readers === 'paired') && { readerComparison: READER_EVIDENCE_NOTE }),
     metrics,
     runs: runs.map((run) => {

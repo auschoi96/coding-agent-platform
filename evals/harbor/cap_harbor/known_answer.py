@@ -16,11 +16,12 @@ Hard rules:
 2. Equivalent-mutant exclusions (`empty_diff`, `comment_whitespace_or_docs_only`, `identical_to_nop`)
    are decided STRICTLY from each broken copy's diff BEFORE any grader runs — never because a grader
    passed it (a pass on a valid known-bad copy is the exact false pass being measured).
-3. Report-only (`card.known_answer` on `harbor_gate_results.labels`, design-E8 v3.8): never changes
+3. The check (`card.known_answer` on `harbor_gate_results.labels`, design-E8 v3.8) never changes
    any gate verdict or rung, writes zero rows to `harbor_trials` or `harbor_gate_results`, and stores
    its report under `<harbor_runs>/_known_answer/<suite_digest>/report.json` (`cap-eval`-only WRITE_VOLUME).
    `gate.py` verifies provenance before reading: `job_run_id` must belong to the `cap-known-answer` Job
    (via read-only Jobs API) and every recorded case's trial directory and reward must exist on disk.
+4. Only explicitly sealed Studio pilots can append a grader-only warning. No gate or agent control verdicts are inferred.
 """
 
 from __future__ import annotations
@@ -621,7 +622,7 @@ def _task_tree_checksum(task_dir: Path) -> str:
     return h.hexdigest()
 
 
-def resolve_suite_tasks(code_dir: Path, suite: str) -> tuple[list[tuple[str, Path]], str]:
+def resolve_suite_tasks(code_dir: Path, suite: str, *, require_all: bool = False) -> tuple[list[tuple[str, Path]], str]:
     """Resolve a suite YAML strictly inside `code_dir` into `(non_canary_tasks, fallback_suite_digest)`."""
     import yaml
     from cap_harbor import plain_yaml
@@ -650,6 +651,8 @@ def resolve_suite_tasks(code_dir: Path, suite: str) -> tuple[list[tuple[str, Pat
     import gate as gate_mod
 
     _, profile = gate_mod.suite_profile(str(code_root), raw_suite)
+    if require_all and profile.get("canaries", []) != []:
+        raise ValueError("Studio pilots require a reference for every installed case.")
     resolved: list[tuple[str, Path]] = []
     for entry in raw_tasks:
         rel_p = entry.get("path") if isinstance(entry, dict) else (entry if isinstance(entry, str) else "")
@@ -1022,6 +1025,11 @@ def _default_runner(
     return subprocess.CompletedProcess(proc.args, proc.returncode, proc.stdout, scrubbed_err)
 
 
+def _case_run_id(check_id: str, idx: int, case: MutantCase) -> str:
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", f"{case.task_name}-{case.kind}")[:48]
+    return f"{check_id}-{idx:03d}-{slug}"
+
+
 def run_known_answer_check(
     *,
     code_dir: Path,
@@ -1107,8 +1115,7 @@ def run_known_answer_check(
         def run_case(idx: int) -> tuple[dict[str, Any], str | None]:
             case = all_cases[idx]
             observations = bg._uses_studio_observation_pair(case.task_dir, code_dir)
-            case_slug = re.sub(r"[^A-Za-z0-9._-]+", "-", f"{case.task_name}-{case.kind}")[:48]
-            case_run_id = f"{check_id}-{idx:03d}-{case_slug}"
+            case_run_id = _case_run_id(check_id, idx, case)
             staged_dir = tmp_path / f"{idx:03d}-{case.task_name}-{case.kind}"
             shutil.copytree(case.task_dir, staged_dir, symlinks=False)
             if case.script_text is not None:
@@ -1263,6 +1270,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ontology-access", default="", help="Trial access check (tools or a lowercase SHA-256 domain digest)")
     p.add_argument("--diagnose-lookup", default="", help="Digest of an approver-scoped request for a read-only diagnostic")
     p.add_argument("--sandbox-check", default="", help="Run-scoped, approver-authorized Sandbox teardown check")
+    p.add_argument("--study-pilot", default="", help="Sealed Studio pilot binding from the launch broker")
+    p.add_argument("--eval-application-id", default="", help="Installed evaluation runner identity")
+    p.add_argument("--environment", default="", help="Installed kit environment")
     return p
 
 
@@ -1273,7 +1283,8 @@ def _check_ontology_access(a: argparse.Namespace) -> None:
     w = ontology_access.job_workspace(
         a.job_run_id, EXPECTED_JOB_NAME,
         parameters={"ontology_access": a.ontology_access, "suite": a.suite, "check_id": a.check_id,
-                    "suite_digest": a.suite_digest, "dry_run": a.dry_run},
+                    "suite_digest": a.suite_digest, "dry_run": a.dry_run,
+                    **({"study_pilot": a.study_pilot} if a.study_pilot else {})},
         trial_secret=a.trial_secret, trial_client_id=a.trial_client_id,
     )
     trial, _ = verified_trial_client(w, a)
@@ -1282,6 +1293,10 @@ def _check_ontology_access(a: argparse.Namespace) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     a = build_parser().parse_args(argv)
+    if a.study_pilot:
+        from cap_harbor import pilot_receipt
+
+        pilot = pilot_receipt.prepare(a, sys.argv[1:] if argv is None else argv)
     if a.sandbox_check:
         from cap_harbor.sandbox_check import check
 
@@ -1326,6 +1341,8 @@ def main(argv: list[str] | None = None) -> None:
         dry_run=dry,
         before_grading=before_grading,
     )
+    if a.study_pilot:
+        pilot_receipt.record(pilot, a, report)
     cases_summary = [
         {"task": r.get("task"), "kind": r.get("kind"), "error": r.get("error")}
         for r in (report.get("results") or [])

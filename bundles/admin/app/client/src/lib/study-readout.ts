@@ -477,6 +477,7 @@ export function buildStudyValueBriefMarkdown(
   const planCheck = evaluatePlanDigestCheck(study, payload.run);
   const { gating, reportOnly } = partitionMetricRows(payload.metrics);
   const latestCal = selectLatestCalibrationReceipt(payload.calibrations);
+  const pilot = study.claims_matrix?.measurement_mode === 'pilot';
   const wfSummary = summarizeWebFetchFlags(payload.arms, payload.integrity.webfetch_flagged_tasks);
   const studyTotal = summarizeStudyTotalCost(payload.arms);
 
@@ -490,6 +491,10 @@ export function buildStudyValueBriefMarkdown(
   lines.push(`- **Value Card Digest (Step 3):** \`${escapeInvisibleChars(study.value_card_digest ?? 'unsealed')}\``);
   lines.push(`- **Study Lock Digest (Step 7):** \`${escapeInvisibleChars(study.study_lock_digest ?? 'unsealed')}\``);
   lines.push(`- **Plan Check:** ${planCheck.summary}`);
+  if (pilot)
+    lines.push(
+      'First readout only. No paid consistency run or release decision. These results apply only to the tested cases.'
+    );
   lines.push('');
 
   // Layer 1
@@ -567,9 +572,10 @@ export function buildStudyValueBriefMarkdown(
     lines.push(
       `- **Known-Answer Grader Calibration:** Mutant FP upper bound ${formatTrustPct(latestCal.known_answer_fp_upper_bound)} | Reference pass ${formatTrustPct(latestCal.known_answer_reference_pass)} | Nop pass ${formatTrustPct(latestCal.known_answer_nop_pass)}. *${KNOWN_ANSWER_HONESTY_CAVEAT}*`
     );
-    lines.push(
-      `- **Single-Window Gate Calibration:** A/A \`${escapeInvisibleChars(latestCal.aa_verdict ?? '—')}\` | Known-Bad \`${escapeInvisibleChars(latestCal.known_bad_verdict ?? '—')}\`${latestCal.known_good_verdict ? ` | Known-Good (calibration-only) \`${escapeInvisibleChars(latestCal.known_good_verdict)}\`` : ''}`
-    );
+    if (!pilot)
+      lines.push(
+        `- **Single-Window Gate Calibration:** A/A \`${escapeInvisibleChars(latestCal.aa_verdict ?? '—')}\` | Known-Bad \`${escapeInvisibleChars(latestCal.known_bad_verdict ?? '—')}\`${latestCal.known_good_verdict ? ` | Known-Good (calibration-only) \`${escapeInvisibleChars(latestCal.known_good_verdict)}\`` : ''}`
+      );
   } else {
     lines.push('- **Step 8 Trust Status:** No calibration receipt recorded.');
   }

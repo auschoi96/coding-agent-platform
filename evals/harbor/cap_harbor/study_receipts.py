@@ -8,6 +8,7 @@ ZERO `UPDATE` or `DELETE` SQL; writer validates strictly against the 16-column P
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from datetime import datetime, timezone
@@ -124,6 +125,87 @@ def _valid_reader_plan(plan: Any, specs_table: str) -> bool:
                                   "mcp_tools": arms.ONTOLOGY_TOOLS, "reader_pair": pair})
 
 
+def pilot_setup_digest(candidates: list[dict], ontology_access: str) -> str:
+    """Match the broker's named-arm comparison without putting any command settings into the gate report."""
+    from cap_harbor import reader_policy as policy
+
+    projected = []
+    for candidate in candidates:
+        arm = {k: v for k, v in candidate.items() if k != "kind" and v}
+        for k in ("skills", "mcp_servers"):
+            if k in arm:
+                arm[k] = sorted(x.strip() for x in arm[k].split(",") if x.strip())
+        if "command_env_allowlist" in arm:
+            arm["command_env_allowlist"] = sorted(arm["command_env_allowlist"])
+        projected.append(arm)
+    return policy.sha(policy.encode({"arms": sorted(projected, key=lambda a: a["name"]), "ontology_access": ontology_access}))
+
+
+def _pilot_spec(row) -> dict[str, Any]:
+    """Recheck the seal over the original canonical strings. Never expose command settings in the report."""
+    from cap_harbor import arms, reader_policy as policy
+
+    try:
+        payload = {k: _field(row, k) for k in (
+            "value_card_digest", "metrics_json", "claims_matrix_json", "environment_json", "arms_plan_json",
+        )}
+        card_json = _field(row, "value_card_json")
+        card = policy.decode(card_json)
+        matrix = policy.decode(payload["claims_matrix_json"])
+        plan = policy.decode(payload["arms_plan_json"])
+        purpose = _field(row, "purpose_brief_json")
+        if purpose and policy.decode(purpose).get("execution", {}).get("kind") == "data":
+            raise ValueError
+        if (_field(row, "status") not in ("study_locked", "calibrated", "running", "completed")
+                or type(_field(row, "revision_num")) is not int or _field(row, "revision_num") < 1
+                or policy.sha(card_json.encode()) != payload["value_card_digest"]
+                or policy.sha(policy.encode(payload)) != _field(row, "study_lock_digest")):
+            raise ValueError
+        candidates = plan["arms"]
+        slugs = [case["task_slug"] for case in matrix["rows"]]
+        names = [arm["name"] for arm in candidates]
+        harness = {"cap_harbor_codex": "codex", "cap_harbor_regression": "claude-code"}[plan["job_key"]]
+        if (matrix["measurement_mode"] != "pilot" or not policy.SUITE.fullmatch(matrix["suite_name"])
+                or not DIGEST_HEX_RE.fullmatch(matrix["sealed_suite_digest"])
+                or not slugs or len(set(slugs)) != len(slugs) or not all(STUDY_ID_RE.fullmatch(s) for s in slugs)
+                or type(plan["attempts"]) is not int or plan["attempts"] not in (1, 2)
+                or type(card["planned_attempts"]) is not int or card["planned_attempts"] != plan["attempts"]
+                or not card["claims"] or any(c["estimand"] != "fixed_suite" for c in card["claims"])):
+            raise ValueError
+        if (not isinstance(candidates, list) or (plan.get("baseline_only") is True) != (not candidates)
+                or "reader_pair" in plan or any("reader_pair" in arm for arm in candidates)
+                or any(arm.get("agent", harness) not in (harness, "command") for arm in candidates)
+                or len(names) > arms.MAX_CANDIDATES or len(set(names)) != len(names)
+                or any(not arms.NAME.fullmatch(n) or n in ("current", CAL_ARM_AA, CAL_ARM_KNOWN_BAD, CAL_ARM_KNOWN_GOOD)
+                       for n in names)):
+            raise ValueError
+        if "report_pair" in plan:
+            pair = plan["report_pair"]
+            if pair["reference"] == pair["candidate"] or not {pair["reference"], pair["candidate"]} <= set(names):
+                raise ValueError
+        shipped = plan.get("shipped_components", "config")
+        variant = "study:explicit-components" if shipped == "none" else ""
+        model = plan.get("current_model") or None
+        setups = {"current": {"harness": harness, "model": model, "variant": variant or None}}
+        for arm in candidates:
+            name = arm["name"]
+            setups[name] = {
+                "harness": arm.get("agent", harness), "model": arm.get("model", model),
+                "variant": "+".join(filter(None, (variant, arm.get("variant", f"arm:{name}")))),
+            }
+        scope = ""
+        if (len(candidates) == 1 and shipped == "none" and candidates[0].get("mcp_servers") == arms.ONTOLOGY_SERVER
+                and candidates[0].get("mcp_tools") == arms.ONTOLOGY_TOOLS):
+            scope = policy.sha(plan["ontology_domain"].lower().encode()) if "ontology_domain" in plan else "tools"
+        return {
+            "measurement_mode": "pilot", "sealed_suite_digest": matrix["sealed_suite_digest"],
+            "task_slugs": sorted(slugs), "pilot_setups": setups, "pilot_setup_digest": pilot_setup_digest(candidates, scope),
+            "shipped_components": shipped, "n_concurrent": plan.get("n_concurrent"),
+        }
+    except (AttributeError, KeyError, TypeError, ValueError, policy.ReaderError):
+        raise StudyTableError("Invalid sealed Studio pilot or unsupported pilot setup") from None
+
+
 def load_latest_study_spec(spark, F, specs_table: str, study_id: str) -> dict[str, Any] | None:
     """Read the latest immutable revision for `study_id` from `cap_evals.study_specs_v1`.
 
@@ -145,14 +227,22 @@ def load_latest_study_spec(spark, F, specs_table: str, study_id: str) -> dict[st
         return None
     latest = max(rows, key=lambda r: int(_field(r, "revision_num") or 0))
     claims_matrix_raw = _field(latest, "claims_matrix_json")
+    pilot = {}
     suite_name: str | None = None
     if isinstance(claims_matrix_raw, str) and claims_matrix_raw.strip():
         try:
             cm = json.loads(claims_matrix_raw)
+            if isinstance(cm, dict) and "measurement_mode" in cm:
+                pilot = _pilot_spec(latest)
             if isinstance(cm, dict) and isinstance(cm.get("suite_name"), str) and cm["suite_name"].strip():
                 suite_name = cm["suite_name"].strip()
         except ValueError:
+            if '"measurement_mode"' in claims_matrix_raw:
+                raise StudyTableError("Invalid Studio measurement mode") from None
             suite_name = None
+    if any(r is not latest and _field(r, "revision_num") == _field(latest, "revision_num")
+           and (pilot or '"measurement_mode"' in str(_field(r, "claims_matrix_json"))) for r in rows):
+        raise StudyTableError("Ambiguous Studio pilot revision")
 
     arms_plan_raw = _field(latest, "arms_plan_json")
     arms_plan: dict[str, Any] | None = None
@@ -219,7 +309,39 @@ def load_latest_study_spec(spark, F, specs_table: str, study_id: str) -> dict[st
         else None,
         "suite_name": suite_name,
         "arms_plan": arms_plan,
+        **pilot,
     }
+
+
+def require_pilot_receipt(spark, F, table: str, spec: dict, recorded_by: str = "") -> int:
+    """Require the newest unambiguous grader-only receipt for this seal. Older successes cannot mask a failure."""
+    if not table or spec.get("measurement_mode") != "pilot":
+        raise StudyTableError("Studio pilot requires the sealed study and study_calibration_v1")
+    try:
+        rows = (spark.table(table).where(
+            (F.col("study_id") == spec["study_id"]) &
+            (F.col("value_card_digest") == spec["value_card_digest"]) &
+            (F.col("study_lock_digest") == spec["study_lock_digest"])
+        ).collect())
+        receipts = [row if isinstance(row, dict) else row.asDict() for row in rows]
+        latest = max(receipts, key=lambda r: r["recorded_at"])
+        validate_calibration_receipt(latest)
+        job = latest["known_answer_job_run_id"]
+        upper = latest["known_answer_fp_upper_bound"]
+        if (not isinstance(latest["recorded_at"], datetime) or not isinstance(latest["recorded_by"], str)
+                or sum(r["recorded_at"] == latest["recorded_at"] for r in receipts) != 1
+                or sum(r["calibration_id"] == latest["calibration_id"] for r in receipts) != 1
+                or type(job) is not int or not 0 < job < 2**53 or latest["calibration_id"] != f"pilot-{job}"
+                or latest["suite_digest"] != spec["sealed_suite_digest"] or latest["overall_trust_status"] != "warn"
+                or (recorded_by and latest["recorded_by"] != recorded_by)
+                or any(latest[key] is not None for key in ("gate_cal_run_id", "aa_verdict", "known_bad_verdict", "known_good_verdict"))
+                or type(upper) not in (int, float) or not 0 <= upper <= 0.25
+                or any(type(latest[key]) not in (int, float) or latest[key] != value
+                       for key, value in (("known_answer_reference_pass", 1), ("known_answer_nop_pass", 0)))):
+            raise ValueError
+        return job
+    except Exception:
+        raise StudyTableError("Studio pilot requires a verified known-answer receipt for this exact seal and suite") from None
 
 
 def check_cross_arm_study_labels(
@@ -246,8 +368,77 @@ def check_cross_arm_study_labels(
     return disagreements
 
 
+def pilot_suite_digest(checksums) -> str:
+    """Use Harbor's suite digest, over distinct non-canary task checksums (results.trial_rows)."""
+    return hashlib.sha256("\n".join(sorted(set(checksums))).encode()).hexdigest()
+
+
+def _pilot_runner_diffs(trials, run_ids, spec, labels, canaries) -> list[str]:
+    """Verify every arm and every attempt, including excluded trials, before the first gate write."""
+    from cap_harbor import arms
+    from gate import is_counted_trial
+
+    if not run_ids or not arms.RUN_ID.fullmatch(run_ids[0]):
+        return ["missing pilot comparison"]
+    comparison = run_ids[0]
+    expected = {comparison if n == "current" else f"{comparison}-{n}": n for n in spec["pilot_setups"]}
+    if set(run_ids) != set(expected):
+        return ["pilot arm roster"]
+    rows = trials.select("run_id", "trial_id", "trial_name", "task_name", "task_checksum", "suite", "suite_digest", "labels",
+                         "variant", "harness", "model", "reasoning_effort", "round_id", "reward_valid", "reward", "exception_type").collect()
+    plan = spec["arms_plan"]
+    observed = {rid: {} for rid in expected}
+    trials_seen, attempts, setups, stopped = set(), {}, {}, set()
+    for row in rows:
+        arm = expected[row.run_id]
+        setup = spec["pilot_setups"][arm]
+        actual = row.labels or {}
+        want = {**labels, "study_measurement_mode": "pilot", "arm": arm, "comparison": comparison}
+        if (any(not want.get(k) for k in STUDY_LABEL_KEYS) or any(actual.get(k) != v for k, v in want.items())
+                or any(actual.get(k) is not None for k in READER_LABELS)
+                or actual.get("measurement_group") or actual.get("pre_registered_claim")
+                or row.suite != spec["suite_name"] or row.suite_digest != spec["sealed_suite_digest"]
+                or not row.trial_id or row.trial_id in trials_seen):
+            return ["pilot trial binding"]
+        trials_seen.add(row.trial_id)
+        model = setup["model"]
+        runtime = actual.get("arm_config_digest")
+        if (row.harness != setup["harness"] or row.variant != setup["variant"]
+                or (model and row.harness != "command" and row.model not in (model, model.split("/", 1)[-1]))
+                or ("reasoning_effort" in plan and row.harness != "command" and row.reasoning_effort != plan["reasoning_effort"])
+                or not DIGEST_HEX_RE.fullmatch(runtime or "") or setups.setdefault(arm, runtime) != runtime):
+            return ["pilot runner setup"]
+        if row.task_name in canaries:
+            continue
+        slug = (row.task_name or "").split("/")[-1]
+        roster = observed[row.run_id]
+        identity = (row.task_name, row.task_checksum)
+        if (not DIGEST_HEX_RE.fullmatch(row.task_checksum or "") or roster.setdefault(slug, identity) != identity):
+            return ["pilot task identity"]
+        # An infra retry can replace an excluded trial in a round. A second scored result cannot.
+        rounds = attempts.setdefault((arm, slug), {})
+        if row.round_id is not None and not 1 <= row.round_id <= plan["attempts"]:
+            return ["pilot round"]
+        key = row.round_id or row.trial_name
+        if not key or (rounds.get(key) and is_counted_trial(row)):
+            return ["pilot attempts"]
+        rounds[key] = rounds.get(key, False) or is_counted_trial(row)
+        if actual.get("early_stop_reason") == "early_stop_fallback_exhaustion":
+            stopped.add(arm)
+    if any(len(rounds) > plan["attempts"] or (len(rounds) < plan["attempts"] and arm not in stopped)
+           for (arm, _), rounds in attempts.items()):
+        return ["pilot attempts"]
+    tasks = observed[comparison]
+    checksums = {checksum for _, checksum in tasks.values()}
+    if (sorted(tasks) != spec["task_slugs"] or len(checksums) != len(tasks)
+            or any(roster != tasks for roster in observed.values())
+            or pilot_suite_digest(checksums) != spec["sealed_suite_digest"]):
+        return ["pilot sealed tasks"]
+    return []
+
+
 def measurement_runner_diffs(spark, F, trials_table: str, run_ids: list[str], latest_spec: dict | None,
-                             study_labels: dict[str, str]) -> list[str]:
+                             study_labels: dict[str, str], *, canaries=frozenset()) -> list[str]:
     """Compare every distinct trial setup with the sealed plan before any results are appended."""
     from cap_harbor import arms
 
@@ -256,6 +447,9 @@ def measurement_runner_diffs(spark, F, trials_table: str, run_ids: list[str], la
         return ["invalid sealed reader_pair"]
     native = plan.get("native_arms")
     trials = spark.table(trials_table).where(F.col("run_id").isin(run_ids))
+    if (latest_spec or {}).get("measurement_mode") == "pilot":
+        if diffs := _pilot_runner_diffs(trials, run_ids, latest_spec, study_labels, canaries):
+            return diffs
 
     def label(key):
         return F.col("labels").getItem(key).alias(key)
@@ -531,6 +725,24 @@ def verify_study_digests(
             diffs.append(f"non-calibration arm(s) in calibration run: {','.join(bad_cal)}")
 
     arms_plan = latest_spec.get("arms_plan") if isinstance(latest_spec.get("arms_plan"), dict) else None
+    if latest_spec.get("measurement_mode") == "pilot":
+        if (observed_run_kind != "measurement" or not arms_plan
+                or st not in ("study_locked", "calibrated", "running", "completed")
+                or arms_plan.get("attempts") not in (1, 2)
+                or str(observed_attempts) != str(arms_plan.get("attempts"))
+                or arms_plan.get("invalid_reader_plan")
+                or any("reader_pair" in arm for arm in arms_plan.get("native_arms", ()))):
+            plan_ok = False
+            diffs.append("invalid pilot measurement plan")
+        if observed_value_card_digest != exp_card or observed_study_lock_digest != exp_lock:
+            plan_ok = False
+            diffs.append("pilot lock must match exactly")
+        if not obs_rev or obs_rev_str != str(rev):
+            rev_ok = False
+            diffs.append("missing or invalid pilot revision")
+        if not obs_suite or observed_suite_digest != latest_spec.get("sealed_suite_digest") or actual_suite_digest != obs_suite:
+            suite_ok = False
+            diffs.append("pilot suite differs from sealed tasks")
     # The caller only runs the per-trial guard for an explicit measurement.
     # A missing kind must not fall through to the legacy digest-only check.
     reader_plan = arms_plan and (arms_plan.get("invalid_reader_plan") or any(

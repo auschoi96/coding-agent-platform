@@ -17,6 +17,7 @@ import type { SkillOverlayFilePreview } from '../shared/assistant-types';
 import { defaultStudioEnvironment, hasStudioArmPins, READER_PIN, studioArmPinError } from '../shared/studio-arm-pins';
 import { assertRegistryImage } from './assistant/studio-registry';
 import { launchPreview } from './terminal-launch';
+import { pilotEligible } from '../shared/study-calibration';
 import {
   changesReusedWork,
   installedStudyTasks,
@@ -102,7 +103,7 @@ import {
 } from './actions/broker';
 import { checkCsrfAndJson } from './actions/routes';
 import { makeDefaultOboVolumeReader, putVolumeFileAsUser, type TaskVolumeReader } from './benchmarks';
-import { parseJsonStrict, parsePlainKitYaml } from './input-edits';
+import { parseDeploymentState, parseJsonStrict, parsePlainKitYaml } from './input-edits';
 import {
   classifyDatabricksError,
   databricksRequest,
@@ -314,7 +315,7 @@ async function readRegistrationMarker(
   });
   const { content } = z.object({ content: z.string().min(1) }).parse(exported);
   const decoder = new TextDecoder('utf-8', { fatal: true });
-  const resources = parseJsonStrict(decoder.decode(Buffer.from(content, 'base64')), 'deployed resources');
+  const resources = parseDeploymentState(decoder.decode(Buffer.from(content, 'base64')));
   const { state } = z
     .object({
       state: z.object({
@@ -1532,6 +1533,7 @@ export async function readVerifiedStudyResults(
     revision: latest.revision_num,
     lockDigest: study_lock_digest,
     cardDigest: value_card_digest,
+    ...(claims_matrix.measurement_mode === 'pilot' && { pilotSuite: claims_matrix.sealed_suite_digest ?? '' }),
     armsPlan: arms_plan,
     reportPair: arms_plan.report_pair,
     baselineOnly: arms_plan.baseline_only,
@@ -2233,10 +2235,11 @@ export function registerStudyRoutes(
         if (body.reuse_from !== undefined) {
           if (
             !isPlainObject(body.reuse_from) ||
-            Object.keys(body).some((k) => k !== 'study_id' && k !== 'reuse_from')
+            Object.keys(body).some((k) => k !== 'study_id' && k !== 'reuse_from' && k !== 'attempts') ||
+            (body.attempts !== undefined && body.attempts !== 1 && body.attempts !== 2)
           ) {
             throw new StudyRefused(
-              'To reuse a saved setup, provide only the new study ID and the saved study reference.',
+              'Provide a new study ID, a saved study reference and optionally one or two attempts for the copy.',
               400
             );
           }
@@ -2306,6 +2309,7 @@ export function registerStudyRoutes(
           const matrix = source.claims_matrix
             ? validateClaimsMatrix(source.claims_matrix, undefined, metrics?.value ?? [])
             : null;
+          if (matrix) delete matrix.measurement_mode;
           if (matrix) for (const row of matrix.rows) delete row.proof_status;
           if (matrix?.suite_name) matrix.reused_suite = matrix.suite_name;
           // A reader pair and its approval belong to the original study. Reuse the
@@ -2313,13 +2317,17 @@ export function registerStudyRoutes(
           const plan = source.arms_plan;
           const hasReader =
             Array.isArray(plan?.arms) && plan.arms.some((arm) => isPlainObject(arm) && 'reader_pair' in arm);
+          if (body.attempts !== undefined && (!plan || !card || hasReader || !matrix?.suite_name?.startsWith('envs/')))
+            throw new StudyRefused('Review the source study and its benchmark before changing the attempt count.', 400);
+          const count = body.attempts === 1 || body.attempts === 2 ? body.attempts : undefined;
           const recipe = {
             purpose_brief: source.purpose_brief ? validatePurposeBrief(source.purpose_brief) : null,
-            value_card: card?.value ?? null,
+            value_card: count && card ? { ...card.value, planned_attempts: count } : (card?.value ?? null),
             metrics: metrics?.value ?? null,
             claims_matrix: matrix,
             environment,
-            arms_plan: plan && !hasReader ? validateArmsPlan(plan, env.catalog) : null,
+            arms_plan:
+              plan && !hasReader ? validateArmsPlan(count ? { ...plan, attempts: count } : plan, env.catalog) : null,
           };
           assertCleanG2AndG6(recipe, denylist);
           Object.assign(rev1, recipe);
@@ -2700,6 +2708,21 @@ export function registerStudyRoutes(
               409
             );
           }
+        }
+        if (body.measurement_mode !== undefined) {
+          if (
+            body.measurement_mode !== 'pilot' ||
+            !pilotEligible(latest.value_card, armsPlan, claimsMatrix) ||
+            latest.purpose_brief?.execution?.kind === 'data' ||
+            !claimsMatrix.sealed_suite_digest ||
+            claimsMatrix.sealed_suite_digest !== body.expected_suite_digest ||
+            body.expected_revision !== latest.revision_num
+          )
+            throw new StudyRefused(
+              'A first readout needs a verified installed suite, one or two attempts and fixed cases. Use full confirmation for separate readers.',
+              400
+            );
+          claimsMatrix.measurement_mode = 'pilot';
         }
         const studyDigest = computeStudyLockDigest({
           value_card_digest: latest.value_card_digest,

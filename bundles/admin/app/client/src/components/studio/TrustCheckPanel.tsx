@@ -26,7 +26,7 @@ import {
   REPEATABILITY_NOTICE,
   resolveStudyTrustLaunchContext,
 } from '@/lib/trust-check-actions';
-import { resolveStudyCalibration } from '../../../../shared/study-calibration';
+import { PILOT_LIMIT, resolveStudyCalibration } from '../../../../shared/study-calibration';
 import type { StudyCalibrationReceipt, StudySpecRevision } from '../../../../shared/study-types';
 import { CalibrationScale } from './StudioLaunchResult';
 
@@ -123,6 +123,58 @@ export function TrustCheckPanel({
       busy={busy}
     />
   );
+
+  if (study.claims_matrix?.measurement_mode === 'pilot') {
+    if (!canEdit || !isStudyLocked) return <p>Review the sealed first readout with a study approver.</p>;
+    if (loadState.kind === 'loading') return <p role="status">Checking grader evidence…</p>;
+    if (loadState.kind === 'error')
+      return (
+        <div role="alert">
+          {studioText(loadState.error)}{' '}
+          {onRefresh && (
+            <Button disabled={busy} onClick={onRefresh}>
+              Check again
+            </Button>
+          )}
+        </div>
+      );
+    const { latest, state } = resolveStudyCalibration(study, loadState.calibrations);
+    const gate = evaluateStep9Gate(study, latest);
+    const ready = knownAnswerCompleted && gate.allowed;
+    const action = ready
+      ? onProceedStep9
+      : !knownAnswerCompleted && state === 'empty'
+        ? onLaunchKnownAnswer
+        : undefined;
+    return (
+      <section className="space-y-2 text-sm" data-testid="first-readout-grader">
+        <h3 className="font-semibold">{ready ? 'Graders verified' : 'Check the graders'}</h3>
+        <p>
+          {ready
+            ? PILOT_LIMIT
+            : action
+              ? 'Check reference answers and realistic mistakes in Sandboxes before measuring. No model calls. Compute charges may apply.'
+              : 'A successful grader check and matching receipt are required. Refresh the saved check before continuing.'}
+        </p>
+        {action ? (
+          <Button
+            type="button"
+            disabled={busy}
+            data-testid={ready ? 'proceed-step9-btn' : 'launch-known-answer-btn'}
+            onClick={() => action()}
+          >
+            {ready ? 'Review measurement' : 'Review grader check'}
+          </Button>
+        ) : (
+          onRefresh && (
+            <Button type="button" disabled={busy} onClick={onRefresh}>
+              Refresh grader evidence
+            </Button>
+          )
+        )}
+      </section>
+    );
+  }
 
   if (guided) {
     if (loadState.kind === 'loading') return <p role="status">Checking saved results…</p>;

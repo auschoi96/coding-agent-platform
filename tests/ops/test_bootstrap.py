@@ -3789,6 +3789,15 @@ def test_a_non_approvers_eval_run_is_never_read(ws, kit):
     assert not [st for st, _ in ws.statements if ":gates" in st] and ws.approval_rows == []
 
 
+def test_first_readout_is_not_release_evidence(ws, kit):
+    changed(ws, kit)
+    ws.gate_rows = [("job-88", "improvement", None, "2026-12-03 18:00:00", "[]", "inconclusive", None, None, None, None, "pilot")]
+    word = approve_word_of(approve_run(ws, kit)[0])
+    out, results = approve_run(ws, kit, confirm=word, verdict="job-88")
+    assert results["stopped"] == "STOP" and "first readout" in out["rows"][-1]["detail"]
+    assert not ws.approval_rows
+
+
 @pytest.mark.parametrize("legacy_verdict, card_verdict, broken_kinds, incomplete_kinds, reasons, should_block, expected_phrase", [
     # Allowed rungs (shown, not blocked; prose never triggers a block):
     ("no_detectable_change", "safe", "", "", ["pass@1 +1.0% on 16 tasks: safe"], False, None),

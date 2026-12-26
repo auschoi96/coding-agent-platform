@@ -1456,7 +1456,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     expect(reviewSql).toMatch(/\bAS\s+unlabelled\b/i);
   });
 
-  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to 67 card.* keys, zero bare reads', () => {
+  it('pins every harbor_gate_results.labels read across all .obo.sql queries and server/changes.ts to 68 card.* keys, zero bare reads', () => {
     // Includes study comparison, reviewed scan identities and run-bound comparison evidence.
     // The only non-card.* key on harbor_gate_results.labels is the pre-existing `harbor_version`.
     const DESIGN_E8_V32_CARD_LABEL_KEYS = [
@@ -1508,6 +1508,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
       'card.study_evidence_status',
       'card.study_id',
       'card.study_lock_digest',
+      'card.study_measurement_mode',
       'card.study_pair',
       'card.study_revision',
       'card.study_run_kind',
@@ -1530,7 +1531,7 @@ describe('page-sql-contract (Terraform schema twin)', () => {
     ] as const;
 
     const allowedKeys = new Set<string>(DESIGN_E8_V32_CARD_LABEL_KEYS);
-    expect(allowedKeys.size).toBe(67);
+    expect(allowedKeys.size).toBe(68);
 
     const sqlFiles = fs
       .readdirSync(QUERIES_DIR)

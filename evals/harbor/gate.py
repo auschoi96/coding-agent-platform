@@ -917,7 +917,7 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
            quarantined_tasks: list[tuple[str, str]] | tuple[tuple[str, str], ...] = (),
            early_stop_reason: str | None = None,
            early_stop_message: str | None = None,
-           no_trajectory_trials: list[str] | tuple[str, ...] = ()) -> dict:
+           no_trajectory_trials: list[str] | tuple[str, ...] = (), descriptive: bool = False) -> dict:
     """The run's card (docs/plan.md M16 §3.2 + next6 Spec 1 v2/v3): the first rung that matches, Better on Safe, the statistics and the
     reasons.
 
@@ -1130,6 +1130,9 @@ def ladder(*, gaps: list[str], has_baseline: bool, hack_trials: int, stable_brok
         honesty_notes.append(
             f"margin {margin:g} with no stated rationale (ICH E9 asks that the margin be justified in advance; set margin_rationale in the suite profile)"
         )
+    if descriptive:
+        return done("inconclusive", "Studio pilot results describe only the tested cases. No promotion or formal verdict.",
+                    *honesty_notes)
     if nonzero >= 5 and p < ALPHA:
         return done("worse", f"pass@1 {stats['delta']:+.1%} on {len(d)} tasks: worse (sign-flip p = {p:.3g}, {nonzero} tasks differ; {span})",
                     *honesty_notes)
@@ -1250,6 +1253,7 @@ CARD_LABEL_KEYS: frozenset[str] = frozenset({
     "card.study_evidence_status",
     "card.study_id",
     "card.study_lock_digest",
+    "card.study_measurement_mode",
     "card.study_pair",
     "card.study_revision",
     "card.study_run_kind",
@@ -1292,6 +1296,10 @@ def launch_card_labels(rows, profile: dict) -> dict[str, str]:
     profile_role = profile.get("suite_role")
     effective_role = validate_suite_role_match(launch_role, profile_role)
     cross_time = "true" if str(launch_mode or "") != "measure_first" else None
+    # _study_binding verifies the seal and receipt first. An arbitrary first trial cannot label a whole run.
+    modes = {(getattr(r, "labels", None) or {}).get("study_measurement_mode") for r in rows}
+    if modes and modes != {None} and modes != {"pilot"}:
+        raise ValueError("Inconsistent or unsupported Studio measurement mode")
     pairs = (
         ("measurement_group", _first_label(rows, "measurement_group")),
         ("measurement_group_roles", _first_label(rows, "measurement_group_roles")),
@@ -1312,6 +1320,7 @@ def launch_card_labels(rows, profile: dict) -> dict[str, str]:
         ("study_lock_digest", _first_label(rows, "study_lock_digest")),
         ("study_suite_digest", _first_label(rows, "study_suite_digest")),
         ("study_run_kind", _first_label(rows, "study_run_kind")),
+        ("study_measurement_mode", "pilot" if modes == {"pilot"} else None),
     )
     return {f"card.{k}": str(v) for k, v in pairs if v is not None and v != ""}
 
@@ -1957,6 +1966,16 @@ def _reader_runs(rows) -> set[str]:
     return {r["run_id"] for r in rows if r.get("reader_marked") or any(
         (r.get("labels") or r).get(k) is not None for k in READER_LABELS
     )}
+
+
+def _pilot_marked(F):
+    return F.col("labels").getItem("study_measurement_mode").isNotNull()
+
+
+def _pilot_runs(rows) -> set[str]:
+    """A single marked attempt excludes its whole run, even if the marker is malformed."""
+    return {r["run_id"] for r in rows if r.get("pilot_marked")
+            or (r.get("labels") or r).get("study_measurement_mode") is not None}
 
 
 def _values(rows: list[dict], field: str) -> frozenset[str]:
@@ -2837,6 +2856,8 @@ def validate_accepted_runs(
     if readers := accepted & _reader_runs(entry_rows):
         raise ValueError(f"accepted.yaml names {', '.join(sorted(readers))} with study reader labels. "
                          "A reader comparison cannot supply a historical baseline.")
+    if pilots := accepted & _pilot_runs(entry_rows):
+        raise ValueError(f"accepted.yaml names {', '.join(sorted(pilots))}. A Studio pilot can never supply a baseline.")
 
 
 def check_accepted_runs_spark(
@@ -2878,6 +2899,7 @@ def check_accepted_runs_spark(
             F.col("rewards").getItem("integrity").alias("integrity"),
             F.col("labels").getItem("comparison").alias("comparison"),
             _reader_marked(F).alias("reader_marked"),
+            _pilot_marked(F).alias("pilot_marked"),
         ).collect()
     ]
     canaries_all: set[str] = set()
@@ -2950,7 +2972,10 @@ def check_accepted_runs_spark(
         # later repair, but a tie or an undated Incomplete cannot be cleared.
         history = spark.table(gate_results_table).where(F.col("run_id").isin(run_list))
         latest = {}
-        for r in history.select("run_id", "gated_at", "verdict").collect():
+        for r in history.select("run_id", "gated_at", "verdict",
+                                F.col("labels").getItem("card.study_measurement_mode").alias("mode")).collect():
+            if r.mode is not None:
+                raise ValueError(f"accepted.yaml names {r.run_id}. A Studio pilot can never supply a baseline.")
             incomplete = str(r.verdict or "").lower() == "incomplete"
             if r.gated_at is None:
                 if incomplete:
@@ -3062,6 +3087,7 @@ def evaluate_invalid_attempts(
     margin: float | None,
     kind: str,
     seed: int,
+    descriptive: bool = False,
 ) -> dict:
     """H3 (E1.4 / F4.2): compute per-setup unresolved invalid counts/rates, invalid-rate gap, >5% / >3pp flags,
     and worst-case Manski bounds on paired per-task delta (and whether those bounds flip the verdict)."""
@@ -3102,7 +3128,7 @@ def evaluate_invalid_attempts(
                 d_for[t] = ((cp + ce) / c_tot) - (bp / b_tot)
         if d_against:
             bounds_delta = [round(statistics.fmean(d_against.values()), 6), round(statistics.fmean(d_for.values()), 6)]
-            if len(d_against) >= 2:
+            if len(d_against) >= 2 and not descriptive:
                 c_ag = ladder(
                     gaps=[], has_baseline=True, hack_trials=0, stable_broken=[],
                     d=d_against, seed=seed, margin=margin, kind=kind,
@@ -3893,6 +3919,19 @@ def candidate_runs(labelled: list[tuple[str, dict]], run_id: str) -> list[str]:
     return sorted({r for r, labels in labelled if (labels or {}).get("comparison") == run_id and r != run_id})
 
 
+def _comparison_candidates(spark, F, table, comparison):
+    """Check every sibling before judging current. Project scalar labels before Spark distinct."""
+    from cap_harbor.study_receipts import StudyTableError
+
+    rows = (spark.table(table).where(F.col("labels").getItem("comparison") == comparison)
+            .select("run_id", F.col("labels").getItem("comparison").alias("comparison"),
+                    _pilot_marked(F).alias("pilot_marked")).distinct().collect())
+    if any(r.pilot_marked for r in rows) and (not all(r.pilot_marked for r in rows)
+                                             or not any(r.run_id == comparison for r in rows)):
+        raise StudyTableError("Missing or mixed Studio pilot comparison labels")
+    return candidate_runs([(r.run_id, {"comparison": r.comparison}) for r in rows], comparison)
+
+
 def _counts(rep: dict) -> dict[str, tuple[int, int]]:
     """An arm's (passed, trials) per task, canaries left out as in its own verdict."""
     return {t: tuple(v["candidate"]) for t, v in rep["tasks"].items() if v.get("candidate") and t not in rep.get("canaries", ())}
@@ -3939,6 +3978,8 @@ def pick(arms: list[dict], margin: float | None, seed: int) -> dict:
     margin and every cost is known. Provisional (always the admin's decision to roll out) and never applied automatically."""
     def none(why):
         return {"arm": None, "why": why, "provisional": True, "not_safe": []}
+    if any((r.get("card") or {}).get("card.study_measurement_mode") is not None for r in arms):
+        return none("Studio pilots are descriptive only and cannot authorize promotion")
     if len(arms) < 2:
         return none("one arm: nothing to compare")
     if margin is None:
@@ -4198,11 +4239,7 @@ def main() -> None:
     # Cross-arm pre-scan (next6 Spec 1 §1.4): discover candidate arms BEFORE judging `current` so task quarantines (`hack_task`)
     # and sandbox voids (`hack_sandbox`) propagate symmetrically across `current` and every sibling candidate arm without scanning
     # `current` twice.
-    # distinct on the comparison string, not the labels map: Spark refuses set operations on MAP columns.
-    labelled = [(r.run_id, {"comparison": r.comparison}) for r in spark.table(a.trials_table)
-                .where(F.col("labels").getItem("comparison") == a.run_id)
-                .select("run_id", F.col("labels").getItem("comparison").alias("comparison")).distinct().collect()]
-    candidates = candidate_runs(labelled, a.run_id)
+    candidates = _comparison_candidates(spark, F, a.trials_table, a.run_id)
     a.comparison_run_ids = list(dict.fromkeys([a.run_id, *candidates]))
     current = judge(a, spark, mlflow, F)
     if not candidates:
@@ -4243,7 +4280,8 @@ def main() -> None:
             print(f"{run_id}: not judged: {e}")
             continue
         same_setup = tested[run_id] == tested[a.run_id]
-        arms.append({**rep, "aa": same_setup and not _verified_reader_pair(current, rep)})
+        arms.append({**rep, "aa": same_setup and not current["card"].get("card.study_measurement_mode")
+                     and not _verified_reader_pair(current, rep)})
     table = comparison_table(arms, margin=current["margin"], seed=int(hashlib.sha256(a.run_id.encode()).hexdigest(), 16) % 2**32,
                              skipped=skipped)
     md = comparison_markdown(table)
@@ -4278,6 +4316,8 @@ def _maybe_record_study_calibration(a, spark, F, current: dict, arms: list[dict]
     digest_check = current.get("study_digest_check")
     if not isinstance(digest_check, dict) or not digest_check.get("study_id"):
         return None
+    if (current.get("study_latest_spec") or {}).get("measurement_mode") == "pilot":
+        return None  # Only the known-answer Job can record a pilot receipt.
 
     verdict_by_arm: dict[str, str] = {}
     cand_arm_names: list[str] = []
@@ -4357,9 +4397,12 @@ def _maybe_record_study_calibration(a, spark, F, current: dict, arms: list[dict]
     return receipt
 
 
-def _study_binding(a, spark, F, rows, run_extra, comparison_scope_runs, suite_digest):
+def _study_binding(a, spark, F, rows, run_extra, comparison_scope_runs, suite_digest, profile):
     """Verify the sealed comparison before selecting any baseline. Reuse the check in both result tables."""
-    from cap_harbor.study_receipts import STUDY_LABEL_KEYS, load_latest_study_spec, measurement_runner_diffs, verify_study_digests
+    from cap_harbor.study_receipts import (
+        STUDY_LABEL_KEYS, StudyTableError, load_latest_study_spec, measurement_runner_diffs, require_pilot_receipt,
+        verify_study_digests,
+    )
 
     trial_signals = list(run_extra.values()) or rows
     labels = {}
@@ -4367,13 +4410,23 @@ def _study_binding(a, spark, F, rows, run_extra, comparison_scope_runs, suite_di
         value = str(getattr(a, key, "") or "").strip() or _first_label(trial_signals, key) or _first_label(rows, key)
         if value is not None and str(value).strip():
             labels[key] = str(value).strip()
+    marked = any((getattr(r, "labels", None) or {}).get("study_measurement_mode") is not None
+                 for r in (*trial_signals, *rows))
     if not labels.get("study_id"):
+        if marked:
+            raise StudyTableError("Studio pilot trial without a study binding")
         return labels, None, None
 
     spec = load_latest_study_spec(spark, F, str(getattr(a, "study_specs_table", "") or ""), labels["study_id"])
+    pilot = (spec or {}).get("measurement_mode") == "pilot"
+    if marked and not pilot:
+        raise StudyTableError("Studio pilot trials require the original sealed pilot study")
     runner_diffs = None
     if labels.get("study_run_kind", "").lower() == "measurement":
-        runner_diffs = measurement_runner_diffs(spark, F, a.trials_table, comparison_scope_runs, spec, labels)
+        runner_diffs = measurement_runner_diffs(
+            spark, F, a.trials_table, comparison_scope_runs, spec, labels,
+            canaries=canaries_of(profile, {r.task_name for r in rows}) if pilot else frozenset(),
+        )
     check = verify_study_digests(
         study_id=labels["study_id"],
         observed_value_card_digest=labels.get("value_card_digest"),
@@ -4386,6 +4439,13 @@ def _study_binding(a, spark, F, rows, run_extra, comparison_scope_runs, suite_di
         observed_attempts=getattr(a, "attempts", ""),
         cross_arm_disagreements=runner_diffs,
     )
+    if pilot:
+        if check["status"] != "match" or not marked or getattr(a, "change_ref", ""):
+            raise StudyTableError("Studio pilot trials do not match the sealed measurement and its exact tasks")
+        check["known_answer_job_run_id"] = require_pilot_receipt(
+            spark, F, a.study_calibration_table, spec, getattr(a, "eval_application_id", ""),
+        )
+        labels["study_measurement_mode"] = "pilot"
     return labels, spec, check
 
 
@@ -4426,6 +4486,20 @@ def judge(a, spark, mlflow, F) -> dict:
     (suite_digest, harness, model, effort, variant, harbor) = slots.pop()
     slot = (suite_digest, harness, model, effort, variant)
 
+    # Discover siblings even on a standalone re-gate. Verify the sealed pilot before any MLflow or gate write.
+    comparison_scope_runs = list(dict.fromkeys(getattr(a, "comparison_run_ids", None) or [a.run_id]))
+    if len(comparison_scope_runs) == 1:
+        own_comps = {c for r in run_extra.values() if (c := (r.labels or {}).get("comparison"))}
+        if len(own_comps) == 1:
+            comp_id = next(iter(own_comps))
+            siblings = _comparison_candidates(spark, F, a.trials_table, comp_id)
+            comparison_scope_runs = list(dict.fromkeys([comp_id, *siblings, a.run_id]))
+
+    profile_path, profile = suite_profile(a.code_dir, rows[0].suite)
+    resolved_study_labels, study_latest_spec, study_digest_check = _study_binding(
+        a, spark, F, rows, run_extra, comparison_scope_runs, suite_digest, profile,
+    )
+    pilot = resolved_study_labels.get("study_measurement_mode") == "pilot"
     mlflow.set_tracking_uri("databricks")
     if a.print_only:
         # set_experiment would create a missing experiment: print-only reads, and writes nothing.
@@ -4447,7 +4521,6 @@ def judge(a, spark, mlflow, F) -> dict:
     review_info = review_verdicts_detailed(spark, F, a.review_dataset)
     marked, cleared = review_info["hacks"], review_info["cleared"]
     quarantine_table = getattr(a, "quarantine_table", "") or ""
-    profile_path, profile = suite_profile(a.code_dir, rows[0].suite)
     if entries:
         check_accepted_runs_spark(
             spark, F, accepted,
@@ -4466,27 +4539,8 @@ def judge(a, spark, mlflow, F) -> dict:
         cols = ["run_id", "task_name", "suite", "started_at", "reward", *[c for c in (*MUST_MATCH, *UNDER_TEST) if c != "harbor_version"]]
         return [r.asDict() for r in spark.table(a.trials_table).where(F.col("run_id").isin(list(run_ids)))
                 .select(*cols, F.col("labels").getItem("harbor_version").alias("harbor_version"),
-                        _reader_marked(F).alias("reader_marked")).collect()]
+                        _reader_marked(F).alias("reader_marked"), _pilot_marked(F).alias("pilot_marked")).collect()]
 
-    # Discover comparison siblings for standalone single-child-arm re-gating when main() didn't pre-populate comparison_run_ids.
-    comparison_scope_runs = list(dict.fromkeys(getattr(a, "comparison_run_ids", None) or [a.run_id]))
-    if len(comparison_scope_runs) == 1:
-        own_comps = {c for r in run_extra.values() if (c := (r.labels or {}).get("comparison"))}
-        if len(own_comps) == 1:
-            comp_id = next(iter(own_comps))
-            sib_labelled = [
-                (r.run_id, {"comparison": r.comparison})
-                for r in spark.table(a.trials_table)
-                .where(F.col("labels").getItem("comparison") == comp_id)
-                .select("run_id", F.col("labels").getItem("comparison").alias("comparison"))
-                .distinct()
-                .collect()
-            ]
-            comparison_scope_runs = list(dict.fromkeys([comp_id, *candidate_runs(sib_labelled, comp_id), a.run_id]))
-
-    resolved_study_labels, study_latest_spec, study_digest_check = _study_binding(
-        a, spark, F, rows, run_extra, comparison_scope_runs, suite_digest,
-    )
     named_gaps, named_notes, rolling_notes, skip_tokens, segment, release, basis = [], [], [], None, None, [], "named"
     this_run = fields([a.run_id])
     # Real calibration controls can share a study plan but do not use its measurement readers.
@@ -4503,7 +4557,20 @@ def judge(a, spark, mlflow, F) -> dict:
         # reader pins and distinct stable identities on every attempt in this comparison.
         same_window = (_verified_reader_measurement(study_latest_spec, study_digest_check)
                        and len(baseline_ids) == 1 and comparison_scope_runs == [baseline_ids[0], a.run_id])
-        if (reader_scope or _reader_runs(named_runs)) and not same_window:
+        # Only judge()'s internal current comparison or the sealed read-only report pair can use pilot rows.
+        same_pilot = False
+        if pilot and len(baseline_ids) == 1 and a.run_id in comparison_scope_runs[1:]:
+            comparison = comparison_scope_runs[0]
+            pair = study_latest_spec["arms_plan"].get("report_pair")
+            if getattr(a, "pair_probe", False):
+                same_pilot = (pair and a.run_id == f"{comparison}-{pair['candidate']}"
+                              and baseline_ids == [f"{comparison}-{pair['reference']}"])
+            else:
+                same_pilot = baseline_ids == [comparison] and comparison in (getattr(a, "known_verdicts", {}) or {})
+        if (pilot or _pilot_runs(named_runs)) and not same_pilot:
+            baseline_ids, basis = [], "pilot_refused"
+            named_gaps.append("incomplete: Studio pilots cannot use or supply a named historical baseline")
+        elif (reader_scope or _reader_runs(named_runs)) and not same_window:
             # Refuse the entire request before pooling scores, costs or metric observations.
             baseline_ids, basis = [], "reader_refused"
             named_gaps.append("incomplete: study readers can compare only modeled-data with current in the same verified run")
@@ -4517,6 +4584,8 @@ def judge(a, spark, mlflow, F) -> dict:
                 (({r.data.tags["harbor.run"] for r in regressions} - accepted) - set(known)) | {r for r, v in known.items() if v == "regression"},
                 canary_passes(named_runs, a.code_dir))
             skip_tokens = models_differ(this_run, named_runs)
+    elif pilot:
+        baseline_ids, basis = [], "pilot"
     elif reader_scope:
         baseline_ids, basis = [], "reader"
     else:
@@ -4544,10 +4613,11 @@ def judge(a, spark, mlflow, F) -> dict:
             if earlier:
                 # Eligibility is per run. A marker on an excluded trial or one outside
                 # the slot must also exclude the rows that matched the slot filter.
-                marked_runs = (spark.table(a.trials_table).where(F.col("run_id").isin(earlier) & _reader_marked(F))
+                marked_runs = (spark.table(a.trials_table)
+                               .where(F.col("run_id").isin(earlier) & (_reader_marked(F) | _pilot_marked(F)))
                                .select("run_id").distinct().collect())
-                readers = {r.run_id for r in marked_runs}
-                earlier = [rid for rid in earlier if rid not in readers]
+                excluded_runs = {r.run_id for r in marked_runs}
+                earlier = [rid for rid in earlier if rid not in excluded_runs]
             # v2 + v3 rolling eligibility: canary passes, sandbox_void, unreviewed scanner hacks, systematic (>5%) behavior hacks,
             # and shakedown variants are never baselines; quarantined hack_task and isolated <=5% hack_behavior remain eligible.
             before = set(earlier)
@@ -5080,7 +5150,7 @@ def judge(a, spark, mlflow, F) -> dict:
             clean_card = ladder(
                 gaps=[], has_baseline=bool(baseline_ids), hack_trials=0,
                 stable_broken=[t for t in stable_broken if t in clean_set],
-                d=clean_d, seed=seed, margin=margin, kind=kind,
+                d=clean_d, seed=seed, margin=margin, kind=kind, descriptive=pilot,
             )
             return "better" if clean_card["rung"] == "safe" and clean_card["better"] else clean_card["rung"]
 
@@ -5159,7 +5229,7 @@ def judge(a, spark, mlflow, F) -> dict:
                   fallback_primary_flip=fallback_primary_flip_reason,
                   stable_broken=stable_broken, d=d, seed=seed, margin=margin, kind=kind, canary_passed=canary_passed,
                   crashed=crash_reason(rows_active, baseline_active) if judged_base else None,
-                  informativeness=informativeness, unjustified_margin=unjustified_margin)
+                  informativeness=informativeness, unjustified_margin=unjustified_margin, descriptive=pilot)
     invalid_attempts = evaluate_invalid_attempts(
         cand_rows=rows_active,
         base_rows=baseline_active,
@@ -5172,6 +5242,7 @@ def judge(a, spark, mlflow, F) -> dict:
         margin=margin,
         kind=kind,
         seed=seed,
+        descriptive=pilot,
     )
     invalid_notes = apply_invalid_attempts_report(card, invalid_attempts, verifier_timeout_trials)
     verdict = legacy_verdict(card)
@@ -5254,6 +5325,9 @@ def judge(a, spark, mlflow, F) -> dict:
                 suite_digest,
                 expected_run_as=str(getattr(a, "eval_application_id", "") or "").strip() or None,
             )
+            # A later Job can replace the suite report. Never attribute that Job to this pilot's receipt.
+            if pilot and (known_answer_report or {}).get("job_run_id") != study_digest_check["known_answer_job_run_id"]:
+                known_answer_label, known_answer_report = "none", None
         except Exception as e:  # noqa: BLE001 - report only: falls back to 'none', verdict unaffected
             print(f"card.known_answer fallback to none: {type(e).__name__}: {e}")
             known_answer_label, known_answer_report = "none", None
@@ -5284,6 +5358,8 @@ def judge(a, spark, mlflow, F) -> dict:
            if informativeness and informativeness["total"] > 0 else {}),
         "card.baseline": {"release": "release: " + ", ".join(f"{r} (accepted {on[r]})" for r in release),
                           "named": "named: " + " ".join(baseline_ids),
+                          "pilot": "No historical baseline for a descriptive Studio pilot",
+                          "pilot_refused": "Named baseline refused for a Studio pilot",
                           "reader": "No historical baseline for study readers",
                           "reader_refused": "Named baseline refused outside the verified reader comparison",
                           "rolling": ("rolling: the last 3 earlier runs in the slot, which can't show a slow decline: each run is compared "
@@ -5295,7 +5371,7 @@ def judge(a, spark, mlflow, F) -> dict:
         **({"card.signflip_p": f"{card['signflip_p']:.3g}"} if card["signflip_p"] is not None else {}),
         **structured_card_labels(card),
         **arm_labels,
-        **launch_card_labels(rows, profile),
+        **launch_card_labels(label_rows if pilot else rows, profile),
         **plan_check_labels(profile, claim=_first_label(rows, "pre_registered_claim"), attempts=a.attempts,
                             achieved_tasks=len(judged)),
     }
@@ -5307,9 +5383,10 @@ def judge(a, spark, mlflow, F) -> dict:
         card_labels["card.study_evidence_status"] = str(study_digest_check.get("study_evidence_status") or "ineligible")
         if study_digest_check.get("study_evidence_reason"):
             card_labels["card.study_evidence_reason"] = str(study_digest_check["study_evidence_reason"])
-        # Ensure CLI-supplied study labels are also mirrored onto card.study_* when trial rows omitted them.
+        # Only CLI-supplied fields can be filled in here. The mode must come from every verified trial.
         for label_key, label_val in resolved_study_labels.items():
-            card_labels.setdefault(f"card.{label_key}", label_val)
+            if label_key != "study_measurement_mode":
+                card_labels.setdefault(f"card.{label_key}", label_val)
 
     def rate(part, whole):
         rs = [extra.get(r.trial_id) for r in cand_counted_rows]

@@ -512,7 +512,8 @@ export function StudyReadoutView({
 
   const costSummary = summarizePartialReadoutCosts(loadState.runs);
   const results = studyResultsV1(study, loadState);
-  const summary = guided ? measurementSummary(study, loadState.runs, focusRun) : '';
+  const pilot = study.claims_matrix?.measurement_mode === 'pilot';
+  const summary = guided || pilot ? measurementSummary(study, loadState.runs, focusRun) : '';
   const ordered = focusRun
     ? [...loadState.runs].sort((a, b) => Number(b.comparison === focusRun) - Number(a.comparison === focusRun))
     : loadState.runs;
@@ -563,15 +564,19 @@ export function StudyReadoutView({
                   )}
                 </CardTitle>
                 <Badge variant="outline" className="text-xs font-mono" data-testid="readout-decision-status">
-                  {baselineOnly
-                    ? 'Current performance'
-                    : guided
-                      ? 'For your review'
-                      : 'Decision unresolved (partial run summary)'}
+                  {pilot
+                    ? 'Descriptive first readout'
+                    : baselineOnly
+                      ? 'Current performance'
+                      : guided
+                        ? 'For your review'
+                        : 'Decision unresolved (partial run summary)'}
                 </Badge>
               </div>
               <CardDescription className="text-xs">
-                {guided ? (
+                {pilot && !guided ? (
+                  summary
+                ) : guided ? (
                   <>
                     Based on recorded results for version {study.revision_num}. Review the checks and coverage before
                     drawing a conclusion.

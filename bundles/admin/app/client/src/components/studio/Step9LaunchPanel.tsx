@@ -29,6 +29,7 @@ import { KitContext } from '@/lib/kit';
 import { formatTrustPct, selectLatestMatchingCalibrationReceipt } from '@/lib/trust-check';
 import { useStudyLaunch } from '@/lib/use-study-launch';
 import { StudyLaunchPlan, UnknownCost } from '@/components/studio/TrustCheckLaunchCard';
+import { PILOT_LIMIT } from '../../../../shared/study-calibration';
 import type { TrustCheckLoadState } from '@/components/studio/TrustCheckPanel';
 import { studioArmPinError } from '../../../../shared/studio-arm-pins';
 import { canonicalJsonStringify, type StudySpecRevision } from '../../../../shared/study-types';
@@ -59,7 +60,8 @@ export function Step9LaunchPanel({
   const kit = useContext(KitContext);
   const catalog = kit?.catalog?.trim() || undefined;
   const dataPlan = study.arms_plan?.arms[0]?.reader_pair !== undefined ? study.arms_plan : null;
-  const studioOnce = useStudioOnce(guided);
+  const pilot = study.claims_matrix?.measurement_mode === 'pilot';
+  const studioOnce = useStudioOnce(guided || pilot);
   const activity = useStudyActivity(
     study,
     visible && studioOnce && canEdit && isStudyStatusLaunchable(study.status),
@@ -69,11 +71,15 @@ export function Step9LaunchPanel({
   const latest = selectLatestMatchingCalibrationReceipt(study, calibrations);
   // A newly finished consistency job can precede its saved verdict. An older
   // passing receipt for the same lock cannot stand in for that verdict.
-  const staleCalibration =
-    studioOnce &&
-    trustLoadState.kind === 'ready' &&
-    activity.calibration?.status === 'succeeded' &&
-    latest?.gate_cal_run_id?.replace(/^job-/, '') !== activity.calibration.runId;
+  const staleCalibration = pilot
+    ? !activity.measurement &&
+      (activity.known?.status !== 'succeeded' ||
+        Boolean(activity.calibration) ||
+        String(latest?.known_answer_job_run_id) !== activity.known?.runId)
+    : studioOnce &&
+      trustLoadState.kind === 'ready' &&
+      activity.calibration?.status === 'succeeded' &&
+      latest?.gate_cal_run_id?.replace(/^job-/, '') !== activity.calibration.runId;
   const launch = useStudyLaunch({
     study,
     guided,
@@ -186,7 +192,7 @@ export function Step9LaunchPanel({
           {onRefreshCalibrations && (
             <Button type="button" variant="outline" size="sm" onClick={onRefreshCalibrations} disabled={busy}>
               <RefreshCw className="mr-1.5 size-3.5" aria-hidden="true" />
-              Retry calibration check
+              {pilot ? 'Refresh grader check' : 'Retry calibration check'}
             </Button>
           )}
         </CardContent>
@@ -278,7 +284,7 @@ export function Step9LaunchPanel({
   const receipt = guided && contextResult.ok && contextResult.context.withWarning ? latest : null;
   const summary = contextResult.ok && (
     <div className="space-y-3">
-      {contextResult.context.withWarning && (
+      {contextResult.context.withWarning && !pilot && (
         <Alert data-testid="step9-calibration-warning">
           <AlertTriangle className="size-4" aria-hidden="true" />
           <AlertTitle className="text-xs">Calibrated with warnings</AlertTitle>
@@ -326,6 +332,11 @@ export function Step9LaunchPanel({
   );
   return (
     <div className="space-y-3" data-testid="step9-launch-panel">
+      {pilot && (
+        <p data-testid="first-readout-limit" className="rounded-md border border-border p-3 text-sm">
+          {PILOT_LIMIT}
+        </p>
+      )}
       {!showResultOnly && !(guided && isConfirmStep) && (
         <Card>
           <CardHeader className="pb-3">
@@ -339,7 +350,9 @@ export function Step9LaunchPanel({
                   {study.arms_plan?.baseline_only
                     ? 'Run the current setup alone to measure performance on your benchmark.'
                     : 'Compare the selected configurations against the current setup.'}{' '}
-                  The study and calibration are verified before you confirm.
+                  {pilot
+                    ? 'The grader evidence and setup are rechecked before launch.'
+                    : 'The study and calibration are verified before you confirm.'}
                 </CardDescription>
               </div>
               {onRefreshCalibrations && (!guided || !contextResult.ok) && (

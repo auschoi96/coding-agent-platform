@@ -1248,11 +1248,12 @@ resources:
         - level: CAN_MANAGE_RUN
           group_name: cap-benchmark-runners-${var.environment}
       description: >-
-        Report only (Row 2 deterministic known-answer check): runs each non-canary task's grader in a suite against solutions whose
+        Runs each non-canary task's grader in a suite against solutions whose
         label is known by construction (reference, nop, weak, and pre-run-filtered broken copies of reference: revert_file,
         stub_function, delete_change). False-pass rate is an upper bound (diff-only exclusions). Zero LLM calls, zero human labels,
         zero rows written to harbor_trials or harbor_gate_results. Writes /Volumes/<catalog>/cap_evals/harbor_runs/_known_answer/<suite_digest>/report.json
-        (cap-eval-only WRITE_VOLUME), which gate.py provenance-verifies against this Job and reads into card.known_answer. Manual only;
+        (cap-eval-only WRITE_VOLUME), which gate.py provenance-verifies against this Job and reads into card.known_answer.
+        Only a sealed Studio pilot with verified controls can record a grader-only warning in study_calibration_v1. Manual only;
         pass dry_run=true to inspect planned cases and pre-run exclusions without starting Sandboxes. The optional
         diagnose_lookup request is read-only. It requires a matching short-lived request in the protected study_config volume.
         sandbox_check=cleanup-v1 uses a separate per-run permit there to count visible Sandboxes and create and
@@ -1276,6 +1277,8 @@ resources:
         - name: diagnose_lookup
           default: ""
         - name: sandbox_check
+          default: ""
+        - name: study_pilot
           default: ""
       environments:
         - environment_key: harbor
@@ -1303,6 +1306,11 @@ resources:
               - "--ontology-access={{job.parameters.ontology_access}}"
               - "--diagnose-lookup={{job.parameters.diagnose_lookup}}"
               - "--sandbox-check={{job.parameters.sandbox_check}}"
+              - "--study-pilot={{job.parameters.study_pilot}}"
+              - --eval-application-id
+              - ${var.eval_application_id}
+              - --environment
+              - ${var.environment}
               - --image-schema
               - ${var.catalog}.cap_images
               - --trial-secret

@@ -115,6 +115,8 @@ def _read(client: Client, name: str, identifier: str | None) -> dict:
         if not isinstance(export.get("runs"), list) or not export["runs"]:
             raise CliError("No verified runs in the export.")
         result = _fields(export, "version revision")
+        if export.get("measurementMode") == "pilot":
+            result.update(measurementMode="pilot", consistencyChecked=False, eligibleForPromotion=False)
         _metrics(export, "metrics", result)
         result["runs"] = [_run_summary(row) for row in export["runs"]]
         envelope["results"] = result

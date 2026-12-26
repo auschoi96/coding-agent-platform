@@ -87,6 +87,11 @@ def job_workspace(run_id: str, job_name: str, *, parameters: dict[str, str],
         params = {p.name: p.value if p.value is not None else p.default for p in run.job_parameters}
         if len(params) != len(run.job_parameters) or any(params.get(k) != v for k, v in parameters.items()):
             raise ValueError
+        # Older known-answer Jobs omit this parameter. Only its empty default
+        # is equivalent to omission for maintenance and standalone probes.
+        if job_name == "cap-known-answer" and "study_pilot" not in parameters:
+            if params.pop("study_pilot", "") != "":
+                raise ValueError
         if maintenance and params != parameters:
             raise ValueError
         job = w.jobs.get(job_id=run.job_id)

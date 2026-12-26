@@ -135,6 +135,44 @@ function renderReceipts(calibrations: StudyCalibrationReceipt[]) {
 }
 
 describe('Studio P4-3: TrustCheckPanel & Step 9 Gate', () => {
+  it.each([false, true])('offers only the grader and measurement for a first readout (guided %s)', (guided) => {
+    const study = makeLockedStudy({
+      claims_matrix: {
+        suite_name: 'envs/prod/suites/sample.yaml',
+        rows: [],
+        sealed_suite_digest: SUITE_DIGEST,
+        measurement_mode: 'pilot',
+      },
+    });
+    const receipt = makeReceipt({
+      calibration_id: 'pilot-90123',
+      gate_cal_run_id: null,
+      aa_verdict: null,
+      known_bad_verdict: null,
+      known_good_verdict: null,
+      overall_trust_status: 'warn',
+    });
+    const render = (knownAnswerCompleted: boolean, calibrations: StudyCalibrationReceipt[]) =>
+      renderToStaticMarkup(
+        <TrustCheckPanel
+          study={study}
+          guided={guided}
+          canEdit={true}
+          knownAnswerCompleted={knownAnswerCompleted}
+          loadState={{ kind: 'ready', calibrations }}
+          onLaunchKnownAnswer={vi.fn()}
+          onLaunchCalibration={vi.fn()}
+          onProceedStep9={vi.fn()}
+        />
+      );
+    expect(render(false, [])).toContain('launch-known-answer-btn');
+    expect(render(false, [receipt])).not.toContain('proceed-step9-btn');
+    expect(render(true, [])).not.toContain('launch-calibration-btn');
+    expect(render(true, [receipt])).toContain('proceed-step9-btn');
+    expect(render(true, [receipt])).toContain('no separate consistency run');
+    expect(render(true, [makeReceipt()])).not.toContain('proceed-step9-btn');
+    expect(render(true, [{ ...receipt, known_answer_reference_pass: 0 }])).not.toContain('proceed-step9-btn');
+  });
   it('previews unique cases with the launch defaults before cost review, without exposing controls to viewers', () => {
     const row = {
       claim_id: 'first',

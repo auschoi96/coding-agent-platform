@@ -27,10 +27,12 @@ def register(subparsers):
         p = subparsers.add_parser(name, help=summary)
         p.add_argument("study_id", type=study_id)
         if name == "reuse":
+            p.add_argument("--attempts", type=int, choices=(1, 2), help="Use fewer attempts in the new draft only")
             p.add_argument(
                 "--as", dest="new_id", type=study_id, required=True, help="New study ID"
             )
         if name == "seal":
+            p.add_argument("--pilot", action="store_true", help="Descriptive first readout with grader checks and no paid consistency run")
             p.add_argument(
                 "--domain", help="Exact published domain for an Ontology access check"
             )
@@ -93,6 +95,7 @@ def design_file(path):
 
 def _brief(study):
     return {
+        **({"measurementMode": "pilot"} if (study.get("claims_matrix") or {}).get("measurement_mode") == "pilot" else {}),
         "studyId": study["study_id"],
         "revision": study["revision_num"],
         "state": study["status"],
@@ -170,17 +173,38 @@ def reuse(args, client):
         "study_id": dest,
         "reuse_from": {"study_id": args.study_id, "revision_num": src["revision_num"]},
     }
+    count = getattr(args, "attempts", None)
+    if count is not None:
+        if (
+            "study_pilot" not in getattr(client, "features", ())
+            or type(count) is not int or count not in (1, 2) or paired
+            or not src.get("value_card") or not src.get("arms_plan")
+            or not ((src.get("claims_matrix") or {}).get("suite_name") or "").startswith("envs/")
+        ):
+            raise CliError("Use a saved installed benchmark and a current Studio release to change attempts.")
+        payload["attempts"] = count
     pause = review(
         args,
         "Create a fresh draft without copying scores, locks or proof receipts"
         + (". The reader setup is excluded. Register and approve a fresh pair." if paired else ""),
-        {"newId": dest, "source": {**_brief(src), "setup": None} if paired else _brief(src)},
+        {"newId": dest, "source": {**_brief(src), "setup": None} if paired else _brief(src),
+         **({"attemptsInNewDraft": count, "scope": "All original questions and checks. Only the new draft changes."} if count else {})},
         "create " + dest,
     )
     if pause:
         return pause
     result = client.post("/api/cc/studies", payload)
     receipt = _receipt(client, result, dest, 1, "draft")
+    if count:
+        copy = result["study"]
+        if (
+            copy.get("arms_plan") != {**src["arms_plan"], "attempts": count}
+            or copy.get("value_card") != {**src["value_card"], "planned_attempts": count}
+            or copy.get("metrics") != src.get("metrics")
+            or (copy.get("claims_matrix") or {}).get("measurement_mode") is not None
+            or copy.get("study_lock_digest")
+        ):
+            raise CliError("The copied settings could not be confirmed. Inspect the new draft before continuing.")
     if paired:
         copy = result["study"]
         if copy.get("arms_plan") is not None or copy.get("study_lock_digest") or copy.get("card_locked_at"):
@@ -391,6 +415,19 @@ def seal(args, client):
                 "Use the exact published domain name only with an Ontology tool setup."
             )
         plan = {**plan, "ontology_domain": domain}
+    pilot = getattr(args, "pilot", False)
+    if pilot:
+        card = study.get("value_card") or {}
+        if (
+            data or "study_pilot" not in getattr(client, "features", ())
+            or not study["claims_matrix"]["suite_name"].startswith("envs/")
+            or type(plan.get("attempts")) is not int or plan["attempts"] not in (1, 2)
+            or card.get("planned_attempts") != plan["attempts"]
+            or not card.get("claims")
+            or any(c.get("estimand") != "fixed_suite" for c in card["claims"])
+            or any(a.get("reader_pair") for a in plan["arms"])
+        ):
+            raise CliError("First readout needs one or two attempts on fixed, verified cases. Use full confirmation for separate readers.")
     pause = review(
         args,
         "Seal this measurement plan against the proven suite. No runs will start.",
@@ -399,6 +436,11 @@ def seal(args, client):
             "setup": plan,
             "provenCases": len(installed),
             "suiteDigest": digest,
+            **({
+                "measurementMode": "pilot",
+                "plannedTrials": len(installed) * plan["attempts"] * (1 + len(plan["arms"])),
+                "evidence": "Descriptive only. Verify graders and access before launch. No paid consistency run or promotion.",
+            } if pilot else {}),
             **(
                 {
                     "access": "Tool discovery only. Use --domain to check a specific domain as the trial identity."
@@ -416,15 +458,15 @@ def seal(args, client):
         {
             "expected_revision": study["revision_num"],
             "expected_suite_digest": digest,
+            **({"measurement_mode": "pilot"} if pilot else {}),
             "arms_plan": plan,
         },
     )
     receipt = _receipt(
         client, result, args.study_id, study["revision_num"] + 1, "study_locked"
     )
-    if (result["study"].get("claims_matrix") or {}).get(
-        "sealed_suite_digest"
-    ) != digest:
+    sealed = result["study"].get("claims_matrix") or {}
+    if sealed.get("sealed_suite_digest") != digest or sealed.get("measurement_mode") != ("pilot" if pilot else None):
         raise CliError(
             "Could not confirm the locked benchmark version. Check the saved study before continuing."
         )
