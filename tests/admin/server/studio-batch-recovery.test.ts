@@ -1041,9 +1041,13 @@ it('recovers only the rejected checksum label through the journal, then proves t
     return { status: 'ready', tasks: [original] };
   });
   const first = await f.step(select([taskSlug]));
+  f.submitProof.mockRejectedValueOnce(new Error('Reply lost after submission'));
   const request = await f.register()('operations', prove(first.tasks));
-  expect(request.body.operation.status).toBe('submitted');
-  const [proof] = request.body.operation.tasks;
+  expect(request.body.operation.status).toBe('reconcile');
+  const remote = { taskSlug, proofId: 'proof-' + 'c'.repeat(20) + '-' + 'f'.repeat(32), run: 987 };
+  f.findStudioProof.mockResolvedValue(remote);
+  const proof = { ...original, ...remote };
+  const before = f.files.size;
   const update = { proof, proposedChecksum: expected };
   const save = (extra: Record<string, unknown> = {}) =>
     f.register()('corrections', { revision: study.revision_num, ...update, ...extra });
@@ -1052,11 +1056,14 @@ it('recovers only the rejected checksum label through the journal, then proves t
   expect((await save()).code).toBe(409);
   f.deps.inspectStudioProof = vi.fn().mockResolvedValue('checksum');
   expect((await f.view()).questionUpdates).toEqual([update]);
+  expect(f.files.size).toBe(before);
   expect((await save({ edits: [] })).code).toBe(400);
   expect((await save({ proposedChecksum: taskChecksum })).code).toBe(422);
   expect(f.put).not.toHaveBeenCalled();
   const result = await save();
   expect(result.code).toBe(200);
+  f.findStudioProof.mockResolvedValue(null);
+  expect((await f.view()).operations[1].tasks).toEqual([proof]);
   const copy = result.body.operation.tasks[0];
   expect(copy.taskChecksum).toBe(expected);
   expect(copy.stagingId).not.toBe(stagingId);

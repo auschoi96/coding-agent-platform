@@ -172,6 +172,7 @@ def _installed(a, report=None, *, questions=None):
                      and item["task"] == slug and item["kind"] == case.kind
                      and item["expected"] == case.expected and item["agent"] == case.agent
                      and item.get("studio_observations", False) is observations
+                     and item.get("protected_question", False) is bool(questions)
                      and type(item["reward"]) in (float, int) and 0 <= item["reward"] <= 1)
             directory = Path(a.volume) / "_known_answer" / "_runs" / report["check_id"] / item["run_id"]
             result, = directory.glob("*/*/result.json")

@@ -1663,6 +1663,27 @@ def test_main_raises_on_failed_proof_after_printing_parseable_summary_and_writin
     assert report["proof"]["passed"] is False
 
 
+def test_uploaded_proof_refuses_a_changed_copy_before_lint_or_dispatch(tmp_path, monkeypatch):
+    vol = tmp_path / "benchmark_sessions"
+    src = vol / "_tasks_staging" / "userhash" / "example"
+    src.mkdir(parents=True)
+    (src / "instruction.md").write_text("Original")
+    original = bg.shutil.copytree
+
+    def changed(source, target, **kwargs):
+        original(source, target, **kwargs)
+        (target / "instruction.md").write_text("Changed")
+
+    monkeypatch.setattr(bg.shutil, "copytree", changed)
+    report = bg.prove_uploaded_task(
+        volume_root=vol, code_dir=HARBOR_DIR, task_dir=src, task_slug="example", proof_id="proof-example",
+        model="unused", trial_secret="", trial_client_id="",
+        runner=lambda *_: pytest.fail("must stop before dispatch"),
+    )
+    assert report["status"] == "rejected_integrity" and not report["proof"]["passed"]
+    assert report["static_issues"] == ["uploaded package changed during staging"]
+
+
 def test_prove_uploaded_task_reuses_proof_step_and_fails_main_on_failed_proof(tmp_path, monkeypatch, capsys):
     """Fix 2 proof route: benchmark_gen.prove_uploaded_task / --mode prove_uploaded reuses Harbor oracle+nop(+weak)
     for standard uploaded tasks (reward.txt) and fails main() on failed_proof."""

@@ -1729,7 +1729,12 @@ def prove_uploaded_task(
 
     with tempfile.TemporaryDirectory(prefix="cap-prove-uploaded-") as tmp:
         staged_task = Path(tmp) / task_slug
-        shutil.copytree(src_dir, staged_task, symlinks=False)
+        shutil.copytree(src_dir, staged_task, symlinks=True)
+        # Prove only the bytes bound to the upload, even if a staged file
+        # changed while it was being copied. Reject links in either tree.
+        if _hash_task_tree(staged_task) != files_manifest:
+            report["static_issues"] = ["uploaded package changed during staging"]
+            return _finish()
         for rel_sh in ("tests/test.sh", "tests/verify.sh", "solution/solve.sh", "solution/weak.sh"):
             if (p := staged_task / rel_sh).is_file():
                 os.chmod(p, 0o755)

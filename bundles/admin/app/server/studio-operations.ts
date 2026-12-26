@@ -374,9 +374,9 @@ export function registerStudioOperations(
 
   // Only the latest submitted package for each case can be repaired. Ordinary
   // studies never need extra Jobs reads when opening or polling the page.
-  function currentProofs(journal: StudioJournal) {
+  function currentProofs(journal: StudioJournal, operations: StudioExperienceResponse['operations']) {
     const submitted = new Map<string, StudioProofReference>();
-    for (const op of journal.operations()) {
+    for (const op of operations) {
       if (op.command !== 'prove') continue;
       for (const ref of op.tasks) if ('run' in ref && !submitted.has(ref.taskSlug)) submitted.set(ref.taskSlug, ref);
     }
@@ -394,11 +394,16 @@ export function registerStudioOperations(
     }
   }
 
-  async function availableUpdates({ req, journal, study }: AuthorizedJournal) {
+  async function availableUpdates(
+    { req, journal, study }: AuthorizedJournal,
+    operations: StudioExperienceResponse['operations']
+  ) {
     if (!deps.inspectStudioProof || !deps.refreshQuestion || !protectedQuestions(study.claims_matrix)) return [];
-    const candidates = currentProofs(journal).flatMap((proof) => {
+    const candidates = currentProofs(journal, operations).flatMap((proof) => {
       const proposedChecksum = priorQuestion(study, proof);
-      return proposedChecksum && journal.correctionSource(proof) ? [{ proof, proposedChecksum }] : [];
+      return proposedChecksum && (journal.correctionSource(proof) || journal.lostDispatch(proof))
+        ? [{ proof, proposedChecksum }]
+        : [];
     });
     const verified = await mapWithConcurrency(
       candidates,
@@ -411,9 +416,17 @@ export function registerStudioOperations(
   // A setup step is not evidence of what happened to a verification Job.
   // Give the conversation only fixed guidance and counts, never run output.
   async function verificationContext(req: Request, id: string, revision: number) {
-    const { study, journal, checkCurrent } = await authorize(req, revision, id);
+    const context = await authorize(req, revision, id);
+    const { study, journal, checkCurrent } = context;
     if (study.status !== 'card_locked' || !deps.inspectStudioProof) return '';
-    const proofs = currentProofs(journal);
+    const reconciled = await reconcileDispatches(context, false);
+    const proofs = currentProofs(journal, reconciled);
+    if (!proofs.length && reconciled[0]?.corrects && reconciled[0].status === 'ready')
+      return (
+        'Corrected copies are saved. Review eval prove ' +
+        id +
+        ' to verify them. Earlier results belong to the originals.'
+      );
     if (!proofs.length)
       return 'Criteria are locked. No verification receipt matches the current packages. Inspect eval cases before requesting verification.';
     if (proofs.length > 25)
@@ -609,7 +622,7 @@ export function registerStudioOperations(
       const context = await authorize(req);
       const { study, journal } = context;
       const operations = await reconcileDispatches(context, false);
-      const questionUpdates = await availableUpdates(context);
+      const questionUpdates = await availableUpdates(context, operations);
       const refreshTaskNames =
         study.status === 'card_locked' &&
         !operations.some((op) => op.command === 'prove' || op.status === 'running') &&

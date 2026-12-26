@@ -918,6 +918,7 @@ def verify_report_provenance(
         from cap_harbor.benchmark_metrics import complete_studio_control
         if not complete_studio_control(
             rew_doc, require_evidence=item.get("studio_observations") is True, reference=item.get("kind") == "reference",
+            protected=item.get("protected_question") is True,
         ):
             return False, f"incomplete Studio verifier evidence for {case_run_id!r}"
         passed = rep_reward >= 1.0
@@ -1045,6 +1046,7 @@ def run_known_answer_check(
     dry_run: bool = False,
     runner: Callable[[list[str], Path], subprocess.CompletedProcess[str]] | None = None,
     before_grading: Callable[[], None] | None = None,
+    protected: bool = False,
 ) -> dict[str, Any]:
     """Execute the deterministic known-answer check across every non-canary task in `suite`."""
     from cap_harbor import benchmark_gen as bg
@@ -1156,12 +1158,14 @@ def run_known_answer_check(
                     from cap_harbor.benchmark_metrics import complete_studio_control
                     if not complete_studio_control(
                         rew_doc, require_evidence=observations, reference=case.kind == "reference",
+                        protected=protected,
                     ):
                         reward = None
                         err = "incomplete Studio verifier evidence"
             checksum = _read_harbor_checksum_from_run(case_dir) if case.kind == "reference" else None
             case_entry: dict[str, Any] = {
                 **({"studio_observations": True} if observations else {}),
+                **({"protected_question": True} if protected else {}),
                 "task": case.task_name,
                 "kind": case.kind,
                 "expected": case.expected,
@@ -1340,6 +1344,7 @@ def main(argv: list[str] | None = None) -> None:
         suite_digest_override=a.suite_digest.strip() or None,
         dry_run=dry,
         before_grading=before_grading,
+        **({"protected": True} if a.study_pilot and pilot.questions else {}),
     )
     if a.study_pilot:
         pilot_receipt.record(pilot, a, report)

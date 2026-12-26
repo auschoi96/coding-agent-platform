@@ -599,6 +599,22 @@ def status(args, client: Client, *, verified: set | None = None) -> dict:
     }
     snapshot["waitingFor"], snapshot["nextAction"] = _next(snapshot)
     if (
+        experience and study["status"] == "card_locked" and operations
+        and not snapshot["waitingFor"]
+        and (experience.get("questionUpdates") or (
+            operations[0]["status"] == "ready" and operations[0]["command"] == "prepare"
+            and experience["operations"][0].get("corrects")
+        ))
+    ):
+        from .operations import _question_updates, _receipts
+
+        _, _, submitted = _receipts(experience, args.study_id)
+        snapshot["nextAction"] = (
+            f"Some question files still need an update. Review eval prepare {args.study_id}."
+            if _question_updates(experience, submitted)
+            else f"Corrected copies need fresh verification. Review eval prove {args.study_id}."
+        )
+    if (
         verified is not None
         and experience
         and study["status"] == "card_locked"

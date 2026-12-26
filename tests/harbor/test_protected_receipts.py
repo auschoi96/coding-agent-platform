@@ -127,6 +127,18 @@ studio_answer_source_digest = "{question["source_digest"]}"
     return case
 
 
+@pytest.mark.parametrize("bad", [
+    {"reward": 0, "integrity": 0, "metric.answer_correct": 0},
+    {"reward": 0, "integrity": 1},
+    {"reward": 0, "integrity": 1, "metric.answer_correct": 1},
+])
+def test_incomplete_or_inconsistent_negatives_cannot_certify_a_protected_grader(installed, bad):
+    installed.rewards[("c0", "weak")] = bad
+    with pytest.raises(RuntimeError):
+        ka.main(installed.argv)
+    assert not installed.spark.records
+
+
 def test_grader_only_receipt_checks_the_sealed_reader_pair(installed):
     ka.main(installed.argv)
     receipt, = installed.spark.records
@@ -177,13 +189,19 @@ def test_protected_receipt_refuses_ordinary_ontology_scope(installed):
     grader.refused_before_grading(installed)
 
 
-def test_metadata_must_still_match_when_controls_finish(installed, monkeypatch):
+@pytest.mark.parametrize("change", ["question", "integrity"])
+def test_metadata_and_control_evidence_must_still_match_when_controls_finish(installed, monkeypatch, change):
     run = ka.run_known_answer_check
 
     def drift(**kwargs):
         report = run(**kwargs)
-        path = installed.code / "tasks/example/c0/task.toml"
-        path.write_text(path.read_text().replace("q_0", "q_1"))
+        if change == "question":
+            path = installed.code / "tasks/example/c0/task.toml"
+            path.write_text(path.read_text().replace("q_0", "q_1"))
+        else:
+            item = next(i for i in report["results"] if i["kind"] == "weak")
+            trial = installed.volume / "_known_answer/_runs" / report["check_id"] / item["run_id"] / "batch/trial"
+            (trial / "verifier/reward.json").write_text(compact({"reward": 0, "integrity": 0, "metric.answer_correct": 0}))
         return report
 
     monkeypatch.setattr(ka, "run_known_answer_check", drift)
