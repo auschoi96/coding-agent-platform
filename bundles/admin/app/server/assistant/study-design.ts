@@ -8,6 +8,7 @@ import {
   primaryCasesMatch,
   validateStudyCardInput,
   type StudyClaimsMatrix,
+  type StudyBusinessOutcome,
   type StudyDesign,
   type StudyMetricTemplateSpec,
   type StudySpecRevision,
