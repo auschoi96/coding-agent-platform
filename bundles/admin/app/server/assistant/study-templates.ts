@@ -52,7 +52,7 @@ export const STEP_7_GUIDE =
   'If Studio supplied a suggestedPlan for an SDK, skill or Unity Ontology, preserve the exact candidate settings. Never invent image identifiers, select an ambiguous version, or expand a scoped tool list to a full MCP server. ' +
   'For Unity Ontology, use the exact published domain display name the customer gave you in top-level ontology_domain. Ask for it if domain context matters and the name is unclear. Preserve an existing name. Never infer it from an organization name. Omit only for tool discovery alone. Studio tests visibility as the trial identity before model work. This does not check underlying data permissions. ' +
   'Example shape for raw Claude Code versus a candidate with one managed tool, with placeholder names to replace: ' +
-  '{"job_key":"cap_harbor_regression","attempts":5,"n_concurrent":2,"current_model":"anthropic/<catalog>.cap_gateway.<service>","shipped_components":"none","arms":[{"name":"with-tool","mcp_servers":"<catalog>.<schema>.<tool>"}]}. ' +
+  '{"job_key":"cap_harbor_regression","attempts":2,"n_concurrent":2,"current_model":"anthropic/<catalog>.cap_gateway.<service>","shipped_components":"none","arms":[{"name":"with-tool","mcp_servers":"<catalog>.<schema>.<tool>"}]}. ' +
   'Use a comma-separated string for mcp_servers. For Codex use the openai/ prefix. Never copy placeholders. ' +
   'For Codex high effort set reasoning_effort to high at the top level. Never substitute the Job default for a selected model. Omit current_model if no model was selected. A candidate inherits it when model is omitted. Omit variant and report_pair for a single change. ' +
   'Keep published components unless the user wants an isolated setup. Do not change workspace defaults to make the comparison.';
@@ -75,9 +75,17 @@ const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTempla
       design: {
         mode: 'current',
         harness: 'codex',
-        attempts: 5,
+        attempts: 2,
         execution: { kind: 'offline', verification: 'offline' },
         evidence: 'Synthetic incident records with a service calendar and an independently curated impact register.',
+        business_outcome: {
+          decision: 'Can operations publish service impact without overstating an outage?',
+          unit: 'service impact report',
+          measure: 'Reports with correct downtime by service',
+          guardrail: 'Keep planned maintenance out of outage minutes and preserve the reporting window.',
+          evidence_needed: 'Confirming fewer disputes requires support records for published reports.',
+          primary_cases: ['overlap', 'boundaries', 'excluded', 'parallel', 'healthy', 'held-out'],
+        },
         checks: [
           {
             name: 'downtime',
@@ -134,10 +142,18 @@ const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTempla
       design: {
         mode: 'current',
         harness: 'codex',
-        attempts: 3,
+        attempts: 2,
         execution: { kind: 'offline', verification: 'offline' },
         evidence:
           'Synthetic inventory close. An operations team uses the final, approved revision for each depot and date.',
+        business_outcome: {
+          decision: 'Can the depot use the reported balance to plan replenishment?',
+          unit: 'inventory question',
+          measure: 'Correct balances backed by the approved close',
+          guardrail: 'Never report a missing close as zero or cite a withdrawn revision.',
+          evidence_needed: 'Stockout effects require replenishment decisions and subsequent stock records.',
+          primary_cases: ['withdrawn-close', 'zero-available', 'renamed-site', 'midnight-close', 'depot-held-out'],
+        },
         checks: [
           {
             name: 'usable_balance',
@@ -222,7 +238,15 @@ const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTempla
         execution: { kind: 'data', verification: 'live_workspace' },
         evidence:
           'Synthetic positions, instrument mappings and dated FX quotes. A risk team reviews the exposure at one common close.',
-        attempts: 3,
+        business_outcome: {
+          decision: 'Which data representation supports reliable exposure reviews at the close?',
+          unit: 'portfolio exposure question',
+          measure: 'Accurate exposure answers at the approved cutoff',
+          guardrail: 'Preserve the sign of each position and withhold totals with missing rates.',
+          evidence_needed: 'Effects on risk decisions require review records and actual positions taken.',
+          primary_cases: ['many-to-one', 'close-held-out'],
+        },
+        attempts: 2,
         checks: [
           {
             name: 'signed_exposure',
@@ -285,9 +309,17 @@ const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTempla
       design: {
         mode: 'compare',
         harness: 'codex',
-        attempts: 3,
+        attempts: 2,
         execution: { kind: 'data', verification: 'live_workspace' },
         evidence: 'Synthetic example. Original and modeled catalogs represent the same orders at one cutoff.',
+        business_outcome: {
+          decision: 'Which representation can planners use to size the open backlog?',
+          unit: 'backlog report',
+          measure: 'Correct, source-backed backlog reports',
+          guardrail: 'Count each open order once at the requested cutoff.',
+          evidence_needed: 'Effects on staffing require actual schedules and fulfillment records.',
+          primary_cases: ['split-orders', 'reopened-orders'],
+        },
         checks: [
           {
             name: 'correct_backlog',
@@ -343,9 +375,17 @@ const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTempla
       design: {
         mode: 'compare',
         harness: exampleHarness,
-        attempts: 5,
+        attempts: 2,
         execution: { kind: 'tool', verification: 'offline', target: 'Unity Ontology' },
         evidence: 'Synthetic illustration of a customer-supplied shipping policy and a disputed monthly dashboard.',
+        business_outcome: {
+          decision: 'Can operations publish the dispatch rate without misclassifying shipments?',
+          unit: 'dispatch report',
+          measure: 'Policy-compliant dispatch reports',
+          guardrail: 'The eligible order list and both counts must match even when the rate appears correct.',
+          evidence_needed: 'Actual shipping performance requires carrier events beyond these report fixtures.',
+          primary_cases: ['month-end-dispatch', 'late-rescan'],
+        },
         checks: [
           {
             name: 'eligible_orders',
@@ -414,9 +454,17 @@ const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTempla
       design: {
         mode: 'current',
         harness: exampleHarness,
-        attempts: 3,
+        attempts: 2,
         execution: { kind: 'offline', verification: 'offline' },
         evidence: 'Synthetic order export with missing amounts, duplicate IDs and timestamps near midnight.',
+        business_outcome: {
+          decision: 'Can a recipient rerun daily sales without duplicating revenue?',
+          unit: 'daily sales handoff',
+          measure: 'Reproducible daily sales handoffs',
+          guardrail: 'Preserve valid zero sales and separate missing amounts on every run.',
+          evidence_needed: 'Confirming independent use requires observing the recipient run the delivered project.',
+          primary_cases: ['deliver-daily-sales'],
+        },
         checks: [
           {
             name: 'incomplete_rows',
@@ -476,10 +524,18 @@ const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTempla
       design: {
         mode: 'compare',
         harness: exampleHarness,
-        attempts: 5,
+        attempts: 2,
         execution: { kind: 'factory', target: 'Export factory', verification: 'clean_install' },
         evidence:
           'Synthetic export projects with a version change, a broken retry, a staged release and an interrupted batch.',
+        business_outcome: {
+          decision: 'Which workflow delivers exporters a recipient can install and run?',
+          unit: 'export project',
+          measure: 'Installable projects with reconciled exports',
+          guardrail: 'Preserve committed records through retries and isolate format changes to the selected group.',
+          evidence_needed: 'Operational reliability requires incident records from real deployments.',
+          primary_cases: ['migrate-export', 'repair-retry', 'stage-format', 'resume-batch'],
+        },
         checks: [
           {
             name: 'clean_delivery',
@@ -551,9 +607,17 @@ const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTempla
       design: {
         mode: 'current',
         harness: exampleHarness,
-        attempts: 5,
+        attempts: 2,
         execution: { kind: 'offline', verification: 'offline' },
         evidence: 'Synthetic incident log with overlapping outages recorded in whole minutes.',
+        business_outcome: {
+          decision: 'Can operations rely on the repaired calculation for outage reviews?',
+          unit: 'downtime repair',
+          measure: 'Repairs that count outage minutes once',
+          guardrail: 'Keep gaps out of outage totals even when intervals arrive out of order.',
+          evidence_needed: 'Real incident report accuracy requires the service calendar and verified outage records.',
+          primary_cases: ['fix-outage-duration'],
+        },
         checks: [
           {
             name: 'covered_minutes',
@@ -797,11 +861,52 @@ const TEMPLATES: Readonly<Record<(typeof BASE_TEMPLATE_IDS)[number], StudyTempla
   },
 };
 
+const benchmarkOutcomes = {
+  metric_definition_v1: [
+    'payment approval report',
+    'Approval reports with verified payment counts',
+    'Dispute rates require linked payment and dispute records.',
+  ],
+  clarification_v1: [
+    'sales request',
+    'Sales requests answered or clarified correctly',
+    'Live resolution requires conversation and follow-up records.',
+  ],
+  result_rows_v1: [
+    'order export',
+    'Exports with every completed order and correct totals',
+    'Actual billing accuracy requires invoice reconciliation.',
+  ],
+  reconciliation_v1: [
+    'month-end reconciliation',
+    'Accurate closes with all reversal exceptions',
+    'Close effort requires reviewer time logs.',
+  ],
+  source_revision_v1: [
+    'holdings report',
+    'Correct holdings backed by effective filings',
+    'Actual review outcomes require reviewer decisions.',
+  ],
+  report_handoff_v1: [
+    'weekly report',
+    'Complete regional reports with intact sources',
+    'Independent reuse requires observing a recipient rerun.',
+  ],
+  identity_matching_v1: [
+    'subscriber matching batch',
+    'Complete subscriber matches without false merges',
+    'Production accuracy requires independently labeled live samples.',
+  ],
+} satisfies Record<BenchmarkPattern['id'], [string, string, string]>;
+
 // These are synthetic designs in Studio's own intake format. The public task
 // instructions, datasets, solutions and graders never enter a study.
 function benchmarkTemplate(pattern: BenchmarkPattern): StudyTemplateAsset {
   const checks = pattern.checks.map((check) => ({ ...check, required: true }));
-  const variants = ['typical', 'counterexample', 'held-out'];
+  const slugs = ['typical', 'counterexample', 'held-out'].map(
+    (variant) => pattern.id.replace(/_v1$/, '') + '-' + variant
+  );
+  const [unit, measure, evidence_needed] = benchmarkOutcomes[pattern.id];
   return {
     id: pattern.id,
     version: '1.0',
@@ -818,12 +923,20 @@ function benchmarkTemplate(pattern: BenchmarkPattern): StudyTemplateAsset {
       design: {
         mode: 'current',
         harness: exampleHarness,
-        attempts: 5,
+        attempts: 2,
         execution: { kind: 'offline', verification: 'offline' },
         evidence: 'Synthetic example for design review only. ' + pattern.check,
+        business_outcome: {
+          decision: pattern.question,
+          unit,
+          measure,
+          guardrail: pattern.checks[1].description,
+          evidence_needed,
+          primary_cases: slugs,
+        },
         checks,
         tasks: pattern.cases.map((scenario, index) => ({
-          slug: pattern.id.replace(/_v1$/, '') + '-' + variants[index],
+          slug: slugs[index],
           work: pattern.topic,
           goal: pattern.contract + ' ' + scenario,
           checks: checks.map((check) => check.name),

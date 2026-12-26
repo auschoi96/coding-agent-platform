@@ -13,6 +13,7 @@ import {
   type StudioReadiness,
 } from '../../shared/studio-readiness';
 import { redactSecrets, wrapUntrustedData } from './hooks';
+import { businessOutcomeSpec } from './study-design';
 import { getStudyTemplateAsset } from './study-templates';
 import { lookupSpec } from './study-lookup';
 import { ontologyRequested } from '../../shared/studio-provision';
@@ -26,6 +27,7 @@ const draftSchema = z.strictObject({
   requestOffline: z.literal(true).optional(),
   goal: z.string(),
   mode: z.enum(['current', 'compare']),
+  business_outcome: businessOutcomeSpec.optional(),
   execution: z.unknown(),
   attempts: z.number().int().min(1).max(MAX_EVAL_ATTEMPTS).optional(),
   checks: z
@@ -174,6 +176,7 @@ export function visibleDraftContext(raw: unknown, denylist: string[], message?: 
   }
   return {
     prompt,
+    hasBusinessOutcome: draft.business_outcome !== undefined,
     hasLookup: draft.tasks.some((t) => t.lookup !== undefined),
     // Count even a failed access check or malformed call. Never replay one after
     // a later validation error. A correction may only revisit the original ID.

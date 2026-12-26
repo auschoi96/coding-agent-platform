@@ -8,6 +8,7 @@ import { compileMetricTemplatesToTaskArtifacts, validateMetricTemplates } from '
 import { installedMetrics } from '@app/server/assistant/installed-metrics';
 import { taskPlanContext } from '@app/server/assistant/study-task-files';
 import { matchesInstalledMetrics } from '@app/shared/studio-metrics';
+import * as results from '@app/shared/study-results';
 import { READER_ARM, STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
 import { assessStudioReadiness } from '@app/shared/studio-readiness';
 import { createHash } from 'node:crypto';
@@ -773,7 +774,15 @@ describe('study step proposal authority', () => {
       },
     });
     const tool = createAssistantTools(deps).find((t) => t.name === 'propose_study_step')!;
-    const propose = (goal: string) =>
+    const outcome = {
+      decision: 'Can the depot use this report for replenishment?',
+      unit: 'inventory report',
+      measure: 'Reports with reconciled unit totals',
+      guardrail: 'Never combine inventory from separate depots.',
+      evidence_needed: 'Order decisions require actual replenishment records.',
+      primary_cases: ['first-report'],
+    };
+    const propose = (goal: string, business_outcome: unknown = outcome) =>
       tool.handler(
         {
           step: 1,
@@ -786,6 +795,7 @@ describe('study step proposal authority', () => {
               mode: 'compare',
               harness: 'claude-code',
               evidence: 'From report requirements',
+              business_outcome,
               checks: [
                 {
                   name: 'correct',
@@ -802,10 +812,15 @@ describe('study step proposal authority', () => {
         {}
       );
     expect((await propose('restricted-example')).isError).toBe(true);
+    expect(
+      (await propose('Generate the inventory report.', { ...outcome, guardrail: 'restricted-example' })).isError
+    ).toBe(true);
+    expect(proposalText(await propose('Generate the inventory report.', null))).toContain('business_outcome');
     expect(onStudyIntake).not.toHaveBeenCalled();
     expect((await propose('Generate a report for the second catalog.')).isError).toBeUndefined();
     expect(onStudyIntake).toHaveBeenCalledTimes(1);
     const proposal = onStudyIntake.mock.calls[0][0];
+    expect(proposal.design?.value_card.business_outcome).toEqual(outcome);
     expect(proposal.design?.value_card.claims[0].pre_registered_claim).toBe('better');
     expect(proposal.design?.arms_plan).toBeNull();
     expect(proposal.design?.claims_matrix.rows[0].task_slug).toBe('first-report');
@@ -1131,11 +1146,21 @@ describe('study step proposal authority', () => {
       '0',
       '2',
     ]);
-    const read = (denylist: string[] = []) => {
+    const read = (denylist: string[] = [], runId?: string) => {
       const tool = createAssistantTools(
         makeBaseDeps({
           studio: { studyId: 'study-1', revision: 1, step: 10 },
           wrapOutput,
+          ...(runId && {
+            readLaunchHistory: (): Promise<StudioLaunchHistory> =>
+              Promise.resolve({
+                studyId: 'study-1',
+                revision: 1,
+                studyLockDigest: snapshot[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('study_lock_digest')],
+                valueCardDigest: snapshot[STUDY_SPECS_EXPLICIT_COLUMNS.indexOf('value_card_digest')],
+                launches: [{ kind: 'measurement', status: 'succeeded', runId }],
+              }),
+          }),
           readDenylistObo: () => Promise.resolve(denylist),
           runSql: (sql) => {
             if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
@@ -1150,6 +1175,44 @@ describe('study step proposal authority', () => {
     };
     return { candidate, current, setups, read };
   }
+
+  it('only shares the screened business aggregate from the matching latest measurement', async () => {
+    const { read } = comparisonResults();
+    const businessOutcome = {
+      measure: 'Balanced statements',
+      unit: 'statement',
+      primaryCases: 2,
+      otherCases: 0,
+      targetPercent: null,
+      current: { accepted: 2, attempts: 4, rate: 0.5, meetsTarget: null, modelCostPerAcceptanceUsd: null },
+      candidate: { accepted: 3, attempts: 4, rate: 0.75, meetsTarget: null, modelCostPerAcceptanceUsd: 0.14 },
+      deltaPoints: 25,
+      higher: 1,
+      lower: 0,
+      tied: 1,
+    };
+    const projection = vi.spyOn(results, 'studyResultsResponseV1').mockReturnValue({
+      version: 1,
+      studyId: 'study-1',
+      revision: 1,
+      state: 'ready',
+      summary: 'private narrative',
+      results: { version: 1, revision: 1, metrics: [], runs: [], businessOutcome },
+    });
+    try {
+      expect(proposalText(await read())).not.toContain('businessOutcome');
+      expect(proposalText(await read([], '7'))).not.toContain('businessOutcome');
+      expect(projection).not.toHaveBeenCalled();
+      const reply = proposalText(await read([], '2'));
+      expect(JSON.parse(reply)).toMatchObject({ businessOutcome });
+      expect(reply).not.toMatch(/private|other-task|task_slug|primary_cases|guardrail/);
+      const blocked = await read(['Balanced statements'], '2');
+      expect(blocked.isError).toBe(true);
+      expect(proposalText(blocked)).not.toContain('Balanced statements');
+    } finally {
+      projection.mockRestore();
+    }
+  });
 
   it('tells the agent that every attempt failed setup without assigning a score or exposing an error message', async () => {
     const { candidate, read, setups } = comparisonResults();

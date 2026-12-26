@@ -52,6 +52,73 @@ it('requires the generated negative example to differ from the check and rejects
 });
 
 describe('compileStudyDesign', () => {
+  const outcome = {
+    decision: 'Can billing rely on weekly refunds?',
+    unit: 'refund export',
+    measure: 'Refund exports with reconciled totals',
+    guardrail: 'Reversed orders must stay out of totals.',
+    evidence_needed: 'Billing disputes require actual invoice and correction records.',
+    primary_cases: [task.slug],
+  };
+
+  it('asks the agent to repair a missing or generic outcome on a new design while preserving legacy inputs', () => {
+    expect(compileStudyDesign(input, subject).value_card.business_outcome).toBeUndefined();
+    for (const business_outcome of [
+      undefined,
+      { ...outcome, measure: 'Task pass rate' },
+      { ...outcome, measure: 'Success rate' },
+    ])
+      expect(() =>
+        compileStudyDesign({ ...input, business_outcome }, subject, { requireBusinessOutcome: true })
+      ).toThrow(/business_outcome.*yourself/);
+  });
+
+  it('keeps diagnostic checks in the benchmark and outside the business denominator', () => {
+    const tasks = [task, { ...task, slug: 'reworded', goal: 'Restate the same refund export.', work: 'paraphrase' }];
+    const raw = { ...input, tasks, business_outcome: outcome };
+    const design = compileStudyDesign(raw, subject, { requireBusinessOutcome: true });
+    expect(design.value_card.business_outcome).toEqual(outcome);
+    expect(design.claims_matrix.rows).toHaveLength(2);
+    for (const primary_cases of [[], ['unknown'], [task.slug, task.slug], [task.slug, 'reworded']])
+      expect(() => compileStudyDesign({ ...raw, business_outcome: { ...outcome, primary_cases } }, subject)).toThrow(
+        /primary_cases|primary cases/
+      );
+    for (const field of [
+      { command: 'untrusted' },
+      { unit: ' ' },
+      { decision: 'Saves 5 hours.' },
+      { target_percent: 101 },
+    ])
+      expect(() => compileStudyDesign({ ...raw, business_outcome: { ...outcome, ...field } }, subject)).toThrow();
+  });
+
+  it('binds absolute targets to the current customer request and a citation, never to a proposed summary alone', () => {
+    const raw = {
+      ...input,
+      evidence: 'Customer requested 92.5% acceptance.',
+      business_outcome: { ...outcome, target_percent: 92.5 },
+    };
+    const customerMessage = 'Our acceptance target is 92.5%.';
+    const proposal = compileStudyDesign(raw, subject, { customerMessage });
+    expect(proposal.value_card.business_outcome?.target_percent).toBe(92.5);
+    expect(proposal.purpose_brief.citations[0].ref).toBe(raw.evidence);
+    expect(() => compileStudyDesign({ ...raw, evidence: input.evidence }, subject, { customerMessage })).toThrow(
+      /target_percent/
+    );
+    for (const message of [
+      undefined,
+      'Our target is 90%.',
+      'The old report showed 92.5%.',
+      'Do not set a target of 92.5%.',
+      'Target a 92.5% improvement.',
+      'Target 92.5 percentage points.',
+      'Can we target 92.5%?',
+    ])
+      expect(() =>
+        compileStudyDesign(raw, { ...subject, subject_ref: customerMessage }, { customerMessage: message })
+      ).toThrow(/target_percent/);
+  });
+
   it('compiles the exact guide example into a Claude Code first measurement', () => {
     const example: unknown = JSON.parse(
       STUDY_DESIGN_GUIDE.slice(STUDY_DESIGN_GUIDE.indexOf('{'), STUDY_DESIGN_GUIDE.lastIndexOf('}') + 1)
@@ -60,7 +127,7 @@ describe('compileStudyDesign', () => {
     expect(design.arms_plan).toEqual({
       baseline_only: true,
       job_key: 'cap_harbor_regression',
-      attempts: 5,
+      attempts: 2,
       n_concurrent: 2,
       arms: [],
     });
@@ -98,13 +165,15 @@ describe('compileStudyDesign', () => {
     'Two attempts per task.',
     '5 attempts each. Updated plan: 2 attempts/task.',
   ])('explains how to repair an explicit count in %s', (evidence) => {
-    expect(() => compileStudyDesign({ ...input, evidence }, subject)).toThrow(/2 attempts.*5.*Set attempts/);
+    expect(() => compileStudyDesign({ ...input, attempts: 5, evidence }, subject)).toThrow(
+      /2 attempts.*5.*Set attempts/
+    );
   });
 
   it('checks the plan summary without treating retry behavior, ranges, totals or task instructions as a plan', () => {
-    expect(() => compileStudyDesign(input, { ...subject, subject_ref: 'Test with 2 attempts per task.' })).toThrow(
-      /Set attempts/
-    );
+    expect(() =>
+      compileStudyDesign({ ...input, attempts: 5 }, { ...subject, subject_ref: 'Test with 2 attempts per task.' })
+    ).toThrow(/Set attempts/);
     const design = compileStudyDesign(
       {
         ...input,
@@ -114,7 +183,7 @@ describe('compileStudyDesign', () => {
       },
       subject
     );
-    expect(design.arms_plan?.attempts).toBe(5);
+    expect(design.arms_plan?.attempts).toBe(2);
   });
 
   it('records only requested capabilities with the selected harness, without changing the environment or proof', () => {
@@ -154,7 +223,7 @@ describe('compileStudyDesign', () => {
     expect(draft.purpose_brief.summary).toBe(subject.subject_ref);
     expect(draft.purpose_brief.citations).toMatchObject([{ ref: input.evidence }]);
     expect(draft.purpose_brief.pillars.map((p) => p.description)).toEqual(checks.map((c) => c.description));
-    expect(draft.value_card.planned_attempts).toBe(5);
+    expect(draft.value_card.planned_attempts).toBe(2);
     expect(draft.value_card.claims).toEqual(
       checks.map((check, i) => ({
         claim_id: `C${i + 1}`,
@@ -211,7 +280,7 @@ describe('compileStudyDesign', () => {
     expect(draft.arms_plan).toEqual({
       baseline_only: true,
       job_key: 'cap_harbor_codex',
-      attempts: 5,
+      attempts: 2,
       n_concurrent: 2,
       arms: [],
     });

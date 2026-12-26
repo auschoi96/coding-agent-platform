@@ -163,6 +163,62 @@ describe('Step 10 evidence selection', () => {
     );
   }
   const read = () => readStudyEvidence(sql, 'test_cat', locked);
+  it('binds the first business measure to complete standalone trial counts in the existing gate query', async () => {
+    const current = { arm: 'current', comparison: 'run-candidate', arm_config_digest: 'e'.repeat(64) };
+    gate(
+      { ...current, verdict: 'incomplete', better: 'false', incomplete_kinds: 'no_baseline' },
+      1,
+      suite,
+      'no_baseline'
+    );
+    trial('allowed', 1, current);
+    trial('denied', 2, current);
+    db.exec(`UPDATE harbor_gate_results SET tasks=1,valid_trials=2,pass_at_1=0.5;
+      UPDATE harbor_trial_usage SET harness='codex',task_checksum='${'f'.repeat(64)}',reward=CASE WHEN trial_id='allowed' THEN 1 ELSE 0 END;`);
+    const design = {
+      ...reportStudy,
+      arms_plan: { ...reportStudy.arms_plan, arms: [], baseline_only: true as const, attempts: 2 },
+      value_card: {
+        claims: [],
+        planned_attempts: 2,
+        business_outcome: {
+          decision: 'Can the team release these orders?',
+          unit: 'order',
+          measure: 'Orders with correct quantities',
+          guardrail: 'Respect inventory limits.',
+          evidence_needed: 'Final fulfillment needs shipment records.',
+          primary_cases: ['task'],
+        },
+      },
+      claims_matrix: {
+        sealed_suite_digest: suite,
+        rows: [
+          {
+            task_slug: 'task',
+            origin: 'uploaded' as const,
+            work_type: 'order',
+            claim_id: 'C1',
+            claims_covered: ['C1'],
+            prompt_goal: 'Report the accepted quantity.',
+            gating_reward_rule: 'checks == 1',
+            required_metrics: ['checks'],
+            report_only_metrics: [],
+          },
+        ],
+      },
+    };
+    const get = async () =>
+      studyResultsResponseV1(design, await readStudyEvidence(sql, 'test_cat', { ...locked, baselineOnly: true }));
+    const response = await get();
+    expect(response.results?.businessOutcome).toMatchObject({
+      primaryCases: 1,
+      current: { accepted: 1, attempts: 2, rate: 0.5, modelCostPerAcceptanceUsd: 3 },
+      candidate: null,
+      deltaPoints: null,
+    });
+    db.exec('UPDATE harbor_gate_results SET excluded_trials=1');
+    expect((await get()).results?.businessOutcome).toBeUndefined();
+  });
   describe('observed setup', () => {
     const policy = 'ab'.repeat(32);
     const current = { arm: 'current', comparison: 'run-candidate' };

@@ -14,6 +14,7 @@ import {
 } from '@databricks/appkit-ui/react';
 import { Lock, Plus, Trash2 } from 'lucide-react';
 import { validateStep3ValueCardClient } from '@/lib/studies';
+import { BusinessOutcome, BusinessOutcomeEditor } from './BusinessOutcome';
 import {
   STUDY_CLAIM_DIRECTIONS,
   STUDY_ESTIMANDS,
@@ -149,6 +150,15 @@ export function ValueCardEditor({
               </AlertDescription>
             </Alert>
           )}
+
+        {editable && valueCard.business_outcome ? (
+          <BusinessOutcomeEditor
+            outcome={valueCard.business_outcome}
+            onChange={(business_outcome) => onChange({ ...valueCard, business_outcome })}
+          />
+        ) : (
+          <BusinessOutcome outcome={valueCard.business_outcome} />
+        )}
 
         <div className="space-y-3">
           {valueCard.claims.map((claim) => (

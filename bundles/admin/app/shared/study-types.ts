@@ -196,7 +196,20 @@ export interface StudyClaimSpec {
   sequence_order: number;
 }
 
+/** The customer reviews this definition before the value-card lock. Only the
+ * sealed primary cases contribute to the reported acceptance rate. */
+export interface StudyBusinessOutcome {
+  decision: string;
+  unit: string;
+  measure: string;
+  guardrail: string;
+  evidence_needed: string;
+  primary_cases: string[];
+  target_percent?: number;
+}
+
 export interface StudyValueCard {
+  business_outcome?: StudyBusinessOutcome;
   claims: StudyClaimSpec[];
   non_productivity_caveat?: string;
   planned_attempts?: number | null;
@@ -569,6 +582,8 @@ export interface StudyTaskObservation {
   metrics: string[];
   /** Valid graded attempts for this exact task version in an ordinary matched comparison. */
   pairedOutcome?: { currentPassed: number; currentTrials: number; passed: number; trials: number };
+  /** Reconciled standalone counts, with no historical comparison implied. */
+  standaloneOutcome?: { passed: number; trials: number };
 }
 
 export interface StudyRunEvidence {
@@ -893,15 +908,57 @@ const ESTIMAND_SET = new Set<string>(STUDY_ESTIMANDS);
 const DIRECTION_SET = new Set<string>(STUDY_CLAIM_DIRECTIONS);
 const GROUND_TRUTH_SET = new Set<string>(STUDY_GROUND_TRUTH_SOURCES);
 
-/**
- * G1 + G2 validator for Step 3 Value-Hypothesis Card (required before locking `value_card_digest`).
- */
+const OUTCOME_TEXT = { decision: 500, unit: 100, measure: 240, guardrail: 500, evidence_needed: 500 } as const;
+
+export function validateBusinessOutcome(raw: unknown): StudyBusinessOutcome | null {
+  if (!isPlainObject(raw)) return null;
+  const { primary_cases, target_percent } = raw;
+  if (
+    Object.keys(raw).some(
+      (k) => !Object.prototype.hasOwnProperty.call(OUTCOME_TEXT, k) && k !== 'primary_cases' && k !== 'target_percent'
+    ) ||
+    !Array.isArray(primary_cases) ||
+    !primary_cases.length ||
+    !primary_cases.every(
+      (slug: unknown): slug is string => typeof slug === 'string' && STUDY_TASK_SLUG_RE.test(slug)
+    ) ||
+    new Set(primary_cases).size !== primary_cases.length ||
+    (target_percent !== undefined &&
+      (typeof target_percent !== 'number' ||
+        !Number.isFinite(target_percent) ||
+        target_percent < 0 ||
+        target_percent > 100))
+  )
+    return null;
+  const fields = {} as Pick<StudyBusinessOutcome, keyof typeof OUTCOME_TEXT>;
+  for (const key of Object.keys(OUTCOME_TEXT) as (keyof typeof OUTCOME_TEXT)[]) {
+    const text = raw[key];
+    if (
+      typeof text !== 'string' ||
+      !text.trim() ||
+      Array.from(text).length > OUTCOME_TEXT[key] ||
+      /[\p{Cc}\p{Cf}]/u.test(text) ||
+      findProductivityClaimViolations(text).length ||
+      scanTextForSensitiveTerms(text).length
+    )
+      return null;
+    fields[key] = text.trim();
+  }
+  return { ...fields, primary_cases: [...primary_cases], ...(target_percent !== undefined && { target_percent }) };
+}
+
+/** G1 + G2 validator for Step 3 before locking the value card. */
 export function validateStudyCardInput(raw: unknown): ValidationOutcome<StudyValueCard> {
   const errors: string[] = [];
   if (!isPlainObject(raw)) {
     return { ok: false, errors: ['value_card must be a JSON object.'] };
   }
   errors.push(...containsForbiddenProductivityKeys(raw, 'value_card'));
+  const business = raw.business_outcome === undefined ? undefined : validateBusinessOutcome(raw.business_outcome);
+  if (business === null)
+    errors.push(
+      'Check the business decision, unit, measure, guardrail, missing evidence and unique primary cases. A target must be between 0 and 100 percent.'
+    );
 
   const rawClaims = raw.claims;
   if (!Array.isArray(rawClaims) || rawClaims.length === 0) {
@@ -1039,6 +1096,7 @@ export function validateStudyCardInput(raw: unknown): ValidationOutcome<StudyVal
     ok: true,
     value: {
       claims: normalizedClaims,
+      ...(business && { business_outcome: business }),
       ...(nonProductivityCaveat !== undefined ? { non_productivity_caveat: nonProductivityCaveat } : {}),
       ...(plannedAttempts !== undefined ? { planned_attempts: plannedAttempts } : {}),
     },

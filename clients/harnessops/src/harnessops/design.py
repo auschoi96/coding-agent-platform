@@ -6,6 +6,7 @@ import re
 
 from .errors import CliError, safe_text
 from .review import checked_study, render_decision, review, study_id
+from .studio_design import checked_outcome, outcome_lines, same
 
 
 def register(subparsers):
@@ -60,7 +61,7 @@ def register(subparsers):
             )
         if name != "design":
             p.add_argument("--preview", action="store_true")
-        p.set_defaults(handler=handler, render=render_decision)
+        p.set_defaults(handler=handler, render=render_design if name == "design" else render_decision)
 
 
 def path_for(sid):
@@ -94,6 +95,8 @@ def design_file(path):
 
 
 def _brief(study):
+    cases = (study.get("claims_matrix") or {}).get("rows", [])
+    checked_outcome(study.get("value_card"), cases)
     return {
         **({"measurementMode": "pilot"} if (study.get("claims_matrix") or {}).get("measurement_mode") == "pilot" else {}),
         "studyId": study["study_id"],
@@ -102,10 +105,20 @@ def _brief(study):
         "successCriteria": study.get("value_card"),
         "metrics": study.get("metrics"),
         "suite": (study.get("claims_matrix") or {}).get("suite_name"),
-        "cases": (study.get("claims_matrix") or {}).get("rows", []),
+        "cases": cases,
         "environment": study.get("environment"),
         "setup": study.get("arms_plan"),
     }
+
+
+def render_design(result: dict) -> str:
+    card = result.get("successCriteria")
+    outcome = checked_outcome(card, result.get("cases"))
+    if not outcome:
+        return render_decision(result)
+    criteria = {key: value for key, value in card.items() if key != "business_outcome"}
+    details = render_decision({**result, "successCriteria": criteria})
+    return "\n".join([*outcome_lines(outcome), "", details])
 
 
 def design(args, client):
@@ -195,8 +208,13 @@ def reuse(args, client):
         return pause
     result = client.post("/api/cc/studies", payload)
     receipt = _receipt(client, result, dest, 1, "draft")
+    copy = result["study"]
+    if not same(
+        checked_outcome(src.get("value_card")),
+        checked_outcome(copy.get("value_card"), (copy.get("claims_matrix") or {}).get("rows")),
+    ):
+        raise CliError("Could not confirm the copied business outcome. Inspect the new draft before continuing.")
     if count:
-        copy = result["study"]
         if (
             copy.get("arms_plan") != {**src["arms_plan"], "attempts": count}
             or copy.get("value_card") != {**src["value_card"], "planned_attempts": count}
@@ -206,7 +224,6 @@ def reuse(args, client):
         ):
             raise CliError("The copied settings could not be confirmed. Inspect the new draft before continuing.")
     if paired:
-        copy = result["study"]
         if copy.get("arms_plan") is not None or copy.get("study_lock_digest") or copy.get("card_locked_at"):
             raise CliError(
                 "Could not confirm a fresh reader setup. Check the copied study before continuing."

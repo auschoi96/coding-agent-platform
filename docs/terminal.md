@@ -37,6 +37,16 @@ harnessops --profile team studio resume inventory-pilot
 
 Choose one starting command. Each new message can incur model charges. Studio shows what it will send. Use `/show`, `/case NAME`, `/edit pass C1 TEXT` or `/edit fail C1 TEXT` to inspect and revise the proposal. Use `/save` to review and save it. Use `/help` for the remaining commands. Opening a saved study performs no paid work. Attachments stay local until you review sending the extracted text. Shared text may appear in workspace traces. Keep answer keys and restricted data out of chat.
 
+### Review the business outcome
+
+Describe the work in your own words. For example, “Can our purchasing team use these orders to restock stores?” Studio proposes the decision, what counts as one work item, a measure of acceptable orders, the original cases that count, a critical condition to protect and the evidence still needed. Review those items alongside the individual checks. If you have an absolute acceptance target, state it directly. A target is optional.
+
+New designs default to two attempts per case. A saved plan or an explicit request can specify a different count. For a first readout, keep the original questions separate from controls, paraphrases and retries. Confirm that each primary case represents one work item before locking the criteria.
+
+With complete graded attempts on the sealed cases, Studio reports the fraction that met every required check for each primary item, weighted equally across items. For a matched pair it also reports the percentage point difference and how many items improved, regressed or tied. Diagnostic cases remain subject to their checks. A target applies to the observed rate on the selected cases and cannot authorize rollout. A first measurement alone cannot establish improvement.
+
+Recorded model cost per accepted attempt requires a known model cost, at least one acceptance and a run containing only the primary cases. Separate compute, corrections, adoption, revenue and changes in human effort require their own evidence. Missing or inconsistent case coverage leaves the business measure unreported. Older studies retain their original definitions.
+
 For a saved draft with cases but no environment or setup, use `/setup` to review compatible workspace settings without a model call. Work that needs a custom runtime still needs a compatible environment. On a fresh copy, use `/review-source` to confirm that the source is authorized and redacted. Your first edit can also prompt for this review. It saves a separate revision and leaves the criteria editable. If you change copied cases or checks, review the new suite path before saving. Verify and install those changes separately.
 
 To start from examples, use `eval sessions` for permitted workspace sessions and `eval examples` for registered examples. Direct trace selection requires transcript access, which is separate from access to reviewed sessions. Here are two alternative ways to register one example.

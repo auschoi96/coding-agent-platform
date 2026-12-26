@@ -14,6 +14,7 @@ import {
 } from './study-results-readout';
 import {
   isSafeObservedName,
+  validateBusinessOutcome,
   type StudyArmsPlan,
   type StudyObservedSetup,
   type StudyReadoutResponse,
@@ -516,7 +517,144 @@ function pairMetricV1(m: NonNullable<StudyReadoutRun['pair']>['metrics'][number]
 
 type ReadoutState = ReturnType<typeof mapReadoutResponseToLoadState> | { kind: 'loading' | 'unavailable' };
 type ReportStudy = ReadoutScope &
+  Partial<Pick<StudySpecRevision, 'value_card'>> &
   Pick<StudySpecRevision, 'study_id' | 'status' | 'study_lock_digest' | 'value_card_digest' | 'metrics'>;
+
+type AcceptedCounts = { passed: number; trials: number };
+
+// Compute the customer's primary measure from verified task evidence. Keep
+// diagnostic cases in the gate, but never let them change this denominator.
+function businessReadout(study: ReportStudy, group: ReturnType<typeof measurements>[number]) {
+  const outcome = validateBusinessOutcome(study.value_card?.business_outcome);
+  const matrix = study.claims_matrix;
+  const plan = study.arms_plan;
+  const { current, comparison, paired } = group;
+  if (
+    !outcome ||
+    !matrix?.sealed_suite_digest ||
+    !plan ||
+    !current ||
+    !current.observedSetup ||
+    plan.report_pair ||
+    plan.attempts !== study.value_card?.planned_attempts ||
+    !Number.isSafeInteger(plan.attempts) ||
+    plan.attempts < 1 ||
+    group.readers === 'pending' ||
+    group.readers === 'invalid'
+  )
+    return;
+  const primary = new Set(outcome.primary_cases);
+  const expected = new Map(matrix.rows.map((row) => [row.task_slug, row]));
+  if (
+    expected.size !== matrix.rows.length ||
+    [...primary].some((name) => !expected.get(name)?.required_metrics?.length)
+  )
+    return;
+  const validTrials = (count: AcceptedCounts) =>
+    count.trials === plan.attempts &&
+    Number.isSafeInteger(count.passed) &&
+    count.passed >= 0 &&
+    count.passed <= count.trials;
+  const rows: { name: string; left: AcceptedCounts; right?: AcceptedCounts }[] = [];
+  if (plan.baseline_only) {
+    const ev = current.evidence;
+    if (
+      !ev ||
+      !ev.runtimeDigest ||
+      ev.unpinned ||
+      ev.arm !== 'current' ||
+      ev.suiteDigest !== matrix.sealed_suite_digest ||
+      !['measured', 'no_baseline'].includes(current.verdict) ||
+      group.group.length !== 1 ||
+      plan.arms.length ||
+      ev.passRate === null ||
+      !Number.isFinite(ev.passRate)
+    )
+      return;
+    for (const task of ev.tasks) {
+      if (
+        !task.standaloneOutcome ||
+        !validTrials(task.standaloneOutcome) ||
+        !/^[a-f0-9]{64}$/.test(task.checksum) ||
+        !task.name.split('/').every(isSafeObservedName)
+      )
+        return;
+      rows.push({ name: task.name, left: task.standaloneOutcome });
+    }
+    if (
+      !rows.length ||
+      rows.length * plan.attempts !== current.observedSetup.trials ||
+      Math.abs(rows.reduce((n, t) => n + t.left.passed, 0) / current.observedSetup.trials - ev.passRate) > 1e-12
+    )
+      return;
+  } else {
+    if (
+      !comparison ||
+      !paired ||
+      paired.unpinned ||
+      !paired.runtimeDigest ||
+      paired.suiteDigest !== matrix.sealed_suite_digest ||
+      plan.arms.length !== 1 ||
+      plan.arms[0].name !== paired.arm ||
+      current.evidence?.unpinned
+    )
+      return;
+    const { examples } = matchedTasks(paired, current, comparison);
+    if (!examples) return;
+    for (const t of examples) {
+      const left = { passed: t.currentPassed, trials: t.currentTrials };
+      const right = { passed: t.passed, trials: t.trials };
+      if (!validTrials(left) || !validTrials(right)) return;
+      rows.push({ name: t.name, left, right });
+    }
+  }
+  const seen = new Set<string>();
+  let accepted = 0,
+    candidateAccepted = 0,
+    higher = 0,
+    lower = 0;
+  for (const entry of rows) {
+    const parts = entry.name.split('/');
+    const slug = parts[parts.length - 1];
+    if (parts.length > 2 || seen.has(slug) || !expected.has(slug)) return;
+    seen.add(slug);
+    if (!primary.has(slug)) continue;
+    accepted += entry.left.passed;
+    if (entry.right) {
+      candidateAccepted += entry.right.passed;
+      if (entry.right.passed > entry.left.passed) higher++;
+      if (entry.right.passed < entry.left.passed) lower++;
+    }
+  }
+  if (seen.size !== expected.size) return;
+  const attempts = primary.size * plan.attempts;
+  const otherCases = seen.size - primary.size;
+  const targetPercent = outcome.target_percent ?? null;
+  function side(count: number, cost: number | null) {
+    return {
+      accepted: count,
+      attempts,
+      rate: count / attempts,
+      meetsTarget: targetPercent === null ? null : count * 100 >= targetPercent * attempts,
+      // A whole-run cost cannot be allocated to a subset of business work.
+      modelCostPerAcceptanceUsd:
+        !otherCases && count > 0 && cost !== null && Number.isFinite(cost) && cost >= 0 ? cost / count : null,
+    };
+  }
+  return {
+    measure: outcome.measure,
+    unit: outcome.unit,
+    primaryCases: primary.size,
+    otherCases,
+    targetPercent,
+    current: side(accepted, current.costUsd),
+    candidate: comparison ? side(candidateAccepted, comparison.costUsd) : null,
+    deltaPoints: comparison ? ((candidateAccepted - accepted) * 100) / attempts : null,
+    higher: comparison ? higher : null,
+    lower: comparison ? lower : null,
+    tied: comparison ? primary.size - higher - lower : null,
+  };
+}
 
 function projectStudyReport(study: ReportStudy, state: ReadoutState) {
   if (
@@ -545,8 +683,10 @@ function projectStudyReport(study: ReportStudy, state: ReadoutState) {
   const latest = groups[0];
   if (groups.every((g) => g.readers === 'pending')) return { latest, results: null };
   const mcpByCandidate = new Map(groups.map(({ comparison, mcp }) => [comparison, mcp]));
+  const businessOutcome = businessReadout(study, latest);
   const results = {
     version: 1 as const,
+    ...(businessOutcome && { businessOutcome }),
     revision: study.revision_num,
     ...(study.claims_matrix?.measurement_mode === 'pilot' && {
       measurementMode: 'pilot' as const,

@@ -557,6 +557,18 @@ export function assertStudyAttemptText(attempts: number, brief: StudyPurposeBrie
   }
 }
 
+function assertOutcomeCases(card: StudyValueCard | null, matrix: StudyClaimsMatrix | null) {
+  const included = card?.business_outcome?.primary_cases;
+  if (!included) return;
+  const byName = new Map(matrix?.rows.map((row) => [row.task_slug, row]));
+  if (included.some((name) => !byName.get(name)?.required_metrics?.length)) {
+    throw new StudyRefused(
+      'Each primary case needs a matching task and a required check. Review the business measure and case list together.',
+      400
+    );
+  }
+}
+
 function assertStudyPlan(card: StudyValueCard, plan: StudyArmsPlan | null, brief: StudyPurposeBrief | null): void {
   if (plan) {
     const modeError = studyModeError(card, plan);
@@ -591,6 +603,7 @@ function initialWorkflowDesign(raw: unknown, subject: StudySubjectInput, studyId
     throw new StudyRefused('Include a required test. Configure external checks in Manual setup.', 400);
   const claimIds = new Set(card.value.claims.map((c) => c.claim_id));
   const matrix = validateClaimsMatrix(raw.claims_matrix, claimIds, metrics.value);
+  assertOutcomeCases(card.value, matrix);
   if (
     matrix.suite_name ||
     matrix.rows.some(
@@ -2435,6 +2448,7 @@ export function registerStudyRoutes(
         } else if (body.metrics !== undefined && claimsMatrix?.rows.some((row) => row.required_metrics !== undefined)) {
           claimsMatrix = validateClaimsMatrix(claimsMatrix, undefined, metrics ?? []);
         }
+        assertOutcomeCases(valueCard, claimsMatrix);
         preserveReusedWork(latest, claimsMatrix, metrics, valueCard, env.target);
         const armsPlan =
           body.arms_plan !== undefined
@@ -2537,6 +2551,7 @@ export function registerStudyRoutes(
         assertCleanG2AndG6(cardCheck.value, denylist);
 
         assertStudyPlan(cardCheck.value, null, latest.purpose_brief);
+        assertOutcomeCases(cardCheck.value, latest.claims_matrix);
         preserveReusedWork(latest, latest.claims_matrix, latest.metrics, cardCheck.value, env.target);
         const digest = computeValueCardDigest(cardCheck.value);
         const ts = nowIso();
@@ -2596,6 +2611,7 @@ export function registerStudyRoutes(
           metricsCheck.value,
           'seal'
         );
+        assertOutcomeCases(latest.value_card, claimsMatrix);
         preserveReusedWork(latest, claimsMatrix, metricsCheck.value, latest.value_card, env.target);
         const armsPlan = validateArmsPlan(
           body.arms_plan !== undefined ? body.arms_plan : latest.arms_plan,

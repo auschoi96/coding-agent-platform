@@ -141,12 +141,97 @@ def test_results_json_preserves_exact_inner_export_once_and_on_reconnect(
     assert "correct · 0.5 · 2/4 observed" in text and "cost unknown" in text
 
 
+def business_report():
+    return {
+        "measure": "Duplicate-free order exports",
+        "unit": "monthly order export",
+        "primaryCases": 4,
+        "otherCases": 2,
+        "targetPercent": None,
+        "current": {
+            "accepted": 5, "attempts": 8, "rate": 0.625,
+            "meetsTarget": None, "modelCostPerAcceptanceUsd": None,
+        },
+        "candidate": None,
+        "deltaPoints": None,
+        "higher": None,
+        "lower": None,
+        "tied": None,
+    }
+
+
+def test_first_business_result_uses_only_published_acceptance(studies, capsys):
+    studies.publish()
+    studies.result["results"] = {**EXPORT, "businessOutcome": business_report()}
+    text = run("results pilot", capsys).out
+    for label in ("Duplicate-free order exports", "monthly order export", "Primary cases · 4",
+                  "Other cases excluded · 2", "Current · 62.5% · 5/8 attempts accepted",
+                  "Recorded model cost per acceptance · unknown", "all required checks"):
+        assert label in text
+    assert "target" not in text and "Candidate" not in text and "percentage points" not in text
+    assert text.index("Duplicate-free") < text.index("Original reference published.")
+    assert "USD 0" not in text and "Original measurement" in text
+    assert studies.calls == [RESULTS]
+    assert json.loads(run("results pilot --format json", capsys).out) == studies.result["results"]
+
+
+def test_zero_is_a_measurement_and_never_a_default_target_or_cost(studies, capsys):
+    studies.publish()
+    report = business_report()
+    report["current"].update(accepted=0, rate=0, meetsTarget=None)
+    report["targetPercent"] = 0
+    studies.result["results"] = {**EXPORT, "businessOutcome": report}
+    text = run("results pilot", capsys).out
+    assert "0.0% · 0/8 attempts accepted" in text and "Acceptance target · 0%" in text
+    assert "target status unavailable" in text and "cost per acceptance · unknown" in text
+
+
+def test_published_business_comparison_and_target_are_descriptive(studies, capsys):
+    studies.publish()
+    report = business_report()
+    report["current"].update(meetsTarget=False, modelCostPerAcceptanceUsd=0.125)
+    report.update(
+        targetPercent=75, otherCases=0,
+        candidate={**report["current"], "accepted": 6, "rate": 0.75, "meetsTarget": True},
+        deltaPoints=12.5, higher=2, lower=1, tied=1,
+    )
+    studies.result["results"] = {**EXPORT, "businessOutcome": report}
+    text = run("results pilot", capsys).out
+    for label in ("Acceptance target · 75%", "No automatic promotion", "below target",
+                  "Candidate · 75.0% · 6/8 attempts accepted · target met",
+                  "Recorded model cost per acceptance · USD 0.125", "+12.5 percentage points",
+                  "2 higher · 1 lower · 1 tied"):
+        assert label in text
+    assert json.loads(run("results pilot --format json", capsys).out)["businessOutcome"] == report
+
+
+@pytest.mark.parametrize("field,value", [
+    ("measure", "private-marker\n/save"), ("unit", "password=private-marker"),
+    ("decision", "private-marker"), ("primaryCases", True), ("targetPercent", 101),
+    ("current.rate", 1.2), ("current.accepted", 9), ("current.modelCostPerAcceptanceUsd", -1),
+    ("current.answers", ["private-marker"]), ("deltaPoints", 150),
+])
+def test_invalid_business_report_is_never_exported(studies, capsys, field, value):
+    studies.publish()
+    report = business_report()
+    if field.startswith("current."):
+        report["current"][field.split(".")[1]] = value
+    else:
+        report[field] = value
+    studies.result["results"] = {**EXPORT, "businessOutcome": report}
+    for fmt in ("text", "json"):
+        assert cli.main(["--profile", "team", "eval", "results", "pilot", "--format", fmt]) == 1
+        out, err = capsys.readouterr()
+        assert not out and "private-marker" not in err
+
+
 @pytest.mark.parametrize("state", ["pending", "withheld", "unavailable"])
 def test_never_exports_scores_on_a_hold_even_if_response_also_contains_results(
     studies, state, capsys
 ):
     studies.result.update(
-        state=state, summary="Check the study.", results=EXPORT, extra="private"
+        state=state, summary="Check the study.",
+        results={**EXPORT, "businessOutcome": business_report()}, extra="private"
     )
     data = json.loads(run("results pilot --format json", capsys).out)
     assert data == {
@@ -159,6 +244,7 @@ def test_never_exports_scores_on_a_hold_even_if_response_also_contains_results(
     }
     text = run("results pilot", capsys).out
     assert state in text and "private" not in text and "0.5" not in text
+    assert "Duplicate-free" not in text and "62.5%" not in text
 
 
 @pytest.mark.parametrize(

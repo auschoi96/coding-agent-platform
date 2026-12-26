@@ -16,8 +16,10 @@ from .studio_design import (
     Draft,
     SourceReviewRequired,
     accept_proposal,
+    checked_outcome,
     manual_edit,
     needs_source_review,
+    outcome_lines,
     visible_design,
 )
 from .studio_save import STUDIES, recheck_study, review_source, save_draft
@@ -151,6 +153,9 @@ def _show(study, draft, case=None) -> None:
     card = view.get("value_card") or {}
     metrics = view.get("metrics") or []
     _say("Goal · " + _text(brief.get("summary") or view["subject"].get("subject_ref")))
+    if outcome := checked_outcome(card, rows):
+        for line in outcome_lines(outcome):
+            _say(line)
     for ref in brief.get("citations", []):
         _say(f"  Evidence · {_text(ref.get('source'))} · {_text(ref.get('ref'))}")
     if suite := (view.get("claims_matrix") or {}).get("suite_name"):
@@ -518,7 +523,7 @@ class _Interview:
         )
         if not self.study:
             _say(
-                "What outcome should this benchmark measure?"
+                "What work should this benchmark represent?"
                 if self.suite
                 else "What work should your agent do well?"
             )

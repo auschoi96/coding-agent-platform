@@ -2,6 +2,7 @@ import { MAX_EVAL_ATTEMPTS } from '../../../../shared/action-types';
 import { MAX_METRIC_DESCRIPTION_CHARS } from '../../../../shared/metric-spec-contract';
 import { codexDefaults } from '../../../../shared/studio-provision';
 import { escapeInvisibleChars } from '@/lib/assistant';
+import { BusinessOutcome, BusinessOutcomeEditor } from './BusinessOutcome';
 
 import {
   isBaselineCard,
@@ -68,6 +69,7 @@ function MetricGroup({ title, metrics }: { title: string; metrics: StudyMetricTe
 export function CriteriaSummary({ card }: { card: StudyValueCard }) {
   return (
     <>
+      <BusinessOutcome outcome={card.business_outcome} />
       {isBaselineCard(card) && (
         <p>This measures the current setup only. It cannot show a gain and leaves the accepted baseline unchanged.</p>
       )}
@@ -360,6 +362,14 @@ export function ProposalEditor({
     return (
       <>
         {goal}
+        {value_card.business_outcome && (
+          <BusinessOutcomeEditor
+            outcome={value_card.business_outcome}
+            onChange={(business_outcome) =>
+              onChange({ ...proposal, design: { ...design, value_card: { ...value_card, business_outcome } } })
+            }
+          />
+        )}
         {purpose_brief.citations.map((citation, i) =>
           citation.source === 'Study intake' ? (
             <div key={citation.source}>
@@ -449,6 +459,14 @@ export function ProposalEditor({
     case 3:
       return (
         <>
+          {proposal.payload.business_outcome && (
+            <BusinessOutcomeEditor
+              outcome={proposal.payload.business_outcome}
+              onChange={(business_outcome) =>
+                onChange({ ...proposal, payload: { ...proposal.payload, business_outcome } })
+              }
+            />
+          )}
           {criteria(
             proposal.payload.claims,
             (claims) => onChange({ ...proposal, payload: { ...proposal.payload, claims } }),
