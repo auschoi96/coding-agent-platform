@@ -494,12 +494,14 @@ it('keeps the task editor reachable until a protected benchmark is installed, th
   respond = (path, value) => (path === setupUrl ? { ...value, suites: [], customTasks: [] } : value);
   await act(async () => {
     app.rerender(screen('before'));
+    await Promise.resolve();
   });
   expect(dom.container.textContent).not.toContain('Review assigned readers');
   expect(dom.container.textContent).toMatch(/prepare|cases|test/i);
   respond = installed;
   await act(async () => {
     app.rerender(screen('after'));
+    await Promise.resolve();
   });
   expect(dom.container.textContent).toContain('Review assigned readers');
   expect(onSeal).not.toHaveBeenCalled();
