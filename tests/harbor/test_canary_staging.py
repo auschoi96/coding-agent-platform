@@ -234,7 +234,9 @@ def test_e4_backfill_and_harbor_job_suite_digest_parity(tmp_path: Path, monkeypa
 
     class _FakeJobs:
         def get_run(self, _run_id):
-            return SimpleNamespace(job_parameters=[SimpleNamespace(name="suite", value=suite, default=None)])
+            params = [SimpleNamespace(name=k, value="", default="") for k in results._STUDY_BINDINGS]
+            params.append(SimpleNamespace(name="suite", value=suite, default=None))
+            return SimpleNamespace(run_id=_run_id, has_more=False, next_page_token=None, job_parameters=params)
 
     class _FakeWS:
         jobs = _FakeJobs()

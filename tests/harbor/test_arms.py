@@ -186,14 +186,30 @@ def test_record_trials_reads_the_manifest_harbor_job_writes(tmp_path):
     assert arm_runs(tmp_path / "job-7") == {}
 
 
-def test_record_trials_never_records_a_candidate_arm(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("metadata", ["ordinary", "unavailable", "empty", "missing", "pilot", "duplicate", "wrong-id", "paged"])
+def test_record_trials_never_records_a_candidate_arm(tmp_path, monkeypatch, capsys, metadata):
     import databricks.sdk
     from cap_harbor import results
 
     two_arm_volume(tmp_path)
     recorded = []
-    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", lambda: types.SimpleNamespace(
-        jobs=types.SimpleNamespace(get_run=lambda run_id: types.SimpleNamespace(job_parameters=[]))))
+    # A copy may exist even though the original study failed before its append.
+    def get_run(run_id):
+        if metadata == "unavailable":
+            raise RuntimeError("private service response")
+        params = [types.SimpleNamespace(name=k, value=None, default="") for k in results._STUDY_BINDINGS]
+        if metadata == "missing":
+            params.pop()
+        if metadata == "empty":
+            params.clear()
+        if metadata == "pilot":
+            params[0].value = "first-readout"
+        if metadata == "duplicate":
+            params.insert(0, types.SimpleNamespace(name="study_id", value="pilot", default=""))
+        return types.SimpleNamespace(run_id=88 if metadata == "wrong-id" else run_id, has_more=metadata == "paged",
+                                     next_page_token=None, job_parameters=params)
+
+    monkeypatch.setattr(databricks.sdk, "WorkspaceClient", lambda: types.SimpleNamespace(jobs=types.SimpleNamespace(get_run=get_run)))
     session = types.SimpleNamespace(builder=types.SimpleNamespace(getOrCreate=lambda: "spark"))
     monkeypatch.setitem(sys.modules, "pyspark", types.SimpleNamespace(sql=types.SimpleNamespace(SparkSession=session)))
     monkeypatch.setitem(sys.modules, "pyspark.sql", types.SimpleNamespace(SparkSession=session))
@@ -201,7 +217,13 @@ def test_record_trials_never_records_a_candidate_arm(tmp_path, monkeypatch, caps
     monkeypatch.setattr(results, "append", lambda spark, table, rows: recorded.extend(rows) or len(rows))
     monkeypatch.setattr(sys, "argv", ["results.py", "--volume", str(tmp_path), "--table", "c.cap_evals.harbor_trials"])
     results.main()
-    assert "job-7-v2 skipped: candidate arm v2 of job-7" in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert "job-7-v2 skipped: candidate arm v2 of job-7" in output
+    if metadata != "ordinary":
+        assert "private service response" not in output
+        assert "job-7 skipped: missing verified non-study" in output
+        assert not recorded
+        return
     assert {r["run_id"] for r in recorded} == {"job-7"}
     assert {tuple(sorted(r["labels"].items())) for r in recorded} == {
         (("arm", "current"), ("comparison", "job-7"), ("harbor_version", results.version("harbor")))}
