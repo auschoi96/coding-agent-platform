@@ -15,7 +15,7 @@ from databricks.sdk.service import jobs
 
 from .design import (
     READER_NOTICES, READER_POLICY_FIELDS, SYNTHETIC_ATTESTATION, _review_mode, metastore_blocked,
-    metastore_message, reader_mode, require_protected_study,
+    metastore_message, reader_mode, reader_setup_message, require_protected_study,
 )
 from .errors import CliError, safe_text
 from .intake import check_text
@@ -245,7 +245,8 @@ def prepare_readers(args, client, study, access):
         "profileDigest": digest,
         "accessChanged": False,
         **({mode: True} if mode else {}),
-        "next": f"Review this file privately with the data owner. A workspace administrator can use eval access {sid} --register-readers REQUEST.json.",
+        "next": (reader_setup_message(sid) if access.get("modelPolicy") != "enabled" else
+                 f"Review this file privately with the data owner. A workspace administrator can use eval access {sid} --register-readers REQUEST.json."),
     }
 
 

@@ -458,6 +458,8 @@ def _delegated(report, client, study, catalog, ws=None, trial=None):
                         (reader_message(checked) + " " if checked else "") + f"Review eval status {study} before continuing.",
                     )
                     return services
+            if checked and state in {"available", "approved"}:
+                state = checked["state"]
             if ws and state in {"available", "missing", "approved"}:
                 from .reader_group import _inspect as group_setup, warehouse_ready
 

@@ -3,9 +3,10 @@
 import json
 from pathlib import Path
 import re
+import time
 
 from .errors import CliError, safe_text
-from .reader_plan import METASTORE_BLOCK, PREPARE_RESTRICTED, RESTRICTED_SANDBOX_NOTICE
+from .reader_plan import METASTORE_BLOCK, RESTRICTED_SANDBOX_NOTICE
 from .review import checked_study, render_decision, review, study_id, text_field
 from .studio_design import checked_outcome, outcome_lines, same
 
@@ -438,6 +439,9 @@ def paired_study(study):
 
 
 def metastore_blocked(access):
+    if access.get("issue") == "model":
+        # Report the concrete setup failure before a possible ownership issue.
+        return False
     check = access.get("preflight") or {}
     if access.get("state") in _CHECK_STATES:
         return access["state"] == "blocked" and access.get("issue") == "metastore"
@@ -460,6 +464,23 @@ LEGACY_METASTORE_BLOCK = (
 
 def metastore_message(study):
     return LEGACY_METASTORE_BLOCK if protected_study(study) else METASTORE_BLOCK
+
+
+def reader_setup_message(sid):
+    return f"Check the reader model opt-in and dedicated group with setup --study {sid} before registration."
+
+
+def expired_reader_message(sid):
+    return (f"The full access window no longer fits. Use eval reuse {sid} --as NEW_ID, then "
+            "eval access NEW_ID --prepare-readers to review a fresh request. The original study stays intact.")
+
+
+def _window_expired(data):
+    minutes, expires = data.get("minutes"), data.get("expiresAt")
+    if (type(minutes) is not int or not 15 <= minutes <= 240
+            or type(expires) is not int or not 0 < expires <= (1 << 53) - 1):
+        raise CliError("Verify the registered access window and expiration before continuing.")
+    return time.time() + minutes * 60 >= expires
 
 
 def require_protected_study(study):
@@ -535,9 +556,15 @@ def reader_status(data, study):
     mode = _review_mode(data, study)
     if data.get("broadMetastoreOwner") is True:
         result["broadMetastoreOwner"] = True
-        if data["state"] == "missing" and data.get("protectedGrading") is True:
-            require_protected_study(study)
-            result["protectedGrading"] = True
+    if data["state"] == "missing" and data.get("protectedGrading") is True:
+        require_protected_study(study)
+        result["protectedGrading"] = True
+        if data.get("modelPolicy") in ("enabled", "not_enabled", "unverified"):
+            result["modelPolicy"] = data["modelPolicy"]
+    if mode == "restrictedSandbox" and data["state"] in ("available", "approved"):
+        if _window_expired(data):
+            result["state"] = "expired"
+        result.update(minutes=data["minutes"], expiresAt=data["expiresAt"])
     if mode:
         result[mode] = True
         if "seconds" in data:
@@ -637,8 +664,8 @@ def reader_message(access):
     parts = []
     if access.get("restrictedSandbox"):
         parts.append(RESTRICTED_SANDBOX_NOTICE)
-    elif access.get("state") == "missing" and access.get("broadMetastoreOwner"):
-        parts.append(PREPARE_RESTRICTED)
+    elif access.get("state") == "missing" and access.get("protectedGrading"):
+        parts.append(RESTRICTED_SANDBOX_NOTICE)
     if access.get("allowSyntheticNames"):
         parts.append("The owner attested to synthetic data. Only equivalent visibility of known names is allowed. "
                      "Data and definitions from the other side and the answer key remain restricted.")
@@ -676,7 +703,8 @@ def can_retry_reader_check(access, known):
         access["state"] == "approved" and not access.get("issue")
         and known.get("status") == "failed" and "run" in check and check["run"] == known.get("runId")
         and (reader_check_released(access, known["runId"])
-             or check["state"] == "blocked" and check.get("issue") not in ("cleanup", "metastore"))
+             or check["state"] == "blocked" and check.get("issue") in _READER_ISSUES
+             and check["issue"] not in ("cleanup", "metastore"))
     )
 
 
@@ -726,12 +754,19 @@ def access(args, client):
         return prepare_readers(args, client, study, data)
     status = current_reader_status(client, data, study)
     mode = reader_mode(status)
+    if mode == "restrictedSandbox" and status["state"] == "expired" and args.approve:
+        raise CliError(expired_reader_message(args.study_id))
     if not args.approve:
         message = metastore_message(study) if metastore_blocked(status) else reader_message(status)
-        if status["state"] != data["state"] and not metastore_blocked(status):
+        if status["state"] != data["state"] and status["state"] != "expired" and not metastore_blocked(status):
             raise CliError("Could not match reader access to this study and its latest run. Review eval status before continuing.")
         public = ({"studyId": args.study_id, "revision": data["revision"], **status}
                   if mode or metastore_blocked(status) else data)
+        if mode == "restrictedSandbox" and not status.get("issue") and not status.get("preflight"):
+            if status["state"] == "expired":
+                public["next"] = expired_reader_message(args.study_id)
+            elif status["state"] == "available" and study["status"] == "study_locked":
+                public["next"] = f"Review temporary access with eval access {args.study_id} --approve."
         return {**public, **({"diagnosis": message} if message else {})}
     if (
         study["status"] != "study_locked"
@@ -764,6 +799,8 @@ def access(args, client):
         current = checked_study(client.get(root), args.study_id, study["revision_num"])
         if not same(current, study) or not same(_readers(client, current), data):
             raise CliError("The reader review changed. Reopen the study and review access again.")
+        if mode == "restrictedSandbox" and _window_expired(data):
+            raise CliError(expired_reader_message(args.study_id))
     choice = {mode: True} if mode else {}
     result = client.post(
         root + "/reader-access",

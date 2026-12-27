@@ -1072,7 +1072,9 @@ describe('Isolated candidate study plans', () => {
     if (restricted) {
       files.set(
         checkPath,
-        Buffer.from(JSON.stringify({ version: 1, revision: 3, pair, lock, run: '234', seconds: 2, state: 'cleaning', ...optIn }))
+        Buffer.from(
+          JSON.stringify({ version: 1, revision: 3, pair, lock, run: '234', seconds: 2, state: 'cleaning', ...optIn })
+        )
       );
       expect((await approve()).status).toBe(409);
       files.delete(checkPath);

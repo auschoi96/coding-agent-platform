@@ -1,6 +1,7 @@
 """First use never provisions an identity or substitutes admin access for a missing role."""
 
 import json
+import time
 from types import SimpleNamespace as Row
 
 import pytest
@@ -305,7 +306,7 @@ def test_setup_reports_metastore_once_before_model_group_setup(workspace, capsys
     assert "private-error" not in json.dumps(result) and "--connect-group" not in json.dumps(result)
 
 
-@pytest.mark.parametrize("profile", ["missing", "restricted", "legacy"])
+@pytest.mark.parametrize("profile", ["missing", "restricted", "legacy", "expired"])
 def test_setup_under_broad_ownership_distinguishes_pending_scope_from_registered_policy(profile):
     client = Service()
     original = client.get
@@ -319,8 +320,9 @@ def test_setup_under_broad_ownership_distinguishes_pending_scope_from_registered
             if profile != "missing":
                 access.update(state="available", pair="a"*64, plan={"arms": [{"reader_pair": "a"*64}]},
                               readers=[{"mode": "existing"}]*2)
-            if profile == "restricted":
-                access["restrictedSandbox"] = True
+            if profile in {"restricted", "expired"}:
+                access.update(restrictedSandbox=True, minutes=30,
+                              expiresAt=int(time.time()) + (7200 if profile == "restricted" else 1200))
             return access
         result = original(path)
         if "study" in result:
@@ -336,6 +338,8 @@ def test_setup_under_broad_ownership_distinguishes_pending_scope_from_registered
     if profile == "restricted":
         assert setup.RESTRICTED_SANDBOX_NOTICE in summary["scope"]
         assert summary["state"] == "checked" and "verified Sandbox" not in json.dumps(summary)
+    elif profile == "expired":
+        assert summary["state"] == "needs_setup" and "expiry" in json.dumps(summary)
     else:
         assert summary["state"] == "needs_setup" and "--prepare-readers" in json.dumps(summary)
         assert ("eval reuse" in json.dumps(summary)) == (profile == "legacy")

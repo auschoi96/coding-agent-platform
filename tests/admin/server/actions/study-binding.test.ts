@@ -1710,7 +1710,7 @@ describe('Once-only Studio launches', () => {
       f.status({ state: 'blocked', issue: 'sandbox_scope', visibility: undefined });
       const review = await retry();
       expect(review.status).toBe(200);
-      expect(review.body.card.params_summary).toContain('restricted_sandbox=true');
+      expect(review.body.card).toHaveProperty('params_summary', expect.stringContaining('restricted_sandbox=true'));
       f.status({ state: 'cleaning', visibility: undefined });
       expect((await h.callRoute(confirm, { confirm_token: review.body.confirm_token })).status).toBe(409);
       expect(h.runNowCalls).toHaveLength(0);

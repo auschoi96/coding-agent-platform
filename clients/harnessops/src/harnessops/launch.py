@@ -11,6 +11,7 @@ from .design import (
     SYNTHETIC_NAMES_NOTICE,
     _readers,
     can_retry_reader_check,
+    expired_reader_message,
     matched_reader_evidence,
     metastore_blocked,
     metastore_message,
@@ -90,6 +91,11 @@ def _check_history(client, root, study, preview, suite_digest=None):
     pilot = (study.get("claims_matrix") or {}).get("measurement_mode") == "pilot"
     if metastore_blocked(matched_reader_evidence(access, prior)):
         raise CliError(metastore_message(study))
+    if access.get("restrictedSandbox") and access.get("state") == "expired":
+        check = access.get("preflight") or {}
+        if check.get("state") not in (None, "released", "blocked") or "cleanup" in (access.get("issue"), check.get("issue")):
+            raise CliError(f"Check temporary access cleanup with eval status {study['study_id']} before continuing.")
+        raise CliError(expired_reader_message(study["study_id"]))
     if protected:
         _require(pilot and kind in ("measurement", "known_answer"))
         known = prior[0] if len(prior) == 1 and prior[0].get("kind") == "known_answer" else {}
