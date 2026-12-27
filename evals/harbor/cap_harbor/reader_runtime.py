@@ -166,7 +166,7 @@ def preflight_binding(pilot, a):
     return req, profile
 
 
-def _wait_released(w, req):
+def _wait_released(w, req, visibility=None):
     # Publication is blocked until the controller has withdrawn the temporary rights.
     deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
@@ -179,7 +179,7 @@ def _wait_released(w, req):
                 time.sleep(5)
                 continue
             if status["state"] == "released":
-                req.checked(w, int(req.run))
+                require(req.checked(w, int(req.run), synthetic=visibility is not None) == visibility, "metadata")
                 require(policy.read(w, req.activation, optional=True) is None, "cleanup")
                 return
             if status["state"] in ("attention", "blocked"):
@@ -198,15 +198,15 @@ def preflight(pilot, a):
             require(preflight_binding(pilot, a) == (req, profile))
 
         try:
-            with _access(pilot.workspace, a, req, a.eval_application_id, profile, pilot.questions, started, recheck):
-                pass  # Never dispatch a model or publish trial rows during a reader check.
+            with _access(pilot.workspace, a, req, a.eval_application_id, profile, pilot.questions, started, recheck) as readers:
+                visibility = readers.visibility  # No model invocation or trial rows.
         except ReaderError as error:
             # Keep the signed parent live for a delayed controller to verify
             # the timeout and record whether temporary access was issued.
             if error.issue == "timeout":
                 _wait_released(pilot.workspace, req)
             raise
-        _wait_released(pilot.workspace, req)
+        _wait_released(pilot.workspace, req, visibility)
         print("CAP_READER_ACCESS_V1 preflight_released", flush=True)
         return
     except ReaderError as error:
@@ -231,10 +231,19 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
             clients, creds = _clients(w, req, ticket)
             event = "access"
             role = f"cap-study-model-{profile['workspace_id']}-{req.env}-{profile['model'].split('.')[-1]}"
-            check_pair(clients, warehouse_id=profile["warehouse_id"], witnessed_keys=True,
-                       group=role, expires_at=ticket["expires"],
-                       tables=tuple(tuple(r["tables"]) for r in profile["readers"]),
-                       protected=tuple(profile["protected"]), domains=tuple(r["domain"] for r in profile["readers"]))
+            synthetic = profile.get("allow_synthetic_names", False)
+            require(not synthetic or (questions and "grading" in profile and all("application_id" in r for r in profile["readers"])))
+            visibility = check_pair(
+                clients, warehouse_id=profile["warehouse_id"], witnessed_keys=True,
+                group=role, expires_at=ticket["expires"], allow_synthetic_names=synthetic,
+                tables=tuple(tuple(r["tables"]) for r in profile["readers"]),
+                protected=tuple(profile["protected"]), domains=tuple(r["domain"] for r in profile["readers"]),
+            )
+            if synthetic:
+                require(visibility in policy.VISIBILITY and
+                        (req.preflight or profile.get("verified_visibility") == visibility), "metadata")
+            else:
+                require(visibility is None, "metadata")
             grading = None
             require(bool(questions) == ("grading" in profile), "grader")
             if questions:
@@ -248,7 +257,7 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
             recheck()
             require(policy.decode(policy.read(w, req.activation)) == ticket)
             require(time.time() < ticket["expires"], "timeout")
-            req.notice(w, "running", seconds=time.monotonic() - started)
+            req.notice(w, "running", seconds=time.monotonic() - started, visibility=visibility)
         except (ReaderError, ReaderCheckError) as exc:
             event, side = exc.issue, getattr(exc, "side", None)
             raise ReaderError(event, side) from None
@@ -259,6 +268,7 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
         try:
             identities = ReaderIdentities(creds, ticket["expires"], clients)
             identities.grading = grading
+            identities.visibility = visibility
             yield identities
         except ReaderError as exc:
             event = exc.issue

@@ -53,6 +53,11 @@ def register(subparsers):
                 action="store_true",
                 help="Check existing readers and prepare a private registration request",
             )
+            p.add_argument(
+                "--allow-synthetic-names",
+                action="store_true",
+                help="With --prepare-readers only, attest synthetic data and allow equivalent visibility of known names only",
+            )
             action.add_argument(
                 "--register-readers",
                 metavar="REQUEST.json",
@@ -358,6 +363,17 @@ READER_CHECK_NOTICE = (
     "Studio verifies live access and isolation, removes the added access, then tests synthetic controls. "
     "No model calls. Compute charges may apply. Measurement needs separate confirmation and rechecks access."
 )
+# Keep the notice identical to the app's launch preview and broker card.
+SYNTHETIC_NAMES_NOTICE = (
+    "You confirmed this study uses synthetic data. Both readers must have equivalent visibility of known object names. "
+    "Neither may see the other side’s data or definitions, or the answer key."
+)
+SYNTHETIC_SCOPE = (
+    "Confirm only if this study uses synthetic data. Both readers may confirm known object names only with "
+    "equivalent visibility. Neither may see data or definitions from the other side, or the answer key."
+)
+SYNTHETIC_ATTESTATION = "for synthetic data with equivalent known names only"
+NAME_POLICY_FIELDS = frozenset({"allowSyntheticNames", "allow_synthetic_names", "synthetic_names"})
 _READER_ISSUES = {
     "reader": "Check that both dedicated readers are active and assigned to this workspace.",
     "membership": "Model group membership was not verified. Allow time for account and workspace changes "
@@ -369,8 +385,9 @@ _READER_ISSUES = {
     "model": "Check the model opt-in, kill switch and dedicated group assignment with setup --study.",
     "tools": "Check availability of the required read-only Ontology tools.",
     "isolation": "Check that each reader can see only its side and neither can see protected answers.",
-    "metadata": "A reader could confirm a restricted catalog or object name after the SQL checks passed. "
+    "metadata": "Known names were visible outside the approved scope or visibility differed between readers. "
                 "Review metadata visibility with the data owner. No data read is implied.",
+    "definition": "A reader could see metadata beyond a known name. Review definition access with the data owner.",
     "grader": "Check the grader’s access to the registered reference and its version.",
     "access": "Check each reader’s approved data access and parent usage.",
     "approval": "Check the owner’s approval for this locked study.",
@@ -394,6 +411,54 @@ def protected_study(study):
     return any("protected_answer" in r for r in (study.get("claims_matrix") or {}).get("rows", ()))
 
 
+def require_synthetic_study(study):
+    """Studio validates the protected question schema. The owner must attest the data source."""
+    execution = (study.get("purpose_brief") or {}).get("execution") or {}
+    matrix = study.get("claims_matrix") or {}
+    rows = matrix.get("rows") if isinstance(matrix.get("rows"), list) else []
+    draft = study.get("status") in ("draft", "card_locked") and not study.get("study_lock_digest")
+    questions = [
+        row["protected_answer"].get("question_id") for row in rows
+        if isinstance(row, dict) and isinstance(row.get("protected_answer"), dict)
+    ]
+    if (
+        execution.get("kind") != "data" or execution.get("verification") != "live_workspace"
+        or execution.get("harness") not in ("codex", "claude-code")
+        or not rows or len(questions) != len(rows)
+        or not all(isinstance(q, str) and q for q in questions) or len(set(questions)) != len(rows)
+        or matrix.get("measurement_mode") != (None if draft else "pilot")
+        or (not draft and not re.fullmatch("[0-9a-f]{64}", study.get("study_lock_digest") or ""))
+    ):
+        raise CliError("Equivalent name visibility requires a synthetic data pilot with protected questions.")
+
+
+def _synthetic_review(data, study):
+    if "allow_synthetic_names" in data or "synthetic_names" in data:
+        raise CliError("Check the registered name visibility policy.")
+    if "allowSyntheticNames" not in data:
+        return False
+    require_synthetic_study(study)
+    if data["allowSyntheticNames"] is not True:
+        raise CliError("Check the registered name visibility policy.")
+    # A controller status can outlive the registered profile. Only a full
+    # review of both existing readers can authorize a decision.
+    if data["state"] in ("available", "approved"):
+        readers = data.get("readers")
+        plan = data.get("plan")
+        arms = plan.get("arms") if isinstance(plan, dict) else None
+        if (
+            data.get("protectedGrading") is not True
+            or not isinstance(readers, list) or len(readers) != 2
+            or not all(isinstance(reader, dict) and reader.get("mode") == "existing" for reader in readers)
+            or not isinstance(data.get("pair"), str) or not re.fullmatch("[0-9a-f]{64}", data["pair"])
+            or not isinstance(arms, list) or len(arms) != 1 or not isinstance(arms[0], dict)
+            or arms[0].get("reader_pair") != data["pair"]
+            or (study.get("study_lock_digest") and not same(plan, study.get("arms_plan")))
+        ):
+            raise CliError("Verify the protected question study and its two existing readers before continuing.")
+    return True
+
+
 def reader_status(data, study):
     """Only controller codes, timing and the public Job run can enter a status snapshot."""
     if not isinstance(data, dict) or data.get("state") not in (
@@ -401,6 +466,13 @@ def reader_status(data, study):
     ):
         raise CliError("Could not verify reader status. Review access before continuing.")
     result = {"state": data["state"]}
+    synthetic = _synthetic_review(data, study)
+    if synthetic:
+        result["allowSyntheticNames"] = True
+        if "seconds" in data:
+            if type(data["seconds"]) is not int or not 0 <= data["seconds"] <= 14400:
+                raise CliError("Could not verify reader preparation time.")
+            result["seconds"] = data["seconds"]
     if data["state"] == "approved" and protected_study(study):
         plan = study.get("arms_plan") or {}
         arms = plan.get("arms") or []
@@ -416,7 +488,7 @@ def reader_status(data, study):
         check = data["preflight"]
         if (
             not isinstance(check, dict)
-            or set(check) - {"run", "state", "issue", "side", "seconds"}
+            or set(check) - {"run", "state", "issue", "side", "seconds", "visibility"}
             or not isinstance(check.get("run"), str)
             or not re.fullmatch(r"[1-9][0-9]{0,17}", check["run"])
             or not isinstance(check.get("state"), str) or check["state"] not in _CHECK_STATES
@@ -424,7 +496,18 @@ def reader_status(data, study):
             or ("side" in check and check["side"] not in ("current", "modeled-data"))
         ):
             raise CliError("Could not verify the reader check. Review access before continuing.")
-        result["preflight"] = check
+        result["preflight"] = dict(check)
+    for row in (data, result.get("preflight", {})):
+        if "visibility" in row and (
+            not synthetic or row["state"] not in _CHECK_STATES or row["visibility"] not in ("hidden", "names_only")
+        ):
+            raise CliError("Could not verify reader visibility. Check reader access before continuing.")
+        if synthetic and row.get("state") == "released" and (
+            "visibility" not in row or "issue" in row or "side" in row
+        ):
+            raise CliError("Could not verify the released reader check and its visibility result.")
+    if "visibility" in data:
+        result["visibility"] = data["visibility"]
     if any("issue" in row and (not isinstance(row["issue"], str) or row["issue"] not in _READER_ISSUES)
            for row in (result, result.get("preflight", {}))):
         raise CliError("Could not verify the reader diagnosis. Review access before continuing.")
@@ -453,6 +536,9 @@ def current_reader_status(client, data, study):
 def reader_message(access):
     check = access.get("preflight") or {}
     parts = []
+    if access.get("allowSyntheticNames"):
+        parts.append("The owner attested to synthetic data. Only equivalent visibility of known names is allowed. "
+                     "Data and definitions from the other side and the answer key remain restricted.")
     if check:
         parts.append(_CHECK_STATES[check["state"]])
         if check.get("side"):
@@ -461,6 +547,11 @@ def reader_message(access):
             unit = "second" if check["seconds"] == 1 else "seconds"
             parts.append(f"Access preparation took {check['seconds']} {unit}.")
     for row in (check, access):
+        if row.get("state") == "released" and row.get("visibility"):
+            phase = "Known-answer check" if row is check else "Measurement"
+            outcome = ("restricted names stayed hidden" if row["visibility"] == "hidden"
+                       else "both readers had equivalent visibility of known names only")
+            parts.append(f"{phase} verified that {outcome}.")
         if row.get("issue"):
             parts.append(_READER_ISSUES[row["issue"]])
     return " ".join(parts)
@@ -469,7 +560,8 @@ def reader_message(access):
 def reader_check_released(access, run):
     check = access.get("preflight") or {}
     return (access["state"] == "approved" and not access.get("issue") and check.get("state") == "released"
-            and not check.get("issue") and not check.get("side") and check.get("run") == run)
+            and not check.get("issue") and not check.get("side") and check.get("run") == run
+            and (not access.get("allowSyntheticNames") or check.get("visibility") in ("hidden", "names_only")))
 
 
 def can_retry_reader_check(access, known):
@@ -491,10 +583,21 @@ def _readers(client, study):
         or access.get("revision") != study["revision_num"]
     ):
         raise CliError("The reader review is stale. Check the registered readers.")
+    owner = study.get("owner_user")
+    if "allowSyntheticNames" in access and (
+        not isinstance(owner, str) or owner.lower() != client.user.lower()
+        or (study.get("study_lock_digest") and study.get("study_locked_by") != owner)
+    ):
+        raise CliError("Verify the signed-in owner of this synthetic study.")
     return access
 
 
 def access(args, client):
+    if getattr(args, "allow_synthetic_names", False) and (
+        not getattr(args, "prepare_readers", False) or args.approve
+        or getattr(args, "connect_group", False) or getattr(args, "register_readers", None) is not None
+    ):
+        raise CliError("Use --allow-synthetic-names only with --prepare-readers.", code=2)
     root = path_for(args.study_id)
     study = checked_study(client.get(root), args.study_id)
     data = _readers(client, study)
@@ -511,11 +614,13 @@ def access(args, client):
 
         return prepare_readers(args, client, study, data)
     status = current_reader_status(client, data, study)
+    synthetic = status.get("allowSyntheticNames") is True
     if not args.approve:
         message = reader_message(status)
         if status["state"] != data["state"]:
             raise CliError("Could not match reader access to this study and its latest run. Review eval status before continuing.")
-        return {**data, **({"diagnosis": message} if message else {})}
+        public = {"studyId": args.study_id, "revision": data["revision"], **status} if synthetic else data
+        return {**public, **({"diagnosis": message} if message else {})}
     if (
         study["status"] != "study_locked"
         or data["state"] != "available"
@@ -537,15 +642,21 @@ def access(args, client):
          " Only cap-eval receives temporary parent usage and SELECT on the one registered reference. "
          "Studio removes only added permissions and credentials after each use. Approval starts no work.")
         if grading else "Approve temporary access for one measurement. This does not launch it.",
-        data,
+        {**data, "visibilityScope": SYNTHETIC_SCOPE} if synthetic else data,
         "approve access",
+        SYNTHETIC_ATTESTATION if synthetic else "",
     )
     if pause:
         return pause
+    if synthetic:
+        current = checked_study(client.get(root), args.study_id, study["revision_num"])
+        if not same(current, study) or not same(_readers(client, current), data):
+            raise CliError("The synthetic data review changed. Reopen the study and review access again.")
+    choice = {"allowSyntheticNames": True} if synthetic else {}
     result = client.post(
         root + "/reader-access",
         {"revision": study["revision_num"], "pair": data["pair"], "approve": True,
-         **({"protectedGrading": True, "verifyBeforeLaunch": True} if grading else {})},
+         **({"protectedGrading": True, "verifyBeforeLaunch": True} if grading else {}), **choice},
     )
     if (
         result.get("state") != "approved"
@@ -553,12 +664,15 @@ def access(args, client):
         or (grading and (result.get("studyId") != args.study_id or result.get("protectedGrading") is not True))
         or result.get("pair") != data["pair"]
         or result.get("revision") != study["revision_num"]
+        or _synthetic_review(result, study) != synthetic
+        or (synthetic and not same(result, {**data, "state": "approved"}))
     ):
         raise CliError("Check the current reader review before trying again.")
     return {
         "state": "approved",
         "studyId": args.study_id,
         "expiresAt": data["expiresAt"],
+        **choice,
         **({"next": f"Review and confirm eval known-answer {args.study_id} separately."} if grading else {}),
     }
 
@@ -576,8 +690,10 @@ def seal(args, client):
         )
     data = (study.get("purpose_brief") or {}).get("execution", {}).get("kind") == "data"
     plan = design_file(args.setup) if args.setup else study.get("arms_plan")
+    synthetic = False
     if data:
         readers = _readers(client, study)
+        synthetic = _synthetic_review(readers, study)
         if (
             readers.get("state") != "available"
             or not readers.get("plan")
@@ -639,6 +755,7 @@ def seal(args, client):
             "setup": plan,
             "provenCases": len(installed),
             "suiteDigest": digest,
+            **({"visibilityScope": SYNTHETIC_SCOPE} if synthetic else {}),
             **({
                 "measurementMode": "pilot",
                 "plannedTrials": len(installed) * plan["attempts"] * (1 + len(plan["arms"])),

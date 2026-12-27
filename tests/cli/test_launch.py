@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from harnessops.design import SYNTHETIC_ATTESTATION, SYNTHETIC_NAMES_NOTICE
 from harnessops.launch import launch
 from harnessops.errors import CliError
 
@@ -176,6 +177,128 @@ def protected_broker(kind="measurement"):
     get = broker.get
     broker.get = lambda path, params=None: deepcopy(broker.access) if path.endswith("/reader-access") else get(path, params)
     return broker
+
+
+def synthetic_broker(kind):
+    broker = protected_broker(kind)
+    broker.study.update(
+        owner_user=broker.user, study_locked_by=broker.user,
+        purpose_brief={"execution": {"kind": "data", "verification": "live_workspace", "harness": "codex"}},
+    )
+    broker.access.update(allowSyntheticNames=True, readers=[{"mode": "existing"} for _ in range(2)])
+    if kind == "known_answer":
+        broker.history.clear()
+        broker.access.pop("preflight")
+    else:
+        broker.access["preflight"]["visibility"] = "names_only"
+    broker.preview["caution"] = "Separate check. " + SYNTHETIC_NAMES_NOTICE
+    broker.card["params_summary"] += " synthetic_names=true"
+    broker.card["trial_only_model_notes"] = ["Other scope.", SYNTHETIC_NAMES_NOTICE]
+    return broker
+
+
+@pytest.mark.parametrize("kind", ["measurement", "known_answer"])
+def test_synthetic_launch_discloses_scope_and_requires_its_own_exact_choice(kind, monkeypatch):
+    broker = synthetic_broker(kind)
+    request = deepcopy(broker.preview["request"])
+    details = launch(args(kind, unattended=True), broker)["review"]
+    assert SYNTHETIC_NAMES_NOTICE in details["modelNotes"] and "synthetic_names=true" in details["configuration"]
+    assert details["allowSyntheticNames"] is True and broker.access["pair"] not in json.dumps(details)
+    if kind == "measurement":
+        assert "equivalent visibility of known names only" in details["readerVisibility"]
+    phrase = "launch " + kind.replace("_", " ")
+    monkeypatch.setattr("builtins.input", lambda: phrase)
+    assert launch(args(kind), broker)["state"] == "declined"
+    choices = iter([phrase + " " + SYNTHETIC_ATTESTATION, "accept unknown cost"])
+    monkeypatch.setattr("builtins.input", lambda: next(choices))
+    assert launch(args(kind), broker)["state"] == "submitted"
+    assert [p.rsplit("/", 1)[-1] for p, _ in broker.posts] == ["prepare"] * 3 + ["confirm"]
+    assert all(body == request for _, body in broker.posts[:-1])
+    assert "synthetic" not in json.dumps(broker.posts[-1][1])
+
+
+@pytest.mark.parametrize("kind", ["measurement", "known_answer"])
+@pytest.mark.parametrize("fault", [
+    "missing", "duplicate", "false", "strict-marker", "strict-notice", "no-note", "partial-note", "repeated-note",
+    "no-preview", "override", "owner", "temporary", "drift", "no-pin",
+])
+def test_both_launches_require_exact_synthetic_binding_and_disclosure(kind, fault, monkeypatch):
+    broker = protected_broker(kind) if fault.startswith("strict-") else synthetic_broker(kind)
+    card = broker.card
+    if fault == "missing":
+        card["params_summary"] = card["params_summary"].replace(" synthetic_names=true", "")
+    elif fault in ("duplicate", "strict-marker"):
+        card["params_summary"] += " synthetic_names=true"
+    elif fault == "false":
+        card["params_summary"] = card["params_summary"].replace("synthetic_names=true", "synthetic_names=false")
+    elif fault == "strict-notice":
+        card["trial_only_model_notes"] = [SYNTHETIC_NAMES_NOTICE]
+    elif fault == "no-note":
+        card.pop("trial_only_model_notes")
+    elif fault == "partial-note":
+        card["trial_only_model_notes"] = [SYNTHETIC_NAMES_NOTICE.split(".")[0]]
+    elif fault == "repeated-note":
+        card["trial_only_model_notes"].append(SYNTHETIC_NAMES_NOTICE)
+    elif fault == "no-preview":
+        broker.preview.pop("caution")
+    elif fault == "override":
+        broker.preview["request"]["params"]["allow_synthetic_names"] = True
+    elif fault == "owner":
+        broker.study["owner_user"] = "different@example.invalid"
+    elif fault == "temporary":
+        broker.access["readers"][0]["mode"] = "temporary"
+    elif fault == "no-pin":
+        card["params_summary"] = card["params_summary"].replace(broker.access["pair"], "3" * 64)
+
+    choices = iter(["launch " + kind.replace("_", " ") + " " + SYNTHETIC_ATTESTATION, "accept unknown cost"])
+
+    def confirm():
+        if fault == "drift":
+            if kind == "known_answer":
+                broker.access.pop("allowSyntheticNames", None)
+            else:
+                broker.access["preflight"]["visibility"] = "hidden"
+        return next(choices)
+
+    monkeypatch.setattr("builtins.input", confirm)
+    with pytest.raises(CliError):
+        launch(args(kind), broker)
+    assert all(path.endswith("/prepare") for path, _ in broker.posts)
+
+
+@pytest.mark.parametrize("visibility", [None, True, "unknown", ""])
+def test_synthetic_measurement_needs_verified_visibility(visibility):
+    broker = synthetic_broker("measurement")
+    if visibility is None:
+        broker.access["preflight"].pop("visibility")
+    else:
+        broker.access["preflight"]["visibility"] = visibility
+    with pytest.raises(CliError):
+        launch(args(unattended=True), broker)
+    assert not broker.posts
+
+
+@pytest.mark.parametrize("state,issue,allowed", [
+    ("blocked", "metadata", True), ("blocked", "definition", True), ("released", None, True),
+    ("blocked", "cleanup", False), ("cleaning", None, False), ("attention", "cleanup", False),
+])
+def test_synthetic_retry_needs_cleanup_and_a_fresh_known_answer_decision(state, issue, allowed, monkeypatch):
+    broker = synthetic_broker("known_answer")
+    broker.history = [{"kind": "known_answer", "runId": "789", "status": "failed"}]
+    check = {"run": "789", "state": state, "seconds": 45}
+    if state == "released":
+        check["visibility"] = "hidden"
+    if issue:
+        check["issue"] = issue
+    broker.access["preflight"] = check
+    monkeypatch.setattr("builtins.input", lambda: "launch known answer " + SYNTHETIC_ATTESTATION)
+    if allowed:
+        assert launch(args("known_answer"), broker)["state"] == "submitted"
+        assert len(broker.posts) == 2
+    else:
+        with pytest.raises(CliError):
+            launch(args("known_answer"), broker)
+        assert not broker.posts
 
 
 @pytest.mark.parametrize("change", [

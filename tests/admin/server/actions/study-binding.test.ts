@@ -226,6 +226,7 @@ function createStudyHarness(
     studyEvidence?: ActionRoutesDeps['studyEvidence'];
     readerAudit?: (digest: string) => string[][];
     launches?: StudioLaunchHistory['launches'];
+    knownAnswerSyntheticNames?: true;
     installed?: ReturnType<typeof installedSuite>;
     onStart?: () => void;
     dailySpend?: number[];
@@ -405,6 +406,7 @@ function createStudyHarness(
           revision: sealed.revision_num,
           valueCardDigest: sealed.value_card_digest,
           studyLockDigest: sealed.study_lock_digest,
+          knownAnswerSyntheticNames: opts.knownAnswerSyntheticNames,
           launches: opts.launches ?? [
             {
               kind: 'known_answer',
@@ -1373,7 +1375,8 @@ describe('Once-only Studio launches', () => {
         sealed.value_card_digest = computeValueCardDigest(sealed.value_card);
       }
       sealed.study_lock_digest = computeStudyLockDigest(sealed);
-      const approval = readerApproval(TEST_ENV, sealed, pair);
+      const allowSyntheticNames = profileChanges.allow_synthetic_names === true ? (true as const) : undefined;
+      const approval = readerApproval(TEST_ENV, sealed, pair, allowSyntheticNames);
       const profilePath = root + '/profiles/' + sealed.study_id + '.json';
       const statusPath = root + '/status/' + sealed.study_lock_digest + '-' + pair + '.json';
       const files = new Map([
@@ -1391,12 +1394,13 @@ describe('Once-only Studio launches', () => {
       const installed = installedSuite(sealed.claims_matrix.rows.map((r) => 'tasks/custom/' + r.task_slug));
       const launches: StudioLaunchHistory['launches'] = [];
       const approved = [[APPROVER]];
-      const broker = () =>
+      const broker = (knownAnswerSyntheticNames = allowSyntheticNames) =>
         createStudyHarness({
           getStudy: () => sealed,
           installed,
           ...(grading && {
             launches,
+            knownAnswerSyntheticNames,
             readerAudit: (digest: string) =>
               digest === createHash('sha256').update(approval.body).digest('hex') ? approved : [],
           }),
@@ -1460,8 +1464,22 @@ describe('Once-only Studio launches', () => {
     type ReaderFixture = ReturnType<typeof readerStudy>;
     type ReaderHarness = ReturnType<typeof createStudyHarness>;
 
-    function protectedStudy() {
-      const f = readerStudy('codex', { grading: { table_id: applicationId } });
+    function protectedStudy(synthetic = false, harness: 'codex' | 'claude-code' = 'codex') {
+      const f = readerStudy(harness, {
+        grading: { table_id: applicationId },
+        ...(synthetic && {
+          allow_synthetic_names: true,
+          readers: [
+            { label: 'Current', application_id: applicationId, tables: ['original.sales.orders'], domain: 'tools' },
+            {
+              label: 'Modeled',
+              application_id: '33333333-5555-6666-7777-888888888888',
+              tables: ['modeled.sales.orders'],
+              domain: 'tools',
+            },
+          ],
+        }),
+      });
       const path = f.statusPath.replace('/status/', '/status/check-');
       const status = (change: Record<string, unknown> = {}) =>
         f.files.set(
@@ -1475,12 +1493,108 @@ describe('Once-only Studio launches', () => {
               run: '532',
               state: 'released',
               seconds: 12,
+              ...(synthetic && { allowSyntheticNames: true, visibility: 'names_only' }),
               ...change,
             })
           )
         );
       return { ...f, path, status };
     }
+
+    it.each(['codex', 'claude-code'] as const)(
+      'binds both %s launches to the explicit synthetic names decision',
+      async (harness) => {
+        const f = protectedStudy(true, harness);
+        const h = f.broker();
+        const sign = vi.spyOn(h.confirmStore, 'sign');
+        const submit = (confirm_token: unknown) =>
+          h.callRoute(confirm, { confirm_token, acknowledge_unknown_cost: true });
+        for (const phase of ['check', 'measurement'] as const) {
+          const request = f.requests[phase];
+          const review = () => h.callRoute(prepare, request);
+          if (phase === 'measurement') {
+            f.launches.push({
+              kind: 'known_answer',
+              runId: '532',
+              status: 'succeeded',
+              grader: {
+                state: 'eligible',
+                tested: 14,
+                references: 7,
+                falsePasses: 0,
+                upper: 0.232,
+                suiteDigest: CAL_SUITE_DIGEST,
+              },
+            });
+            for (const invalid of [
+              { allowSyntheticNames: undefined },
+              { allowSyntheticNames: undefined, visibility: undefined },
+              { visibility: undefined },
+              { visibility: 'definition' },
+              { issue: 'metadata' },
+              { run: '533' },
+            ]) {
+              f.status(invalid);
+              expect((await review()).status).toBe(409);
+            }
+            f.status();
+          }
+          const prep = await review();
+          expect(prep.status).toBe(200);
+          expect(prep.body.card).toMatchObject({
+            trial_only_model_notes: expect.arrayContaining([
+              expect.stringMatching(/synthetic data.*known object names.*definitions.*answer key/),
+            ]) as string[],
+          });
+          const [payload] = sign.mock.calls[sign.mock.calls.length - 1];
+          expect(payload.params_summary.split(' ').filter((part) => part.startsWith('synthetic_names='))).toEqual([
+            'synthetic_names=true',
+          ]);
+          const stripped = h.confirmStore.sign({
+            ...payload,
+            params_summary: payload.params_summary.replace(' synthetic_names=true', ''),
+          });
+          expect((await submit(stripped.confirmToken)).status).toBe(409);
+          if (phase === 'measurement') {
+            f.status({ allowSyntheticNames: undefined, visibility: undefined });
+            expect((await submit(prep.body.confirm_token)).status).toBe(409);
+            f.status({ visibility: 'hidden' });
+          } else {
+            const old = readerApproval(TEST_ENV, f.sealed, f.pair);
+            f.files.set(old.path, old.body);
+            f.files.delete(f.approval.path);
+            expect((await review()).status).toBe(409);
+            expect((await submit(prep.body.confirm_token)).status).toBe(409);
+            f.files.set(f.approval.path, f.approval.body);
+          }
+          expect((await submit((await review()).body.confirm_token)).status).toBe(200);
+          expect(JSON.stringify(h.runNowCalls[h.runNowCalls.length - 1].job_parameters)).not.toMatch(
+            /synthetic|visibility/i
+          );
+        }
+        expect(f.saved.size).toBe(2);
+        expect(h.runNowCalls).toHaveLength(2);
+        expect(h.auditInserts.map((item) => item.status)).toEqual(['started', 'succeeded', 'started', 'succeeded']);
+        for (const item of h.auditInserts) expect(item.params_summary).toContain('synthetic_names=true');
+      }
+    );
+
+    it('refuses temporary readers, a different previous check policy or a client-supplied exception', async () => {
+      const mixed = readerStudy('codex', { grading: { table_id: applicationId }, allow_synthetic_names: true });
+      expect((await mixed.broker().callRoute(prepare, mixed.requests.check)).status).toBe(409);
+      const f = protectedStudy();
+      const h = f.broker(true);
+      for (const field of ['allowSyntheticNames', 'allow_synthetic_names', 'synthetic_names']) {
+        const request = f.requests.check;
+        expect((await h.callRoute(prepare, { ...request, params: { ...request.params, [field]: true } })).status).toBe(
+          400
+        );
+      }
+      f.launches.push({ kind: 'known_answer', runId: '532', status: 'failed' });
+      f.status({ state: 'blocked', issue: 'definition' });
+      expect((await h.callRoute(prepare, f.requests.check)).status).toBe(409);
+      expect(h.runNowCalls).toHaveLength(0);
+    });
 
     it('discloses the protected check, keeps the Job parameters closed and reserves exactly one retry per cleaned failure', async () => {
       const f = protectedStudy();

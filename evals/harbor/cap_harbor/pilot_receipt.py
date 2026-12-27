@@ -237,8 +237,8 @@ def _record(pilot, a, report):
     if pilot.questions:
         from cap_harbor import reader_runtime
 
-        req, _ = reader_runtime.preflight_binding(pilot, a)
-        req.checked(pilot.workspace, run_id)
+        req, profile = reader_runtime.preflight_binding(pilot, a)
+        req.checked(pilot.workspace, run_id, synthetic=profile.get("allow_synthetic_names", False))
     receipt = receipts.build_calibration_receipt(
         calibration_id=f"pilot-{run_id}", study_id=binding["study_id"], study_lock_digest=binding["study_lock_digest"],
         value_card_digest=binding["value_card_digest"], suite_digest=digest, digest_status="match",

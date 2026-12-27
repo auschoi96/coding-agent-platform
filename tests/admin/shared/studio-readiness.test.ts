@@ -113,6 +113,28 @@ describe('Studio prepares isolated configurations', () => {
     expect(result.blockers).toContain(result.nextAction);
   });
 
+  it('explains synthetic visibility to Studio only with complete, matching evidence', () => {
+    const inventory = unavailableStudioInventory();
+    const study = fixture('data_comparison_v1');
+    const assess = () => assessStudioReadiness(study, inventory);
+    const isolation = () => assess().environmentChecks?.find((r) => r.resource === 'Warehouse and data isolation');
+    const review = {
+      state: 'approved',
+      allowSyntheticNames: true,
+      preflight: { state: 'released', seconds: 20, visibility: 'names_only', run: '987654' },
+    } as const;
+    inventory.readers = review;
+    expect(isolation()).toMatchObject({ status: 'Check released', detail: expect.stringContaining('known names') });
+    expect(JSON.stringify(assess())).not.toContain('987654');
+    inventory.readers = { ...review, preflight: { state: 'released', seconds: 20 } };
+    expect(isolation()?.status).toBe('Review needed');
+    expect(assess().nextAction).toContain('could not be matched');
+    inventory.readers = { ...review, allowSyntheticNames: undefined };
+    expect(isolation()?.status).toBe('Review needed');
+    inventory.readers = { ...review, preflight: { state: 'blocked', seconds: 20, issue: 'definition' } };
+    expect(assess().nextAction).toContain('object definitions');
+  });
+
   it.each(['cleaning', 'attention', 'released'] as const)('never infers a passing check from %s', (state) => {
     const inventory = unavailableStudioInventory();
     inventory.readers = { state: 'approved', preflight: { state, seconds: 0 } };

@@ -8,6 +8,7 @@ import { useStudySubmission } from '@/lib/study-submission';
 import { useStudioVisibility } from '@/lib/studio-visibility';
 import { validateStep7ArmsPlanClient } from '@/lib/studies';
 import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
+import type { ActionConfirmCardData } from '../../../../shared/action-types';
 import { studioArmPinError } from '../../../../shared/studio-arm-pins';
 import { studioLaunchHistory, type StudioLaunchRecord } from '../../../../shared/studio-launch-history';
 import {
@@ -87,6 +88,11 @@ function hasProfile(review: ReaderReview): review is Profile {
         side.objects > 0 &&
         (side.mode === 'existing' || side.mode === 'temporary')
     ) &&
+    review.visibility === undefined &&
+    (review.allowSyntheticNames === undefined ||
+      (review.allowSyntheticNames === true &&
+        review.protectedGrading === true &&
+        readers.every((side) => side.mode === 'existing'))) &&
     readers[0].catalog !== readers[1].catalog
   );
 }
@@ -95,6 +101,7 @@ function matchesSeal(review: Profile, study: StudySpecRevision) {
   return Boolean(
     study.study_lock_digest &&
       review.protectedGrading === (protectedQuestions(study.claims_matrix) ? true : undefined) &&
+      (!review.allowSyntheticNames || study.claims_matrix?.measurement_mode === 'pilot') &&
       study.claims_matrix?.suite_name === review.suite &&
       canonicalJsonStringify(study.arms_plan) === canonicalJsonStringify(review.plan)
   );
@@ -152,6 +159,39 @@ function RegistrationRequest({ review }: { review: ReaderReview }) {
   );
 }
 
+function validVisibility(allowed: ReaderReview['allowSyntheticNames'], visibility: ReaderReview['visibility']) {
+  return allowed === true
+    ? visibility === 'hidden' || visibility === 'names_only'
+    : allowed === undefined && visibility === undefined;
+}
+
+function VisibilityEvidence({ visibility }: { visibility: ReaderReview['visibility'] }) {
+  if (!validVisibility(true, visibility))
+    return <p role="alert">Visibility evidence is incomplete. Review reader access before continuing.</p>;
+  return (
+    <p>
+      Verified ·{' '}
+      {visibility === 'hidden'
+        ? 'Restricted names were hidden from both readers.'
+        : 'Both readers could confirm known names only.'}{' '}
+      The checks found no access to the other side’s data or definitions, or to the answer key.
+    </p>
+  );
+}
+
+export function SyntheticNamesNotice({ visibility }: { visibility?: ReaderReview['visibility'] }) {
+  return (
+    <div className="space-y-1 rounded-md border border-border p-3 text-sm">
+      <p>
+        <strong>Synthetic study only.</strong> Both existing readers may confirm already-known object names only with
+        equivalent visibility on both sides. Neither reader may see the other side’s data or definitions, other
+        restricted metadata, or the answer key.
+      </p>
+      {visibility && <VisibilityEvidence visibility={visibility} />}
+    </div>
+  );
+}
+
 function Scope({ profile }: { profile: Profile }) {
   const { readers, plan, warehouse, minutes, expiresAt, suite } = profile;
   return (
@@ -205,6 +245,7 @@ function Scope({ profile }: { profile: Profile }) {
           ))}
         </ul>
       </div>
+      {profile.allowSyntheticNames && <SyntheticNamesNotice />}
       <p>
         Each reader uses dedicated, short-lived credentials. Cleanup revokes these credentials and removes only the
         grants Studio added. Existing readers and preexisting grants are preserved.
@@ -311,21 +352,30 @@ function useReviewRead<T>(url: string | null, timeoutMs: number, after?: ReaderR
 
 // Launch history binds the run to the lock. Reader access independently
 // verifies the profile, approval and cleanup for that same run.
-export type ReaderVerificationResult = { reason?: string; verify: () => Promise<boolean> };
+export type ReaderVerificationResult = {
+  reason?: string;
+  loading: boolean;
+  allowSyntheticNames?: true;
+  visibility?: ReaderReview['visibility'];
+  matchesSummary: (card: ActionConfirmCardData) => boolean;
+  verify: () => Promise<boolean>;
+};
 export function ReaderVerification({
   study,
   run,
+  checking = false,
   children,
 }: {
   study: StudySpecRevision;
   run?: string;
+  checking?: boolean;
   children: (result: ReaderVerificationResult) => ReactNode;
 }) {
-  return children(useReaderVerification(study, run));
+  return children(useReaderVerification(study, checking, run));
 }
 
-function useReaderVerification(study: StudySpecRevision, run?: string): ReaderVerificationResult {
-  const url = run ? `/api/cc/studies/${encodeURIComponent(study.study_id)}/reader-access` : null;
+function useReaderVerification(study: StudySpecRevision, checking: boolean, run?: string): ReaderVerificationResult {
+  const url = run || checking ? `/api/cc/studies/${encodeURIComponent(study.study_id)}/reader-access` : null;
   const scope = JSON.stringify([study.revision_num, study.study_lock_digest, study.value_card_digest, run]);
   const { data, checkedAt, loading, reload } = useReviewRead<ReaderReview>(url, 30_000, scope);
   function problem(review: ReaderReview | null, at?: number) {
@@ -342,26 +392,67 @@ function useReaderVerification(study: StudySpecRevision, run?: string): ReaderVe
       at >= profileDeadline(review)
     )
       return 'Check the temporary reader and grader approval for this locked study. Measurement is on hold.';
+    if (checking && check === undefined) return undefined;
     if (
       !check ||
-      check.run !== run ||
+      typeof check.run !== 'string' ||
+      !/^[1-9]\d{0,17}$/.test(check.run) ||
+      (!checking && check.run !== run) ||
       !Number.isSafeInteger(check.seconds) ||
       check.seconds < 0 ||
       check.seconds > 14400
     )
       return 'Reader verification and cleanup could not be matched to this known-answer run. Measurement is on hold.';
+    if (checking && check.state === 'blocked' && check.issue !== 'cleanup') return undefined;
     if (check.state !== 'released' || check.issue !== undefined || check.side !== undefined)
       return readerCheckMessage(check) + ' Measurement is on hold.';
+    if (!validVisibility(review.allowSyntheticNames, check.visibility))
+      return 'The visibility evidence does not match the approved reader policy. Measurement is on hold.';
     return undefined;
   }
+  const reason = !url ? undefined : loading ? 'Checking reader verification and cleanup…' : problem(data, checkedAt);
   return {
-    reason: !url ? undefined : loading ? 'Checking reader verification and cleanup…' : problem(data, checkedAt),
+    reason,
+    loading,
+    allowSyntheticNames: reason ? undefined : data?.allowSyntheticNames,
+    visibility: !reason && run && data?.allowSyntheticNames ? data.preflight?.visibility : undefined,
+    matchesSummary(card) {
+      const fields = typeof card.params_summary === 'string' ? card.params_summary.split(' ') : [];
+      function matches(key: string, value?: string) {
+        const pins = fields.filter((field) => field === key || field.startsWith(key + '='));
+        return value === undefined ? !pins.length : pins.length === 1 && pins[0] === key + '=' + value;
+      }
+      if (!url) return matches('synthetic_names');
+      if (
+        reason ||
+        !data?.pair ||
+        !matches('isolated_readers', data.pair) ||
+        !matches('verify_before_launch', checking ? 'true' : undefined)
+      )
+        return false;
+      if (!data.allowSyntheticNames) return matches('synthetic_names');
+      return (
+        matches('synthetic_names', 'true') &&
+        Array.isArray(card.trial_only_model_notes) &&
+        card.trial_only_model_notes.some(
+          (note) => typeof note === 'string' && /synthetic/i.test(note) && /\bnames\b/i.test(note)
+        )
+      );
+    },
     async verify() {
       if (!url || loading || problem(data, Date.now())) return false;
       try {
         const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(30_000) });
         if (response.status === 401) window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
-        if (response.ok && !problem((await response.json()) as ReaderReview, Date.now())) return true;
+        if (response.ok) {
+          const next = (await response.json()) as ReaderReview;
+          if (
+            !problem(next, Date.now()) &&
+            next.allowSyntheticNames === data?.allowSyntheticNames &&
+            next.preflight?.visibility === data?.preflight?.visibility
+          )
+            return true;
+        }
       } catch {
         // A stale success cannot authorize a launch after a failed read.
       }
@@ -468,6 +559,8 @@ function ReaderPanel(props: Props) {
   const [failure, setFailure] = useState<string>();
   const [checked, setChecked] = useState(false);
   const confirmation = useRef<HTMLInputElement>(null);
+  const [attested, setAttested] = useState(false);
+  const attestation = useRef<HTMLInputElement>(null);
   const [sending, setSending] = useState(false);
   const post = useRef<AbortController | null>(null);
   const [polls, setPolls] = useState(0);
@@ -523,7 +616,10 @@ function ReaderPanel(props: Props) {
     matchingCheck &&
     known?.status === 'failed' &&
     ((check?.state === 'blocked' && check.issue !== 'cleanup') ||
-      (check?.state === 'released' && !check.issue && !check.side));
+      (check?.state === 'released' &&
+        !check.issue &&
+        !check.side &&
+        validVisibility(review?.allowSyntheticNames, check.visibility)));
   // Pin the first verified run on resume. A refresh can discover cleanup
   // after it ends, but cannot revive the old submission.
   if (run && run.status !== observed?.status) setObserved(run);
@@ -565,6 +661,7 @@ function ReaderPanel(props: Props) {
     setFailure(undefined);
     setPosted(undefined);
     setChecked(false);
+    setAttested(false);
     setNow(Date.now());
     setPolls(0);
     reload();
@@ -591,6 +688,7 @@ function ReaderPanel(props: Props) {
       !sealed ||
       !checked ||
       !confirmation.current?.checked ||
+      (available.allowSyntheticNames && (!attested || !attestation.current?.checked)) ||
       busy ||
       post.current ||
       Date.now() >= profileDeadline(available)
@@ -599,6 +697,7 @@ function ReaderPanel(props: Props) {
     const controller = new AbortController();
     post.current = controller;
     setChecked(false);
+    setAttested(false);
     setSending(true);
     const timer = setTimeout(() => controller.abort(), 30_000);
     try {
@@ -610,6 +709,7 @@ function ReaderPanel(props: Props) {
           pair: available.pair,
           approve: true,
           ...(available.protectedGrading && { protectedGrading: true, verifyBeforeLaunch: true }),
+          ...(available.allowSyntheticNames && { allowSyntheticNames: true }),
         }),
         signal: controller.signal,
       });
@@ -622,6 +722,7 @@ function ReaderPanel(props: Props) {
       if (
         next.studyId !== study.study_id ||
         next.revision !== study.revision_num ||
+        next.allowSyntheticNames !== available.allowSyntheticNames ||
         (next.pair !== undefined && next.pair !== available.pair)
       ) {
         setFailure(STALE);
@@ -680,12 +781,34 @@ function ReaderPanel(props: Props) {
                         : status[state]}
               </p>
               {review?.issue && <p>{readerDiagnosis[review.issue]}</p>}
+              {state === 'released' &&
+                !review?.issue &&
+                (review?.allowSyntheticNames !== undefined || review?.visibility !== undefined) && (
+                  <VisibilityEvidence
+                    visibility={
+                      protectedStudy &&
+                      study.claims_matrix?.measurement_mode === 'pilot' &&
+                      review.allowSyntheticNames === true
+                        ? review.visibility
+                        : undefined
+                    }
+                  />
+                )}
               {startingCheck && <p>Waiting for reader status from the new check.</p>}
               {check && !startingCheck && (
                 <div
                   role={check.issue || check.state === 'blocked' || check.state === 'attention' ? 'alert' : 'status'}
                 >
                   <p>{readerCheckMessage(check)}</p>
+                  {matchingCheck &&
+                    check.state === 'released' &&
+                    !check.issue &&
+                    !check.side &&
+                    (review?.allowSyntheticNames !== undefined || check.visibility !== undefined) && (
+                      <VisibilityEvidence
+                        visibility={approved && review?.allowSyntheticNames === true ? check.visibility : undefined}
+                      />
+                    )}
                   {matchingCheck &&
                     check.state === 'released' &&
                     !check.issue &&
@@ -790,6 +913,23 @@ function ReaderPanel(props: Props) {
             )}
             {available && sealed && (
               <div className="space-y-3 border-t pt-3">
+                {available.allowSyntheticNames && (
+                  <label className="flex items-start gap-2">
+                    <input
+                      type="checkbox"
+                      data-testid="synthetic-attestation"
+                      className="mt-1"
+                      ref={attestation}
+                      checked={attested}
+                      disabled={busy}
+                      onChange={(event) => setAttested(event.target.checked)}
+                    />
+                    <span>
+                      I confirm this study uses only synthetic data and permit equivalent visibility of already-known
+                      names for both readers.
+                    </span>
+                  </label>
+                )}
                 <label className="flex items-start gap-2">
                   <input
                     type="checkbox"
@@ -806,7 +946,12 @@ function ReaderPanel(props: Props) {
                   </span>
                 </label>
                 <p>Approval records your decision. It does not launch a measurement or check.</p>
-                <Button type="button" size="sm" disabled={busy || !checked} onClick={() => void approve()}>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={busy || !checked || (available.allowSyntheticNames && !attested)}
+                  onClick={() => void approve()}
+                >
                   {sending ? 'Saving approval…' : 'Approve temporary access'}
                 </Button>
               </div>

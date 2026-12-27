@@ -58,6 +58,36 @@ An earlier measurement-only approval stays in the audit trail. Review the expand
 
 If file screening stopped an older generated package because Studio mislabeled the public source checksum, choose **Update question files** or run `eval prepare STUDY_ID`. Studio checks the exact rejection and reproduces the original package before offering a copy. Only the checksum label changes. Review the copies and confirm `eval prove STUDY_ID` to verify them. Screening stays enabled. A different or uncertain failure requires review of the saved run.
 
+### Optional name visibility for synthetic studies
+
+By default, Studio stops if either reader can confirm a restricted name. For a protected first
+readout using only synthetic data and two dedicated existing readers, you can allow both readers
+to confirm whether an already-known catalog, schema or table name exists. Visibility must be
+equivalent on both sides. Neither reader may access the other side’s data, restricted definitions,
+other descriptive metadata or the answer key.
+
+Before registration, prepare the private request with the option below. Follow the
+[registration steps](#prepare-an-existing-pair-from-terminal-studio) using that request.
+
+```bash
+harnessops --profile team eval access orders --prepare-readers --allow-synthetic-names
+```
+
+Registration binds this choice to the reader profile. Changing it requires a new study and registration.
+After sealing, approve access in either client.
+
+- In the terminal, use `eval access orders --approve` and type the full confirmation shown.
+- In the browser, open **Reader access**, confirm that all data is synthetic and permit equivalent
+  visibility of known names. Check the separate temporary access box and choose **Approve temporary access**.
+
+Confirm the model-free known-answer check and the paid measurement separately.
+
+After each run, verify [cleanup](#runtime-and-cleanup) in **Reader access** or `eval status orders`.
+For the objects checked, `hidden` means restricted names stayed hidden. With `names_only`, both readers
+could confirm known names only. Studio stops if evidence is missing, visibility differs, definitions
+are exposed or the verified outcome changes at measurement. The exception adds no grants and leaves
+scoring unchanged. Synthetic results describe only the questions and data tested.
+
 ## Prepare an existing pair from terminal Studio
 
 An administrator who owns the draft and is a direct kit approver can complete this flow. Use the same
@@ -220,9 +250,9 @@ recognize new membership. If the correct identity reports that it is not yet a m
 only that read, up to nine times within the same access window. It never repeats a grant or accepts an
 unverified identity. Zero-row SQL checks require a positive read on the assigned side and permission
 denials for the opposite side and grading tables. A timeout or a missing table cannot establish a
-denial. A positive name lookup after SQL denial stops the study with a metadata warning. This is a
-different finding from permission to read rows. These checks cannot establish row-filter accuracy,
-data equivalence or task solvability.
+denial. A positive name lookup after SQL denial stops the study unless the
+[synthetic study exception](#optional-name-visibility-for-synthetic-studies) applies. These checks
+cannot establish row-filter accuracy, data equivalence or task solvability.
 
 Each setup gets the three read-only Unity Ontology tools for domain listing, search and asset
 information. A live query workflow needs its own approved query route in the benchmark. The

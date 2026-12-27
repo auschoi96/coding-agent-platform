@@ -42,6 +42,12 @@ class _Parser(argparse.ArgumentParser):
             help="Stop at decisions that require a person to review the action.",
         )
 
+    def parse_args(self, args=None, namespace=None):
+        parsed = super().parse_args(args, namespace)
+        if getattr(parsed, "allow_synthetic_names", False) and not getattr(parsed, "prepare_readers", False):
+            raise CliError("Use --allow-synthetic-names only with --prepare-readers.", code=2)
+        return parsed
+
     def error(self, message):
         # argparse normally echoes unknown arguments and invalid values verbatim.
         self.print_usage(sys.stderr)

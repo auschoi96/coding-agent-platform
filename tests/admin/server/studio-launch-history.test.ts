@@ -164,7 +164,8 @@ function launch(
   outcome = 'succeeded',
   run = '99',
   overrides?: Partial<LaunchEvalRunInput>,
-  estimate: number | null = 1
+  estimate: number | null = 1,
+  allowSyntheticNames?: true
 ) {
   const known = kind === 'known_answer';
   const key: keyof typeof EXPECTED_BROKER_JOB_NAMES = known ? 'cap_known_answer' : (overrides?.job_key ?? plan.job_key);
@@ -181,13 +182,13 @@ function launch(
   };
   const summary = known
     ? buildKnownAnswerParamsSummary(check).summary
-    : buildParamsSummary(evaluation, estimate).summary;
+    : buildParamsSummary(evaluation, estimate, allowSyntheticNames).summary;
   const prefix = [
     'a' + run,
     '123',
     known ? 'launch_known_answer' : 'launch_eval_run',
     key + ':42',
-    known ? computeKnownAnswerParamsSha256(check) : computeParamsSha256(evaluation, estimate),
+    known ? computeKnownAnswerParamsSha256(check) : computeParamsSha256(evaluation, estimate, allowSyntheticNames),
     summary,
   ];
   const rows = [[...prefix, 'started', '', '']];
@@ -269,11 +270,13 @@ function request(
     expect(inUser).toBe(false);
     expect(method).toBe('GET');
     if (path === '/api/2.2/jobs/get') {
-      expect(args).toEqual({ job_id: '42' });
+      const other =
+        args?.job_id === '43' && options.other?.rows[0][3] === options.other?.key + ':43' ? options.other : undefined;
+      expect(args).toEqual({ job_id: other ? '43' : '42' });
       return Promise.resolve({
-        job_id: 42,
+        job_id: other ? 43 : 42,
         settings: {
-          name: EXPECTED_BROKER_JOB_NAMES[item.key],
+          name: EXPECTED_BROKER_JOB_NAMES[(other ?? item).key],
           run_as: { service_principal_name: options.runAs ?? 'runner' },
         },
       });
@@ -287,7 +290,7 @@ function request(
         : { model: 'anthropic/demo.cap_gateway.coding_default' };
     expect(args).toEqual({ run_id: selected.run });
     return Promise.resolve({
-      job_id: 42,
+      job_id: selected.rows[0][3] === selected.key + ':43' ? 43 : 42,
       run_id: options.runId ?? selected.run,
       start_time: options.startTime,
       tasks: options.tasks,
@@ -1088,13 +1091,17 @@ describe('Paired data readers in verified Studio launch history', () => {
       study_lock_digest: digest,
       value_card_digest: common.value_card_digest,
     };
-    function known(run: string, start: string, readerCheck?: { pair: string; retryAfter?: string }) {
+    function known(
+      run: string,
+      start: string,
+      readerCheck?: { pair: string; retryAfter?: string; allowSyntheticNames?: true }
+    ) {
       const item = launch('known_answer', 'succeeded', run);
       item.params.study_pilot = pilotJobParameter(id, 2, common.value_card_digest, digest, matrix.sealed_suite_digest!);
       for (const audit of item.rows) {
         audit[1] = start;
         audit[4] = computeKnownAnswerParamsSha256(check, readerCheck);
-        audit[5] = buildKnownAnswerParamsSummary(check, readerCheck?.pair).summary;
+        audit[5] = buildKnownAnswerParamsSummary(check, readerCheck?.pair, readerCheck?.allowSyntheticNames).summary;
       }
       return item;
     }
@@ -1111,6 +1118,38 @@ describe('Paired data readers in verified Studio launch history', () => {
     expect((await read(known('98', '120'), retry)).status).toBe(503);
     expect(JSON.stringify(history.body)).not.toContain(pair);
     expect((await read(retry)).status).toBe(503);
+    const opted = known('98', '120', { pair, allowSyntheticNames: true });
+    expect((await read(opted)).status).toBe(200);
+    expect((await read(opted, retry)).status).toBe(503);
+    expect((await read(opted, known('99', '121', { pair, retryAfter: '98', allowSyntheticNames: true }))).status).toBe(
+      200
+    );
+    const paid = launch(
+      'measurement',
+      'succeeded',
+      '100',
+      {
+        ...common,
+        study_lock_digest: digest,
+        attempts: 2,
+        n_concurrent: 2,
+        arms: [arm],
+        study_suite_digest: matrix.sealed_suite_digest,
+      },
+      1,
+      true
+    );
+    for (const audit of paid.rows) audit[3] = paid.key + ':43';
+    expect((await read(first, paid)).status).toBe(503);
+    expect((await read(opted, paid)).status).toBe(200);
+    for (const item of [paid, opted]) {
+      const original = item.rows[0][5];
+      for (const replacement of ['', ' synthetic_names=false', ' synthetic_names=true synthetic_names=true']) {
+        for (const audit of item.rows) audit[5] = original.replace(' synthetic_names=true', replacement);
+        expect((await read(opted, paid)).status).toBe(503);
+      }
+      for (const audit of item.rows) audit[5] = original;
+    }
     for (const remove of ['verify_before_launch=true', pin, pin + ' verify_before_launch=true']) {
       const item = known('99', '123', { pair });
       for (const audit of item.rows) audit[5] = audit[5].replace(' ' + remove, '');

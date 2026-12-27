@@ -4636,16 +4636,31 @@ describe('Studio checks the current workspace before making promises', () => {
       expect(prompts[2]).toContain('"issue":"membership"');
       expect(prompts[2]).toContain('"side":"modeled-data"');
       expect(prompts[2]).not.toMatch(/private-|888876542/);
+      review.mockResolvedValue({
+        studyId: 'delivery',
+        revision: 3,
+        state: 'approved',
+        protectedGrading: true,
+        allowSyntheticNames: true,
+        preflight: { run: '888876542', state: 'blocked', issue: 'definition', seconds: 30 },
+      });
+      const mismatch = await app.invoke('GET', '/api/cc/studies/:id/readiness', {
+        params: { id: 'delivery' },
+        headers,
+      });
+      expect(mismatch.body).toMatchObject({ readiness: { inventory: { readers: { unverifiedCheck: true } } } });
+      expect(JSON.stringify(mismatch.body)).not.toContain('"issue":"definition"');
       history.mockResolvedValue({
         studyId: 'delivery',
         revision: 3,
         studyLockDigest: row.study_lock_digest,
         valueCardDigest: row.value_card_digest,
+        knownAnswerSyntheticNames: true,
         launches: [{ kind: 'known_answer', status: 'failed', runId: '888876543' }],
       });
       const stale = await app.invoke('GET', '/api/cc/studies/:id/readiness', { params: { id: 'delivery' }, headers });
       expect(stale.body).toMatchObject({ readiness: { inventory: { readers: { unverifiedCheck: true } } } });
-      expect(JSON.stringify(stale.body)).not.toMatch(/membership|88887654|Check released/);
+      expect(JSON.stringify(stale.body)).not.toMatch(/"issue":"definition"|88887654|Check released/);
     } finally {
       vi.restoreAllMocks();
       review.mockRestore();

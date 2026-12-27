@@ -2368,6 +2368,7 @@ def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
     with reader_runtime.acquire(w, a, study_labels, arms) as identities:
         reader = _ReaderExecution(getattr(identities, "expires_at", None))
         reader.grading = getattr(identities, "grading", None)
+        reader.visibility = getattr(identities, "visibility", None)
         if (not isinstance(identities, dict) or len(identities) != 2 or identities.keys() != {arm.name for arm in arms}
                 or any(not isinstance(entry, tuple) or len(entry) != 2
                        or any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in entry)
@@ -2913,6 +2914,8 @@ def main(argv: list[str] | None = None) -> int:
                 provenance_labels = build_arm_provenance_labels(a, plan, digest)
                 if paired:
                     provenance_labels["study_reader_id"] = reader_ids[plan.arm.name]
+                    if reader.visibility:
+                        provenance_labels["study_reader_visibility"] = reader.visibility
                 if provenance_labels.get("byo_artifact_pinning") == "unpinned":
                     print(
                         f"{plan.prefix}WARNING: BYO arm has no command_setup_requirements (--require-hashes) lockfile; "

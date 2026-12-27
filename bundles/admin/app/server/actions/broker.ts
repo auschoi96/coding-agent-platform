@@ -88,6 +88,7 @@ import { ontologyAccessScope } from '../studio-access';
 import {
   hasReaderApproval,
   READER_CHECK_NOTICE,
+  SYNTHETIC_NAMES_NOTICE,
   reviewReaders,
   type ReaderSource,
   type ReaderEnv,
@@ -1959,10 +1960,10 @@ export interface StudyEvidence {
     metrics: StudyMetricTemplateSpec[],
     executables?: readonly string[]
   ) => Promise<{ inputs: string; release: string; suiteDigest: string } | undefined>;
-  history: (id: string) => Promise<StudioLaunchHistory>;
+  history: (id: string) => Promise<StudioLaunchHistory & { knownAnswerSyntheticNames?: true }>;
 }
 
-export type ReaderCheck = { pair: string; retryAfter?: string };
+export type ReaderCheck = { pair: string; retryAfter?: string; allowSyntheticNames?: true };
 
 export async function resolveAndVerifyStudyBindingObo(opts: {
   installation?: StudioInstallation;
@@ -1995,7 +1996,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
     | 'pre_registered_claim'
   >;
   expectedBinding?: StudyLaunchBinding;
-}): Promise<{ binding: StudyLaunchBinding; readerCheck?: ReaderCheck }> {
+}): Promise<{ binding: StudyLaunchBinding; readerCheck?: ReaderCheck; allowSyntheticNames?: true }> {
   if (!PLAIN_CATALOG_RE.test(opts.catalog)) {
     throw new ActionRefused('Invalid catalog name for study binding lookup', 500, 'Check CAP_CATALOG configuration.');
   }
@@ -2177,6 +2178,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
   const pilot = claimsMatrix.measurement_mode === 'pilot';
   const protectedStudy = protectedQuestions(claimsMatrix);
   let readerCheck: ReaderCheck | undefined;
+  let allowSyntheticNames: true | undefined;
   let preflight: ReaderReview['preflight'];
   if (protectedStudy || purpose?.execution?.kind === 'data' || armsPlan?.arms?.[0]?.reader_pair !== undefined) {
     const access = opts.readers;
@@ -2211,13 +2213,14 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
     const review = await reviewReaders(access.env, study, access.read);
     if (review.state !== 'approved') throw refused();
     if (protectedStudy) {
+      allowSyntheticNames = review.allowSyntheticNames;
       if (
         !review.protectedGrading ||
-        !(await hasReaderApproval(access.env, study, pair, opts.oboRunSql).catch(() => false))
+        !(await hasReaderApproval(access.env, study, pair, opts.oboRunSql, allowSyntheticNames).catch(() => false))
       )
         throw refused();
       preflight = review.preflight;
-      if (opts.mode === 'known_answer') readerCheck = { pair };
+      if (opts.mode === 'known_answer') readerCheck = { pair, allowSyntheticNames };
     }
   }
   if (claimsMatrix.measurement_mode !== undefined && !pilot) throw studyInstallationRefusal();
@@ -2485,6 +2488,13 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
       )
         throw studyInstallationRefusal();
       const known = history.launches.find((r) => r.kind === 'known_answer');
+      if (known && history.knownAnswerSyntheticNames !== allowSyntheticNames)
+        throw new ActionRefused(
+          'The previous check used a different name visibility policy.',
+          409,
+          'Review the approved readers and the check for this study.',
+          driftCode
+        );
       if (readerCheck) {
         // An empty history and no controller record are both required for a
         // first launch. Only a terminal failure with matching cleanup can retry.
@@ -2571,7 +2581,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
     }
   }
 
-  return { binding: resolved, readerCheck };
+  return { binding: resolved, readerCheck, allowSyntheticNames };
 }
 
 /**
@@ -2807,6 +2817,7 @@ export function computeKnownAnswerParamsSha256(params: LaunchKnownAnswerInput, r
     ...(readerCheck && {
       isolated_readers: readerCheck.pair,
       verify_before_launch: true,
+      synthetic_names: readerCheck.allowSyntheticNames,
       retry_after: readerCheck.retryAfter,
     }),
     estimated_cost_usd: 0,
@@ -2816,7 +2827,8 @@ export function computeKnownAnswerParamsSha256(params: LaunchKnownAnswerInput, r
 
 export function buildKnownAnswerParamsSummary(
   params: LaunchKnownAnswerInput,
-  readerPair?: string
+  readerPair?: string,
+  allowSyntheticNames?: true
 ): {
   summary: string;
   hasInvisibleUnicode: boolean;
@@ -2830,6 +2842,7 @@ export function buildKnownAnswerParamsSummary(
     ...(params.study_revision !== undefined ? [`study_rev=${params.study_revision}`] : []),
     ...(params.study_lock_digest ? [`study_lock=${params.study_lock_digest.slice(0, 12)}`] : []),
     ...(readerPair ? ['isolated_readers=' + readerPair, 'verify_before_launch=true'] : []),
+    ...(allowSyntheticNames ? ['synthetic_names=true'] : []),
     `dry_run=${params.dry_run ? 'true' : 'false'}`,
     'est_cost=$0.00',
   ];
@@ -2929,7 +2942,11 @@ export function buildGroupChildJobParameters(
   return base;
 }
 
-export function computeParamsSha256(params: LaunchEvalRunInput, estimatedCostUsd: number | null): string {
+export function computeParamsSha256(
+  params: LaunchEvalRunInput,
+  estimatedCostUsd: number | null,
+  allowSyntheticNames?: true
+): string {
   const canonical = JSON.stringify({
     job_key: params.job_key,
     suite: params.suite,
@@ -2953,6 +2970,7 @@ export function computeParamsSha256(params: LaunchEvalRunInput, estimatedCostUsd
     ...(params.study_lock_digest !== undefined ? { study_lock_digest: params.study_lock_digest } : {}),
     ...(params.study_suite_digest !== undefined ? { study_suite_digest: params.study_suite_digest } : {}),
     ...(params.study_run_kind !== undefined ? { study_run_kind: params.study_run_kind } : {}),
+    synthetic_names: allowSyntheticNames,
     estimated_cost_usd: estimatedCostUsd,
   });
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
@@ -2962,7 +2980,8 @@ export function computeParamsSha256(params: LaunchEvalRunInput, estimatedCostUsd
 // Free-text `reason` and `target_part` are NEVER persisted in `params_summary`.
 export function buildParamsSummary(
   params: LaunchEvalRunInput,
-  estimatedCostUsd: number | null
+  estimatedCostUsd: number | null,
+  allowSyntheticNames?: true
 ): {
   summary: string;
   hasInvisibleUnicode: boolean;
@@ -3004,6 +3023,7 @@ export function buildParamsSummary(
     if (a.sdk_package) parts.push(`arm_sdk_package=${a.sdk_package}`);
     if (a.mcp_tools) parts.push(`arm_mcp_tools=${a.mcp_tools}`);
     if (a.reader_pair) parts.push('isolated_readers=' + a.reader_pair);
+    if (allowSyntheticNames) parts.push('synthetic_names=true');
     if (a.subagents_dir) parts.push(`arm_subagents_dir=${a.subagents_dir}`);
     if (a.instructions_file) parts.push(`arm_instructions_file=${a.instructions_file}`);
     if (a.claude_dropins_dir) parts.push(`arm_claude_dropins_dir=${a.claude_dropins_dir}`);
@@ -5027,7 +5047,13 @@ export function createActionBroker(deps: ActionBrokerDeps) {
 
     const targetResource = `${params.job_key}:${jobId}`;
     const paramsSha256 = computeKnownAnswerParamsSha256(params, readerCheck);
-    const { summary, hasInvisibleUnicode: hasInvisible } = buildKnownAnswerParamsSummary(params, readerCheck?.pair);
+    const { summary, hasInvisibleUnicode: hasInvisible } = buildKnownAnswerParamsSummary(
+      params,
+      readerCheck?.pair,
+      readerCheck?.allowSyntheticNames
+    );
+    const notes = readerCheck ? [READER_CHECK_NOTICE] : [];
+    if (readerCheck?.allowSyntheticNames) notes.push(SYNTHETIC_NAMES_NOTICE);
 
     if (obo && installation) await readStudyInstallation(env, obo, installation);
     const { confirmToken, confirmTokenId, expiresAt } = confirmStore.sign({
@@ -5055,9 +5081,9 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       n_concurrent: 1,
       estimated_cost_usd: estimatedCostUsd,
       cost_basis_note: readerCheck
-        ? READER_CHECK_NOTICE + ' No model calls. $0.00 model spend.'
+        ? notes.join(' ') + ' No model calls. $0.00 model spend.'
         : 'Deterministic known-answer check (zero LLM calls; $0.00 model spend)',
-      ...(readerCheck && { trial_only_model_notes: [READER_CHECK_NOTICE] }),
+      ...(readerCheck && { trial_only_model_notes: notes }),
       spend_counting_note: SPEND_COUNTING_NOTE,
       requires_unknown_cost_ack: false,
       unknown_cost_warning: null,
@@ -5143,6 +5169,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const checks = gatewayChecks(rawParams, oboRunSql, effectiveOboApiCall, reviewedJob);
     const gateway = checks ? await verifyGatewayLaunch(checks) : undefined;
     let studyBinding: StudyLaunchBinding | undefined;
+    let allowSyntheticNames: true | undefined;
     // Keep the browser contract closed. Only the verified guided runner can
     // supply these fields, before pricing, kill checks, reservation and signing.
     let params: LaunchEvalRunInput = gateway?.runnerOverride ? { ...rawParams, ...gateway.runnerOverride } : rawParams;
@@ -5151,7 +5178,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         ? await reviewStudyInstallation(effectiveOboApiCall, oboRunSql, params.suite)
         : undefined;
     if (rawParams.study_id) {
-      ({ binding: studyBinding } = await resolveAndVerifyStudyBindingObo({
+      ({ binding: studyBinding, allowSyntheticNames } = await resolveAndVerifyStudyBindingObo({
         evidence,
         installation: review?.binding,
         readers: { env, user: clickedBy, read: readReaders },
@@ -5208,6 +5235,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       candidateModels,
     });
     const trialOnlyModelNotes = offerCheck.trialOnlyModelNotes;
+    if (allowSyntheticNames) trialOnlyModelNotes.push(SYNTHETIC_NAMES_NOTICE);
 
     await verifyDatasetArmsLimitObo({
       params,
@@ -5293,7 +5321,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     await ensureActiveRunCapacitySp(spApiCall, jobId, params.job_key, groupSuites ? groupSuites.length : null);
 
     const targetResource = `${params.job_key}:${jobId}`;
-    const paramsSha256 = computeParamsSha256(params, estimatedCostUsd);
+    const paramsSha256 = computeParamsSha256(params, estimatedCostUsd, allowSyntheticNames);
     if (studioSuite && !gateway) {
       throw new ActionRefused('Missing guided suite settings.', 400, 'Review the current installed suite.');
     }
@@ -5302,7 +5330,11 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         ? await suiteReservation(oboRunSql, clickedBy, targetResource, params, gateway.binding)
         : undefined;
     if (reservation && checks && gateway) await checkSuite(checks, gateway.binding.installed_inputs_digest);
-    const { summary: baseSummary, hasInvisibleUnicode: hasInvisible } = buildParamsSummary(params, estimatedCostUsd);
+    const { summary: baseSummary, hasInvisibleUnicode: hasInvisible } = buildParamsSummary(
+      params,
+      estimatedCostUsd,
+      allowSyntheticNames
+    );
     const summary = reservation ? baseSummary + ' ' + reservation.marker : baseSummary;
 
     if (review) await readStudyInstallation(env, effectiveOboApiCall, review.binding);
@@ -5357,7 +5389,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       attempts: params.attempts,
       n_concurrent: params.n_concurrent,
       estimated_cost_usd: estimatedCostUsd,
-      cost_basis_note: costBasisNote,
+      cost_basis_note: allowSyntheticNames ? costBasisNote + ' ' + SYNTHETIC_NAMES_NOTICE : costBasisNote,
       spend_counting_note:
         (params.shipped_components === 'none'
           ? `${SPEND_COUNTING_NOTE} This run excludes published skills and MCP servers. Only explicitly configured arm components apply.`
@@ -5500,11 +5532,19 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           throw new ActionRefused('Invalid Gateway launch confirmation.', 400, 'Review the launch again.');
         }
       }
+      // Rebuild the signed disclosure, then independently compare it to the
+      // current profile and consent below. The marker alone cannot opt in.
+      const reviewedNames =
+        payload.study_binding?.measurement_mode === 'pilot' &&
+        evalParams?.arms[0]?.reader_pair &&
+        payload.params_summary.split(' ').includes('synthetic_names=true')
+          ? true
+          : undefined;
       if (
         payload.study_binding &&
         evalParams?.reasoning_effort &&
-        (computeParamsSha256(evalParams, payload.estimated_cost_usd) !== payload.params_sha256 ||
-          buildParamsSummary(evalParams, payload.estimated_cost_usd).summary !== payload.params_summary)
+        (computeParamsSha256(evalParams, payload.estimated_cost_usd, reviewedNames) !== payload.params_sha256 ||
+          buildParamsSummary(evalParams, payload.estimated_cost_usd, reviewedNames).summary !== payload.params_summary)
       )
         throw new ActionRefused(
           'Invalid study effort confirmation.',
@@ -5518,7 +5558,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           !payload.study_binding ||
           evalParams.shipped_components !== 'none' ||
           evalParams.variant !== EXPLICIT_COMPONENTS.variant ||
-          computeParamsSha256(evalParams, payload.estimated_cost_usd) !== payload.params_sha256
+          computeParamsSha256(evalParams, payload.estimated_cost_usd, reviewedNames) !== payload.params_sha256
         ) {
           throw new ActionRefused(
             'Invalid explicit-components study confirmation',
@@ -5537,7 +5577,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           !payload.study_binding ||
           payload.study_binding.study_run_kind !== 'measurement' ||
           evalParams.job_key !== payload.job_key ||
-          buildParamsSummary(evalParams, payload.estimated_cost_usd).summary !== payload.params_summary
+          buildParamsSummary(evalParams, payload.estimated_cost_usd, reviewedNames).summary !== payload.params_summary
         )
           throw new ActionRefused('Invalid isolated study confirmation.', 409, 'Review the sealed study again.');
         validatePrepareRequest({ action_name: payload.action_name, params: submitted }, env.catalog, env.target);
@@ -5568,7 +5608,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           if (
             readerCheck &&
             (!payload.studio_once ||
-              payload.params_summary !== buildKnownAnswerParamsSummary(kaParams, readerCheck.pair).summary ||
+              payload.params_summary !==
+                buildKnownAnswerParamsSummary(kaParams, readerCheck.pair, readerCheck.allowSyntheticNames).summary ||
               payload.params_sha256 !== computeKnownAnswerParamsSha256(kaParams, readerCheck))
           )
             throw new ActionRefused(
@@ -5578,7 +5619,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
               'STUDY_PLAN_DRIFT'
             );
         } else if (evalParams) {
-          await resolveAndVerifyStudyBindingObo({
+          const verifiedStudy = await resolveAndVerifyStudyBindingObo({
             evidence,
             installation: payload.studio_installation,
             readers: { env, user: clickedBy, read: readReaders },
@@ -5595,6 +5636,13 @@ export function createActionBroker(deps: ActionBrokerDeps) {
             evalParams,
             expectedBinding: payload.study_binding,
           });
+          if (reviewedNames !== verifiedStudy.allowSyntheticNames)
+            throw new ActionRefused(
+              'The reviewed name visibility policy has changed.',
+              409,
+              'Review reader access and prepare the measurement again.',
+              'STUDY_PLAN_DRIFT'
+            );
           await verifyStudyImage(evalParams);
         }
       }

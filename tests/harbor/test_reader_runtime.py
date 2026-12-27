@@ -8,6 +8,8 @@ import sys
 import time
 import tomllib
 from contextlib import contextmanager
+from copy import deepcopy
+from dataclasses import replace
 from pathlib import Path
 from threading import Barrier, Event
 from types import SimpleNamespace
@@ -21,11 +23,15 @@ from harbor.models.task.task import Task
 
 import cap_harbor
 import harbor_job as job
+import test_protected_receipts as protected
+from cap_harbor import reader_checks, reader_controller, reader_runtime
 from cap_harbor import arms, databricks_sandbox as dbx, native_study, reader_policy, results, sandbox_lifecycle, study_receipts
 from test_gate import Col, Frame
 from test_native_study import HOST, TASK, fake_sandbox, launch_args, optional_parser as optional_parser, parse
 from test_ontology_lookup import CODEX_HEADER, HITS, SEARCH, _claude, _codex
 from test_results_rows import result
+
+case, job_settings, installed = protected.case, protected.job_settings, protected.installed
 
 PAIR = "a5" * 32
 SPEC = dict(name="modeled-data", mcp_servers=arms.ONTOLOGY_SERVER, mcp_tools=arms.ONTOLOGY_TOOLS, reader_pair=PAIR)
@@ -43,6 +49,176 @@ class Identities(dict):
             name: SimpleNamespace(config=SimpleNamespace(host=HOST, client_id=client_id, auth_type="oauth-m2m"), sandbox=Mock())
             for name, (client_id, _) in self.items()
         }
+
+
+@pytest.fixture
+def synthetic_pilot(installed, monkeypatch):
+    """Reseal the real protected fixture with the new profile bytes, retaining its offline Jobs and grader."""
+    s = installed
+    req, files = s.request, s.workspace.files
+    path = f"{req.root}/profiles/{req.study}.json"
+    profile = dict(reader_policy.decode(files[path]), allow_synthetic_names=True)
+    files[path] = reader_policy.encode(profile)
+    pair = reader_policy.sha(files[path])
+    s.plan["arms"][0]["reader_pair"] = pair
+    lock = s.binding["study_lock_digest"] = protected.reseal(s.row, s.matrix, s.plan)
+    s.bind()
+    s.request = replace(req, pair=pair, lock=lock)
+    files[s.request.synthetic_approval] = reader_policy.encode(
+        s.request.consent(protected.readers.OWNER, protected=True, synthetic=True))
+    s.visibility = "names_only"
+    s.dispatches = []
+
+    def dispatch(w, spark, request, job_id, key, owner, params, *, protected, synthetic):
+        assert protected is True and synthetic is True and owner == s.row["owner_user"]
+        assert request.pair == pair and request.lock == lock
+        assert key == ("cap_known_answer" if request.preflight else "cap_harbor_codex")
+        assert "allow_synthetic_names" not in params and "synthetic_names" not in params
+        s.dispatches.append(key)
+
+    def provision(access, checked):
+        assert checked == (profile if access.lease["request"]["preflight"] else
+                           dict(profile, verified_visibility=s.receipted))
+        s.events.append("open")
+        access.lease["items"] = [{"app": r["application_id"]} for r in checked["readers"]]
+        access.persist()
+
+    def check(clients, **kwargs):
+        assert clients == (protected.readers.LEFT, protected.readers.RIGHT)
+        assert kwargs["allow_synthetic_names"] is True and kwargs["witnessed_keys"] is True
+        assert kwargs["protected"] == tuple(profile["protected"])
+        s.events.append("checked")
+        return s.visibility
+
+    monkeypatch.setattr(reader_controller, "_confirm_dispatch", dispatch)
+    monkeypatch.setattr(reader_controller.WorkspaceAccess, "provision", provision)
+    monkeypatch.setattr(reader_checks, "check_pair", check)
+    return s
+
+
+def _checked_measurement(s, monkeypatch, visibility):
+    """Issue the real model-free receipt, then offer exactly that receipt to the measurement Job."""
+    s.visibility = s.receipted = visibility
+    protected.ka.main(s.argv)
+    receipt, = s.spark.records
+    assert receipt["known_answer_job_run_id"] == int(s.request.run)
+    assert s.events == ["open", "grader", "checked", "pinned", "ungrade", "released"]
+    assert s.dispatches == ["cap_known_answer"] * 2
+    assert s.request.checked(s.workspace, receipt["known_answer_job_run_id"], synthetic=True) == visibility
+    assert s.request.activation not in s.workspace.files and s.request.measurement_status not in s.workspace.files
+    s.events.clear()
+    s.dispatches.clear()
+    req = replace(s.request, run="37", preflight=False)
+    params = dict(protected.readers.setup().params, **s.binding)
+    params.update(study_revision=str(req.revision), suite=s.matrix["suite_name"], attempts=str(s.plan["attempts"]),
+                  arms=reader_policy.encode(s.plan["arms"]).decode())
+    # Only one row. Keep the real receipt filters and verify_study, including repeated reads during activation.
+    monkeypatch.setattr(Col, "desc", lambda col: col.name, raising=False)
+    monkeypatch.setattr(Frame, "orderBy", lambda frame, key: frame, raising=False)
+    monkeypatch.setattr(Frame, "collect", lambda frame: frame.rows)
+    monkeypatch.setattr(sys.modules["pyspark.sql"].functions, "col", Col)
+    monkeypatch.setattr(s.spark, "table", lambda name: {protected.grader.TABLE: Frame(s.spark.records)}[name])
+    run = deepcopy(s.run)
+    run.run_id, run.job_id, run.tasks[0].task_key = 37, 31, "harbor"
+    run.job_parameters = [SimpleNamespace(name=k, value=v) for k, v in params.items()]
+    job = SimpleNamespace(job_id=31, run_as_user_name=protected.grader.EVAL,
+                          settings=SimpleNamespace(name="cap-harbor-codex"))
+    s.control.args.codex, s.control.args.claude = "31", "32"
+    s.workspace.jobs = SimpleNamespace(get_run=lambda run_id, include_history: {37: run}[run_id],
+                                       get=lambda job_id: {31: job}[job_id])
+    monkeypatch.setattr(reader_runtime, "_binding", lambda *_: (req, params, protected.grader.EVAL))
+    args = SimpleNamespace(trial_client_id=protected.grader.TRIAL,
+                           protected_questions=study_receipts.protected_questions(s.matrix))
+    return req, args
+
+
+@pytest.mark.parametrize("visibility", ["hidden", "names_only"])
+def test_synthetic_preflight_then_measurement_rechecks_visibility_and_releases(synthetic_pilot, monkeypatch, visibility):
+    s = synthetic_pilot
+    req, args = _checked_measurement(s, monkeypatch, visibility)
+    files = s.workspace.files
+    check = files[req.check_status]
+    with reader_runtime.acquire(s.workspace, args, {}, ()) as identities:
+        assert identities.visibility == visibility
+        assert identities.grading[0]["verified_visibility"] == visibility
+        s.control.process()
+        assert reader_policy.decode(files[req.status])["visibility"] == visibility
+    s.control.process()
+    assert s.events == ["open", "grader", "checked", "pinned", "ungrade", "released"]
+    assert s.dispatches == ["cap_harbor_codex"] * 2
+    assert req.activation not in files and files[req.check_status] == check
+    status = reader_policy.decode(files[req.status])
+    assert status == req.status_record("released", status["seconds"], synthetic=True, visibility=visibility)
+    assert "run" not in status and "verified_visibility" not in req.profile(s.workspace)
+    with pytest.raises(reader_policy.ReaderError):
+        with reader_runtime.acquire(s.workspace, args, {}, ()):
+            pytest.fail("replayed measurement")
+    assert s.events.count("open") == 1
+
+
+@pytest.mark.parametrize("verified,observed", [
+    ("hidden", "names_only"), ("names_only", "hidden"), ("names_only", None), ("hidden", "other"),
+])
+def test_visibility_drift_stops_before_grader_or_paid_trials(synthetic_pilot, monkeypatch, verified, observed):
+    s = synthetic_pilot
+    req, args = _checked_measurement(s, monkeypatch, verified)
+    s.visibility = observed
+    with pytest.raises(reader_policy.ReaderError, match="metadata"):
+        with reader_runtime.acquire(s.workspace, args, {}, ()):
+            pytest.fail("unverified visibility reached paid trials")
+    s.control.process()
+    assert s.events == ["open", "grader", "checked", "ungrade", "released"]
+    assert req.activation not in s.workspace.files
+    assert reader_policy.decode(s.workspace.files[req.status]) == req.status_record("blocked", issue="metadata", synthetic=True)
+    assert s.request.checked(s.workspace, int(s.request.run), synthetic=True) == verified
+
+
+@pytest.mark.parametrize("defect", ["missing-mode", "missing-visibility", "stale-run", "cleanup", "approval"])
+def test_incomplete_synthetic_evidence_stops_before_paid_lease(synthetic_pilot, monkeypatch, defect):
+    s = synthetic_pilot
+    req, args = _checked_measurement(s, monkeypatch, "names_only")
+    files = s.workspace.files
+    record = reader_policy.decode(files[req.check_status])
+    if defect == "missing-mode":
+        del record["allowSyntheticNames"]
+    elif defect == "missing-visibility":
+        del record["visibility"]
+    elif defect == "stale-run":
+        record["run"] = req.run
+    elif defect == "cleanup":
+        record.update(state="attention", issue="cleanup")
+    else:
+        del files[req.synthetic_approval]
+        files[req.protected_approval] = reader_policy.encode(req.consent(protected.readers.OWNER, protected=True))
+    files[req.check_status] = reader_policy.encode(record)
+    with pytest.raises(reader_policy.ReaderError):
+        with reader_runtime.acquire(s.workspace, args, {}, ()):
+            pytest.fail("incomplete approval or check evidence reached paid trials")
+    assert not s.dispatches and not s.events
+    assert req.activation not in files and req.status not in files
+    assert f"{s.control.queue}/open-{req.run}.json" not in files
+
+
+@pytest.mark.parametrize("issue", ["metadata", "definition"])
+def test_synthetic_denial_closes_both_readers_and_grader_before_any_control(synthetic_pilot, monkeypatch, issue, capsys):
+    s = synthetic_pilot
+
+    def denied(*args, **kwargs):
+        raise reader_checks.ReaderCheckError(issue, "modeled-data")
+
+    monkeypatch.setattr(reader_checks, "check_pair", denied)
+    with pytest.raises(reader_policy.ReaderError, match=issue) as exc:
+        protected.ka.main(s.argv)
+    assert exc.value.side == "modeled-data"
+    s.control.process()
+    req = s.request
+    assert s.events == ["open", "grader", "ungrade", "released"]
+    assert not s.results and not s.spark.records and req.activation not in s.workspace.files
+    assert reader_policy.decode(s.workspace.files[req.status]) == dict(
+        req.status_record("blocked", issue=issue, synthetic=True), side="modeled-data")
+    captured = capsys.readouterr()
+    assert all(value not in captured.out + captured.err for value in
+               (protected.readers.LEFT, protected.readers.RIGHT, "private.sales.test", "preflight_released"))
 
 
 @pytest.mark.parametrize("override", [

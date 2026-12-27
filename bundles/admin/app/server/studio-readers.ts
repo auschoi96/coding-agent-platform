@@ -53,6 +53,7 @@ const enrollment = z.strictObject({
   minutes: z.int().min(15).max(240),
   readers: z.tuple([side, side]),
   protected: tables,
+  allow_synthetic_names: z.literal(true).optional(),
   grading: z.strictObject({ table_id: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/) }).optional(),
 });
 const grants = z.array(z.enum(['warehouse', 'catalog', 'schema', 'model'])).max(4);
@@ -61,6 +62,8 @@ const statusRecord = z.strictObject({
   pair: z.string().regex(READER_PIN),
   lock: z.string().regex(READER_PIN),
   revision: z.int().positive(),
+  allowSyntheticNames: z.literal(true).optional(),
+  visibility: z.enum(['hidden', 'names_only']).optional(),
   state: z.enum(['preparing', 'checking', 'running', 'cleaning', 'released', 'attention', 'blocked']),
   issue: z
     .enum([
@@ -74,6 +77,7 @@ const statusRecord = z.strictObject({
       'tools',
       'isolation',
       'metadata',
+      'definition',
       'access',
       'grader',
       'approval',
@@ -84,18 +88,24 @@ const statusRecord = z.strictObject({
     .optional(),
   seconds: z.int().nonnegative(),
 });
+function validVisibility(entry: Pick<z.infer<typeof statusRecord>, 'state' | 'visibility' | 'allowSyntheticNames'>) {
+  return entry.allowSyntheticNames ? entry.state !== 'released' || !!entry.visibility : entry.visibility === undefined;
+}
 const preflight = statusRecord
   .extend({
     run: id,
     seconds: statusRecord.shape.seconds.max(14400),
     side: z.enum(['current', 'modeled-data']).optional(),
   })
-  .refine((entry) => !entry.side || !!entry.issue);
-const progress = statusRecord.extend({
-  seconds: statusRecord.shape.seconds.optional(),
-  needed: z.tuple([grants, grants]).optional(),
-  handoff: id.optional(),
-});
+  .refine((entry) => !entry.side || !!entry.issue)
+  .refine(validVisibility);
+const progress = statusRecord
+  .extend({
+    seconds: statusRecord.shape.seconds.optional(),
+    needed: z.tuple([grants, grants]).optional(),
+    handoff: id.optional(),
+  })
+  .refine(validVisibility);
 const sha = (text: string | Uint8Array) => createHash('sha256').update(text).digest('hex');
 const dataCatalog = (name: string) => name.split('.')[0];
 
@@ -126,6 +136,7 @@ export async function readerProfile(env: ReaderEnv, studyId: string, read: ReadR
     left.tables.length + right.tables.length + profile.protected.length > 64 ||
     new Set(profile.protected).size !== profile.protected.length ||
     (profile.grading && profile.protected.length !== 1) ||
+    (profile.allow_synthetic_names && (!profile.grading || !profile.readers.every((s) => 'application_id' in s))) ||
     !profile.suite.startsWith('envs/' + env.target + '/suites/') ||
     !/^[a-z0-9][a-z0-9_-]{0,63}\.yaml$/.test(profile.suite.slice(('envs/' + env.target + '/suites/').length)) ||
     catalogs.size !== 2 ||
@@ -152,12 +163,20 @@ type ApprovalStudy = Pick<
 export const READER_CHECK_NOTICE =
   'This model-free check temporarily activates both readers and the protected grader, verifies their access and removes the added access before testing the controls. Measurement requires separate approval. Compute charges may apply.';
 
-export function readerApproval(env: ReaderEnv, study: ApprovalStudy, pair: string) {
+export const SYNTHETIC_NAMES_NOTICE =
+  'You confirmed this study uses synthetic data. Both readers must have equivalent visibility of known object names. Neither may see the other side’s data or definitions, or the answer key.';
+
+export function readerApproval(env: ReaderEnv, study: ApprovalStudy, pair: string, allowSyntheticNames?: true) {
   const lock = study.study_lock_digest;
   if (!lock || !READER_PIN.test(lock) || !READER_PIN.test(pair) || !study.owner_user)
     throw new Error('Missing study seal.');
+  const grading = protectedQuestions(study.claims_matrix);
+  if (allowSyntheticNames && (!grading || study.claims_matrix?.measurement_mode !== 'pilot'))
+    throw new Error('Synthetic name visibility requires a protected first readout.');
   const record = {
-    ...(protectedQuestions(study.claims_matrix) ? { version: 2, verifyBeforeLaunch: true } : { version: 1 }),
+    version: allowSyntheticNames ? 3 : grading ? 2 : 1,
+    ...(grading && { verifyBeforeLaunch: true }),
+    ...(allowSyntheticNames && { allowSyntheticNames }),
     study_id: study.study_id,
     revision: study.revision_num,
     lock,
@@ -170,7 +189,7 @@ export function readerApproval(env: ReaderEnv, study: ApprovalStudy, pair: strin
       '/Volumes/' +
       env.catalog +
       '/cap_evals/study_config/reader-approval-' +
-      (record.version === 2 ? 'v2-' : '') +
+      (grading ? 'v' + record.version + '-' : '') +
       lock +
       '-' +
       pair +
@@ -181,8 +200,14 @@ export function readerApproval(env: ReaderEnv, study: ApprovalStudy, pair: strin
 
 // The approval file is on a shared volume. Also require the owner's recorded
 // decision. The controller independently verifies the Delta commit author.
-export async function hasReaderApproval(env: ReaderEnv, study: ApprovalStudy, pair: string, sql: SqlRunner) {
-  const digest = sha(readerApproval(env, study, pair).body);
+export async function hasReaderApproval(
+  env: ReaderEnv,
+  study: ApprovalStudy,
+  pair: string,
+  sql: SqlRunner,
+  allowSyntheticNames?: true
+) {
+  const digest = sha(readerApproval(env, study, pair, allowSyntheticNames).body);
   const rows = await sql(
     `SELECT clicked_by FROM IDENTIFIER(:table)
       WHERE action_name = 'approve_reader_access' AND action_id = :digest
@@ -208,7 +233,7 @@ export async function reviewReaders(
   { read, enabled }: ReaderSource,
   now = Date.now()
 ): Promise<ReaderReview> {
-  const ref: Pick<ReaderReview, 'studyId' | 'revision' | 'preflight'> = {
+  const ref: Pick<ReaderReview, 'studyId' | 'revision' | 'preflight' | 'allowSyntheticNames'> = {
     studyId: study.study_id,
     revision: study.revision_num,
   };
@@ -223,6 +248,8 @@ export async function reviewReaders(
     // the administrator removes an enrollment or replaces its readers.
     const pinned = study.arms_plan?.arms?.[0]?.reader_pair;
     const lock = study.study_lock_digest;
+    const grading = protectedQuestions(study.claims_matrix);
+    const protectedPilot = grading && study.claims_matrix?.measurement_mode === 'pilot';
     if (
       lock &&
       READER_PIN.test(lock) &&
@@ -236,11 +263,18 @@ export async function reviewReaders(
       const status = await optional(read, dir + name);
       if (status) {
         const live = progress.parse(parseJsonStrict(status.toString('utf8'), 'reader progress'));
-        if (live.pair !== pinned || live.lock !== lock || live.revision !== study.revision_num)
+        if (
+          live.pair !== pinned ||
+          live.lock !== lock ||
+          live.revision !== study.revision_num ||
+          (live.allowSyntheticNames && !protectedPilot)
+        )
           return { ...ref, state: 'changed' };
         return {
           ...ref,
           state: live.state,
+          ...(live.allowSyntheticNames && { allowSyntheticNames: true }),
+          ...(live.visibility && { visibility: live.visibility }),
           issue: live.issue,
           seconds: live.seconds,
           needed: live.needed,
@@ -248,20 +282,37 @@ export async function reviewReaders(
         };
       }
       // A check has its own lease. Its release never consumes the measurement.
-      if (protectedQuestions(study.claims_matrix)) {
+      if (grading) {
         const bytes = await optional(read, dir + 'check-' + name);
         if (bytes) {
           const check = preflight.parse(parseJsonStrict(bytes.toString('utf8'), 'reader check'));
-          if (check.pair !== pinned || check.lock !== lock || check.revision !== study.revision_num)
+          if (
+            check.pair !== pinned ||
+            check.lock !== lock ||
+            check.revision !== study.revision_num ||
+            (check.allowSyntheticNames && !protectedPilot)
+          )
             return { ...ref, state: 'changed' };
-          const { run, state, seconds, issue, side } = check;
-          ref.preflight = { run, state, seconds, ...(issue && { issue }), ...(side && { side }) };
+          const { run, state, seconds, issue, side, visibility } = check;
+          if (check.allowSyntheticNames) ref.allowSyntheticNames = true;
+          ref.preflight = {
+            run,
+            state,
+            seconds,
+            ...(issue && { issue }),
+            ...(side && { side }),
+            ...(visibility && { visibility }),
+          };
         }
       }
     }
     const { profile, pair } = await readerProfile(env, study.study_id, read);
-    if (!!profile.grading !== protectedQuestions(study.claims_matrix))
-      return { ...ref, state: 'changed', issue: 'grader' };
+    if (!!profile.grading !== grading) return { ...ref, state: 'changed', issue: 'grader' };
+    if (
+      (lock && profile.allow_synthetic_names && !protectedPilot) ||
+      (ref.preflight && ref.allowSyntheticNames !== profile.allow_synthetic_names)
+    )
+      return { studyId: ref.studyId, revision: ref.revision, state: 'changed', issue: 'approval' };
     const suite = study.claims_matrix?.suite_name ?? 'envs/' + env.target + '/suites/' + study.study_id + '.yaml';
     const model =
       study.purpose_brief.execution.harness === 'codex'
@@ -282,6 +333,7 @@ export async function reviewReaders(
       ...ref,
       pair,
       ...(profile.grading && { protectedGrading: true as const }),
+      ...(profile.allow_synthetic_names && { allowSyntheticNames: true as const }),
       plan,
       suite: profile.suite,
       readers: profile.readers.map(describe) as [ReaderSide, ReaderSide],
@@ -298,7 +350,7 @@ export async function reviewReaders(
         canonicalJsonStringify(study.arms_plan) !== canonicalJsonStringify(plan)
       )
         return { ...ref, state: 'changed' };
-      const record = readerApproval(env, study, pair);
+      const record = readerApproval(env, study, pair, profile.allow_synthetic_names);
       const approved = await optional(read, record.path);
       if (approved && !approved.equals(record.body)) return { ...ref, state: 'changed' };
       if (profile.expires_at * 1000 <= now + profile.minutes * 60000) return { ...details, state: 'expired' };

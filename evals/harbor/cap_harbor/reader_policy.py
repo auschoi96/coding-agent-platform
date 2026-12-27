@@ -22,7 +22,8 @@ from databricks.sdk.service import jobs
 from cap_harbor.study_receipts import _valid_reader_plan
 
 ISSUES = ("reader", "warehouse", "model", "tools", "isolation", "access", "approval", "cleanup", "timeout", "handoff", "grader",
-          "membership", "execution", "credential", "identity", "metadata")
+          "membership", "execution", "credential", "identity", "metadata", "definition")
+VISIBILITY = ("hidden", "names_only")
 ID = re.compile(r"[1-9][0-9]{0,18}")
 PIN = re.compile(r"[a-f0-9]{64}")
 STUDY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -132,8 +133,12 @@ def run_params(run):
 def validate_profile(raw, workspace, catalog, env, study_id, *, now=None):
     """Keep in sync with server/studio-readers.ts. Reject unknown fields and partial permissions."""
     policy = decode(raw.decode("utf-8"))
-    require(set(policy) - {"grading"} == {"version", "workspace_id", "study_id", "suite", "model", "warehouse_id", "expires_at",
+    require(set(policy) - {"grading", "allow_synthetic_names"} == {"version", "workspace_id", "study_id", "suite", "model", "warehouse_id", "expires_at",
                                           "minutes", "readers", "protected"})
+    if "allow_synthetic_names" in policy:
+        # The operator attests the inputs are synthetic in the private
+        # registration. A second, versioned decision is required after seal.
+        require(policy["allow_synthetic_names"] is True and "grading" in policy, "metadata")
     if "grading" in policy:
         grading = policy["grading"]
         require(isinstance(grading, dict) and set(grading) == {"table_id"} and is_uuid(grading["table_id"])
@@ -227,43 +232,68 @@ class Request:
     def protected_approval(self):
         return f"/Volumes/{self.catalog}/cap_evals/study_config/reader-approval-v2-{self.lock}-{self.pair}.json"
 
+    @property
+    def synthetic_approval(self):
+        return f"/Volumes/{self.catalog}/cap_evals/study_config/reader-approval-v3-{self.lock}-{self.pair}.json"
+
     def secret(self, index):
         require(index in (0, 1))
         return f"{self.catalog}.cap_evals.cap_studio_reader_{self.run}_{index}"
 
-    def notice(self, w, event, *, seconds=None, side=None):
+    def notice(self, w, event, *, seconds=None, side=None, visibility=None):
         require(event in ("open", "running", "close", *ISSUES))
         if event == "open":
             w.files.create_directory(inbox(self.catalog))
         marker = {"version": 1}
         if event == "running" and seconds is not None:
             marker["seconds"] = max(0, int(seconds))
+        if visibility is not None:
+            require(event == "running" and visibility in VISIBILITY, "metadata")
+            marker["visibility"] = visibility
         if event in ISSUES and side in SIDES:
             marker["side"] = side
         write(w, f"{inbox(self.catalog)}/{event}-{self.run}.json", marker)
 
-    def consent(self, owner, *, protected=False):
-        return {"version": 2 if protected else 1, **({"verifyBeforeLaunch": True} if protected else {}),
+    def consent(self, owner, *, protected=False, synthetic=False):
+        require(type(synthetic) is bool and (not synthetic or protected is True))
+        return {"version": 3 if synthetic else 2 if protected else 1,
+                **({"verifyBeforeLaunch": True} if protected else {}),
+                **({"allowSyntheticNames": True} if synthetic else {}),
                 "study_id": self.study, "revision": self.revision, "lock": self.lock, "pair": self.pair,
                 "owner": sha(owner.encode())}
+
+    def require_consent(self, w, owner, profile):
+        protected = "grading" in profile
+        synthetic = profile.get("allow_synthetic_names", False)
+        path = self.synthetic_approval if synthetic else self.protected_approval if protected else self.approval
+        require(read(w, path, limit=2048) == encode(self.consent(owner, protected=protected, synthetic=synthetic)))
 
     def profile(self, w):
         raw = read(w, f"{self.root}/profiles/{self.study}.json")
         require(sha(raw) == self.pair)
         return validate_profile(raw, str(w.get_workspace_id()), self.catalog, self.env, self.study)
 
-    def status_record(self, state, seconds=0, issue=None):
+    def status_record(self, state, seconds=0, issue=None, *, synthetic=False, visibility=None):
+        require(type(synthetic) is bool and (visibility is None or synthetic and visibility in VISIBILITY))
+        require(not synthetic or state != "released" or visibility in VISIBILITY, "metadata")
         return {"version": 1, **({"run": self.run} if self.preflight else {}),
+                **({"allowSyntheticNames": True} if synthetic else {}),
+                **({"visibility": visibility} if visibility is not None else {}),
                 "lock": self.lock, "pair": self.pair, "revision": self.revision, "state": state,
                 "seconds": max(0, int(seconds)), **({"issue": issue} if issue in ISSUES else {})}
 
-    def checked(self, w, run_id):
+    def checked(self, w, run_id, *, synthetic=False):
         record = decode(read(w, self.check_status, limit=2048))
+        visibility = record.get("visibility")
+        require(type(synthetic) is bool and (not synthetic or (
+            record.get("allowSyntheticNames") is True and visibility in VISIBILITY)), "metadata")
         require(type(run_id) is int and ID.fullmatch(str(run_id))
                 and type(record.get("seconds")) is int and 0 <= record["seconds"] <= 14400
                 and type(record.get("revision")) is int and type(record.get("version")) is int
                 and record == {"version": 1, "run": str(run_id), "state": "released", "lock": self.lock,
+                               **({"allowSyntheticNames": True, "visibility": visibility} if synthetic else {}),
                                "pair": self.pair, "revision": self.revision, "seconds": record["seconds"]}, "cleanup")
+        return visibility
 
 
 def inbox(catalog):
@@ -367,7 +397,7 @@ def preflight_study(w, spark, catalog, environment, run_id, raw, suite):
     profile = req.profile(w)
     require(profile["suite"] == suite and profile["model"] == plan["current_model"] and "grading" in profile)
     owner = row["owner_user"]
-    require(read(w, req.protected_approval, limit=2048) == encode(req.consent(owner, protected=True)))
+    req.require_consent(w, owner, profile)
     require(read(w, req.measurement_status, optional=True, limit=2048) is None)
     return req, profile, owner, spec["protected_questions"]
 
@@ -399,8 +429,9 @@ def verify_study(w, req, params, spark):
                 and 0 <= receipt["known_answer_fp_upper_bound"] <= 0.25
                 and all(receipt[k] is None for k in ("gate_cal_run_id", "aa_verdict", "known_good_verdict", "known_bad_verdict")),
                 "grader")
-        req.checked(w, receipt["known_answer_job_run_id"])
-    protected = "grading" in profile
-    require(read(w, req.protected_approval if protected else req.approval, limit=2048)
-            == encode(req.consent(owner, protected=protected)))
+        observed = req.checked(w, receipt["known_answer_job_run_id"], synthetic=profile.get("allow_synthetic_names", False))
+        if observed:
+            # Internal only. The registered profile is immutable.
+            profile["verified_visibility"] = observed
+    req.require_consent(w, owner, profile)
     return profile, owner

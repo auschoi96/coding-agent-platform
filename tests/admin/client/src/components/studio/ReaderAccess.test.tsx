@@ -5,6 +5,7 @@ import { sha256Utf8Hex } from '@app/shared/metric-lock';
 import { AUTH_FAILURE_EVENT, KitContext } from '@/lib/kit';
 import type { ContextView } from '@/lib/types';
 import { plannedMetrics } from '@app/shared/studio-metrics';
+import { readerDiagnosis } from '@app/shared/studio-readiness';
 import { READER_PERMISSIONS, readerPlan, type ReaderReview } from '@app/shared/studio-readers';
 import type { StudySpecRevision } from '@app/shared/study-types';
 import { installTestDom, mountReact } from '../../lib/test-dom';
@@ -111,6 +112,12 @@ const profile: ReaderReview = {
 };
 const row = draft.claims_matrix!.rows[0];
 const protectedStudy = { ...sealed, claims_matrix: protectedMatrix(suite, 'accuracy') };
+const synthetic = {
+  ...profile,
+  protectedGrading: true,
+  allowSyntheticNames: true,
+  readers: profile.readers!.map((side) => ({ ...side, mode: 'existing' })),
+};
 const task = {
   taskRelPath: 'tasks/logistics/arrival',
   taskSlug: row.task_slug,
@@ -174,7 +181,11 @@ type Control = {
   onChange: (event: { target: { checked: boolean } }) => void;
 };
 function control(label: string, el = dom.container): Control | undefined {
-  if (label === 'checkbox' ? el.tagName === 'INPUT' : el.tagName === 'BUTTON' && el.textContent === label) {
+  if (
+    el.tagName === 'INPUT'
+      ? (el.getAttribute('data-testid') ?? 'checkbox') === label
+      : el.tagName === 'BUTTON' && el.textContent === label
+  ) {
     const key = Object.keys(el).find((k) => k.startsWith('__reactProps$'))!;
     return Reflect.get(el, key) as Control;
   }
@@ -195,8 +206,8 @@ async function click(label: string, twice = false) {
   });
   await act(async () => {});
 }
-function check() {
-  const checkbox = control('checkbox')!;
+function check(label = 'checkbox') {
+  const checkbox = control(label)!;
   expect(checkbox.checked).toBe(false);
   expect(checkbox.disabled).toBeFalsy();
   act(() => checkbox.onChange({ target: { checked: true } }));
@@ -532,16 +543,122 @@ it('asks separately for live verification on protected studies and grants no lau
   expect(content()).toContain('Confirm each launch separately');
 });
 
+it.each([true, false])(
+  'requires a separate synthetic attestation and the same approval policy (matches=%s)',
+  async (matches) => {
+    fetchMock.mockImplementation((_, init) =>
+      Promise.resolve(
+        Response.json(
+          init?.method === 'POST'
+            ? { ...synthetic, state: 'approved', allowSyntheticNames: matches || undefined }
+            : synthetic
+        )
+      )
+    );
+    await mount(protectedStudy);
+    expect(content()).toContain('I confirm this study uses only synthetic data');
+    expect(content()).toContain('equivalent visibility');
+    expect(content()).toContain('data or definitions');
+    expect(content()).toContain('answer key');
+    check();
+    expect(control(approve)?.disabled).toBe(true);
+    act(() => control(approve)!.onClick());
+    expect(posts()).toEqual([]);
+    check('synthetic-attestation');
+    await click(refresh);
+    check('synthetic-attestation');
+    expect(control(approve)?.disabled).toBe(true);
+    check();
+    await click(approve, true);
+    expect(posts()).toHaveLength(1);
+    expect(JSON.parse(posts()[0][1]?.body as string)).toEqual({
+      revision: 3,
+      pair,
+      approve: true,
+      protectedGrading: true,
+      verifyBeforeLaunch: true,
+      allowSyntheticNames: true,
+    });
+    expect(onApproved).toHaveBeenCalledTimes(matches ? 1 : 0);
+  }
+);
+
+it.each([{ readers: profile.readers }, { allowSyntheticNames: false }, { protectedGrading: undefined }])(
+  'keeps invalid opt-ins out of approval ($#)',
+  async (change) => {
+    fetchMock.mockResolvedValueOnce(Response.json({ ...synthetic, ...change }));
+    await mount(protectedStudy);
+    expect(control(approve)).toBeUndefined();
+    expect(control('synthetic-attestation')).toBeUndefined();
+  }
+);
+
+it.each([
+  ['hidden', 'hidden from both readers'],
+  ['names_only', 'confirm known names only'],
+  [undefined, 'incomplete'],
+])('reports only verified visibility after the check and measurement (%s)', async (visibility, message) => {
+  const history = {
+    ...launchHistory('succeeded'),
+    launches: [{ kind: 'known_answer', runId: '811', status: 'succeeded' }],
+  };
+  fetchMock.mockImplementation((path) =>
+    Promise.resolve(
+      Response.json(
+        path === historyUrl
+          ? history
+          : {
+              ...synthetic,
+              state: 'approved',
+              preflight: { run: '811', state: 'released', seconds: 7, visibility },
+            }
+      )
+    )
+  );
+  await mount(protectedStudy);
+  expect(content()).toContain(message);
+  fetchMock.mockResolvedValueOnce(
+    Response.json({
+      studyId: sealed.study_id,
+      revision: 3,
+      state: 'released',
+      allowSyntheticNames: true,
+      visibility,
+    })
+  );
+  await click(refresh);
+  expect(content()).toContain(message);
+  expect(content()).not.toContain('811');
+});
+
 it('does not offer ordinary consent when the sealed questions require protected access', async () => {
   await mount(protectedStudy);
   expect(control(approve)).toBeUndefined();
   expect(content()).toContain('no longer match');
 });
 
+it.each(['definition', 'metadata'])('never treats a blocked %s probe as proof of isolation', async (issue) => {
+  fetchMock.mockResolvedValueOnce(
+    Response.json({
+      studyId: sealed.study_id,
+      revision: 3,
+      state: 'blocked',
+      allowSyntheticNames: true,
+      visibility: 'names_only',
+      issue,
+      error: 'private object details',
+    })
+  );
+  await mount(protectedStudy);
+  expect(content()).toContain('Reader access is blocked');
+  expect(content()).not.toMatch(/Verified ·|private object details|confirm known names only/);
+  expect(control(approve)).toBeUndefined();
+});
+
 it.each([
   ['blocked', 'membership', 'SQL engine', '811', true],
   ['blocked', 'execution', 'EXECUTE', '811', true],
-  ['blocked', 'metadata', 'restricted catalog or object name', '811', true],
+  ['blocked', 'metadata', readerDiagnosis.metadata, '811', true],
   ['blocked', 'identity', 'active identity', '811', true],
   ['blocked', 'credential', 'short-lived reader credentials', '811', true],
   ['blocked', 'cleanup', 'Removal of temporary access', '811', false],

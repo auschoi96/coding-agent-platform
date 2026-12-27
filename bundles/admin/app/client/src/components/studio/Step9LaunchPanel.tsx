@@ -19,7 +19,7 @@ import {
   Skeleton,
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, Play, RefreshCw, ShieldCheck } from 'lucide-react';
-import { ReaderVerification, type ReaderVerificationResult } from './ReaderAccess';
+import { ReaderVerification, SyntheticNamesNotice, type ReaderVerificationResult } from './ReaderAccess';
 import { ActivityNotice, StudioLaunchResult, TrialAccess } from './StudioLaunchResult';
 import { MeasurementProgress, MeasurementStopped, MeasurementSubmitted } from './MeasurementProgress';
 import { incompleteLaunch, useStudyActivity, useStudioOnce } from '@/lib/study-submission';
@@ -235,16 +235,17 @@ function MeasurementPanel({
   const review = state.kind === 'confirming_card' ? state.prepared.card : null;
   if (
     review &&
-    (dataPlan || review.arms?.[0]?.reader_pair !== undefined) &&
-    (!dataPlan ||
-      studioArmPinError(dataPlan, catalog) ||
-      review.action_name !== 'launch_eval_run' ||
-      review.calibration_mode ||
-      review.study_binding?.ontology_access !== undefined ||
-      review.job_key !== dataPlan.job_key ||
-      review.attempts !== dataPlan.attempts ||
-      (dataPlan.n_concurrent !== undefined && review.n_concurrent !== dataPlan.n_concurrent) ||
-      canonicalJsonStringify(review.arms) !== canonicalJsonStringify(dataPlan.arms))
+    (!reader.matchesSummary(review) ||
+      ((dataPlan || review.arms?.[0]?.reader_pair !== undefined) &&
+        (!dataPlan ||
+          studioArmPinError(dataPlan, catalog) ||
+          review.action_name !== 'launch_eval_run' ||
+          review.calibration_mode ||
+          review.study_binding?.ontology_access !== undefined ||
+          review.job_key !== dataPlan.job_key ||
+          review.attempts !== dataPlan.attempts ||
+          (dataPlan.n_concurrent !== undefined && review.n_concurrent !== dataPlan.n_concurrent) ||
+          canonicalJsonStringify(review.arms) !== canonicalJsonStringify(dataPlan.arms))))
   ) {
     return (
       <Alert variant="destructive" data-testid="step9-launch-error">
@@ -357,6 +358,7 @@ function MeasurementPanel({
         </p>
       )}
       {dataPlan && !isConfirmStep && <ReaderMeasurementPlan plan={dataPlan} protectedStudy={protectedStudy} />}
+      {reader.visibility && !isConfirmStep && <SyntheticNamesNotice visibility={reader.visibility} />}
     </div>
   );
   return (
@@ -520,6 +522,7 @@ function MeasurementPanel({
           <CardContent className="space-y-3 text-xs">
             {guided && summary}
             <StudyLaunchPlan study={study} card={state.prepared.card} guided={guided} measurement />
+            {reader.visibility && <SyntheticNamesNotice visibility={reader.visibility} />}
 
             {state.prepared.card.requires_unknown_cost_ack && (
               <div className="flex items-start gap-2 rounded-md border border-border bg-muted/40 p-2.5">

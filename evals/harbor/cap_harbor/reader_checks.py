@@ -32,7 +32,7 @@ _SELECT = "SELECT 1 FROM IDENTIFIER(:target) WHERE FALSE LIMIT 0"
 _MEMBERSHIP = "SELECT current_user(), is_account_group_member(:group_name)"
 _MODEL_GROUP = re.compile(rf"cap-study-model-({ID.pattern})-{ENV.pattern}-coding_(?:astra|default)")
 _TIMEOUTS = (TimeoutError, DeadlineExceeded, RequestTimeout)
-_ISSUES = frozenset({"warehouse", "reader", "isolation", "metadata", "access", "tools", "timeout", "cleanup",
+_ISSUES = frozenset({"warehouse", "reader", "isolation", "metadata", "definition", "access", "tools", "timeout", "cleanup",
                      "model", "membership", "execution", "credential", "identity"})
 
 
@@ -237,7 +237,62 @@ def _visible(api: ApiClient, name: str, *, workspace_id: str | None = None, deni
     return True
 
 
-def _permissions(client, own, other, *, protected, warehouse_id, deadline, witnessed_keys) -> None:
+def _metadata_access(api, kind, name, workspace_id, *, control=False, browse=True):
+    """Probe an exact resource. Never consume a table definition or send a row to a reader."""
+    headers = {"Accept": "application/json"}
+    if workspace_id:
+        headers["X-Databricks-Workspace-Id"] = workspace_id
+    # A successful table GET itself disqualifies this exception. For parents,
+    # reject descriptive fields even when only selective metadata was returned.
+    stream = control or kind == "tables"
+    try:
+        reply = api.do("GET", f"/api/2.1/unity-catalog/{kind}/{name}",
+                       query={"include_browse": browse}, headers=headers, raw=stream)
+    except PermissionDenied as exc:
+        if type(exc) is not PermissionDenied or exc.error_code != "PERMISSION_DENIED":
+            raise
+        return False
+    if stream:
+        reply["contents"].close()
+        return True
+    # A bare name or an exact fully-qualified name is the only information
+    # already supplied to the probe. Owners, comments, identifiers, extra
+    # fields and malformed replies must never qualify as name-only access.
+    if (not isinstance(reply, dict) or reply.get("name") != name.split(".")[-1]
+            or reply.get("full_name", name) != name or reply.get("catalog_name", name.split(".")[0]) != name.split(".")[0]
+            or type(reply.get("browse_only", False)) is not bool
+            or set(reply) - {"name", "full_name", "catalog_name", "browse_only"}):
+        raise ReaderCheckError("definition")
+    return True
+
+
+def _name_scope(api, group, workspace_id, deadline):
+    """Record a uniform visibility bit per category, never the object names or responses."""
+    mask = []
+    for kind, scope in (("catalogs", 1), ("schemas", 2), ("tables", 3)):
+        observations = set()
+        for name in dict.fromkeys(".".join(t.split(".")[:scope]) for t in group):
+            # The BROWSE projection and regular GET are independent. Verify
+            # both even when one returns only a name or denies access.
+            access = []
+            for browse in (True, False):
+                _remaining(deadline)
+                visible = _metadata_access(api, kind, name, workspace_id, browse=browse)
+                if kind == "tables" and visible:
+                    raise ReaderCheckError("definition")
+                access.append(visible)
+            if kind == "tables":
+                _remaining(deadline)
+                observations.add((_visible(api, name, denied_and_present=True),))
+            else:
+                observations.add(tuple(access))
+        if len(observations) != 1:
+            raise ReaderCheckError("metadata")
+        mask.extend(observations.pop())
+    return tuple(mask)
+
+
+def _permissions(client, own, other, *, protected, warehouse_id, deadline, witnessed_keys, allow_synthetic_names=False):
     api = sql.StatementExecutionAPI(_short_timeout_api_client(client, timeout_seconds=55))
     # A positive compile as this reader exercises actual warehouse CAN_USE.
     for name in own + other + protected:
@@ -254,6 +309,17 @@ def _permissions(client, own, other, *, protected, warehouse_id, deadline, witne
     uc = _short_timeout_api_client(client)
     # Positive controls guard against a blanket denial of the UC endpoints.
     for group, expected in ((own, True), (other + protected, False)):
+        if not expected and allow_synthetic_names:
+            workspace = client.config.workspace_id
+            for kind, name in (("catalogs", own[0].partition(".")[0]), ("schemas", own[0].rsplit(".", 1)[0]), ("tables", own[0])):
+                # The ordinary positive control already checked the catalog with BROWSE.
+                for browse in ((False,) if kind == "catalogs" else (True, False)):
+                    _remaining(deadline)
+                    if not _metadata_access(uc, kind, name, workspace, control=True, browse=browse):
+                        raise ReaderCheckError("access")
+            result = tuple(_name_scope(uc, targets, workspace, deadline) for targets in (other, protected))
+            _remaining(deadline)
+            return result
         for name in dict.fromkeys(t.partition(".")[0] for t in group):
             _remaining(deadline)
             if _visible(uc, name, workspace_id=client.config.workspace_id) != expected:
@@ -287,11 +353,12 @@ def _ontology(client, scope: str, other: str) -> None:
             raise ReaderCheckError("isolation" if status == "verified" else "tools")
 
 
-def _both(pool: ThreadPoolExecutor, check, clients, scopes, fallback: str) -> None:
+def _both(pool: ThreadPoolExecutor, check, clients, scopes, fallback: str):
+    results = [None, None]
     def worker(side):
         try:
             args = () if scopes is None else (scopes[side], scopes[1 - side])
-            check(clients[side], *args)
+            results[side] = check(clients[side], *args)
         except ontology_access.UnconfirmedSandboxCleanup:
             return "cleanup"
         except _TIMEOUTS:
@@ -307,9 +374,11 @@ def _both(pool: ThreadPoolExecutor, check, clients, scopes, fallback: str) -> No
     left, right = pool.map(worker, (0, 1))
     if left or right:
         # Never hide a confirmed exposure behind the peer's timeout.
-        issue = next((category for category in ("cleanup", "isolation", "metadata") if category in (left, right)), left or right)
+        issue = next((category for category in ("cleanup", "isolation", "definition", "metadata")
+                      if category in (left, right)), left or right)
         side = None if left == right else SIDES[0 if left == issue else 1]
         raise ReaderCheckError(issue, side)
+    return results
 
 
 def check_pair(
@@ -322,7 +391,8 @@ def check_pair(
     domains: tuple[str, str] = ("tools", "tools"),
     witnessed_keys: bool = False,
     expires_at: int | None = None,
-) -> None:
+    allow_synthetic_names: bool = False,
+) -> str | None:
     """Check two already identity-bound readers in a dedicated Job process.
 
     Run both sides together, then join both before starting Ontology or
@@ -332,12 +402,16 @@ def check_pair(
     """
     previous = logging.root.manager.disable
     stage = "reader"
+    visibility = None
     try:
         # SDK debug handlers may already hold stderr. Suppress once around
         # both workers, never independently in racing worker threads.
         logging.disable(max(previous, logging.CRITICAL))
         with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
             _validate(clients, warehouse_id, tables, protected, domains, group)
+            if (type(allow_synthetic_names) is not bool or
+                    (allow_synthetic_names and (witnessed_keys is not True or len(protected) != 1))):
+                raise ReaderCheckError("metadata")
             stage = "access"
 
             def sql_deadline(wait=0):
@@ -355,8 +429,12 @@ def check_pair(
                 membership = partial(_membership, group=group, warehouse_id=warehouse_id, deadline=deadline)
                 _both(pool, membership, clients, None, "execution")
                 permissions = partial(_permissions, warehouse_id=warehouse_id, protected=protected, witnessed_keys=witnessed_keys is True,
-                                      deadline=min(deadline, sql_deadline()))
-                _both(pool, permissions, clients, tables, "access")
+                                      deadline=min(deadline, sql_deadline()), allow_synthetic_names=allow_synthetic_names)
+                left, right = _both(pool, permissions, clients, tables, "access")
+                if allow_synthetic_names:
+                    if not left or left != right:
+                        raise ReaderCheckError("metadata")
+                    visibility = "names_only" if any(any(scope) for scope in left) else "hidden"
                 if expires_at is not None and time.time() >= expires_at:
                     raise ReaderCheckError("timeout")
                 _both(pool, _ontology, clients, domains, "tools")
@@ -365,7 +443,7 @@ def check_pair(
     except Exception:
         failure, side = stage, None
     else:
-        return
+        return visibility
     finally:
         logging.disable(previous)
     # Leave the exception handler first so even __context__ carries no SDK error.

@@ -4,7 +4,7 @@ import json
 from types import SimpleNamespace
 import pytest
 
-from harnessops.design import access, lock, reuse, seal, design, design_file
+from harnessops.design import SYNTHETIC_ATTESTATION, SYNTHETIC_SCOPE, access, lock, reuse, seal, design, design_file
 from harnessops.errors import CliError
 
 PLAN = {
@@ -278,6 +278,84 @@ def test_protected_access_consent_covers_live_check_and_cleanup_only_after_revie
     assert client.posts == [("/api/cc/studies/original/reader-access", {
         "revision": 4, "pair": client.digest, "approve": True, "protectedGrading": True, "verifyBeforeLaunch": True,
     })]
+
+
+@pytest.fixture
+def synthetic_access():
+    client = Workspace()
+    client.study.update(
+        study_lock_digest="b" * 64, study_locked_by=client.user,
+        arms_plan={**PLAN, "attempts": 2, "arms": [{"name": "modeled-data", "reader_pair": client.digest}]},
+        purpose_brief={"execution": {"kind": "data", "verification": "live_workspace", "harness": "codex"}},
+    )
+    client.study["claims_matrix"]["measurement_mode"] = "pilot"
+    for row in client.study["claims_matrix"]["rows"]:
+        row["protected_answer"] = {"question_id": row["task_slug"]}
+    original = client.get
+    client.review = original("/reader-access")
+    client.review.update(allowSyntheticNames=True, protectedGrading=True, readers=[{"mode": "existing"} for _ in range(2)])
+    client.get = lambda path: json.loads(json.dumps(client.review)) if path.endswith("/reader-access") else original(path)
+
+    def post(path, body):
+        client.posts.append((path, body))
+        return {**client.review, "state": "approved"}
+
+    client.post = post
+    return client
+
+
+def test_approval_requires_exact_synthetic_attestation_and_echo(synthetic_access, monkeypatch):
+    client = synthetic_access
+    preview = access(settings(approve=True, non_interactive=True), client)
+    assert preview["review"]["visibilityScope"] == SYNTHETIC_SCOPE
+    monkeypatch.setattr("builtins.input", lambda: "approve access")
+    assert access(settings(approve=True), client)["state"] == "declined" and not client.posts
+    monkeypatch.setattr("builtins.input", lambda: "approve access " + SYNTHETIC_ATTESTATION)
+    assert access(settings(approve=True), client)["allowSyntheticNames"] is True
+    assert client.posts == [("/api/cc/studies/original/reader-access", {
+        "revision": 4, "pair": client.digest, "approve": True, "protectedGrading": True,
+        "verifyBeforeLaunch": True, "allowSyntheticNames": True,
+    })]
+
+
+@pytest.mark.parametrize("fault", [
+    "ordinary", "mixed", "unsealed", "false", "one", "null", "temporary", "different-owner", "different-locker",
+    "different-pair", "missing-grader", "changed", "wrong-echo",
+])
+def test_synthetic_approval_rejects_wrong_scope_or_drift(synthetic_access, monkeypatch, fault):
+    client = synthetic_access
+    data = client.review
+    if fault == "ordinary":
+        client.study["claims_matrix"].pop("measurement_mode")
+    elif fault == "mixed":
+        client.study["claims_matrix"]["rows"][0].pop("protected_answer")
+    elif fault == "unsealed":
+        client.study.pop("study_lock_digest")
+    elif fault in ("false", "one", "null"):
+        data["allowSyntheticNames"] = {"false": False, "one": 1, "null": None}[fault]
+    elif fault == "temporary":
+        data["readers"][1]["mode"] = "temporary"
+    elif fault == "different-owner":
+        client.user = "other@example.org"
+    elif fault == "different-locker":
+        client.study["study_locked_by"] = "other@example.org"
+    elif fault == "different-pair":
+        data["pair"] = "f" * 64
+    elif fault == "missing-grader":
+        data.pop("protectedGrading")
+    elif fault == "wrong-echo":
+        post = client.post
+        client.post = lambda *a: {**post(*a), "allowSyntheticNames": 1}
+
+    def answer():
+        if fault == "changed":
+            data.pop("allowSyntheticNames")
+        return "approve access " + SYNTHETIC_ATTESTATION
+
+    monkeypatch.setattr("builtins.input", answer)
+    with pytest.raises(CliError):
+        access(settings(approve=True), client)
+    assert len(client.posts) == int(fault == "wrong-echo")
 
 
 @pytest.mark.parametrize("kept", [True, False])

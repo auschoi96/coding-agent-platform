@@ -13,7 +13,7 @@ import pytest
 from databricks.sdk.errors import NotFound, PermissionDenied
 from databricks.sdk.service import jobs
 
-from harnessops import design, reader_request as request
+from harnessops import design, reader_request as request, review
 from harnessops.cli import build_parser
 from harnessops.errors import CliError
 from harnessops.studio import _Interview
@@ -176,6 +176,91 @@ def test_operator_review_and_runtime_authorization_are_mutually_exclusive():
         )
 
 
+@pytest.mark.parametrize("other", [[], ["--register-readers", "request.json"], ["--approve"], ["--connect-group"]])
+def test_synthetic_names_flag_is_only_a_private_preparation_choice(other):
+    with pytest.raises(CliError, match="only with --prepare-readers"):
+        build_parser().parse_args(["--profile", "team", "eval", "access", "sample", "--allow-synthetic-names", *other])
+
+
+def synthetic_pair(p):
+    p.study["purpose_brief"]["execution"].update(verification="live_workspace", harness="codex")
+    p.study["claims_matrix"]["rows"] = [{"protected_answer": {"question_id": "q"}}]
+    p.access["protectedGrading"] = True
+    p.profile.update(
+        grading={"table_id": "10000000-0000-4000-8000-000000000003"},
+        readers=[{"label": label, "application_id": f"10000000-0000-4000-8000-00000000000{i}", "tables": [table]}
+                 for i, (label, table) in enumerate([
+                     ("raw_reader", "raw_estate.current.holdings"), ("clean_reader", "clean_estate.current.holdings")
+                 ], 1)],
+    )
+    return {**p.profile, "allow_synthetic_names": True}
+
+
+@pytest.mark.parametrize("choice", ["", "yes", "ordinary", "trailing", "attest"])
+def test_private_synthetic_attestation_binds_exact_choice_to_digest(pair, monkeypatch, capsys, choice):
+    profile = synthetic_pair(pair)
+    pair.args = build_parser().parse_args([
+        "--profile", "team", "eval", "access", "portfolio", "--prepare-readers", "--allow-synthetic-names"
+    ])
+    expected = hashlib.sha256(request._canonical(profile)).hexdigest()
+    phrase = "save request " + expected[:12]
+    confirmed = phrase + " " + design.SYNTHETIC_ATTESTATION
+    answer = {"ordinary": phrase, "attest": confirmed, "trailing": confirmed + " "}.get(choice, choice)
+    values = iter([*inputs(), answer])
+    monkeypatch.setattr("builtins.input", lambda: next(values))
+    monkeypatch.setattr(request, "review", review.review)
+    result = design.access(pair.args, pair.client)
+    out = capsys.readouterr().err
+    assert "equivalent visibility" in out and "definitions" in out and "answer key" in out
+    assert not pair.client.post.called and not pair.client.stream.called
+    if choice == "attest":
+        assert result["allowSyntheticNames"] is True and result["profileDigest"] == expected
+        assert Path(result["localRequest"]).read_bytes() == request._canonical(profile)
+        assert not os.stat(result["localRequest"]).st_mode & 0o077
+        assert "hidden.ref" not in json.dumps(result)
+    else:
+        assert result["state"] == "declined" and not list(pair.home.iterdir())
+
+
+@pytest.mark.parametrize("fault", ["unprotected", "mixed", "temporary", "missing-key", "injected", "wrong-verification"])
+def test_synthetic_exception_never_promotes_other_profiles(pair, fault):
+    synthetic_pair(pair)
+    pair.args.allow_synthetic_names = True
+    if fault == "mixed":
+        pair.study["claims_matrix"]["rows"].append({})
+    elif fault == "unprotected":
+        pair.study["claims_matrix"]["rows"].clear()
+        del pair.access["protectedGrading"]
+    elif fault == "temporary":
+        pair.profile["readers"][1]["temporary_group_id"] = "123"
+    elif fault == "missing-key":
+        del pair.profile["grading"]
+    elif fault == "injected":
+        pair.access["registration"]["allowSyntheticNames"] = True
+    else:
+        pair.study["purpose_brief"]["execution"]["verification"] = "offline"
+    with pytest.raises(CliError):
+        design.access(pair.args, pair.client)
+    assert not request.review.called and not list(pair.home.iterdir()) and not pair.client.post.called
+
+
+def test_synthetic_preview_never_saves_or_requests_reader_names(pair):
+    synthetic_pair(pair)
+    pair.args.allow_synthetic_names = pair.args.non_interactive = True
+    result = design.access(pair.args, pair.client)
+    assert result["state"] == "review" and "synthetic" in result["next"]
+    assert not pair.planner.called and not request.review.called and not list(pair.home.iterdir())
+
+
+def test_protected_questions_alone_keep_strict_profile_and_save_choice(pair):
+    synthetic_pair(pair)
+    saved = design.access(pair.args, pair.client)
+    assert Path(saved["localRequest"]).read_bytes() == request._canonical(pair.profile)
+    assert "allowSyntheticNames" not in saved and "allow_synthetic_names" not in pair.profile
+    assert "visibilityScope" not in request.review.call_args.args[2]
+    assert not request.review.call_args.args[4]
+
+
 @pytest.fixture
 def enrollment(monkeypatch, pair):
     p = pair
@@ -263,6 +348,56 @@ def test_operator_registers_only_exact_reviewed_profile_and_verifies_the_receipt
     p.workspace.files.download.assert_called_once_with(
         f"/Volumes/kit/cap_ops/inputs/_studio_readers/prod/registration-open/{2**53+99}.json"
     )
+
+
+@pytest.mark.parametrize("flag", [False, None, 1, "true"])
+def test_synthetic_request_allows_only_literal_true(enrollment, flag):
+    profile = synthetic_pair(enrollment)
+    enrollment.file.write_text(json.dumps({**profile, "allow_synthetic_names": flag}))
+    with pytest.raises(CliError):
+        design.access(enrollment.args, enrollment.client)
+    assert not enrollment.fire.called and not enrollment.client.post.called
+
+
+@pytest.mark.parametrize("fault", ["none", "removed", "strict-receipt", "strict-study", "ordinary-choice"])
+def test_registration_rebuilds_and_reconfirms_private_synthetic_choice(enrollment, monkeypatch, capsys, fault):
+    p = enrollment
+    profile = synthetic_pair(p)
+    p.file.write_bytes(request._canonical(profile))
+    digest = hashlib.sha256(p.file.read_bytes()).hexdigest()
+    if fault == "strict-study":
+        del p.access["protectedGrading"]
+        del p.study["claims_matrix"]["rows"]
+    record = p.client.post.side_effect
+
+    def posted(path, body):
+        result = record(path, body)
+        if fault != "strict-receipt":
+            p.access.update(allowSyntheticNames=True, readers=[{"mode": "existing"}] * 2,
+                            plan={"arms": [{"reader_pair": digest}]})
+        return result
+
+    def confirm():
+        if fault == "removed":
+            p.file.write_bytes(request._canonical(p.profile))
+        return "register readers " + digest[:12] + ("" if fault == "ordinary-choice" else " " + design.SYNTHETIC_ATTESTATION)
+
+    p.client.post.side_effect = posted
+    monkeypatch.setattr(request, "review", review.review)
+    monkeypatch.setattr("builtins.input", confirm)
+    if fault in ("none", "ordinary-choice"):
+        output = design.access(p.args, p.client)
+        assert design.SYNTHETIC_SCOPE in capsys.readouterr().err
+        if fault == "none":
+            assert output["state"] == "registered" and output["allowSyntheticNames"] is True
+            assert p.client.post.call_args.args[1]["profileDigest"] == digest
+            assert p.client.post.call_args.args[1]["profile"] == profile
+            return
+        assert output["state"] == "declined"
+    else:
+        with pytest.raises(CliError):
+            design.access(p.args, p.client)
+    assert p.fire.call_count == p.client.post.call_count == int(fault == "strict-receipt")
 
 
 @pytest.mark.parametrize("format", ["modern", "legacy", "both"])

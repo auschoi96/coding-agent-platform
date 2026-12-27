@@ -8,6 +8,10 @@ it('discloses temporary reader and grader access only for protected checks', () 
   expect(launchPreview(study, [], 'demo_cat', 'known_answer', undefined)).not.toHaveProperty('caution');
   study.claims_matrix = protectedMatrix('envs/prod/suites/orders.yaml', 'orders');
   const preview = launchPreview(study, [], 'demo_cat', 'known_answer', undefined);
+  const synthetic = launchPreview(study, [], 'demo_cat', 'known_answer', undefined, true);
+  expect(synthetic.request).toEqual(preview.request);
+  expect(synthetic.caution).toMatch(/synthetic data.*known object names.*definitions.*answer key/);
+  expect(preview.caution).not.toMatch(/synthetic/);
   expect(preview).toMatchObject({
     caution: expect.stringMatching(/both readers and the protected grader.*removes the added access/) as string,
     request: { action_name: 'launch_known_answer', studio_once: true },

@@ -19,6 +19,7 @@ import { studioText } from '@/lib/studio-language';
 import { escapeInvisibleChars } from '@/lib/format';
 import type { StudyArmsPlan, StudySpecRevision } from '../../../../shared/study-types';
 import { DataComparisonReview, READER_CALIBRATION_NOTICE } from './Step7ComponentsReview';
+import { ReaderVerification, SyntheticNamesNotice, type ReaderVerificationResult } from './ReaderAccess';
 import { StudioLaunchResult } from './StudioLaunchResult';
 import { REPEATABILITY_NOTICE } from '@/lib/trust-check-actions';
 import type { TrustCheckLaunchKind, UseTrustCheckLaunchResult } from '@/lib/use-trust-check-launch';
@@ -40,7 +41,32 @@ export interface TrustCheckLaunchCardProps {
   busy?: boolean;
 }
 
-export function TrustCheckLaunchCard({ launch, study, guided = false, busy = false }: TrustCheckLaunchCardProps) {
+export function TrustCheckLaunchCard(props: TrustCheckLaunchCardProps) {
+  const {
+    study,
+    launch: { state },
+  } = props;
+  if (
+    study?.claims_matrix?.measurement_mode === 'pilot' &&
+    study.arms_plan?.arms[0]?.reader_pair &&
+    (state.kind === 'reviewing' || state.kind === 'confirming')
+  ) {
+    return (
+      <ReaderVerification study={study} checking>
+        {(reader) => <LaunchCard {...props} reader={reader} />}
+      </ReaderVerification>
+    );
+  }
+  return <LaunchCard {...props} />;
+}
+
+function LaunchCard({
+  launch,
+  study,
+  guided = false,
+  busy = false,
+  reader,
+}: TrustCheckLaunchCardProps & { reader?: ReaderVerificationResult }) {
   const { state, setAckUnknownCost, confirmPending, dismiss } = launch;
   const pair = study?.claims_matrix?.measurement_mode === 'pilot' && study.arms_plan?.arms[0]?.reader_pair;
 
@@ -123,26 +149,23 @@ export function TrustCheckLaunchCard({ launch, study, guided = false, busy = fal
 
   const { prepared, ackUnknownCost } = state;
   const { card } = prepared;
-  if (pair) {
-    const pins = (card.params_summary ?? '')
-      .split(' ')
-      .filter((s) => s.startsWith('isolated_readers=') || s.startsWith('verify_before_launch='));
-    if (
-      state.launchKind !== 'known_answer' ||
-      card.action_name !== 'launch_known_answer' ||
-      pins.length !== 2 ||
-      !pins.includes('isolated_readers=' + pair) ||
-      !pins.includes('verify_before_launch=true')
-    )
-      return (
-        <Alert variant="destructive" data-testid="trust-check-launch-error">
-          <AlertTitle>Reader verification is missing from the reviewed check.</AlertTitle>
-          <AlertDescription>Review temporary access and prepare the known-answer check again.</AlertDescription>
-          <Button type="button" variant="outline" size="sm" onClick={dismiss}>
-            Dismiss
-          </Button>
-        </Alert>
-      );
+  if (reader?.loading) return <p role="status">Checking the approved reader policy…</p>;
+  if (
+    reader
+      ? !reader.matchesSummary(card) ||
+        state.launchKind !== 'known_answer' ||
+        card.action_name !== 'launch_known_answer'
+      : /(?:^|\s)synthetic_names(?:=|\s|$)/.test(card.params_summary ?? '')
+  ) {
+    return (
+      <Alert variant="destructive" data-testid="trust-check-launch-error">
+        <AlertTitle>{reader?.reason ?? 'The check does not match the approved reader policy.'}</AlertTitle>
+        <AlertDescription>Review temporary access and prepare the known-answer check again.</AlertDescription>
+        <Button type="button" variant="outline" size="sm" onClick={dismiss}>
+          Dismiss
+        </Button>
+      </Alert>
+    );
   }
   const controlFile = card.arms.find((arm) => arm.name === 'known-bad')?.instructions_file;
   const isConfirming = state.kind === 'confirming';
@@ -187,6 +210,7 @@ export function TrustCheckLaunchCard({ launch, study, guided = false, busy = fal
           </div>
         )}
         <StudyLaunchPlan study={study} card={card} guided={guided} />
+        {reader?.allowSyntheticNames && <SyntheticNamesNotice />}
         {state.launchKind === 'calibration' && (
           <p data-testid="calibration-worker-review">
             {card.n_concurrent} {card.n_concurrent === 1 ? 'worker' : 'workers'} per setup for this check · up to{' '}

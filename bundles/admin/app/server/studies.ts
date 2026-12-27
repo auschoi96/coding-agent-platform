@@ -1976,6 +1976,8 @@ export function registerStudyRoutes(
     if (!row || row[0] !== studyId || row[4] !== user)
       throw new StudyRefused('Only the study owner can submit a reader registration.', 403);
     const study = registrationStudy(row, revision, profile.suite, profile.model);
+    if (profile.allow_synthetic_names && !protectedQuestions(study.claims_matrix))
+      throw new StudyRefused('Synthetic name visibility requires a protected question study.', 409);
     const api = installationReader(req).apiCall;
     // Reuse the exact kit.yaml bytes authenticated by the model policy's INPUTS
     // manifest. A failed or incomplete policy read cannot supply identity pins.
@@ -2076,9 +2078,10 @@ export function registerStudyRoutes(
     if (!approving) return review;
     if (
       !isPlainObject(req.body) ||
-      Object.keys(req.body).length !== (review.protectedGrading ? 5 : 3) ||
+      Object.keys(req.body).length !== (review.allowSyntheticNames ? 6 : review.protectedGrading ? 5 : 3) ||
       req.body.protectedGrading !== review.protectedGrading ||
       req.body.verifyBeforeLaunch !== review.protectedGrading ||
+      req.body.allowSyntheticNames !== review.allowSyntheticNames ||
       req.body.approve !== true ||
       req.body.revision !== study.revision_num ||
       !review.pair ||
@@ -2102,7 +2105,7 @@ export function registerStudyRoutes(
       !matchingReaderPlan(review, study.arms_plan, study.claims_matrix.suite_name)
     )
       throw new StudyRefused('The reader plan changed or has already been reviewed. Refresh this study.', 409);
-    const approval = readerApproval(env, study, review.pair);
+    const approval = readerApproval(env, study, review.pair, review.allowSyntheticNames);
     try {
       // The volume is shared by approvers. The immutable audit commit's
       // author, checked by the operator Job, is the authority for this click.
@@ -2212,7 +2215,7 @@ export function registerStudyRoutes(
       requireReadyCatalog();
       const studyId = validateStudyId(req.params.id);
       const oboRunSql = oboSqlFor(req);
-      const { isApprover } = await verifyStudyAccess(oboRunSql, env, 'allow-locked-view');
+      const { isApprover, user } = await verifyStudyAccess(oboRunSql, env, 'allow-locked-view');
       const latest = await fetchLatestRevision(oboRunSql, studyId, isApprover);
       if (!latest) {
         throw new StudyRefused(`Study '${studyId}' was not found.`, 404, 'Check the study ID or create a new study.');
@@ -2275,13 +2278,28 @@ export function registerStudyRoutes(
       }
       const intent = req.query?.launch;
       if (intent !== undefined && !isApprover) throw new StudyRefused('Only approvers may review a launch.', 403);
+      const readers =
+        intent !== undefined &&
+        latest.owner_user === user &&
+        latest.study_lock_digest &&
+        latest.claims_matrix?.measurement_mode === 'pilot' &&
+        protectedQuestions(latest.claims_matrix)
+          ? await reviewReaders(env, latest, readerFiles(req), Date.parse(nowIso()))
+          : undefined;
       return {
         study: latest,
         calibrations,
         ...(req.query?.quality === '1' && { quality: reviewStudyQuality(latest) }),
         ...(benchmark && { benchmark }),
         ...(intent !== undefined && {
-          launch: launchPreview(latest, calibrations, env.catalog, intent, req.query.workers),
+          launch: launchPreview(
+            latest,
+            calibrations,
+            env.catalog,
+            intent,
+            req.query.workers,
+            readers?.allowSyntheticNames
+          ),
         }),
         canEdit: isApprover,
       };
