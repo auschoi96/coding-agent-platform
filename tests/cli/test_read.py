@@ -450,6 +450,73 @@ def test_status_and_studio_show_only_safe_diagnosis_and_exact_retry(studies, pro
     assert "private" not in text and "eval run" not in text and "eval known-answer" not in text
 
 
+@pytest.fixture
+def synthetic(studies, protected):
+    studies.row["study_locked_by"] = studies.user
+    studies.row["purpose_brief"]["execution"].update(verification="live_workspace", harness="claude-code")
+    protected.update(allowSyntheticNames=True, readers=[{"mode": "existing", "label": "private"}] * 2)
+    protected["preflight"]["visibility"] = "names_only"
+    return protected
+
+
+@pytest.mark.parametrize("stage", ["preflight", "measurement"])
+@pytest.mark.parametrize("visibility,description", [
+    ("hidden", "restricted names stayed hidden"), ("names_only", "equivalent visibility of known names only"),
+])
+def test_synthetic_status_only_shows_verified_visibility(studies, synthetic, capsys, stage, visibility, description):
+    from harnessops.studio import _Interview
+
+    if stage == "measurement":
+        studies.launches.append({"kind": "measurement", "runId": "51", "status": "succeeded"})
+        studies.publish()
+        studies.routes[STUDY + "/reader-access"] = {
+            "studyId": "pilot", "revision": 3, "state": "released", "allowSyntheticNames": True,
+            "visibility": visibility, "seconds": 23,
+        }
+    else:
+        synthetic["preflight"]["visibility"] = visibility
+    output = json.loads(run("status pilot --format json", capsys).out)
+    review = output["readers"]
+    assert review["allowSyntheticNames"] is True
+    assert review.get("preflight", review)["visibility"] == visibility
+    assert ("eval run pilot --preview" in output["nextAction"]) == (stage == "preflight")
+    access = run("access pilot --format json", capsys).out
+    _Interview(SimpleNamespace(), studies, [], study=studies.row).reader_status()
+    text = capsys.readouterr().err
+    assert description in text and description in access
+    assert all(s not in text + access + json.dumps(review) for s in ("private", synthetic["pair"]))
+
+
+@pytest.mark.parametrize("issue,message", [
+    ("metadata", "visibility differed"), ("definition", "beyond a known name"),
+])
+def test_synthetic_failed_visibility_explains_only_the_fixed_diagnosis(studies, synthetic, capsys, issue, message):
+    studies.launches[0]["status"] = "failed"
+    synthetic["preflight"].update(state="blocked", issue=issue, side="current")
+    text = run("status pilot", capsys).out
+    assert message in text and "Current data" in text and "eval known-answer pilot" in text
+    assert "verified that" not in text and "private" not in text and "eval run" not in text
+
+
+@pytest.mark.parametrize("fault", ["strict", "wrong-side", "missing", "extra", "unknown", "ambiguous"])
+def test_ambiguous_synthetic_visibility_never_advises_measurement(synthetic, capsys, fault):
+    if fault == "strict":
+        synthetic.pop("allowSyntheticNames")
+    elif fault == "wrong-side":
+        synthetic["visibility"] = "hidden"
+    elif fault == "missing":
+        synthetic["preflight"].pop("visibility")
+    elif fault == "extra":
+        synthetic["preflight"]["raw"] = "private-error"
+    elif fault == "unknown":
+        synthetic["preflight"]["visibility"] = "private-error"
+    else:
+        synthetic["preflight"]["issue"] = "metadata"
+    output = run("status pilot --format json", capsys).out
+    assert "private" not in output and "eval run" not in output
+    assert json.loads(output)["readers"]["state"] == "unavailable"
+
+
 @pytest.mark.parametrize("state", ["cleaning", "attention", "checking", "blocked", "missing", "unavailable"])
 def test_no_paid_advice_for_missing_or_incomplete_reader_check(state, protected, studies, capsys):
     if state == "missing":
@@ -485,6 +552,26 @@ def test_terminal_check_without_controller_receipt_keeps_measurement_blocked(stu
     assert "eval known-answer" not in text and "eval run" not in text
     protected["preflight"] = {"run":"40", "state":"attention", "issue":"cleanup", "seconds":0}
     assert "eval reuse" not in run("status pilot", capsys).out
+
+
+@pytest.mark.parametrize("retry", ["failed", "succeeded", "running", "missing"])
+def test_previous_visibility_never_describes_a_retry_without_a_record(studies, synthetic, capsys, retry):
+    from harnessops.studio import _Interview
+
+    if retry == "missing":
+        studies.launches.clear()
+    else:
+        studies.launches[0].update(status=retry, runId="42")
+    snapshot = json.loads(run("status pilot --format json", capsys).out)
+    assert "preflight" not in snapshot["readers"]
+    assert "eval run" not in snapshot["nextAction"] and "eval known-answer" not in snapshot["nextAction"]
+    _Interview(SimpleNamespace(), studies, [], study=studies.row).reader_status()
+    text = capsys.readouterr().err
+    assert "verified that" not in text and "Access preparation took" not in text
+    if retry == "failed":
+        assert "no temporary access remains" in text
+    synthetic["preflight"].update(state="attention", issue="cleanup")
+    assert "Cleanup is unverified" in run("status pilot", capsys).out
 
 
 def test_failed_known_answer_watch_waits_for_the_matching_reader_cleanup(studies, protected, capsys):

@@ -13,7 +13,7 @@ import os
 import re
 import sys
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from databricks.sdk import WorkspaceClient
@@ -83,14 +83,14 @@ def _verify_authors(w, req, owner, versions, history):
     ))
 
 
-def _confirm_dispatch(w, spark, req, job_id, job_key, owner, params, *, protected=False):
+def _confirm_dispatch(w, spark, req, job_id, job_key, owner, params, *, protected=False, synthetic=False):
     from pyspark.sql import functions as F
 
     table = req.catalog + ".cap_obs.app_actions_v1"
     audit = spark.table(table).select("action_name", "action_id", "target_resource", "status", "params_summary",
                                       "params_sha256", "clicked_by", "result_run_id",
                                       F.col("_metadata.row_commit_version").alias("commit"))
-    digest = policy.sha(policy.encode(req.consent(owner, protected=protected)))
+    digest = policy.sha(policy.encode(req.consent(owner, protected=protected, synthetic=synthetic)))
     action = "launch_known_answer" if req.preflight else "launch_eval_run"
     approval, = (audit.where((F.col("action_id") == digest) & (F.col("params_sha256") == digest)
                              & (F.col("action_name") == "approve_reader_access")
@@ -108,6 +108,7 @@ def _confirm_dispatch(w, spark, req, job_id, job_key, owner, params, *, protecte
     history = spark.sql(f"DESCRIBE HISTORY `{req.catalog}`.cap_obs.app_actions_v1").where(F.col("version").isin(versions)).limit(4).collect()
     _verify_authors(w, req, owner, versions, history)
     fields = launch.params_summary.split()
+    require([f for f in fields if f.startswith("synthetic_names=")] == (["synthetic_names=true"] if synthetic else []))
     operation = ({"verify_before_launch": "true", "dry_run": "false"} if req.preflight else
                  {"study_run_kind": "measurement", "study_suite": params["study_suite_digest"][:12],
                   "arms": "current,modeled-data", "model": params["model"]})
@@ -143,7 +144,8 @@ def _authorize_preflight(w, args, run, params, spark):
     req, profile, owner, _ = policy.preflight_study(w, spark, args.catalog, args.env, str(run.run_id),
                                                    params["study_pilot"], params["suite"])
     require(profile["warehouse_id"] == args.warehouse, "warehouse")
-    _confirm_dispatch(w, spark, req, job.job_id, "cap_known_answer", owner, params, protected=True)
+    _confirm_dispatch(w, spark, req, job.job_id, "cap_known_answer", owner, params, protected=True,
+                      synthetic=profile.get("allow_synthetic_names", False))
     return req, profile
 
 
@@ -165,7 +167,8 @@ def _authorize(w, args, run_id):
             and params["model"].startswith("openai/" if codex else "anthropic/"))
     spark = SparkSession.builder.getOrCreate()
     profile, owner = policy.verify_study(w, req, params, spark)
-    _confirm_dispatch(w, spark, req, job.job_id, key, owner, params, protected="grading" in profile)
+    _confirm_dispatch(w, spark, req, job.job_id, key, owner, params, protected="grading" in profile,
+                      synthetic=profile.get("allow_synthetic_names", False))
     require(profile["warehouse_id"] == args.warehouse, "warehouse")
     # Only existence, never a table definition, a reference value or a row.
     # The two readers independently witness one another's positive tables.
@@ -204,7 +207,8 @@ class Controller:
                                excluded=(self.args.ci_id, self.args.trial_id, self.args.eval_id), warehouse_id=lease["warehouse"])
 
     def _status(self, req, lease, state, issue=None):
-        status = req.status_record(state, lease.get("ready_seconds", 0), issue)
+        status = req.status_record(state, lease.get("ready_seconds", 0), issue,
+                                   synthetic=lease.get("synthetic", False), visibility=lease.get("visibility"))
         if req.preflight and issue and issue == lease.get("issue") and lease.get("side") in policy.SIDES:
             status["side"] = lease["side"]
         if not req.preflight and len(lease["items"]) == 2 and all("needed" in item for item in lease["items"]):
@@ -222,6 +226,8 @@ class Controller:
         # seeing the controller close. Keep the original setup diagnosis.
         if issue and not lease.get("issue"):
             lease["issue"] = issue
+        if lease.get("synthetic") and lease.get("visibility") not in policy.VISIBILITY:
+            lease.setdefault("issue", "handoff")
         try:
             access.persist()
             self._status(req, lease, "cleaning")
@@ -253,6 +259,7 @@ class Controller:
 
     def start(self, run_id, active, *, timed_out=False):
         req, profile = _authorize(self.w, self.args, run_id)
+        synthetic = profile.get("allow_synthetic_names", False)
         previous = policy.read(self.w, req.status, optional=True, limit=2048)
         if previous:
             if not req.preflight:
@@ -261,8 +268,20 @@ class Controller:
             prior = record["run"]
             if prior == req.run:
                 return
-            require(policy.ID.fullmatch(prior) and record["lock"] == req.lock and record["pair"] == req.pair
-                    and record["revision"] == req.revision and record["state"] in ("blocked","released")
+            require(isinstance(prior, str) and policy.ID.fullmatch(prior)
+                    and record.get("allowSyntheticNames", False) is synthetic, "cleanup")
+            old = replace(req, run=prior)
+            seconds, issue = record.get("seconds"), record.get("issue")
+            require(type(seconds) is int and 0 <= seconds <= 14400
+                    and ((record.get("state") == "blocked" and issue in policy.ISSUES and issue != "cleanup")
+                         or (record.get("state") == "released" and not issue
+                             and (not synthetic or record.get("visibility") in policy.VISIBILITY))), "cleanup")
+            expected = old.status_record(record["state"], seconds, issue,
+                                         synthetic=synthetic, visibility=record.get("visibility"))
+            if issue and record.get("side") in policy.SIDES:
+                expected["side"] = record["side"]
+            require(policy.encode(record) == policy.encode(expected)
+                    and policy.read(self.w, old.activation, optional=True) is None
                     and policy.read(self.w, f"{self.root}/pending/{prior}.json", optional=True) is None, "cleanup")
         if timed_out:
             # The first wake-up was delayed past the runner's wait. No
@@ -270,23 +289,25 @@ class Controller:
             require(req.preflight and policy.read(self.w, req.activation, optional=True) is None
                     and all(policy.read(self.w, f"{self.root}/{folder}/{req.run}.json", optional=True) is None
                             for folder in ("pending", "history")), "cleanup")
-            policy.write(self.w, req.status, req.status_record("blocked", issue="timeout"), replace=bool(previous))
+            policy.write(self.w, req.status, req.status_record("blocked", issue="timeout", synthetic=synthetic), replace=bool(previous))
             return
         if any(spec.get("application_id") in active for spec in profile["readers"]):
-            policy.write(self.w, req.status, req.status_record("blocked", issue="reader"), replace=bool(previous))
+            policy.write(self.w, req.status, req.status_record("blocked", issue="reader", synthetic=synthetic), replace=bool(previous))
             return
         grading = "grading" in profile
         if grading and self.args.eval_id in active:
-            policy.write(self.w, req.status, req.status_record("blocked", issue="grader"), replace=bool(previous))
+            policy.write(self.w, req.status, req.status_record("blocked", issue="grader", synthetic=synthetic), replace=bool(previous))
             return
         now = int(time.time())
         lease = {"request": asdict(req), "started": now, "expires": now + profile["minutes"] * 60, "warehouse": self.args.warehouse,
                  "workspace": profile["workspace_id"], "model": profile["model"], "items": []}
         if grading:
             lease["protected_grading"] = True
+        if synthetic:
+            lease["synthetic"] = True
         policy.write(self.w, f"{self.root}/pending/{req.run}.json", lease)
         try:
-            policy.write(self.w, req.status, req.status_record("preparing"), replace=bool(previous))
+            policy.write(self.w, req.status, req.status_record("preparing", synthetic=synthetic), replace=bool(previous))
             self._prepare(req, profile)
             policy.arm_watch(self.w, req.catalog)
             access = self._access(req, lease)
@@ -346,8 +367,12 @@ class Controller:
                     # select an identity, release a grant or extend access.
                     with contextlib.suppress(Exception):
                         marker = policy.decode(policy.read(self.w, f"{self.queue}/running-{run}.json", limit=128))
-                        if type(marker.get("seconds")) is int and 0 <= marker["seconds"] <= 14400:
+                        if (type(marker.get("version")) is int and marker["version"] == 1
+                                and type(marker.get("seconds")) is int and 0 <= marker["seconds"] <= 14400):
                             lease["ready_seconds"] = marker["seconds"]
+                            if (lease.get("synthetic") and set(marker) == {"version", "seconds", "visibility"}
+                                    and marker.get("visibility") in policy.VISIBILITY):
+                                lease["visibility"] = marker["visibility"]
                 issue = next((i for i in policy.ISSUES if i in signals), None)
                 if req.preflight and issue and not lease.get("closing"):
                     with contextlib.suppress(Exception):

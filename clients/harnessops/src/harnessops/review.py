@@ -40,7 +40,7 @@ def interactive(args) -> bool:
     )
 
 
-def review(args, label: str, details: dict, phrase: str) -> dict | None:
+def review(args, label: str, details: dict, phrase: str, attestation: str = "") -> dict | None:
     """Return a non-executable review in automation. Never persist confirmation credentials."""
     if not interactive(args):
         return {
@@ -49,6 +49,8 @@ def review(args, label: str, details: dict, phrase: str) -> dict | None:
             "review": details,
             "next": "Review in an interactive terminal to continue.",
         }
+    if attestation:
+        phrase += " " + attestation
     print(label, file=sys.stderr)
     # JSON escaping also prevents terminal controls, direction overrides and fake prompts.
     print(
@@ -61,7 +63,8 @@ def review(args, label: str, details: dict, phrase: str) -> dict | None:
         flush=True,
     )
     try:
-        if input().strip() == phrase:
+        response = input()
+        if (response if attestation else response.strip()) == phrase:
             return None
     except EOFError:
         pass

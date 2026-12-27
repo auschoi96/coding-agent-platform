@@ -418,7 +418,7 @@ function sameSetups(plan: StudyArmsPlan, run: VerifiedRun, params: Record<string
       );
       if (
         !isDeepStrictEqual(actual, buildJobParameters(submitted)) ||
-        action.summary !== buildParamsSummary(submitted, price).summary
+        action.summary !== buildParamsSummary(submitted, price, action.allowSyntheticNames).summary
       )
         return false;
     }
@@ -439,7 +439,7 @@ function sameSetups(plan: StudyArmsPlan, run: VerifiedRun, params: Record<string
       !params.skills &&
       !params.mcp_servers &&
       !params.subagents_dir &&
-      computeParamsSha256(submitted, price) === action.hash
+      computeParamsSha256(submitted, price, action.allowSyntheticNames) === action.hash
     );
   } catch {
     return false;
@@ -460,6 +460,7 @@ type Audit = {
   terminal?: string;
   runId?: string;
   readerCheck?: ReaderCheck;
+  allowSyntheticNames?: true;
   replacesChecks?: string[];
 };
 
@@ -546,7 +547,10 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
     // Legacy checks have neither disclosure nor pair. Never infer verification
     // from the sealed pair alone or accept either field on an ordinary check.
     const verification = fields.filter((field) => field.startsWith('verify_before_launch='));
-    const readerCheck = known && protectedPair && verification.length ? { pair: protectedPair } : undefined;
+    const names = fields.filter((field) => field.startsWith('synthetic_names='));
+    const allowSyntheticNames = names.length ? (true as const) : undefined;
+    const readerCheck =
+      known && protectedPair && verification.length ? { pair: protectedPair, allowSyntheticNames } : undefined;
     const expectedPair = paired && kind === 'measurement' ? arms_plan.arms[0].reader_pair : readerCheck?.pair;
     if (
       target.split(':')[0] !== key ||
@@ -554,6 +558,10 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       (!fields.includes('suite=' + claims_matrix.suite_name) && !fields.some((f) => f.startsWith('suites='))) ||
       (!known && !fields.includes('study_run_kind=' + kind)) ||
       !isDeepStrictEqual(verification, readerCheck ? ['verify_before_launch=true'] : []) ||
+      (allowSyntheticNames &&
+        (!protectedPair ||
+          !(readerCheck || kind === 'measurement') ||
+          !isDeepStrictEqual(names, ['synthetic_names=true']))) ||
       !isDeepStrictEqual(readerPins, expectedPair ? ['isolated_readers=' + expectedPair] : []) ||
       !matchesStudioEffort(summary, known ? undefined : arms_plan.reasoning_effort)
     )
@@ -565,7 +573,17 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       const reservation = createHash('sha256')
         .update(JSON.stringify([user, study_lock_digest, action, at, kind, hash]))
         .digest('hex');
-      byAction.set(action, { kind, start: at, target, hash, summary, estimate, reservation, readerCheck });
+      byAction.set(action, {
+        kind,
+        start: at,
+        target,
+        hash,
+        summary,
+        estimate,
+        reservation,
+        readerCheck,
+        allowSyntheticNames,
+      });
     } else if (
       prev &&
       !prev.terminal &&
@@ -598,6 +616,7 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
     if (prior && action.readerCheck) {
       if (
         !prior.readerCheck ||
+        prior.allowSyntheticNames !== action.allowSyntheticNames ||
         prior.target !== action.target ||
         !prior.runId ||
         !numericId.safeParse(prior.runId).success ||
@@ -608,6 +627,8 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       action.readerCheck.retryAfter = prior.runId;
       action.replacesChecks = [...(prior.replacesChecks ?? []), prior.runId];
     }
+    if (action.kind === 'measurement' && action.allowSyntheticNames !== latest.get('known_answer')?.allowSyntheticNames)
+      throw new Error('Mismatched reader visibility policy');
     latest.set(action.kind, action);
   }
   return {
@@ -717,7 +738,8 @@ async function statusOf(
       (history.pilot && (params.check_id || params.suite_digest || params.sandbox_check || params.diagnose_lookup)) ||
       computeKnownAnswerParamsSha256(check, action.readerCheck) !== action.hash ||
       (action.readerCheck &&
-        buildKnownAnswerParamsSummary(check, action.readerCheck.pair).summary !== action.summary) ||
+        buildKnownAnswerParamsSummary(check, action.readerCheck.pair, action.allowSyntheticNames).summary !==
+          action.summary) ||
       (history.paired &&
         (params.arms ||
           params.reader_pair ||
@@ -888,7 +910,12 @@ export async function readStudioLaunchHistory(req: Request, asUser: AsUser, env:
       statusOf(entry, history, env, deps.spApiCall ?? databricksRequest, jobs, usage)
     )
   );
-  return studioLaunchHistory.parse({ ...history.identity, launches });
+  // Match the audit bit in broker and readiness checks. The public progress contract lives
+  // on /reader-access, including the controller's actual visibility result.
+  return {
+    ...studioLaunchHistory.parse({ ...history.identity, launches }),
+    ...(history.latest.get('known_answer')?.allowSyntheticNames && { knownAnswerSyntheticNames: true as const }),
+  };
 }
 
 export function registerStudioLaunchHistory(app: Application, asUser: AsUser, env: Env, deps: LaunchDeps = {}) {
@@ -896,7 +923,14 @@ export function registerStudioLaunchHistory(app: Application, asUser: AsUser, en
     res.setHeader('Cache-Control', 'no-store');
     const id = String(req.params.id);
     try {
-      res.json(await readStudioLaunchHistory(req, asUser, env, id, deps));
+      const { knownAnswerSyntheticNames: _policy, ...history } = await readStudioLaunchHistory(
+        req,
+        asUser,
+        env,
+        id,
+        deps
+      );
+      res.json(history);
     } catch (e) {
       const unauthenticated =
         typeof e === 'object' &&

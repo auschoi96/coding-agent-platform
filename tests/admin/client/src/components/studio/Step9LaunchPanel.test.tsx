@@ -416,50 +416,82 @@ describe('Step9LaunchPanel', () => {
     mounted.unmount();
   });
 
-  it.each([true, false])('reviews actual access on the signed model-free check (guided=%s)', async (guided) => {
+  const syntheticNote = 'This synthetic pilot permits equivalent visibility of known names only.';
+  it.each([
+    [true, false],
+    [false, false],
+    [true, true],
+    [false, true],
+  ])('reviews the signed model-free check (guided=%s, synthetic=%s)', async (guided, synthetic) => {
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve(
+        Response.json({
+          ...reader,
+          preflight: undefined,
+          allowSyntheticNames: synthetic || undefined,
+        })
+      )
+    );
     const { card } = (await prepareResponse().json()) as PrepareActionResponse;
-    const render = (params_summary: string) =>
-      renderToStaticMarkup(
-        <TrustCheckLaunchCard
-          guided={guided}
-          study={protectedStudy}
-          launch={{
-            state: {
-              kind: 'reviewing',
-              launchKind: 'known_answer',
-              ackUnknownCost: false,
-              prepared: {
-                confirm_token: 'private',
-                confirm_token_id: 'private',
-                expires_at: card.expires_at,
-                card: {
-                  ...card,
-                  params_summary,
-                  action_name: 'launch_known_answer',
-                  job_key: 'cap_known_answer',
-                  estimated_cost_usd: 0,
-                  requires_unknown_cost_ack: false,
-                  arms: [],
-                },
+    const render = (params_summary: string, notes = synthetic ? [syntheticNote] : []) => (
+      <TrustCheckLaunchCard
+        guided={guided}
+        study={protectedStudy}
+        launch={{
+          state: {
+            kind: 'reviewing',
+            launchKind: 'known_answer',
+            ackUnknownCost: false,
+            prepared: {
+              confirm_token: 'private',
+              confirm_token_id: 'private',
+              expires_at: card.expires_at,
+              card: {
+                ...card,
+                params_summary,
+                trial_only_model_notes: notes,
+                action_name: 'launch_known_answer',
+                job_key: 'cap_known_answer',
+                estimated_cost_usd: 0,
+                requires_unknown_cost_ack: false,
+                arms: [],
               },
             },
-            busy: false,
-            prepareKnownAnswer: vi.fn(),
-            prepareCalibration: vi.fn(),
-            setAckUnknownCost: vi.fn(),
-            confirmPending: vi.fn(),
-            dismiss: vi.fn(),
-          }}
-        />
-      );
+          },
+          busy: false,
+          prepareKnownAnswer: vi.fn(),
+          prepareCalibration: vi.fn(),
+          setAckUnknownCost: vi.fn(),
+          confirmPending: vi.fn(),
+          dismiss: vi.fn(),
+        }}
+      />
+    );
     const pin = 'isolated_readers=' + reader.pair;
-    const html = render(pin + ' verify_before_launch=true');
-    expect(html).toContain('trust-check-confirm-btn');
-    expect(html).toContain('temporarily activates both live readers and the protected grader');
-    expect(html).toContain('Compute charges may apply');
-    expect(html).not.toContain(pin);
-    expect(render(pin)).not.toContain('trust-check-confirm-btn');
-    expect(render('isolated_readers=other verify_before_launch=true')).not.toContain('trust-check-confirm-btn');
+    const base = pin + ' verify_before_launch=true';
+    const summary = base + (synthetic ? ' synthetic_names=true' : '');
+    const mounted = mountReact(render(summary), dom.container);
+    await settled();
+    const confirm = () => findByTestId(dom.container, 'trust-check-confirm-btn');
+    expect(confirm()).toBeDefined();
+    expect(dom.container.textContent).toContain('temporarily activates both live readers and the protected grader');
+    expect(dom.container.textContent).toContain('Compute charges may apply');
+    expect(dom.container.textContent).not.toContain(pin);
+    expect(dom.container.textContent.includes('Synthetic study only')).toBe(synthetic);
+    for (const invalid of [
+      pin,
+      'isolated_readers=other verify_before_launch=true',
+      summary + ' synthetic_names=true',
+      synthetic ? base : base + ' synthetic_names=false',
+    ]) {
+      mounted.rerender(render(invalid));
+      expect(confirm()).toBeUndefined();
+    }
+    if (synthetic) {
+      mounted.rerender(render(summary, []));
+      expect(confirm()).toBeUndefined();
+    }
+    mounted.unmount();
   });
 
   it.each([
@@ -472,6 +504,9 @@ describe('Step9LaunchPanel', () => {
     { state: 'changed' },
     { pair: 'f'.repeat(64) },
     { protectedGrading: undefined },
+    { allowSyntheticNames: true },
+    { allowSyntheticNames: true, preflight: { ...reader.preflight, visibility: 'unknown' } },
+    { preflight: { ...reader.preflight, visibility: 'names_only' } },
   ])('holds paid review without the same released reader check ($#)', async (change) => {
     const access = vi.fn(() => Promise.resolve(Response.json({ ...reader, ...change })));
     vi.stubGlobal('fetch', withHistory(access, knownHistory));
@@ -483,10 +518,34 @@ describe('Step9LaunchPanel', () => {
     mounted.unmount();
   });
 
-  it.each([false, true])('rechecks the exact release before paid confirmation (changed=%s)', async (changed) => {
+  it.each([
+    'strict',
+    'cleaning',
+    'names_only',
+    'hidden',
+    'policy changed',
+    'visibility changed',
+    'no marker',
+    'extra marker',
+    'no note',
+  ])('rechecks approved policy and exact release before paid confirmation (%s)', async (scenario) => {
+    const synthetic = !['strict', 'cleaning', 'extra marker'].includes(scenario);
+    const marked = synthetic ? scenario !== 'no marker' : scenario === 'extra marker';
+    const access = synthetic
+      ? {
+          ...reader,
+          allowSyntheticNames: true,
+          preflight: {
+            ...reader.preflight,
+            visibility: scenario === 'hidden' ? 'hidden' : 'names_only',
+          },
+        }
+      : reader;
     const { card } = (await dataReview().json()) as PrepareActionResponse;
     const prepared = prepareResponse({
       ...card,
+      params_summary: card.params_summary + (marked ? ' synthetic_names=true' : ''),
+      trial_only_model_notes: marked && scenario !== 'no note' ? [syntheticNote] : [],
       task_count: 7,
       attempts: 2,
       study_binding: { ...card.study_binding!, measurement_mode: 'pilot' },
@@ -504,11 +563,14 @@ describe('Step9LaunchPanel', () => {
       withHistory((url, init) => {
         if (!url.endsWith('/reader-access')) return broker(url, init);
         checks++;
-        return Promise.resolve(
-          Response.json(
-            changed && checks > 1 ? { ...reader, preflight: { ...reader.preflight, state: 'cleaning' } } : reader
-          )
-        );
+        if (checks > 1 && scenario === 'cleaning')
+          return Promise.resolve(Response.json({ ...reader, preflight: { ...reader.preflight, state: 'cleaning' } }));
+        if (checks > 1 && scenario === 'policy changed') return Promise.resolve(Response.json(reader));
+        if (checks > 1 && scenario === 'visibility changed')
+          return Promise.resolve(
+            Response.json({ ...access, preflight: { ...reader.preflight, visibility: 'hidden' } })
+          );
+        return Promise.resolve(Response.json(access));
       }, knownHistory)
     );
     const mounted = mountReact(pilotPanel, dom.container);
@@ -517,14 +579,29 @@ describe('Step9LaunchPanel', () => {
     expect(get('prepare-step9-launch-btn'), dom.container.textContent).toBeDefined();
     act(() => reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({}));
     await settled();
+    if (['extra marker', 'no marker', 'no note'].includes(scenario)) {
+      expect(get('step9-confirm-btn')).toBeUndefined();
+      expect(get('step9-launch-error')).toBeDefined();
+      expect(broker).toHaveBeenCalledOnce();
+      mounted.unmount();
+      return;
+    }
     expect(get('step9-confirm-card')?.textContent).toContain('Only the grader');
+    if (synthetic) {
+      expect(get('step9-confirm-card')?.textContent).toContain('equivalent visibility');
+      expect(get('step9-confirm-card')?.textContent).toContain(
+        scenario === 'hidden' ? 'hidden from both readers' : 'confirm known names only'
+      );
+    }
     expect(dom.container.textContent).not.toContain('no access to either live data reader');
     act(() => reactPropsOf(get('step9-ack-unknown-cost')!)?.onChange?.({ target: { checked: true } }));
     act(() => reactPropsOf(get('step9-confirm-btn')!)?.onClick?.({}));
     await settled();
     expect(checks).toBeGreaterThanOrEqual(2);
     expect(broker.mock.calls.map(([url]) => url)).toEqual(
-      changed ? ['/api/cc/actions/prepare'] : ['/api/cc/actions/prepare', '/api/cc/actions/confirm']
+      ['cleaning', 'policy changed', 'visibility changed'].includes(scenario)
+        ? ['/api/cc/actions/prepare']
+        : ['/api/cc/actions/prepare', '/api/cc/actions/confirm']
     );
     mounted.unmount();
   });

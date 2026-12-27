@@ -31,12 +31,16 @@ export interface ReaderReview {
     | 'blocked';
   pair?: string;
   protectedGrading?: true;
+  /** Owner attested synthetic data and equivalent visibility of known names only. */
+  allowSyntheticNames?: true;
+  visibility?: 'hidden' | 'names_only';
   preflight?: {
     run: string;
     state: 'preparing' | 'checking' | 'running' | 'cleaning' | 'released' | 'blocked' | 'attention';
     issue?: ReaderReview['issue'];
     seconds: number;
     side?: 'current' | 'modeled-data';
+    visibility?: ReaderReview['visibility'];
   };
   readers?: [ReaderSide, ReaderSide];
   plan?: StudyArmsPlan;
@@ -61,6 +65,7 @@ export interface ReaderReview {
     | 'tools'
     | 'isolation'
     | 'metadata'
+    | 'definition'
     | 'grader'
     | 'access'
     | 'approval'

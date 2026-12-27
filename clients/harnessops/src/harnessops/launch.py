@@ -4,9 +4,13 @@ import math
 import re
 
 from .design import (
+    NAME_POLICY_FIELDS,
     READER_CHECK_NOTICE,
+    SYNTHETIC_ATTESTATION,
+    SYNTHETIC_NAMES_NOTICE,
     _readers,
     can_retry_reader_check,
+    matched_reader_evidence,
     protected_study,
     reader_check_released,
     reader_message,
@@ -73,6 +77,7 @@ def _check_history(client, root, study, preview, suite_digest=None):
     kind = preview["kind"]
     prior = _history(client, root, study)
     pilot = (study.get("claims_matrix") or {}).get("measurement_mode") == "pilot"
+    access = {}
     if protected_study(study):
         _require(pilot and kind in ("measurement", "known_answer"))
         access = reader_status(_readers(client, study), study)
@@ -80,13 +85,15 @@ def _check_history(client, root, study, preview, suite_digest=None):
         if kind == "known_answer" and can_retry_reader_check(access, known):
             # Pin the failed run across the review. A different failure needs
             # its own decision even when both cleanups have completed.
-            return [("known_answer", known["runId"])]
+            return [("known_answer", known["runId"])], access
         if (
             access["state"] != "approved" or access.get("issue")
             or kind == "known_answer" and (prior or access.get("preflight"))
             or kind == "measurement" and not reader_check_released(access, known.get("runId"))
         ):
-            diagnosis = reader_message(access)
+            # Refuse on the original record. The explanation must describe
+            # only the matching run, even if the retry never activated.
+            diagnosis = reader_message(matched_reader_evidence(access, prior))
             raise CliError(
                 (diagnosis + " " if diagnosis else "")
                 + f"Check eval status {study['study_id']} for reader approval, the matching check and cleanup."
@@ -154,7 +161,7 @@ def _check_history(client, root, study, preview, suite_digest=None):
                 )
     if kind == "calibration" and "known_answer" not in seen:
         raise CliError("Run eval known-answer first and wait for it to finish.")
-    return [(r["kind"], r["runId"]) for r in prior]
+    return [(r["kind"], r["runId"]) for r in prior], access
 
 
 def _observed_run(client, root, study, kind, history):
@@ -228,7 +235,7 @@ def _money(value):
     return type(value) in (float, int) and math.isfinite(value) and value >= 0
 
 
-def _card(prepared, client, study, request, kind):
+def _card(prepared, client, study, request, kind, synthetic):
     params = request["params"]
     card = prepared.get("card")
     _require(
@@ -271,7 +278,17 @@ def _card(prepared, client, study, request, kind):
         card.get("arms") == expected
         and bool(card.get("calibration_mode")) == (kind == "calibration")
     )
-    fields = text_field(card.get("params_summary")).split(" ")
+    summary = text_field(card.get("params_summary"))
+    fields = summary.split()
+    notes = card.get("trial_only_model_notes", [])
+    _require(
+        not NAME_POLICY_FIELDS.intersection(card) and not NAME_POLICY_FIELDS.intersection(binding)
+        and summary == card["params_summary"]
+        and [f for f in fields if f.partition("=")[0] in NAME_POLICY_FIELDS] == (["synthetic_names=true"] if synthetic else [])
+        and isinstance(notes, list) and all(isinstance(note, str) for note in notes)
+        and notes.count(SYNTHETIC_NAMES_NOTICE) == int(synthetic)
+        and sum(note.count(SYNTHETIC_NAMES_NOTICE) for note in notes) == int(synthetic)
+    )
     if protected_study(study):
         pair = study["arms_plan"]["arms"][0]["reader_pair"]
         _require([f for f in fields if f.startswith("isolated_readers=")] == ["isolated_readers=" + pair])
@@ -299,7 +316,7 @@ def _card(prepared, client, study, request, kind):
     return card
 
 
-def _review_details(study, preview, card):
+def _review_details(study, preview, card, access):
     known = preview["kind"] == "known_answer"
     details = {
         "study": study["study_id"],
@@ -327,6 +344,10 @@ def _review_details(study, preview, card):
         details["configuration"] = " ".join(
             field for field in details["configuration"].split() if not field.startswith("isolated_readers=")
         )
+        if access.get("allowSyntheticNames"):
+            details["allowSyntheticNames"] = True
+            if not known:
+                details["readerVisibility"] = reader_message(access)
     if known:
         details["compute"] = "Deterministic checks use compute. No model calls."
         if protected_study(study):
@@ -402,6 +423,7 @@ def launch(args, client):
     known = kind == "known_answer"
     _require(
         request.get("studio_once") is True
+        and not any(NAME_POLICY_FIELDS.intersection(row) for row in (preview, request, params, *params.get("arms", [])))
         and params.get("suite") == study["claims_matrix"]["suite_name"]
         and all(params.get(k) == v for k, v in _identity(study).items())
         and request.get("action_name")
@@ -433,7 +455,13 @@ def launch(args, client):
             and preview["cases"] == len(names) > 0
             and sorted(installed.get("installed", [])) == sorted(names)
         )
-    history = _check_history(client, root, study, preview, suite_digest)
+    history, access = _check_history(client, root, study, preview, suite_digest)
+    synthetic = access.get("allowSyntheticNames") is True
+    caution = preview.get("caution") or ""
+    _require(
+        isinstance(caution, str) and caution.count(SYNTHETIC_NAMES_NOTICE) == int(synthetic)
+        and (not synthetic or caution.endswith(SYNTHETIC_NAMES_NOTICE))
+    )
     if pilot:
         _require(suite_digest and (known or params.get("study_suite_digest") == suite_digest))
     if preview.get("control"):
@@ -442,7 +470,7 @@ def launch(args, client):
         if pause:
             return pause
     prepared = client.post("/api/cc/actions/prepare", request)
-    card = _card(prepared, client, study, request, kind)
+    card = _card(prepared, client, study, request, kind, synthetic)
     if params["suite"].startswith("envs/"):
         _require(
             installed.get("inputsDigest") == card.get("installed_inputs_digest")
@@ -458,8 +486,9 @@ def launch(args, client):
     decision = review(
         args,
         "Review " + kind.replace("_", " "),
-        _review_details(study, preview, card),
+        _review_details(study, preview, card, access),
         "launch " + kind.replace("_", " "),
+        SYNTHETIC_ATTESTATION if synthetic else "",
     )
     if decision:
         return decision
@@ -477,7 +506,7 @@ def launch(args, client):
         if pause:
             return pause
         confirmation["acknowledge_unknown_cost"] = True
-    _require(_check_history(client, root, study, preview, suite_digest) == history)
+    _require(_check_history(client, root, study, preview, suite_digest) == (history, access))
     try:
         result = client.post("/api/cc/actions/confirm", confirmation)
     except CliError as exc:

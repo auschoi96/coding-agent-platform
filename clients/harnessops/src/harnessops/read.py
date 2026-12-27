@@ -7,6 +7,7 @@ import time
 from .design import (
     _readers,
     can_retry_reader_check,
+    matched_reader_evidence,
     protected_study,
     reader_check_released,
     reader_message,
@@ -626,15 +627,7 @@ def status(args, client: Client, *, verified: set | None = None) -> dict:
         if isinstance(owner, str) and owner.lower() == client.user:
             try:
                 access = reader_status(_readers(client, raw), raw)
-                check = access.get("preflight") or {}
-                active = next((r for r in snapshot["launches"] or []
-                               if r["kind"] == "known_answer" and r["status"] in {"pending","running"}), None)
-                if (active and check and active.get("runId") != check["run"]
-                        and check["state"] in {"blocked", "released"} and check.get("issue") != "cleanup"):
-                    # A terminal record can belong to the preceding attempt
-                    # until the controller opens the newly confirmed check.
-                    del access["preflight"]
-                snapshot["readers"] = access
+                snapshot["readers"] = matched_reader_evidence(access, launches)
             except CliError:
                 pass
     snapshot["waitingFor"], snapshot["nextAction"] = _next(snapshot)

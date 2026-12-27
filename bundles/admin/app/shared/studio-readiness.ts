@@ -19,7 +19,10 @@ import type { StudySpecRevision, StudyDesign, StudyArmsPlan, StudyArmDraft } fro
 
 export type DiscoveryState = 'checked' | 'unavailable' | 'partial';
 type ReaderCheck = Omit<NonNullable<ReaderReview['preflight']>, 'run'>;
-type ReaderInventory = Pick<ReaderReview, 'state' | 'issue' | 'minutes' | 'seconds' | 'modelPolicy'> & {
+type ReaderInventory = Pick<
+  ReaderReview,
+  'state' | 'issue' | 'minutes' | 'seconds' | 'modelPolicy' | 'allowSyntheticNames'
+> & {
   preflight?: ReaderCheck;
   unverifiedCheck?: boolean;
 };
@@ -29,10 +32,16 @@ type ReaderInventory = Pick<ReaderReview, 'state' | 'issue' | 'minutes' | 'secon
 export function readerInventory(review: ReaderInventory): ReaderInventory {
   const { state, issue, minutes, seconds, modelPolicy, preflight } = review;
   const result: ReaderInventory = { state, issue, minutes, seconds, modelPolicy };
+  if (review.allowSyntheticNames === true) result.allowSyntheticNames = true;
   if (review.unverifiedCheck) result.unverifiedCheck = true;
   if (preflight) {
-    const { state, seconds, issue, side } = preflight;
+    const { state, seconds, issue, side, visibility } = preflight;
     result.preflight = { state, seconds, issue, side };
+    if (result.allowSyntheticNames && (visibility === 'hidden' || visibility === 'names_only')) {
+      result.preflight.visibility = visibility;
+    } else if (visibility !== undefined || (result.allowSyntheticNames && state === 'released')) {
+      result.unverifiedCheck = true;
+    }
   }
   return result;
 }
@@ -51,7 +60,9 @@ export const readerDiagnosis = {
   tools: 'The required read-only Ontology tools could not be verified.',
   isolation: 'Studio could not verify that each reader sees only its assigned data.',
   metadata:
-    'A reader could confirm a restricted catalog or object name after the SQL checks passed. Review metadata visibility with the data owner. This does not establish access to rows.',
+    'Known names were visible outside the approved scope or visibility differed between readers. Review metadata visibility with the data owner. This does not establish access to rows.',
+  definition:
+    'Studio could not rule out access to metadata beyond a known name. Review access to object definitions with the data owner before retrying.',
   access: 'The required data access could not be verified.',
   grader: 'Studio could not verify the protected reference. Check its version, approved table and question IDs.',
   approval: 'The approval is missing or no longer valid for this study.',
@@ -163,6 +174,7 @@ function environmentChecks(
     const readers = inventory.readers;
     const released =
       readers?.state === 'approved' &&
+      !readers.unverifiedCheck &&
       !readers.issue &&
       readers.preflight?.state === 'released' &&
       !readers.preflight.issue &&
@@ -175,8 +187,14 @@ function environmentChecks(
         : readers?.state === 'approved' && !readers.unverifiedCheck && !readers.issue && !readers.preflight?.issue
           ? 'Check at runtime'
           : 'Review needed',
-      detail:
-        'Confirm SQL identity and warehouse use. Each reader must see only its assigned data and have no access to the reference.',
+      detail: readers?.allowSyntheticNames
+        ? (released
+            ? readers.preflight?.visibility === 'names_only'
+              ? 'Both readers could confirm the same categories of known names.'
+              : 'Both readers were denied visibility of the checked names.'
+            : 'For synthetic inputs only, verify equivalent visibility of already-known names.') +
+          ' Keep opposite-side data, definitions and the answer key inaccessible.'
+        : 'Confirm SQL identity and warehouse use. Each reader must see only its assigned data and have no access to the reference.',
     });
   }
   if (

@@ -6,6 +6,7 @@ import * as install from '@app/server/install-record';
 import { registerStudyRoutes, type StudyRoutesDeps } from '@app/server/studies';
 import { VolumeReadError } from '@app/server/volume-stream';
 import { canonicalJsonStringify, STUDY_SPECS_EXPLICIT_COLUMNS } from '@app/shared/study-types';
+import { protectedMatrix } from './protected-reader-fixture';
 
 const ci = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa';
 const trial = 'bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb';
@@ -490,6 +491,35 @@ describe('existing reader registration', () => {
         "WHERE NOT EXISTS (SELECT 1 FROM IDENTIFIER(:table) WHERE action_name = 'register_studio_readers' AND action_id = :digest)"
     );
     expect(JSON.stringify(f.sql.mock.calls)).not.toMatch(/private|\.sales\.|12345678-|GRANT|REVOKE/);
+  });
+
+  it('binds synthetic name visibility to the protected question set and exact existing reader profile', async () => {
+    const grading = { table_id: '12345678-1234-4321-8765-000000000003' };
+    const payload = request({ grading, allow_synthetic_names: true });
+    const f = fixture();
+    expect((await f.post(payload)).status).toBe(409);
+    const { rows } = protectedMatrix(profile.suite, 'orders');
+    f.row.claims_matrix_json = JSON.stringify({ suite_name: profile.suite, rows });
+    for (const invalid of [
+      request({ allow_synthetic_names: true }),
+      request({ grading, allow_synthetic_names: false }),
+      request({ grading, allow_synthetic_names: 'true' }),
+      { ...payload, profileDigest: request({ grading }).profileDigest },
+    ])
+      expect((await f.post(invalid)).status).toBe(400);
+    expect(f.effects).toEqual([]);
+    expect((await f.post(payload)).status).toBe(200);
+    expect(f.files.get(path)).toEqual(
+      Buffer.from(
+        canonicalJsonStringify({
+          version: 1,
+          run,
+          revision,
+          owner: sha(user),
+          profile: payload.profile,
+        })
+      )
+    );
   });
 
   it('accepts the matching Claude model on an unsealed locked card', async () => {

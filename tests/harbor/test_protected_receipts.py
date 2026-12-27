@@ -143,8 +143,8 @@ studio_answer_source_digest = "{question["source_digest"]}"
     case.control = controller.Controller(w, args)
     case.events = []
 
-    def authorize(workspace, spark, request, job_id, key, owner, params, *, protected):
-        assert protected and owner == readers.OWNER and request == case.request
+    def authorize(workspace, spark, request, job_id, key, owner, params, *, protected, synthetic):
+        assert protected and synthetic is False and owner == readers.OWNER and request == case.request
         assert key == "cap_known_answer" and job_id == case.job.job_id
         assert params == policy.run_params(case.run)
         case.events.append("verified launch")

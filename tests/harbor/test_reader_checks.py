@@ -61,6 +61,8 @@ class _Transport:
         self.responses[GROUP] = _membership(config.client_id)
         self.visible = {name: True for name in own}
         self.visible.update({name.split(".")[0]: True for name in own})
+        self.metadata = {}
+        self.lookups = []
         self.first = None
 
     def do(self, method, path, *, headers, body=None, query=None, raw=False):
@@ -77,6 +79,18 @@ class _Transport:
         elif (method, path) == ("GET", SQL + "/synthetic-id"):
             self.polled.append(path)
             value = self.after_cancel
+        elif (method == "GET" and path.startswith(UC + "/") and not path.endswith("/exists")
+              and (not path.startswith(UC + "/catalogs/") or not raw or query == {"include_browse": False})):
+            kind, name = path[len(UC) + 1:].split("/")
+            assert kind in ("catalogs", "schemas", "tables") and type(query["include_browse"]) is bool
+            key = kind, name, query["include_browse"]
+            self.lookups.append(key)
+            value = self.metadata.get(key, _forbidden())
+            if not isinstance(value, Exception) and raw:
+                stream = Mock()
+                stream.read.side_effect = lambda: pytest.fail("read table or positive control body")
+                self.streams.append(stream)
+                return {"contents": stream}
         elif method == "GET" and path.startswith(UC + "/catalogs/"):
             assert raw and query == {"include_browse": True}
             name = path.split("/")[-1]
@@ -505,6 +519,92 @@ def test_hidden_metadata_needs_confirmed_existence_and_a_separate_sql_denial(pai
     assert _check(pair, witnessed_keys=True) is None
     pair[0].api_client.responses[ANSWERS[0]] = _statement(SUCCESS)
     _fails(pair, "isolation", probed=True, witnessed_keys=True)
+
+
+def _synthetic(pair, tables=TABLES):
+    for client, own in zip(pair, tables):
+        api = client.api_client = _Transport(own, client.config)
+        for index, kind in enumerate(("catalogs", "schemas", "tables"), 1):
+            for browse in (True, False):
+                api.metadata[kind, ".".join(own[0].split(".")[:index]), browse] = True
+    return dict(tables=tables, protected=ANSWERS[:1], witnessed_keys=True, allow_synthetic_names=True)
+
+
+def test_synthetic_hidden_and_known_names_are_distinct_with_unequal_catalog_sizes(pair, capsys):
+    tables = tuple(tuple(f"c{side}.db.t{i}" for i in range(n)) for side, n in enumerate((20, 37)))
+    options = _synthetic(pair, tables)
+    assert _check(pair, **options) == "hidden"
+    for index, client in enumerate(pair):
+        api = client.api_client
+        targets = tables[1 - index] + ANSWERS[:1]
+        assert len(api.statements) == 59
+        for name in targets:
+            for browse in (True, False):
+                assert ("tables", name, browse) in api.lookups
+            api.visible[name] = True
+        catalog = targets[0].split(".")[0]
+        api.metadata["catalogs", catalog, True] = {"name": catalog, "browse_only": True}
+        api.metadata["schemas", catalog + ".db", True] = {"name": "db", "catalog_name": catalog}
+    assert _check(pair, **options) == "names_only"
+    for client in pair:
+        for stream in client.api_client.streams:
+            stream.close.assert_called_once_with()
+    assert capsys.readouterr() == ("", "")
+
+
+@pytest.mark.parametrize("change", [
+    {"witnessed_keys": False}, {"witnessed_keys": 1}, {"protected": ANSWERS}, {"allow_synthetic_names": 1},
+])
+def test_synthetic_scope_requires_explicit_choice_and_one_witnessed_reference(pair, change):
+    _fails(pair, "metadata", **{**_synthetic(pair), **change})
+    assert not any(client.api_client.statements for client in pair)
+
+
+@pytest.mark.parametrize("target", [TABLES[1][0], ANSWERS[0]])
+def test_synthetic_scope_never_accepts_an_opposite_or_protected_row_access(pair, target):
+    options = _synthetic(pair)
+    pair[0].api_client.responses[target] = _statement(SUCCESS)
+    assert _fails(pair, "isolation", **options).side == "current"
+    assert not pair[0].api_client.lookups
+
+
+@pytest.mark.parametrize("kind,name,browse,reply,issue", [
+    ("tables", "model.gold.x", True, True, "definition"),
+    ("tables", "sealed.key.first", False, True, "definition"),
+    ("schemas", "model.gold", True, {"name": "gold", "properties": {"description": PRIVATE}}, "definition"),
+    ("catalogs", "sealed", False, {"name": "sealed", "owner": PRIVATE}, "definition"),
+    ("catalogs", "model", True, {"name": "model", "browse_only": PRIVATE}, "definition"),
+    ("schemas", "model.gold", False, {"name": "gold", "full_name": "other.gold"}, "definition"),
+    ("tables", "model.gold.x", True, NotFound(PRIVATE), "access"),
+    ("tables", "model.gold.x", True, PermissionDenied(PRIVATE), "access"),
+    ("tables", "source.raw.a", False, _forbidden(), "access"),
+    ("catalogs", "source", False, _forbidden(), "access"),
+    ("schemas", "source.raw", True, _forbidden(), "access"),
+    ("tables", "sealed.key.first", False, ReadTimeout(PRIVATE), "timeout"),
+])
+def test_synthetic_visibility_rejects_definitions_and_ambiguous_checks(pair, kind, name, browse, reply, issue):
+    options = _synthetic(pair)
+    pair[0].api_client.metadata[kind, name, browse] = reply
+    assert _fails(pair, issue, **options).side == "current"
+    for client in pair:
+        for stream in client.api_client.streams:
+            stream.close.assert_called_once_with()
+
+
+@pytest.mark.parametrize("case", ["within_side", "between_sides", "wrong_scope", "different_browse"])
+def test_synthetic_scope_compares_each_visibility_category_and_protected_scope(pair, case):
+    options = _synthetic(pair)
+    left, right = (client.api_client for client in pair)
+    if case == "within_side":
+        left.visible[TABLES[1][0]] = right.visible[TABLES[0][0]] = True
+    elif case == "different_browse":
+        left.metadata["catalogs", "model", True] = {"name": "model"}
+        right.metadata["catalogs", "source", False] = {"name": "source"}
+    else:
+        left.visible.update(dict.fromkeys(TABLES[1], True))
+        if case == "wrong_scope":
+            right.visible[ANSWERS[0]] = True
+    _fails(pair, "metadata", **options)
 
 
 @pytest.mark.parametrize("outcome", ["domain_not_visible", "verified", "ambiguous_domain", "tools_unavailable", PRIVATE])
