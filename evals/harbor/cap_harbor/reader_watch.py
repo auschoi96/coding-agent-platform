@@ -45,7 +45,7 @@ def check(w, catalog, env):
                 # A cancellation, a finished Harbor task, or unavailable
                 # status prompts the controller to check independently.
                 try:
-                    policy.live_harbor(policy.live_run(w, item.name[:-5]))
+                    policy.live_task(policy.live_run(w, item.name[:-5]), preflight=lease["request"].get("preflight") is True)
                 except Exception:
                     recover = True
     if outstanding:

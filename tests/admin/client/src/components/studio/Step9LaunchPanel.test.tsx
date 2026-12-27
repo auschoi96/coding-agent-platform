@@ -1,7 +1,7 @@
 import { clearStudySubmissions, syncStudySubmissions } from '@/lib/study-submission';
 import { KitContext } from '@/lib/kit';
 import { MeasurementStopped } from '@/components/studio/MeasurementProgress';
-import { StudyLaunchPlan } from '@/components/studio/TrustCheckLaunchCard';
+import { StudyLaunchPlan, TrustCheckLaunchCard } from '@/components/studio/TrustCheckLaunchCard';
 import { renderToStaticMarkup } from 'react-dom/server';
 import type { ActionConfirmCardData, PrepareActionResponse } from '@app/shared/action-types';
 import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
@@ -10,6 +10,7 @@ import { setupDescription } from '@app/shared/studio-provision';
 import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, mountReact } from '../../lib/test-dom';
+import { protectedMatrix } from '../../../../server/protected-reader-fixture';
 import type { StudyArmsPlan, StudyCalibrationReceipt, StudySpecRevision } from '@app/shared/study-types';
 
 vi.mock('@databricks/appkit-ui/react', () => {
@@ -304,6 +305,170 @@ describe('Step9LaunchPanel', () => {
     clearStudySubmissions();
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
+  });
+
+  const protectedStudy = makeStudy({
+    arms_plan: { ...DATA_PLAN, attempts: 2 },
+    claims_matrix: protectedMatrix('envs/prod/suites/demo.yaml', 'C1'),
+  });
+  const pilotReceipt: StudyCalibrationReceipt = {
+    ...makeReceipt(),
+    calibration_id: 'pilot-9001',
+    overall_trust_status: 'warn',
+    gate_cal_run_id: null,
+    aa_verdict: null,
+    known_bad_verdict: null,
+  };
+  const reader = {
+    studyId: protectedStudy.study_id,
+    revision: 4,
+    plan: protectedStudy.arms_plan,
+    pair: DATA_PLAN.arms[0].reader_pair,
+    suite: protectedStudy.claims_matrix!.suite_name,
+    state: 'approved',
+    protectedGrading: true,
+    warehouse: 'cap-evals',
+    minutes: 30,
+    expiresAt: Math.floor(Date.now() / 1000) + 7200,
+    readers: ['original', 'modeled'].map((catalog) => ({ catalog, mode: 'existing', label: catalog, objects: 1 })),
+    preflight: { run: '9001', state: 'released', seconds: 11 },
+  };
+  const knownHistory = () =>
+    activity([
+      {
+        kind: 'known_answer',
+        runId: '9001',
+        status: 'succeeded',
+        grader: {
+          state: 'eligible',
+          references: 7,
+          tested: 14,
+          upper: 0.22,
+          falsePasses: 0,
+          suiteDigest: SUITE_DIGEST,
+        },
+      },
+    ]);
+  const pilotPanel = (
+    <Step9LaunchPanel
+      guided
+      canEdit
+      study={protectedStudy}
+      trustLoadState={{ kind: 'ready', calibrations: [pilotReceipt] }}
+    />
+  );
+
+  it.each([true, false])('reviews actual access on the signed model-free check (guided=%s)', async (guided) => {
+    const { card } = (await prepareResponse().json()) as PrepareActionResponse;
+    const render = (params_summary: string) =>
+      renderToStaticMarkup(
+        <TrustCheckLaunchCard
+          guided={guided}
+          study={protectedStudy}
+          launch={{
+            state: {
+              kind: 'reviewing',
+              launchKind: 'known_answer',
+              ackUnknownCost: false,
+              prepared: {
+                confirm_token: 'private',
+                confirm_token_id: 'private',
+                expires_at: card.expires_at,
+                card: {
+                  ...card,
+                  params_summary,
+                  action_name: 'launch_known_answer',
+                  job_key: 'cap_known_answer',
+                  estimated_cost_usd: 0,
+                  requires_unknown_cost_ack: false,
+                  arms: [],
+                },
+              },
+            },
+            busy: false,
+            prepareKnownAnswer: vi.fn(),
+            prepareCalibration: vi.fn(),
+            setAckUnknownCost: vi.fn(),
+            confirmPending: vi.fn(),
+            dismiss: vi.fn(),
+          }}
+        />
+      );
+    const pin = 'isolated_readers=' + reader.pair;
+    const html = render(pin + ' verify_before_launch=true');
+    expect(html).toContain('trust-check-confirm-btn');
+    expect(html).toContain('temporarily activates both live readers and the protected grader');
+    expect(html).toContain('Compute charges may apply');
+    expect(html).not.toContain(pin);
+    expect(render(pin)).not.toContain('trust-check-confirm-btn');
+    expect(render('isolated_readers=other verify_before_launch=true')).not.toContain('trust-check-confirm-btn');
+  });
+
+  it.each([
+    { preflight: undefined },
+    { preflight: { ...reader.preflight, run: '9002' } },
+    { preflight: { ...reader.preflight, state: 'cleaning' } },
+    { preflight: { ...reader.preflight, state: 'blocked', issue: 'membership' } },
+    { preflight: { ...reader.preflight, issue: 'execution' } },
+    { revision: 5 },
+    { state: 'changed' },
+    { pair: 'f'.repeat(64) },
+    { protectedGrading: undefined },
+  ])('holds paid review without the same released reader check ($#)', async (change) => {
+    const access = vi.fn(() => Promise.resolve(Response.json({ ...reader, ...change })));
+    vi.stubGlobal('fetch', withHistory(access, knownHistory));
+    const mounted = mountReact(pilotPanel, dom.container);
+    await settled();
+    expect(access).toHaveBeenCalledOnce();
+    expect(findByTestId(dom.container, 'prepare-step9-launch-btn')).toBeUndefined();
+    expect(dom.container.textContent).toMatch(/Measurement is on hold|Refresh before measuring/);
+    mounted.unmount();
+  });
+
+  it.each([false, true])('rechecks the exact release before paid confirmation (changed=%s)', async (changed) => {
+    const { card } = (await dataReview().json()) as PrepareActionResponse;
+    const prepared = prepareResponse({
+      ...card,
+      task_count: 7,
+      attempts: 2,
+      study_binding: { ...card.study_binding!, measurement_mode: 'pilot' },
+      cost_basis_note: '7 tasks × 2 attempts × 2 arms',
+    });
+    let checks = 0;
+    const broker = vi
+      .fn<(url: string, init: RequestInit) => Promise<Response>>()
+      .mockResolvedValueOnce(prepared)
+      .mockResolvedValueOnce(
+        Response.json({ run_id: '77701', job_key: DATA_PLAN.job_key, action_name: 'launch_eval_run' })
+      );
+    vi.stubGlobal(
+      'fetch',
+      withHistory((url, init) => {
+        if (!url.endsWith('/reader-access')) return broker(url, init);
+        checks++;
+        return Promise.resolve(
+          Response.json(
+            changed && checks > 1 ? { ...reader, preflight: { ...reader.preflight, state: 'cleaning' } } : reader
+          )
+        );
+      }, knownHistory)
+    );
+    const mounted = mountReact(pilotPanel, dom.container);
+    await settled();
+    const get = (id: string) => findByTestId(dom.container, id);
+    expect(get('prepare-step9-launch-btn'), dom.container.textContent).toBeDefined();
+    act(() => reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({}));
+    await settled();
+    expect(get('step9-confirm-card')?.textContent).toContain('Only the grader');
+    expect(dom.container.textContent).not.toContain('no access to either live data reader');
+    act(() => reactPropsOf(get('step9-ack-unknown-cost')!)?.onChange?.({ target: { checked: true } }));
+    act(() => reactPropsOf(get('step9-confirm-btn')!)?.onClick?.({}));
+    await settled();
+    expect(checks).toBeGreaterThanOrEqual(2);
+    expect(broker.mock.calls.map(([url]) => url)).toEqual(
+      changed ? ['/api/cc/actions/prepare'] : ['/api/cc/actions/prepare', '/api/cc/actions/confirm']
+    );
+    mounted.unmount();
   });
 
   it.each([true, false])(

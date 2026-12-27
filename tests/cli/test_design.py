@@ -230,6 +230,39 @@ def test_review_does_not_confirm_access_or_publish(monkeypatch):
     assert len(client.posts) == 1
 
 
+def test_protected_access_consent_covers_live_check_and_cleanup_only_after_review(monkeypatch):
+    client = Workspace()
+    client.study["arms_plan"] = {**PLAN, "arms": [{"name": "modeled-data", "reader_pair": client.digest}]}
+    for row in client.study["claims_matrix"]["rows"]:
+        row["protected_answer"] = {"question_id": row["task_slug"]}
+    with pytest.raises(CliError, match="grader"):
+        access(settings(approve=True, non_interactive=True), client)
+    original = client.get
+
+    def get(path):
+        result = original(path)
+        if path.endswith("/reader-access"):
+            result["protectedGrading"] = True
+        return result
+
+    client.get = get
+    preview = access(settings(approve=True, non_interactive=True), client)
+    assert "known-answer" in preview["action"] and "removes" in preview["action"]
+    assert "No model calls" in preview["action"] and "Compute charges" in preview["action"]
+    assert not client.posts
+    monkeypatch.setattr("builtins.input", lambda: "approve access")
+
+    def post(path, body):
+        client.posts.append((path, body))
+        return {**get(path), "state": "approved"}
+
+    client.post = post
+    assert "eval known-answer original" in access(settings(approve=True), client)["next"]
+    assert client.posts == [("/api/cc/studies/original/reader-access", {
+        "revision": 4, "pair": client.digest, "approve": True, "protectedGrading": True, "verifyBeforeLaunch": True,
+    })]
+
+
 @pytest.mark.parametrize("kept", [True, False])
 def test_reader_recovery_requires_a_new_unassigned_comparison(monkeypatch, kept, capsys):
     client = Workspace()

@@ -25,7 +25,7 @@ class ReaderIdentities(dict):
 def _binding(w, a, labels, arms):
     require(re.fullmatch(r"job-[1-9][0-9]{0,18}", a.run_id))
     run = policy.live_run(w, a.run_id[4:])
-    policy.live_harbor(run)
+    policy.live_task(run)
     job = w.jobs.get(job_id=run.job_id)
     params = policy.run_params(run)
     catalog = a.results_table.split(".")[0]
@@ -83,8 +83,8 @@ def _ready(w, req, started):
         state = policy.read(w, req.status, optional=True, limit=2048)
         if state:
             doc = policy.decode(state)
-            if doc["state"] not in ("preparing", "checking"):
-                raise ReaderError(doc.get("issue", "approval"))
+            if (not req.preflight or doc.get("run") == req.run) and doc["state"] not in ("preparing", "checking", "cleaning"):
+                raise ReaderError(doc.get("issue", "approval"), doc.get("side"))
         time.sleep(4)
     raise ReaderError("timeout")
 
@@ -106,17 +106,26 @@ def _clients(w, req, ticket):
     host = w.config.host.rstrip("/")
     clients, creds = [], {}
     for index, client_id in enumerate(ticket["readers"]):
-        secret = w.secrets_uc.get_secret(req.secret(index), include_value=True).effective_value
-        require(isinstance(secret, str) and secret.strip(), "reader")
-        client = WorkspaceClient(config=Config(host=host, client_id=client_id, client_secret=secret, auth_type="oauth-m2m",
-                                              scopes=list(policy.READER_SCOPES),
-                                              http_timeout_seconds=55, retry_timeout_seconds=1, http_adapter=SandboxTransport()))
-        me = client.current_user.me()
-        require(client.config.host.rstrip("/") == host and client.config.auth_type == "oauth-m2m"
-                and me.user_name == client_id and not me.roles and not client.config.group_id
-                and not any((g.display or "").lower() == "admins" for g in me.groups or []), "reader")
-        clients.append(client)
-        creds[policy.SIDES[index]] = (client_id, secret)
+        issue = "credential"
+        try:
+            secret = w.secrets_uc.get_secret(req.secret(index), include_value=True).effective_value
+            require(isinstance(secret, str) and secret.strip(), issue)
+            client = WorkspaceClient(config=Config(host=host, client_id=client_id, client_secret=secret, auth_type="oauth-m2m",
+                                                  scopes=list(policy.READER_SCOPES),
+                                                  http_timeout_seconds=55, retry_timeout_seconds=1, http_adapter=SandboxTransport()))
+            issue = "identity"
+            me = client.current_user.me()
+            require(client.config.host.rstrip("/") == host and client.config.auth_type == "oauth-m2m"
+                    and client.config.client_id == me.user_name == client_id and not me.roles and not client.config.group_id
+                    and not any((g.display or "").lower() == "admins" for g in me.groups or []), issue)
+        except Exception:
+            pass
+        else:
+            clients.append(client)
+            creds[policy.SIDES[index]] = (client_id, secret)
+            continue
+        # Do not attach the SDK exception, which may include sensitive details.
+        raise ReaderError(issue, policy.SIDES[index])
     return tuple(clients), creds
 
 
@@ -129,8 +138,6 @@ def _verify(w, req, params):
 @contextlib.contextmanager
 def acquire(w, a, study_labels, arms):
     """Acquire once for the comparison. The control and treatment never share an environment."""
-    from cap_harbor.reader_checks import ReaderCheckError, check_pair
-
     started = time.monotonic()
     print("CAP_READER_ACCESS_V1 preparing", flush=True)
     try:
@@ -140,20 +147,85 @@ def acquire(w, a, study_labels, arms):
     except Exception:
         raise ReaderError() from None
 
-    event = "approval"
+    def recheck():
+        require(_verify(w, req, params) == profile)
+        require(_binding(w, a, study_labels, arms) == (req, params, runner))
+
+    with _access(w, a, req, runner, profile, getattr(a, "protected_questions", None), started, recheck) as readers:
+        yield readers
+
+
+def preflight_binding(pilot, a):
+    from cap_harbor import pilot_receipt
+
+    require(pilot.questions and pilot_receipt._live(pilot.workspace, a, pilot.catalog, pilot.argv) == pilot.run)
+    req, profile, _, questions = policy.preflight_study(
+        pilot.workspace, pilot.spark, pilot.catalog, a.environment, a.job_run_id, a.study_pilot, a.suite,
+    )
+    require(questions == pilot.questions and req.preflight)
+    return req, profile
+
+
+def _wait_released(w, req):
+    # Publication is blocked until the controller has withdrawn the temporary rights.
+    deadline = time.monotonic() + 420
+    while time.monotonic() < deadline:
+        raw = policy.read(w, req.check_status, optional=True, limit=2048)
+        if raw:
+            status = policy.decode(raw)
+            require(status.get("run") == req.run and status.get("pair") == req.pair
+                    and status.get("lock") == req.lock and status.get("revision") == req.revision, "cleanup")
+            if status["state"] == "released":
+                req.checked(w, int(req.run))
+                require(policy.read(w, req.activation, optional=True) is None, "cleanup")
+                return
+            if status["state"] in ("attention", "blocked"):
+                raise ReaderError(status.get("issue", "cleanup"), status.get("side"))
+        time.sleep(5)
+    raise ReaderError("cleanup")
+
+
+def preflight(pilot, a):
+    """Use the ordinary controller, restrictions and cleanup inside the model-free grader Job."""
+    try:
+        started = time.monotonic()
+        req, profile = preflight_binding(pilot, a)
+
+        def recheck():
+            require(preflight_binding(pilot, a) == (req, profile))
+
+        with _access(pilot.workspace, a, req, a.eval_application_id, profile, pilot.questions, started, recheck):
+            pass  # Never dispatch a model or publish trial rows during a reader check.
+        _wait_released(pilot.workspace, req)
+        print("CAP_READER_ACCESS_V1 preflight_released", flush=True)
+        return
+    except ReaderError as error:
+        issue, side = error.issue, error.side
+    except Exception:
+        issue, side = "approval", None
+    raise ReaderError(issue, side) from None
+
+
+@contextlib.contextmanager
+def _access(w, a, req, runner, profile, questions, started, recheck):
+    from cap_harbor.reader_checks import ReaderCheckError, check_pair
+
+    event, side = "approval", None
     try:
         try:
             req.notice(w, "open")
             ticket = _ready(w, req, started)
             event = "reader"
             _check_ticket(ticket, profile, {runner, a.trial_client_id})
+            event = "identity"
             clients, creds = _clients(w, req, ticket)
             event = "access"
+            role = f"cap-study-model-{profile['workspace_id']}-{req.env}-{profile['model'].split('.')[-1]}"
             check_pair(clients, warehouse_id=profile["warehouse_id"], witnessed_keys=True,
+                       group=role,
                        tables=tuple(tuple(r["tables"]) for r in profile["readers"]),
                        protected=tuple(profile["protected"]), domains=tuple(r["domain"] for r in profile["readers"]))
             grading = None
-            questions = getattr(a, "protected_questions", None)
             require(bool(questions) == ("grading" in profile), "grader")
             if questions:
                 from pyspark.sql import SparkSession
@@ -163,13 +235,13 @@ def acquire(w, a, study_labels, arms):
                 event = "grader"
                 version = pin_reference(SparkSession.builder.getOrCreate(), profile, questions, w=w)
                 grading = profile, version
-            require(_verify(w, req, params) == profile and policy.decode(policy.read(w, req.activation)) == ticket)
-            require(_binding(w, a, study_labels, arms) == (req, params, runner))
+            recheck()
+            require(policy.decode(policy.read(w, req.activation)) == ticket)
             require(time.time() < ticket["expires"], "timeout")
             req.notice(w, "running", seconds=time.monotonic() - started)
         except (ReaderError, ReaderCheckError) as exc:
-            event = exc.issue
-            raise ReaderError(event) from None
+            event, side = exc.issue, getattr(exc, "side", None)
+            raise ReaderError(event, side) from None
         except Exception:
             raise ReaderError(event) from None
         print(f"CAP_READER_ACCESS_V1 verified seconds={int(time.monotonic() - started)}", flush=True)
@@ -196,7 +268,7 @@ def acquire(w, a, study_labels, arms):
             raise ReaderError(event) from None
     finally:
         try:
-            req.notice(w, event)
+            req.notice(w, event, **({"side": side} if side is not None else {}))
             print("CAP_READER_ACCESS_V1 cleanup_requested", flush=True)
         except Exception:
             # Recovery rechecks the live Job and deadline. A missing delivery

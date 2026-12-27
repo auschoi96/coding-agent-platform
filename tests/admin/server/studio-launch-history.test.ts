@@ -21,6 +21,8 @@ import { EXPLICIT_COMPONENTS, type LaunchEvalRunInput } from '@app/shared/action
 import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
 import { studioLaunchHistory, type StudioLaunchRecord } from '@app/shared/studio-launch-history';
 import type { StudyArmsPlan } from '@app/shared/study-types';
+import { pilotJobParameter } from '@app/shared/study-calibration';
+import { protectedMatrix } from './protected-reader-fixture';
 
 const env = {
   catalog: 'demo',
@@ -1052,6 +1054,51 @@ describe('Paired data readers in verified Studio launch history', () => {
     const drift = await read();
     expect(drift.status).toBe(503);
     noReads(drift);
+  });
+
+  it('checks protected disclosures, preserves legacy checks and verifies the exact predecessor of a retry', async () => {
+    const { row, common } = fixture(true, { attempts: 2 });
+    const matrix = protectedMatrix(suite, 'correctness');
+    const digest = computeStudyLockDigest({
+      ...sealed,
+      value_card_digest: common.value_card_digest,
+      claims_matrix: matrix,
+      arms_plan: JSON.parse(row[15]) as StudyArmsPlan,
+    });
+    row[13] = JSON.stringify(matrix);
+    row[16] = digest;
+    const check = {
+      ...identity,
+      suite,
+      job_key: 'cap_known_answer' as const,
+      study_lock_digest: digest,
+      value_card_digest: common.value_card_digest,
+    };
+    function known(run: string, start: string, readerCheck?: { pair: string; retryAfter?: string }) {
+      const item = launch('known_answer', 'succeeded', run);
+      item.params.study_pilot = pilotJobParameter(id, 2, common.value_card_digest, digest, matrix.sealed_suite_digest!);
+      for (const audit of item.rows) {
+        audit[1] = start;
+        audit[4] = computeKnownAnswerParamsSha256(check, readerCheck);
+        audit[5] = buildKnownAnswerParamsSummary(check, readerCheck?.pair).summary;
+      }
+      return item;
+    }
+    const read = (item: ReturnType<typeof launch>, other?: ReturnType<typeof launch>) =>
+      request(item, { specs: [row], other });
+    expect((await read(known('98', '120'))).status).toBe(200);
+    const first = known('98', '120', { pair });
+    const retry = known('99', '121', { pair, retryAfter: '98' });
+    expect((await read(first)).status).toBe(200);
+    const history = await read(first, retry);
+    expect(history.body).toHaveProperty('launches', [{ kind: 'known_answer', status: 'succeeded', runId: '99' }]);
+    expect(JSON.stringify(history.body)).not.toContain(pair);
+    expect((await read(retry)).status).toBe(503);
+    for (const remove of ['verify_before_launch=true', pin, pin + ' verify_before_launch=true']) {
+      const item = known('99', '123', { pair });
+      for (const audit of item.rows) audit[5] = audit[5].replace(' ' + remove, '');
+      expect((await read(item)).status).toBe(503);
+    }
   });
 
   it('matches a pending reservation to its refusal without publishing the pair or looking up a run', async () => {

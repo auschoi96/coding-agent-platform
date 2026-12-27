@@ -4,6 +4,14 @@ import re
 import sys
 import time
 
+from .design import (
+    _readers,
+    can_retry_reader_check,
+    protected_study,
+    reader_check_released,
+    reader_message,
+    reader_status,
+)
 from .errors import CliError, safe_text
 from .intake import check_text
 from .transport import Client, HttpError
@@ -597,6 +605,15 @@ def status(args, client: Client, *, verified: set | None = None) -> dict:
         "launches": launches,
         "results": publication,
     }
+    if sealed and can_edit and protected_study(raw):
+        # A denied or stale access review must not hide an earlier readout or
+        # let a successful grader report alone authorize a paid first readout.
+        snapshot["readers"] = {"state": "unavailable"}
+        if isinstance(owner, str) and owner.lower() == client.user:
+            try:
+                snapshot["readers"] = reader_status(_readers(client, raw), raw)
+            except CliError:
+                pass
     snapshot["waitingFor"], snapshot["nextAction"] = _next(snapshot)
     if (
         experience and study["status"] == "card_locked" and operations
@@ -631,14 +648,58 @@ def status(args, client: Client, *, verified: set | None = None) -> dict:
     return snapshot
 
 
+def _reader_next(snapshot, launches):
+    sid = snapshot["studyId"]
+    access = snapshot["readers"]
+    state = access["state"]
+    check = access.get("preflight") or {}
+    if state == "attention" or check.get("state") == "attention" or "cleanup" in (access.get("issue"), check.get("issue")):
+        return None, "Cleanup is unverified. Ask an administrator to check temporary access before any further launch."
+    if state == "cleaning" or check.get("state") == "cleaning":
+        return "cleanup", f"Wait for confirmed cleanup with eval watch {sid}. Keep measurement on hold."
+    if state == "blocked":
+        return None, f"Reader setup blocked the measurement. Review eval access {sid} with an admin before a new study."
+    if any(row["kind"] == "measurement" for row in launches) or snapshot["results"]["state"] != "pending":
+        return None
+    if snapshot["launches"] is None or any(row["status"] in {"pending", "running", "partial", "unknown"} for row in launches):
+        return None
+    if state == "available":
+        return None, f"Review temporary reader and grader access with eval access {sid} --approve."
+    if state != "approved" or access.get("issue"):
+        return None, f"Check the locked study’s reader approval with eval access {sid}. Measurement is on hold."
+    known = next((row for row in launches if row["kind"] == "known_answer"), None)
+    if not launches and not check:
+        return None, f"Review the model-free access and grader check with eval known-answer {sid} --preview."
+    if len(launches) == 1 and known:
+        if can_retry_reader_check(access, known):
+            return None, (
+                "The known-answer run failed and cleanup is confirmed. Resolve the issue, then review and "
+                f"confirm a new eval known-answer {sid} on this locked study. No measurement was launched."
+            )
+        if known["status"] == "succeeded" and reader_check_released(access, known["runId"]):
+            return None
+    return None, f"Verify the reader check and cleanup for the exact known-answer run with eval access {sid}. Measurement is on hold."
+
+
 def _next(snapshot: dict) -> tuple[str | None, str]:
     sid = snapshot["studyId"]
     operations = snapshot["operations"] or []
     launches = snapshot["launches"] or []
+    if snapshot.get("readers"):
+        action = _reader_next(snapshot, launches)
+        if action:
+            return action
     if any(row["status"] == "running" for row in operations + launches):
         return (
             "activity",
             "Check progress with eval watch. Stopping the watch leaves work running.",
+        )
+    if snapshot.get("measurementMode") == "pilot" and any(
+        row["kind"] == "measurement" and row["status"] == "failed" for row in launches
+    ) and (snapshot.get("results") or {}).get("state") == "pending":
+        return None, (
+            "The first readout failed before scores were published. Review the stopped measurement and any "
+            f"temporary access cleanup. After resolving the cause, use eval reuse {sid} --as NEW_ID for a fresh study."
         )
     if any(row["status"] in {"partial", "unknown", "failed"} for row in launches):
         return (
@@ -832,6 +893,10 @@ def render_status(result: dict) -> str:
         lines.append("Launch history unavailable.")
     for row in result["launches"] or []:
         lines.extend(_render_launch(row))
+    if readers := result.get("readers"):
+        lines.append(f"Reader access · {readers['state']}")
+        if message := reader_message(readers):
+            lines.append(message)
     if result["results"]:
         lines.append(
             f"Study results {result['results']['state']} · {result['results']['summary']}"

@@ -3,6 +3,15 @@
 import math
 import re
 
+from .design import (
+    READER_CHECK_NOTICE,
+    _readers,
+    can_retry_reader_check,
+    protected_study,
+    reader_check_released,
+    reader_message,
+    reader_status,
+)
 from .errors import CliError
 from .review import checked_study, review, render_decision, study_id, text_field
 
@@ -64,6 +73,24 @@ def _check_history(client, root, study, preview, suite_digest=None):
     kind = preview["kind"]
     prior = _history(client, root, study)
     pilot = (study.get("claims_matrix") or {}).get("measurement_mode") == "pilot"
+    if protected_study(study):
+        _require(pilot and kind in ("measurement", "known_answer"))
+        access = reader_status(_readers(client, study), study)
+        known = prior[0] if len(prior) == 1 and prior[0].get("kind") == "known_answer" else {}
+        if kind == "known_answer" and can_retry_reader_check(access, known):
+            # Pin the failed run across the review. A different failure needs
+            # its own decision even when both cleanups have completed.
+            return [("known_answer", known["runId"])]
+        if (
+            access["state"] != "approved" or access.get("issue")
+            or kind == "known_answer" and (prior or access.get("preflight"))
+            or kind == "measurement" and not reader_check_released(access, known.get("runId"))
+        ):
+            diagnosis = reader_message(access)
+            raise CliError(
+                (diagnosis + " " if diagnosis else "")
+                + f"Check eval status {study['study_id']} for reader approval, the matching check and cleanup."
+            )
     if pilot and kind == "measurement":
         if (
             not suite_digest or len(prior) != 1 or prior[0].get("kind") != "known_answer"
@@ -130,13 +157,13 @@ def _check_history(client, root, study, preview, suite_digest=None):
     return [(r["kind"], r["runId"]) for r in prior]
 
 
-def _observed_run(client, root, study, kind):
+def _observed_run(client, root, study, kind, history):
     # Observing a same-revision launch does not prove which client caused it.
     try:
         rows = [r for r in _history(client, root, study) if r["kind"] == kind]
         if len(rows) == 1 and rows[0]["status"] in ("succeeded", "running", "failed"):
             run = rows[0].get("runId")
-            if isinstance(run, str) and re.fullmatch(r"[1-9][0-9]{0,17}", run):
+            if (kind, run) not in history and isinstance(run, str) and re.fullmatch(r"[1-9][0-9]{0,17}", run):
                 return {
                     "state": "observed",
                     "kind": kind,
@@ -245,6 +272,13 @@ def _card(prepared, client, study, request, kind):
         and bool(card.get("calibration_mode")) == (kind == "calibration")
     )
     fields = text_field(card.get("params_summary")).split(" ")
+    if protected_study(study):
+        pair = study["arms_plan"]["arms"][0]["reader_pair"]
+        _require([f for f in fields if f.startswith("isolated_readers=")] == ["isolated_readers=" + pair])
+        if kind == "known_answer":
+            _require([f for f in fields if f.startswith("verify_before_launch=")] == ["verify_before_launch=true"])
+        else:
+            _require(params["arms"] == study["arms_plan"]["arms"])
     for key, source in (
         ("effort", "reasoning_effort"),
         ("model", "model"),
@@ -289,8 +323,14 @@ def _review_details(study, preview, card):
         "expires": text_field(card["expires_at"]),
         "audit": text_field(card["audit_notice"]),
     }
+    if protected_study(study):
+        details["configuration"] = " ".join(
+            field for field in details["configuration"].split() if not field.startswith("isolated_readers=")
+        )
     if known:
         details["compute"] = "Deterministic checks use compute. No model calls."
+        if protected_study(study):
+            details["readerCheck"] = READER_CHECK_NOTICE
     elif details["cases"]:
         details["plannedTrials"] = (
             details["cases"] * card["attempts"] * len(details["setups"])
@@ -431,7 +471,7 @@ def launch(args, client):
     except CliError as exc:
         if getattr(exc, "status", None) in (400, 401, 403, 409, 422, 429):
             raise
-        return _observed_run(client, root, study, kind)
+        return _observed_run(client, root, study, kind, history)
     if (
         result.get("partial_launch")
         or result.get("action_name") != card["action_name"]
@@ -439,7 +479,7 @@ def launch(args, client):
         or not isinstance(result.get("run_id"), str)
         or not re.fullmatch(r"[1-9][0-9]{0,17}", result["run_id"])
     ):
-        return _observed_run(client, root, study, kind)
+        return _observed_run(client, root, study, kind, history)
     return {
         "state": "submitted",
         "studyId": study["study_id"],

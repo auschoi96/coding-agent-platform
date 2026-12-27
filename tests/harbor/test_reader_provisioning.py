@@ -30,6 +30,8 @@ class Workspace:
     def __init__(self):
         self.api_client = self
         self.warehouses = sql.WarehousesAPI(self)
+        self.ai_gateway = catalog.AiGatewayAPI(self)
+        self.model_owner = CI
         self.groups = iam.GroupsAPI(self)
         self.now = 100
         self.group_acl = [{"group_name": MODEL_ROLE["name"], "all_permissions": [{"permission_level": "CAN_USE"}]}]
@@ -49,6 +51,7 @@ class Workspace:
         self.killed = False
         self.levels, self.inherited = {}, {}
         self.direct, self.effective = set(), set()
+        self.model_acl_reads = 0
         self.credentials, self.secrets = {("101", "preexisting")}, {}
         self.events, self.journal = [], []
         self.lose_reply = None
@@ -115,6 +118,8 @@ class Workspace:
             return {}
         if path == f"/api/2.0/sql/warehouses/{WAREHOUSE}" and method == "GET":
             return {"name": "cap-evals", "id": WAREHOUSE}
+        if path == UC + "model-services/kit.cap_gateway.coding_astra" and method == "GET":
+            return {"name": "model-services/kit.cap_gateway.coding_astra", "effective_owner": self.model_owner}
         if path == f"/api/2.0/permissions/warehouses/{WAREHOUSE}":
             if method == "PATCH":
                 change, = body["access_control_list"]
@@ -160,9 +165,16 @@ class Workspace:
         if path.startswith((UC + "permissions/", UC + "effective-permissions/")):
             endpoint, target = path.removeprefix(UC).split("/", 1)
             if method == "GET":
-                app = query["principal"]
                 effective = endpoint == "effective-permissions"
                 rows = self.direct | self.effective if effective else self.direct
+                if not query:
+                    assert target == MODEL and effective
+                    self.model_acl_reads += 1
+                    return {"privilege_assignments": [
+                        {"principal": who, "privileges": [{"privilege": p}]}
+                        for who, key, p in rows | {(MODEL_ROLE["name"], MODEL, "EXECUTE"), (EVAL, MODEL, "EXECUTE")}
+                        if key == MODEL]}
+                app = query["principal"]
                 values = [{"privilege": p} if effective else p for who, key, p in rows if (who, key) == (app, target)]
                 if not self.killed and target == MODEL:
                     if app in (MODEL_ROLE["name"], EVAL):
@@ -357,7 +369,7 @@ def test_waits_for_workspace_assignment_then_both_readers_before_issuance(w, mon
     original = grants.WorkspaceAccess._credential
 
     def checked(access, index, item):
-        assert w.now == 148 and w.model_members == {"101", "102"}
+        assert w.now == 121 and w.model_members == {"101", "102"}
         original(access, index, item)
 
     monkeypatch.setattr(grants.WorkspaceAccess, "_credential", checked)
@@ -368,11 +380,11 @@ def test_waits_for_workspace_assignment_then_both_readers_before_issuance(w, mon
     assert sum(method == "PATCH" and path.endswith("/Groups/600") for method, path in w.events) == 4
 
 
-@pytest.mark.parametrize("late", ["assignment_at", "assigned_at", "account_at", "workspace_at", "effective_at"])
+@pytest.mark.parametrize("late", ["assignment_at", "assigned_at", "account_at", "workspace_at"])
 def test_propagation_fails_closed_at_lease_expiry(w, late):
     w.lease["expires"] = 117
     setattr(w, late, 118)
-    with pytest.raises(ReaderError, match="model"):
+    with pytest.raises(ReaderError, match="model" if late in {"assignment_at", "assigned_at"} else "membership"):
         w.access().provision(w.profile)
     assert w.now == 117 and not any("/credentials/" in path for _, path in w.events)
     if late in {"assignment_at", "assigned_at"}:
@@ -387,23 +399,134 @@ def test_propagation_fails_closed_at_lease_expiry(w, late):
 
 
 def test_no_independent_wait_per_reader_or_late_success(w):
-    w.effective_at = w.now + grants._PROPAGATION_SECONDS
-    with pytest.raises(ReaderError, match="model"):
+    w.workspace_at = w.now + grants._PROPAGATION_SECONDS
+    with pytest.raises(ReaderError, match="membership"):
         w.access().provision(w.profile)
-    assert w.now == w.effective_at and not w.secrets
+    assert w.now == w.workspace_at and not w.secrets
     w.access().release()
     assert not w.model_members
+
+
+@pytest.mark.parametrize("empty", [{LEFT}, {RIGHT}, {LEFT, RIGHT}])
+def test_filtered_effective_can_omit_group_execute_after_both_scim_views_agree(w, monkeypatch, empty):
+    original = w.do
+    checked = []
+
+    def omitted(method, path, **kwargs):
+        reply = original(method, path, **kwargs)
+        if path.endswith("effective-permissions/" + MODEL) and kwargs["query"].get("principal") in empty:
+            if w.model_members == {"101", "102"}:
+                checked.append(kwargs["query"]["principal"])
+            return {}
+        return reply
+
+    monkeypatch.setattr(w, "do", omitted)
+    w.access().provision(w.profile)
+    assert set(checked) == empty and w.now == 100 and len(w.secrets) == 2
+    assert w.model_acl_reads == 2
+    w.access().release()
+    assert not w.model_members and not w.secrets and not w.direct
+
+
+def test_missing_workspace_membership_identifies_only_the_missing_side(w):
+    w.workspace_group["members"] = []
+    original = w.do
+
+    def partial(method, path, **kwargs):
+        reply = original(method, path, **kwargs)
+        if path.endswith("/preview/scim/v2/Groups/600") and "101" in w.model_members:
+            reply["members"] = [{"value": "101"}]
+        return reply
+
+    w.do = partial
+    with pytest.raises(ReaderError, match="membership") as exc:
+        w.access().provision(w.profile)
+    assert exc.value.side == "modeled-data" and not w.secrets
+    w.access().release()
+    assert not w.model_members
+
+
+@pytest.mark.parametrize("principal,side", [("Original Readers", "current"), ("account users", None)])
+@pytest.mark.parametrize("privilege", ["EXECUTE", "ALL_PRIVILEGES", "MANAGE"])
+def test_other_group_rights_not_expanded_by_the_reader_filter_block_access(w, principal, side, privilege):
+    w.sp["101"]["groups"] = [{"display": "Original Readers", "value": "911"}]
+    w.effective.add((principal, MODEL, privilege))
+    with pytest.raises(ReaderError, match="execution") as exc:
+        w.access().provision(w.profile)
+    assert exc.value.side == side and not w.events
+
+
+@pytest.mark.parametrize("owner", [RIGHT, "Original Readers", MODEL_ROLE["name"]])
+def test_model_ownership_drift_since_registration_blocks_grants(w, owner):
+    w.sp["101"]["groups"] = [{"display": "Original Readers", "value": "911"}]
+    w.model_owner = owner
+    with pytest.raises(ReaderError, match="execution|model"):
+        w.access().provision(w.profile)
+    assert not w.events
+
+
+@pytest.mark.parametrize("fault", ["missing", "partial", "inherited", "duplicate"])
+def test_incomplete_or_ambiguous_model_acl_blocks_before_grants(w, monkeypatch, fault):
+    original = w.do
+
+    def malformed(method, path, **kwargs):
+        reply = original(method, path, **kwargs)
+        if path.endswith("/" + MODEL) and not kwargs["query"]:
+            if fault == "missing":
+                return {}
+            if fault == "partial":
+                reply["next_page_token"] = "more"
+            if fault == "inherited":
+                for row in reply["privilege_assignments"]:
+                    row["privileges"][0].update(inherited_from_type="SCHEMA")
+        if fault == "duplicate" and path.endswith("/" + MODEL) and kwargs["query"].get("principal") == MODEL_ROLE["name"]:
+            reply["privilege_assignments"] *= 2
+        return reply
+
+    monkeypatch.setattr(w, "do", malformed)
+    with pytest.raises(ReaderError):
+        w.access().provision(w.profile)
+    assert not w.events
+
+
+@pytest.mark.parametrize("change", ["different_group", "parent", "direct", "elevated"])
+def test_no_alternate_source_after_membership_even_if_reader_filter_is_empty(w, monkeypatch, change):
+    original = w.do
+
+    def drift(method, path, **kwargs):
+        reply = original(method, path, **kwargs)
+        if w.model_members == {"101", "102"} and path.endswith("/" + MODEL) and kwargs["query"].get("principal") == RIGHT:
+            row, = reply["privilege_assignments"]
+            if "effective-permissions" in path:
+                if change == "different_group":
+                    row["principal"] = "Other Readers"
+                elif change == "parent":
+                    row["privileges"][0].update(inherited_from_type="SCHEMA", inherited_from_name="kit.cap_gateway")
+                else:
+                    return {}
+            elif change in ("direct", "elevated"):
+                row["privileges"] = ["EXECUTE" if change == "direct" else "MANAGE"]
+        return reply
+
+    monkeypatch.setattr(w, "do", drift)
+    with pytest.raises(ReaderError, match="execution") as exc:
+        w.access().provision(w.profile)
+    assert exc.value.side == "modeled-data" and not w.secrets
+    w.access().release()
+    assert not w.model_members and not w.direct
 
 
 @pytest.mark.parametrize("change,issue", [
     (lambda w: setattr(w, "killed", True), "model"),
     (lambda w: w.group_acl.clear(), "warehouse"),
     (lambda w: w.assignment.update(permissions=["ADMIN"]), "model"),
-    (lambda w: w.direct.add((RIGHT, MODEL, "EXECUTE")), "model"),
-    (lambda w: w.effective.add((RIGHT, MODEL, "MANAGE")), "model"),
+    (lambda w: w.sp["102"].update(groups=[{"display": "Other Readers"}]), "identity"),
+    (lambda w: w.sp["101"].update(applicationId=RIGHT), "identity"),
+    (lambda w: w.direct.add((RIGHT, MODEL, "EXECUTE")), "execution"),
+    (lambda w: w.effective.add((RIGHT, MODEL, "MANAGE")), "execution"),
 ])
 def test_drift_during_propagation_never_issues_either_credential(w, monkeypatch, change, issue):
-    w.effective_at = 103
+    w.workspace_at = 103
 
     def drift(seconds):
         w.now += seconds
@@ -539,7 +662,7 @@ def test_incomplete_or_late_proof_cannot_clear_the_journal(w, monkeypatch, fault
 def test_cancelled_before_propagation_does_not_trust_first_empty_read(w, monkeypatch):
     w.workspace_at = w.effective_at = 9999
     w.lease["expires"] = 105
-    with pytest.raises(ReaderError, match="model"):
+    with pytest.raises(ReaderError, match="membership"):
         w.access().provision(w.profile)
     assert all(i["model_unconfirmed"] for i in w.lease["items"])
     original = grants.time.sleep
@@ -581,15 +704,22 @@ def test_legacy_owned_warehouse_removal_survives_restart(w):
     assert w.levels == {RIGHT: "CAN_USE"} and w.group_acl
 
 
-def test_rejected_credential_can_be_rolled_back_without_stranding_membership(w, monkeypatch):
+@pytest.mark.parametrize("reader,side", [("101", "current"), ("102", "modeled-data")])
+def test_rejected_credential_can_be_rolled_back_without_stranding_membership(w, monkeypatch, reader, side):
+    original = w.service_principal_secrets_proxy.create
+
     def denied(**kwargs):
-        raise PermissionDenied(PRIVATE)
+        if kwargs["service_principal_id"] == reader:
+            raise PermissionDenied(PRIVATE)
+        return original(**kwargs)
 
     monkeypatch.setattr(w.service_principal_secrets_proxy, "create", denied)
-    with pytest.raises(ReaderError, match="reader"):
+    with pytest.raises(ReaderError, match="credential") as exc:
         w.access().provision(w.profile)
+    assert exc.value.side == side and exc.value.__context__ is None
     w.access().release()
-    assert not w.direct and not w.levels and not w.secrets and not any(item["pending"] for item in w.lease["items"])
+    assert not w.direct and not w.levels and not w.secrets and not w.model_members
+    assert w.credentials == {("101", "preexisting")} and not any(item["pending"] for item in w.lease["items"])
 
 
 def test_successful_grant_with_lost_readback_is_recovered_from_journal(w, monkeypatch):

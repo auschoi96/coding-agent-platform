@@ -18,8 +18,60 @@ import { readerModelPolicyNotice, readerRequestCommand, type ReaderReview } from
 import type { StudySpecRevision, StudyDesign, StudyArmsPlan, StudyArmDraft } from './study-types';
 
 export type DiscoveryState = 'checked' | 'unavailable' | 'partial';
+type ReaderCheck = Omit<NonNullable<ReaderReview['preflight']>, 'run'>;
+type ReaderInventory = Pick<ReaderReview, 'state' | 'issue' | 'minutes' | 'seconds' | 'modelPolicy'> & {
+  preflight?: ReaderCheck;
+};
+
+// The Job ID is needed by the launch controls only. Never pass the profile,
+// identifiers, private probe details or free-form errors to the assistant.
+export function readerInventory(review: ReaderInventory): ReaderInventory {
+  const { state, issue, minutes, seconds, modelPolicy, preflight } = review;
+  const result: ReaderInventory = { state, issue, minutes, seconds, modelPolicy };
+  if (preflight) {
+    const { state, seconds, issue, side } = preflight;
+    result.preflight = { state, seconds, issue, side };
+  }
+  return result;
+}
+
+export const readerDiagnosis = {
+  reader: 'A reader identity could not be verified.',
+  membership:
+    'Model group membership was not verified. Allow time for account and workspace changes to reach the SQL engine. Check the controller’s group manager role.',
+  execution:
+    'The execution check failed. Check the SQL engine, warehouse access and effective EXECUTE on the selected model.',
+  credential: 'Check the controller’s permission to manage short-lived reader credentials.',
+  identity: 'The active identity could not be verified. Check the assigned reader and its workspace access.',
+  warehouse: 'Check that the dedicated reader group has CAN_USE on the evaluation warehouse.',
+  model:
+    'Ask an admin to verify the dedicated model group in this workspace, its execution permission and the kill switch. Use setup --study with this study ID to check the assignment.',
+  tools: 'The required read-only Ontology tools could not be verified.',
+  isolation: 'Studio could not verify that each reader sees only its assigned data.',
+  access: 'The required data access could not be verified.',
+  grader: 'Studio could not verify the protected reference. Check its version, approved table and question IDs.',
+  approval: 'The approval is missing or no longer valid for this study.',
+  cleanup: 'Removal of temporary access has not been verified.',
+  timeout: 'The time limit was reached. Verify cleanup before continuing.',
+  handoff: 'Studio could not confirm the access handoff. Check its status before retrying.',
+} satisfies Record<NonNullable<ReaderReview['issue']>, string>;
+
+export function readerCheckMessage(check: ReaderCheck) {
+  const status = {
+    preparing: 'Preparing temporary reader and grader access for the known-answer check.',
+    checking: 'Checking both readers, isolation and grader access.',
+    running: 'The live access check is running.',
+    cleaning: 'Removing temporary access from the known-answer check. Wait for confirmed cleanup.',
+    released: 'Temporary access for the known-answer check was released.',
+    blocked: 'The reader check failed.',
+    attention: 'Cleanup needs administrator attention. Keep all launches on hold.',
+  }[check.state];
+  const side = check.side === 'current' ? 'Current data.' : check.side === 'modeled-data' ? 'Modeled data.' : '';
+  return [status, side, check.issue && readerDiagnosis[check.issue]].filter(Boolean).join(' ');
+}
+
 export interface StudioInventory {
-  readers?: Pick<ReaderReview, 'state' | 'issue' | 'minutes' | 'seconds' | 'modelPolicy'>;
+  readers?: ReaderInventory;
   registry?: {
     state: DiscoveryState;
     matches: Array<{ name: string; tag: string; digest: string; accelerated: boolean }>;
@@ -196,6 +248,7 @@ export function assessStudioReadiness(
   inventory: StudioInventory = unavailableStudioInventory()
 ): StudioReadiness {
   const execution = studioExecution(study);
+  if (inventory.readers) inventory = { ...inventory, readers: readerInventory(inventory.readers) };
   const rows = study.claims_matrix?.rows ?? [];
   const taskCount = rows.length;
   const attempts = study.value_card?.planned_attempts ?? study.arms_plan?.attempts ?? null;
@@ -207,6 +260,26 @@ export function assessStudioReadiness(
   const total = attempts && setups && taskCount ? taskCount * attempts * setups : null;
   const blocker = offlineBlocker(study);
   const reasons: string[] = [];
+  const readers = execution.kind === 'data' ? inventory.readers : undefined;
+  const check = readers?.preflight;
+  const readerProblem =
+    readers?.state === 'attention' ||
+    check?.state === 'attention' ||
+    readers?.issue === 'cleanup' ||
+    check?.issue === 'cleanup'
+      ? 'Cleanup is unverified. Ask an administrator to check temporary access before any further launch.'
+      : readers?.state === 'blocked' || readers?.issue
+        ? (readers.issue && readerDiagnosis[readers.issue]) ||
+          'Reader setup blocked the measurement. Review access before a new study.'
+        : readers?.state === 'cleaning'
+          ? 'Wait for temporary reader access to be removed.'
+          : check && (check.state !== 'released' || check.issue)
+            ? readerCheckMessage(check) +
+              (check.state === 'blocked'
+                ? ' Resolve the issue. Only after eval status confirms a failed run and cleanup, review and confirm eval known-answer again on the locked study.'
+                : ' Measurement is on hold.')
+            : undefined;
+  if (readerProblem) reasons.push(readerProblem);
   if (blocker && !readersAssigned) reasons.push(blocker);
   if (readersAssigned && inventory.readers?.state === 'available' && !protectedQuestions(study.claims_matrix))
     reasons.push('Reader assignment found. Review the benchmark and access before measurement.');
@@ -270,6 +343,13 @@ export function assessStudioReadiness(
     reasons.push('The installed benchmark still needs verification.');
   function describeNextAction() {
     if (execution.kind === 'data') {
+      if (readerProblem) return readerProblem;
+      if (readers?.state === 'approved' && (check || protectedQuestions(study.claims_matrix)))
+        return check
+          ? 'Reader access was released. Verify the matching known-answer result and grader receipt in eval status before reviewing measurement costs.'
+          : 'Review the model-free known-answer check. It verifies live reader and grader access and removes added access before testing controls. Measurement requires separate confirmation.';
+      if (readers?.state === 'available' && protectedQuestions(study.claims_matrix))
+        return 'Review the readers, grader and expiry. Approve temporary access for the known-answer check and one measurement. Confirm each launch separately.';
       if (inventory.readers?.state === 'available')
         return 'Review the two assigned readers. Confirm the benchmark and scoring rules, then approve temporary access separately.';
       if (inventory.readers?.state === 'approved')

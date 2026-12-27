@@ -131,6 +131,13 @@ The [operator registration guide](studio-readers.md#prepare-an-existing-pair-fro
 explains who may submit it through `--register-readers`. Keep identities and protected reference names
 out of the conversation. Confirm the benchmark separately before approving temporary access.
 
+For protected questions, use `eval access STUDY_ID --approve` after sealing, then review
+`eval known-answer STUDY_ID`. The same model-free Job checks the two readers and the private grader
+and verifies cleanup before testing controls. Job, warehouse and Sandbox compute may be billed.
+If access fails, use `eval status STUDY_ID` to review the affected side and cleanup. After correction,
+confirm the check again only when Studio offers a retry. Keep the same cases. A paid measurement
+needs its own confirmation after both access and controls pass.
+
 To repeat an existing study with a new ID, use `eval reuse ORIGINAL --as NEW`, review the draft and lock its criteria. An exact, already installed benchmark can go straight to sealing. Prior launches and approvals stay with the original.
 
 ```bash

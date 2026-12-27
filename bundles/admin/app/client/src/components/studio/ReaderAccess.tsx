@@ -1,22 +1,28 @@
-import { useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
+import { type ReactNode, useContext, useEffect, useLayoutEffect, useMemo, useReducer, useRef, useState } from 'react';
 import { Button } from '@databricks/appkit-ui/react';
 import { escapeInvisibleChars } from '@/lib/assistant';
 import { AUTH_FAILURE_EVENT, KitContext } from '@/lib/kit';
 import { installedStudyTasks } from '@/lib/studio-operations';
 import { setupSuiteUrl } from '@/lib/studio-setup';
+import { useStudySubmission } from '@/lib/study-submission';
 import { useStudioVisibility } from '@/lib/studio-visibility';
 import { validateStep7ArmsPlanClient } from '@/lib/studies';
 import type { BenchmarkSuitesResponse } from '../../../../shared/benchmark-types';
 import { studioArmPinError } from '../../../../shared/studio-arm-pins';
-import { studioLaunchHistory } from '../../../../shared/studio-launch-history';
+import { studioLaunchHistory, type StudioLaunchRecord } from '../../../../shared/studio-launch-history';
 import {
   READER_PERMISSIONS,
   readerModelPolicyNotice,
   readerRequestCommand,
   type ReaderReview,
 } from '../../../../shared/studio-readers';
-import { studioSetupError } from '../../../../shared/studio-readiness';
-import { canonicalJsonStringify, type StudyArmsPlan, type StudySpecRevision } from '../../../../shared/study-types';
+import { readerCheckMessage, readerDiagnosis, studioSetupError } from '../../../../shared/studio-readiness';
+import {
+  canonicalJsonStringify,
+  protectedQuestions,
+  type StudyArmsPlan,
+  type StudySpecRevision,
+} from '../../../../shared/study-types';
 
 interface Props {
   study: StudySpecRevision;
@@ -44,21 +50,6 @@ const status = {
   attention: 'Cleanup is incomplete. Ask an admin to check remaining grants and reader accounts now.',
   blocked: 'Reader access is blocked. Check with an admin before trying another measurement.',
 } satisfies Record<ReaderReview['state'], string>;
-
-const diagnosis = {
-  reader: 'A reader identity could not be verified.',
-  warehouse: 'Check that the dedicated reader group has CAN_USE on the evaluation warehouse.',
-  model:
-    'Ask an admin to verify the dedicated model group in this workspace, its execution permission and the kill switch. Use setup --study with this study ID to check the assignment.',
-  tools: 'The required read-only Ontology tools could not be verified.',
-  isolation: 'Studio could not verify that each reader sees only its assigned data.',
-  access: 'The required data access could not be verified.',
-  grader: 'Studio could not verify the protected reference. Check its version, approved table and question IDs.',
-  approval: 'The approval is missing or no longer valid for this measurement.',
-  cleanup: 'Removal of temporary access has not been verified.',
-  timeout: 'The time limit was reached. Verify cleanup before continuing.',
-  handoff: 'Studio could not confirm the handoff to the measurement. Check its status before retrying.',
-} satisfies Record<NonNullable<ReaderReview['issue']>, string>;
 
 const permissions = {
   warehouse: 'warehouse use',
@@ -103,6 +94,7 @@ function hasProfile(review: ReaderReview): review is Profile {
 function matchesSeal(review: Profile, study: StudySpecRevision) {
   return Boolean(
     study.study_lock_digest &&
+      review.protectedGrading === (protectedQuestions(study.claims_matrix) ? true : undefined) &&
       study.claims_matrix?.suite_name === review.suite &&
       canonicalJsonStringify(study.arms_plan) === canonicalJsonStringify(review.plan)
   );
@@ -177,7 +169,7 @@ function Scope({ profile }: { profile: Profile }) {
             <p>
               {side.objects} approved {side.objects === 1 ? 'object' : 'objects'}
             </p>
-            {side.mode === 'temporary' && <p>Joins its approved data group for this measurement.</p>}
+            {side.mode === 'temporary' && <p>Joins its approved data group during each approved use.</p>}
           </div>
         ))}
       </div>
@@ -204,7 +196,7 @@ function Scope({ profile }: { profile: Profile }) {
         {profile.protectedGrading && (
           <p>
             The evaluation runner also needs temporary catalog and schema usage and SELECT on the one registered answer
-            table. Neither reader receives those permissions. Studio verifies cleanup after the measurement.
+            table. Neither reader receives those permissions. Studio verifies cleanup after each use.
           </p>
         )}
         <ul className="list-disc pl-5">
@@ -224,10 +216,20 @@ function Scope({ profile }: { profile: Profile }) {
           </>
         )}
       </p>
-      <p>
-        Approval covers one measurement only. Known-answer and consistency checks use standard controls with no live
-        data.
-      </p>
+      {profile.protectedGrading ? (
+        <p>
+          Each separately confirmed known-answer check temporarily activates both readers and the protected grader.
+          Readers join the dedicated model group only during use. The SQL engine checks each identity and membership.
+          Studio verifies access and isolation, then removes added access before testing synthetic controls. The check
+          makes no model calls. Compute charges may apply. One paid measurement requires separate confirmation and
+          repeats the access checks.
+        </p>
+      ) : (
+        <p>
+          Approval covers one measurement only. Known-answer and consistency checks use standard controls with no live
+          data.
+        </p>
+      )}
     </div>
   );
 }
@@ -266,17 +268,22 @@ function LockButton({
 
 // A scoped 403 on reader or benchmark review must leave the Studio editor
 // intact. Only a sign-in failure should reset the surrounding conversation.
-function useReviewRead<T>(url: string | null, timeoutMs: number, after?: ReaderReview | null) {
+function useReviewRead<T>(url: string | null, timeoutMs: number, after?: ReaderReview | string | null) {
   const [revision, reload] = useReducer((n: number) => n + 1, 0);
   const request = useMemo(() => ({ url, revision, after }), [url, revision, after]);
-  const [result, setResult] = useState<{ request: typeof request; data: T | null; status: number }>();
+  const [result, setResult] = useState<{
+    request: typeof request;
+    data: T | null;
+    status: number;
+    checkedAt: number;
+  }>();
   useEffect(() => {
     if (!url) return;
     const controller = new AbortController();
     const receive = (status: number, data: T | null) => {
       if (controller.signal.aborted) return;
       if (status === 401) window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
-      setResult({ request, data, status });
+      setResult({ request, data, status, checkedAt: Date.now() });
     };
     const timer = setTimeout(() => {
       receive(408, null);
@@ -293,7 +300,75 @@ function useReviewRead<T>(url: string | null, timeoutMs: number, after?: ReaderR
   }, [url, request, timeoutMs]);
   const current = result?.request.url === url ? result : undefined;
   const loading = !!url && current?.request !== request;
-  return { data: current?.data ?? null, loading, denied: !loading && current?.status === 403, reload };
+  return {
+    data: current?.data ?? null,
+    checkedAt: current?.checkedAt,
+    loading,
+    denied: !loading && current?.status === 403,
+    reload,
+  };
+}
+
+// Launch history binds the run to the lock. Reader access independently
+// verifies the profile, approval and cleanup for that same run.
+export type ReaderVerificationResult = { reason?: string; verify: () => Promise<boolean> };
+export function ReaderVerification({
+  study,
+  run,
+  children,
+}: {
+  study: StudySpecRevision;
+  run?: string;
+  children: (result: ReaderVerificationResult) => ReactNode;
+}) {
+  return children(useReaderVerification(study, run));
+}
+
+function useReaderVerification(study: StudySpecRevision, run?: string): ReaderVerificationResult {
+  const url = run ? `/api/cc/studies/${encodeURIComponent(study.study_id)}/reader-access` : null;
+  const scope = JSON.stringify([study.revision_num, study.study_lock_digest, study.value_card_digest, run]);
+  const { data, checkedAt, loading, reload } = useReviewRead<ReaderReview>(url, 30_000, scope);
+  function problem(review: ReaderReview | null, at?: number) {
+    if (!review || review.studyId !== study.study_id || review.revision !== study.revision_num)
+      return 'Could not verify reader access for this study. Refresh before measuring.';
+    const check = review.preflight;
+    if (
+      review.state !== 'approved' ||
+      review.issue ||
+      !hasProfile(review) ||
+      !matchesSeal(review, study) ||
+      !review.protectedGrading ||
+      !at ||
+      at >= profileDeadline(review)
+    )
+      return 'Check the temporary reader and grader approval for this locked study. Measurement is on hold.';
+    if (
+      !check ||
+      check.run !== run ||
+      !Number.isSafeInteger(check.seconds) ||
+      check.seconds < 0 ||
+      check.seconds > 14400
+    )
+      return 'Reader verification and cleanup could not be matched to this known-answer run. Measurement is on hold.';
+    if (check.state !== 'released' || check.issue !== undefined || check.side !== undefined)
+      return readerCheckMessage(check) + ' Measurement is on hold.';
+    return undefined;
+  }
+  return {
+    reason: !url ? undefined : loading ? 'Checking reader verification and cleanup…' : problem(data, checkedAt),
+    async verify() {
+      if (!url || loading || problem(data, Date.now())) return false;
+      try {
+        const response = await fetch(url, { cache: 'no-store', signal: AbortSignal.timeout(30_000) });
+        if (response.status === 401) window.dispatchEvent(new Event(AUTH_FAILURE_EVENT));
+        if (response.ok && !problem((await response.json()) as ReaderReview, Date.now())) return true;
+      } catch {
+        // A stale success cannot authorize a launch after a failed read.
+      }
+      reload();
+      return false;
+    },
+  };
 }
 
 function Seal({ study, disabled, onSeal, profile }: Props & { profile: Profile }) {
@@ -359,24 +434,23 @@ const UNCERTAIN = 'Studio couldn’t confirm the approval. Refresh access before
 
 type Measurement = { runId: string; status: 'running' | 'cancelled' | 'failed' | 'finished' };
 
-function matchingMeasurement(
-  study: StudySpecRevision,
-  history: unknown,
-  expectedRun?: string
-): Measurement | undefined {
+function matchingHistory(study: StudySpecRevision, history: unknown) {
   const parsed = studioLaunchHistory.safeParse(history);
   if (!parsed.success) return;
   const { studyId, revision, studyLockDigest, valueCardDigest, launches } = parsed.data;
-  const run = launches.find((record) => record.kind === 'measurement');
   if (
     studyId !== study.study_id ||
     revision !== study.revision_num ||
     studyLockDigest !== study.study_lock_digest ||
-    valueCardDigest !== study.value_card_digest ||
-    !run?.runId ||
-    (expectedRun && run.runId !== expectedRun)
+    valueCardDigest !== study.value_card_digest
   )
     return;
+  return launches;
+}
+
+function matchingMeasurement(launches: StudioLaunchRecord[], expectedRun?: string): Measurement | undefined {
+  const run = launches.find((record) => record.kind === 'measurement');
+  if (!run?.runId || (expectedRun && run.runId !== expectedRun)) return;
   const runId = run.runId;
   if (run.status === 'succeeded') return { runId, status: 'finished' };
   if (run.status === 'failed') return { runId, status: run.stopped?.reason === 'cancelled' ? 'cancelled' : 'failed' };
@@ -402,13 +476,19 @@ function ReaderPanel(props: Props) {
   const stale = snapshot && (snapshot.studyId !== study.study_id || snapshot.revision !== study.revision_num);
   const review = stale ? null : snapshot;
   const profile = review && hasProfile(review) ? review : null;
+  const protectedStudy = protectedQuestions(study.claims_matrix);
+  const check = protectedStudy ? review?.preflight : undefined;
   const sealed = study.status === 'study_locked';
   const deadline =
     profile && (profile.state === 'available' || profile.state === 'approved') ? profileDeadline(profile) : null;
   let state = review?.state;
   if (state === 'available' || state === 'approved') {
     if (!profile) state = 'unavailable';
-    else if ((sealed || state === 'approved') && !matchesSeal(profile, study)) state = 'changed';
+    else if (
+      profile.protectedGrading !== (protectedStudy ? true : undefined) ||
+      ((sealed || state === 'approved') && !matchesSeal(profile, study))
+    )
+      state = 'changed';
     else if (deadline !== null && now >= deadline) state = 'expired';
   }
   // A queued run can end before the controller writes anything. Check the
@@ -417,22 +497,38 @@ function ReaderPanel(props: Props) {
   const [observed, setObserved] = useState<Measurement>();
   const ended = approved && observed && observed.status !== 'running' ? observed.status : undefined;
   const checkHistory =
-    visible && approved && !ended && (submittedRun || resume) && !posted && study.status !== 'archived';
+    visible &&
+    approved &&
+    !ended &&
+    (submittedRun || resume || protectedStudy) &&
+    !posted &&
+    study.status !== 'archived';
   const history = useReviewRead<unknown>(
     checkHistory ? `/api/cc/studies/${encodeURIComponent(study.study_id)}/launch-history` : null,
     30_000,
     review
   );
-  const run =
-    checkHistory && !history.loading
-      ? matchingMeasurement(study, history.data, submittedRun ?? resume?.runId ?? observed?.runId)
+  const launches = checkHistory && !history.loading && matchingHistory(study, history.data);
+  const run = launches ? matchingMeasurement(launches, submittedRun ?? resume?.runId ?? observed?.runId) : undefined;
+  const known =
+    protectedStudy && launches && launches.length === 1 && launches[0].kind === 'known_answer'
+      ? launches[0]
       : undefined;
+  const matchingCheck = !!known?.runId && known.runId === check?.run;
+  const retry =
+    matchingCheck &&
+    known?.status === 'failed' &&
+    ((check?.state === 'blocked' && check.issue !== 'cleanup') ||
+      (check?.state === 'released' && !check.issue && !check.side));
   // Pin the first verified run on resume. A refresh can discover cleanup
   // after it ends, but cannot revive the old submission.
   if (run && run.status !== observed?.status) setObserved(run);
   const waiting = checkHistory && !history.loading && (!!submittedRun || run?.status === 'running');
   const active =
-    waiting || state === 'preparing' || state === 'checking' || state === 'running' || state === 'cleaning';
+    waiting ||
+    known?.status === 'running' ||
+    known?.status === 'pending' ||
+    [state, check?.state].some((s) => s === 'preparing' || s === 'checking' || s === 'running' || s === 'cleaning');
   // The driver records setup time immediately after both live probes pass.
   // Zero means no verified duration. The controller preserves it after cleanup.
   const preparedIn =
@@ -479,7 +575,7 @@ function ReaderPanel(props: Props) {
         : !loading && !review
           ? 'Studio couldn’t check reader access. Your saved cases are unchanged. Refresh to try again.'
           : null);
-  const available = !loading && !problem && !review?.issue && state === 'available' && profile;
+  const available = !loading && !problem && !review?.issue && !check && state === 'available' && profile;
   const busy = disabled || !visible || sending;
   const requestable =
     state === 'missing' && !study.study_lock_digest && (study.status === 'draft' || study.status === 'card_locked');
@@ -509,7 +605,7 @@ function ReaderPanel(props: Props) {
           revision: study.revision_num,
           pair: available.pair,
           approve: true,
-          protectedGrading: available.protectedGrading,
+          ...(available.protectedGrading && { protectedGrading: true, verifyBeforeLaunch: true }),
         }),
         signal: controller.signal,
       });
@@ -575,9 +671,37 @@ function ReaderPanel(props: Props) {
                     ? 'Checking measurement status…'
                     : waiting
                       ? 'Access approved for one measurement. Waiting for reader setup.'
-                      : status[state]}
+                      : protectedStudy && approved
+                        ? 'Temporary access approved for verification and one measurement. Confirm each launch separately.'
+                        : status[state]}
               </p>
-              {review?.issue && <p>{diagnosis[review.issue]}</p>}
+              {review?.issue && <p>{readerDiagnosis[review.issue]}</p>}
+              {check && (
+                <div
+                  role={check.issue || check.state === 'blocked' || check.state === 'attention' ? 'alert' : 'status'}
+                >
+                  <p>{readerCheckMessage(check)}</p>
+                  {matchingCheck &&
+                    check.state === 'released' &&
+                    !check.issue &&
+                    Number.isSafeInteger(check.seconds) &&
+                    check.seconds > 0 && (
+                      <p>
+                        Access preparation took {check.seconds} {check.seconds === 1 ? 'second' : 'seconds'}.
+                      </p>
+                    )}
+                </div>
+              )}
+              {retry ? (
+                <p>
+                  The known-answer run failed and cleanup is confirmed. Resolve the issue, then review and confirm
+                  <code> eval known-answer {study.study_id}</code> again on this locked study. Measurement remains on
+                  hold.
+                </p>
+              ) : known &&
+                (!matchingCheck || check?.state !== 'released' || check.issue || known.status === 'failed') ? (
+                <p>Measurement is on hold until this known-answer run succeeds and its access cleanup is verified.</p>
+              ) : null}
               {review?.needed?.map((keys, index) => (
                 <p key={index === 0 ? 'current' : 'modeled-data'}>
                   {index === 0 ? 'Current data' : 'Modeled data'} ·{' '}
@@ -661,11 +785,12 @@ function ReaderPanel(props: Props) {
                     onChange={(event) => setChecked(event.target.checked)}
                   />
                   <span>
-                    I reviewed both readers, their data scopes, temporary permissions and cleanup for this one
-                    measurement.
+                    {available.protectedGrading
+                      ? 'I approve temporary reader and grader access, including live verification and cleanup for each confirmed known-answer check and one measurement.'
+                      : 'I reviewed both readers, their data scopes, temporary permissions and cleanup for this one measurement.'}
                   </span>
                 </label>
-                <p>Approval records your decision. It does not launch a measurement.</p>
+                <p>Approval records your decision. It does not launch a measurement or check.</p>
                 <Button type="button" size="sm" disabled={busy || !checked} onClick={() => void approve()}>
                   {sending ? 'Saving approval…' : 'Approve temporary access'}
                 </Button>
@@ -687,6 +812,7 @@ function ReaderPanel(props: Props) {
 // and URL stay the same. An earlier POST cannot override that GET.
 export function ReaderAccess(props: Props) {
   const { study } = props;
+  const { submission } = useStudySubmission(study, 'trust');
   if (study.purpose_brief?.execution?.kind !== 'data') return null;
   return (
     <ReaderPanel
@@ -698,6 +824,7 @@ export function ReaderAccess(props: Props) {
         study.value_card_digest,
         props.submittedRun,
         props.resume?.runId,
+        protectedQuestions(study.claims_matrix) && submission?.result?.run_id,
       ])}
       {...props}
     />

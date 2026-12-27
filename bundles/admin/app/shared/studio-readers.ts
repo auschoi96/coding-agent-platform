@@ -31,6 +31,13 @@ export interface ReaderReview {
     | 'blocked';
   pair?: string;
   protectedGrading?: true;
+  preflight?: {
+    run: string;
+    state: 'preparing' | 'checking' | 'running' | 'cleaning' | 'released' | 'blocked' | 'attention';
+    issue?: ReaderReview['issue'];
+    seconds: number;
+    side?: 'current' | 'modeled-data';
+  };
   readers?: [ReaderSide, ReaderSide];
   plan?: StudyArmsPlan;
   suite?: string;
@@ -45,6 +52,10 @@ export interface ReaderReview {
   modelPolicy?: 'enabled' | 'not_enabled' | 'unverified';
   issue?:
     | 'reader'
+    | 'membership'
+    | 'execution'
+    | 'credential'
+    | 'identity'
     | 'warehouse'
     | 'model'
     | 'tools'

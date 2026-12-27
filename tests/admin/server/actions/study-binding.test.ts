@@ -7,6 +7,9 @@ import type { ApiCall, AsUser, SqlRunner } from '@app/server/install-record';
 import type { AppActionsEnv, KitEnv } from '@app/server/kit';
 import { VolumeReadError } from '@app/server/volume-stream';
 import { readerApproval } from '@app/server/studio-readers';
+import { protectedMatrix } from '../protected-reader-fixture';
+import { pilotJobParameter } from '@app/shared/study-calibration';
+import type { StudioLaunchHistory } from '@app/shared/studio-launch-history';
 import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
 import type {
   StudyArmsPlan,
@@ -221,6 +224,8 @@ function createStudyHarness(
     readReaderFile?: ActionRoutesDeps['readReaderFile'];
     readSuiteBytes?: ActionRoutesDeps['readSuiteBytes'];
     studyEvidence?: ActionRoutesDeps['studyEvidence'];
+    readerAudit?: (digest: string) => string[][];
+    launches?: StudioLaunchHistory['launches'];
     installed?: ReturnType<typeof installedSuite>;
     onStart?: () => void;
     dailySpend?: number[];
@@ -244,6 +249,11 @@ function createStudyHarness(
   const installed = opts.installed ?? installedSuite();
 
   const oboRunSql: SqlRunner = vi.fn((statement: string, params: Record<string, string> = {}) => {
+    if (statement.includes("action_name = 'approve_reader_access'")) {
+      expect(statement).toContain('clicked_by = current_user()');
+      expect(params.table).toBe('test_cat.cap_obs.app_actions_v1');
+      return Promise.resolve(opts.readerAudit?.(params.digest) ?? []);
+    }
     if (/SELECT\s+current_user\(\)/i.test(statement)) return Promise.resolve([[APPROVER]]);
     if (/is_account_group_member/i.test(statement)) return Promise.resolve([['true']]);
     const root = '/Volumes/test_cat/cap_ops/inputs/dev/' + installed.record.inputs_digest + '/';
@@ -395,7 +405,7 @@ function createStudyHarness(
           revision: sealed.revision_num,
           valueCardDigest: sealed.value_card_digest,
           studyLockDigest: sealed.study_lock_digest,
-          launches: [
+          launches: opts.launches ?? [
             {
               kind: 'known_answer',
               status: 'succeeded',
@@ -1356,6 +1366,12 @@ describe('Once-only Studio launches', () => {
       };
       sealed.arms_plan.arms = [arm];
       if (codex) sealed.arms_plan.reasoning_effort = 'high';
+      const grading = !!profileChanges.grading;
+      if (grading) {
+        sealed.claims_matrix = protectedMatrix(suite, 'claim-1');
+        sealed.value_card.planned_attempts = sealed.arms_plan.attempts = 2;
+        sealed.value_card_digest = computeValueCardDigest(sealed.value_card);
+      }
       sealed.study_lock_digest = computeStudyLockDigest(sealed);
       const approval = readerApproval(TEST_ENV, sealed, pair);
       const profilePath = root + '/profiles/' + sealed.study_id + '.json';
@@ -1372,14 +1388,29 @@ describe('Once-only Studio launches', () => {
         return Promise.resolve(file);
       });
       const store = storage();
+      const installed = installedSuite(sealed.claims_matrix.rows.map((r) => 'tasks/custom/' + r.task_slug));
+      const launches: StudioLaunchHistory['launches'] = [];
+      const approved = [[APPROVER]];
       const broker = () =>
         createStudyHarness({
           getStudy: () => sealed,
-          getCalibration,
+          installed,
+          ...(grading && {
+            launches,
+            readerAudit: (digest: string) =>
+              digest === createHash('sha256').update(approval.body).digest('hex') ? approved : [],
+          }),
+          getCalibration: grading
+            ? () => ({
+                calibration_id: 'pilot-532',
+                suite_digest: CAL_SUITE_DIGEST,
+                overall_trust_status: 'warn',
+                pilot: ['532', '0.232', '1', '0', null, null, null, null],
+              })
+            : getCalibration,
           putStudioClaim: store.putStudioClaim,
           readReaderFile,
-          readSuiteBytes: (path) =>
-            path === 'evals/harbor/' + suite ? 'tasks:\n  - path: tasks/custom/orders\n' : null,
+          readSuiteBytes: (path) => (path === 'evals/harbor/' + suite ? installed.text : null),
         });
       const binding = {
         study_id: sealed.study_id,
@@ -1392,7 +1423,7 @@ describe('Once-only Studio launches', () => {
         job_key,
         suite,
         model,
-        attempts: 3,
+        attempts: sealed.arms_plan.attempts,
         n_concurrent: 2,
         shipped_components: 'none',
         ...(codex && { reasoning_effort: 'high' }),
@@ -1410,6 +1441,8 @@ describe('Once-only Studio launches', () => {
       };
       return {
         ...store,
+        launches,
+        approved,
         broker,
         requests,
         sealed,
@@ -1426,6 +1459,141 @@ describe('Once-only Studio launches', () => {
 
     type ReaderFixture = ReturnType<typeof readerStudy>;
     type ReaderHarness = ReturnType<typeof createStudyHarness>;
+
+    function protectedStudy() {
+      const f = readerStudy('codex', { grading: { table_id: applicationId } });
+      const path = f.statusPath.replace('/status/', '/status/check-');
+      const status = (change: Record<string, unknown> = {}) =>
+        f.files.set(
+          path,
+          Buffer.from(
+            JSON.stringify({
+              version: 1,
+              pair: f.pair,
+              lock: f.binding.study_lock_digest,
+              revision: f.binding.study_revision,
+              run: '532',
+              state: 'released',
+              seconds: 12,
+              ...change,
+            })
+          )
+        );
+      return { ...f, path, status };
+    }
+
+    it('discloses the protected check, keeps the Job parameters closed and reserves exactly one retry per cleaned failure', async () => {
+      const f = protectedStudy();
+      const h = f.broker();
+      const review = () => h.callRoute(prepare, f.requests.check);
+      const launch = (p: Awaited<ReturnType<typeof review>>) =>
+        h.callRoute(confirm, { confirm_token: p.body.confirm_token });
+      const first = await review();
+      expect(first.status).toBe(200);
+      expect(first.body.card).toMatchObject({
+        cost_basis_note: expect.stringMatching(/both readers and the protected grader/) as string,
+        trial_only_model_notes: [expect.stringMatching(/removes the added access/)],
+        params_summary: expect.stringContaining('isolated_readers=' + f.pair + ' verify_before_launch=true') as string,
+      });
+      const stale = await review();
+      expect((await launch(first)).status).toBe(200);
+      const b = f.binding;
+      expect(h.runNowCalls[0].job_parameters).toEqual({
+        suite,
+        dry_run: 'false',
+        study_pilot: pilotJobParameter(
+          b.study_id,
+          b.study_revision,
+          b.value_card_digest,
+          b.study_lock_digest,
+          CAL_SUITE_DIGEST
+        ),
+      });
+      f.launches.push({ kind: 'known_answer', runId: '532', status: 'failed' });
+      expect((await review()).status).toBe(409);
+      for (const patch of [
+        { state: 'cleaning' },
+        { state: 'attention' },
+        { state: 'blocked', issue: 'cleanup' },
+        { run: '531' },
+      ]) {
+        f.status(patch);
+        expect((await review()).status).toBe(409);
+      }
+      f.status({ state: 'blocked', issue: 'membership', side: 'modeled-data' });
+      expect((await launch(stale)).status).toBe(409);
+      const retry = await review();
+      const duplicate = await review();
+      expect((await launch(retry)).status).toBe(200);
+      expect((await launch(duplicate)).status).toBe(503);
+      expect(f.saved.size).toBe(2);
+      expect(h.runNowCalls).toHaveLength(2);
+      expect(h.runNowCalls[1].idempotency_token).not.toEqual(h.runNowCalls[0].idempotency_token);
+      expect(h.runNowCalls[1].job_parameters).toEqual(h.runNowCalls[0].job_parameters);
+    });
+
+    it('requires the exact protected owner grant and refuses a signed confirmation without disclosure', async () => {
+      const f = protectedStudy();
+      const h = f.broker();
+      const sign = vi.spyOn(h.confirmStore, 'sign');
+      const prep = await h.callRoute(prepare, f.requests.check);
+      expect(prep.status).toBe(200);
+      const [payload] = sign.mock.calls[0];
+      const altered = h.confirmStore.sign({
+        ...payload,
+        params_summary: payload.params_summary.replace(' verify_before_launch=true', ''),
+      });
+      expect((await h.callRoute(confirm, { confirm_token: altered.confirmToken })).status).toBe(409);
+      f.approved.length = 0;
+      expect((await h.callRoute(prepare, f.requests.check)).status).toBe(409);
+      expect((await h.callRoute(confirm, { confirm_token: prep.body.confirm_token })).status).toBe(409);
+      expect(h.runNowCalls).toHaveLength(0);
+      expect(f.saved.size).toBe(0);
+    });
+
+    it('requires both the passing receipt and the same released controller run at prepare and confirm', async () => {
+      const f = protectedStudy();
+      const h = f.broker();
+      const measure = () => h.callRoute(prepare, f.requests.measurement);
+      f.launches.push({
+        kind: 'known_answer',
+        runId: '532',
+        status: 'succeeded',
+        grader: {
+          state: 'eligible',
+          tested: 14,
+          references: 7,
+          falsePasses: 0,
+          upper: 0.232,
+          suiteDigest: CAL_SUITE_DIGEST,
+        },
+      });
+      expect((await measure()).status).toBe(409);
+      for (const patch of [
+        { run: '531' },
+        { state: 'blocked' },
+        { state: 'checking' },
+        { issue: 'credential' },
+        { lock: ALT_SUITE_DIGEST },
+        { revision: 1 },
+        { pair: ALT_SUITE_DIGEST },
+        { handoff: '123' },
+      ]) {
+        f.status(patch);
+        expect((await measure()).status).toBe(409);
+      }
+      f.status();
+      expect((await h.callRoute(prepare, f.requests.check)).status).toBe(409);
+      const prep = await measure();
+      expect(prep.status).toBe(200);
+      const submit = (token: unknown) => h.callRoute(confirm, { confirm_token: token, acknowledge_unknown_cost: true });
+      f.status({ run: '533' });
+      expect((await submit(prep.body.confirm_token)).status).toBe(409);
+      expect(h.runNowCalls).toHaveLength(0);
+      f.status();
+      expect((await submit((await measure()).body.confirm_token)).status).toBe(200);
+      expect(h.runNowCalls).toHaveLength(1);
+    });
 
     function expectNoLaunch(f: ReaderFixture, h: ReaderHarness) {
       expect(h.oboRunSql).not.toHaveBeenCalledWith(expect.stringMatching(/COALESCE\(SUM\(/i), expect.anything());

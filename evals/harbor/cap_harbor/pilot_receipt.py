@@ -233,6 +233,11 @@ def _record(pilot, a, report):
     _require(all(saved[k] == v for k, v in summary.items()) and not summary["errors"] and not summary["fp"]
              and ka.calibration_precheck(saved)["state"] == "eligible")
     _require(_installed(a, saved, questions=pilot.questions) == pilot.checksums)
+    if pilot.questions:
+        from cap_harbor import reader_runtime
+
+        req, _ = reader_runtime.preflight_binding(pilot, a)
+        req.checked(pilot.workspace, run_id)
     receipt = receipts.build_calibration_receipt(
         calibration_id=f"pilot-{run_id}", study_id=binding["study_id"], study_lock_digest=binding["study_lock_digest"],
         value_card_digest=binding["value_card_digest"], suite_digest=digest, digest_status="match",

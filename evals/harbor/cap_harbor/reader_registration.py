@@ -407,7 +407,7 @@ def _model_group(w, args, model, committed):
     return role
 
 
-def _readers(w, args, profile, reserved, excluded):
+def _readers(w, args, profile, reserved, excluded, role):
     """Check registration metadata only. Runtime independently tests both data boundaries."""
     assignment = w.metastores.current()
     store = w.metastores.summary()
@@ -419,11 +419,10 @@ def _readers(w, args, profile, reserved, excluded):
     require(warehouse.id == args.warehouse and warehouse.name == "cap-evals", "warehouse")
     model = profile["model"]
     scope = grants._scope(args, model)
-    service = "model-services/" + scope["model"][1]
-    record = w.ai_gateway.get_model_service(name=service)
-    require(record.name == service and record.metastore_id == store.metastore_id and record.effective_owner
-            and record.effective_owner == record.effective_owner.strip(), "model")
+    record = grants._service(w, scope["model"][1], role["name"])
+    require(record.metastore_id == store.metastore_id, "model")
     seen = set(excluded)
+    memberships = []
     for side in profile["readers"]:
         app, label = side["application_id"], side["label"]
         require(app not in reserved and label == label.strip()
@@ -436,6 +435,7 @@ def _readers(w, args, profile, reserved, excluded):
         require(principal.id == match.id and principal.application_id == app, "reader")
         seen.add(principal.id)
         groups = _groups(w, principal)
+        memberships.append(groups)
         identities = {app, principal.id, label.lower(), *(g.lower() for g in groups)}
         # The account users default is a metadata warning only. Regardless of
         # ownership, check each reader's direct and inherited metastore rights.
@@ -451,6 +451,7 @@ def _readers(w, args, profile, reserved, excluded):
             # Even a preexisting inherited EXECUTE can survive the model kill switch.
             allowed = {"READ_METADATA"} if key == "model" else {privilege}
             require(direct <= effective <= allowed, "model" if key == "model" else "isolation")
+    grants._model_groups(w, scope["model"][1], role["name"], memberships)
     return store.metastore_id
 
 
@@ -490,7 +491,7 @@ def _authorize(w, spark, args, binding, packet, delivery):
     codex = _study(spark, args, packet, owner)
     _runner(w, args, codex)
     role = _model_group(w, args, profile["model"], committed)
-    store = _readers(w, args, profile, *identities)
+    store = _readers(w, args, profile, *identities, role)
     return _Approval(committed, owner, user_id, identities, codex, role, store)
 
 
@@ -572,10 +573,10 @@ def register(w, args, argv):
     except _LauncherError:
         raise
     except ReaderError as exc:
-        issue = exc.issue
+        issue, side = exc.issue, exc.side
     except Exception:
-        issue = "access"
-    raise ReaderError(issue) from None
+        issue, side = "access", None
+    raise ReaderError(issue, side) from None
 
 
 def build_parser():

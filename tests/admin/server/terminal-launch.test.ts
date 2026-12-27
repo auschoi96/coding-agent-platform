@@ -1,6 +1,18 @@
 import { it, expect } from 'vitest';
 import { makeCalibratedStudy, makeReceipt, SUITE_DIGEST } from '../shared/study-launch-fixture';
 import { launchPreview } from '@app/server/terminal-launch';
+import { protectedMatrix } from './protected-reader-fixture';
+
+it('discloses temporary reader and grader access only for protected checks', () => {
+  const study = makeCalibratedStudy();
+  expect(launchPreview(study, [], 'demo_cat', 'known_answer', undefined)).not.toHaveProperty('caution');
+  study.claims_matrix = protectedMatrix('envs/prod/suites/orders.yaml', 'orders');
+  const preview = launchPreview(study, [], 'demo_cat', 'known_answer', undefined);
+  expect(preview).toMatchObject({
+    caution: expect.stringMatching(/both readers and the protected grader.*removes the added access/) as string,
+    request: { action_name: 'launch_known_answer', studio_once: true },
+  });
+});
 
 it('previews a descriptive pilot only against a matching model-free receipt', () => {
   const study = makeCalibratedStudy();

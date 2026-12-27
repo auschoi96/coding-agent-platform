@@ -8,8 +8,10 @@ import pytest
 from conftest import HARBOR_DIR
 
 import test_pilot_receipt as grader
+import test_reader_access as readers
 import test_study_pilot as measures
 from cap_harbor import known_answer as ka, pilot_receipt as pilot, study_receipts as sr
+from cap_harbor import reader_checks, reader_controller as controller, reader_policy as policy, reader_runtime as runtime
 from cap_harbor.benchmark_gen import scan_uploaded_task
 from cap_harbor.draft_change import compute_harbor_task_checksum
 from test_gate import Col, Frame
@@ -104,8 +106,12 @@ def test_even_resealed_invalid_comparisons_are_refused(change):
 
 
 @pytest.fixture
-def installed(case):
+def installed(case, monkeypatch):
     case.plan = deepcopy(_READER_PLAN)
+    profile = readers.setup().profile | {"study_id": "sample", "suite": grader.SUITE,
+                                        "grading": {"table_id": "77e0c5f3-192f-49e3-86ed-2cd08008d927"}}
+    pair = policy.sha(policy.encode(profile))
+    case.plan["arms"][0]["reader_pair"] = pair
     for slug, question in sr.protected_questions(mark(case.matrix)).items():
         path = case.code / "tasks/example" / slug
         task = path / "task.toml"
@@ -122,8 +128,53 @@ studio_answer_source_digest = "{question["source_digest"]}"
         case.checksums[slug] = compute_harbor_task_checksum(path)
     case.suite_digest = case.matrix["sealed_suite_digest"] = sr.pilot_suite_digest(case.checksums.values())
     case.seal()
+    case.row.update(owner_user=readers.OWNER, study_locked_by=readers.OWNER)
     case.binding["study_lock_digest"] = reseal(case.row, case.matrix, case.plan)
     case.bind()
+    req = case.request = policy.Request("kit", "prod", str(grader.RUN), "sample", 4,
+                                        case.binding["study_lock_digest"], pair, preflight=True)
+    w = case.workspace
+    w.files = readers.Files()
+    w.get_workspace_id = lambda: 123
+    w.files[req.root + "/profiles/sample.json"] = policy.encode(profile)
+    w.files[req.approval] = policy.encode(req.consent(readers.OWNER, protected=True))
+    args = NS(catalog="kit", env="prod", ci_id=readers.CI, trial_id=grader.TRIAL, eval_id=grader.EVAL,
+              warehouse=profile["warehouse_id"])
+    case.control = controller.Controller(w, args)
+    case.events = []
+
+    def authorize(workspace, spark, request, job_id, key, owner, params, *, protected):
+        assert protected and owner == readers.OWNER and request == case.request
+        assert key == "cap_known_answer" and job_id == case.job.job_id
+        assert params == policy.run_params(case.run)
+        case.events.append("verified launch")
+
+    def provision(access, checked):
+        assert checked == profile
+        case.events.append("open")
+        access.lease["items"] = [{"app": r["application_id"]} for r in checked["readers"]]
+        access.persist()
+
+    def check(clients, **kwargs):
+        assert clients == (readers.LEFT, readers.RIGHT) and kwargs["protected"] == ("private.sales.test",)
+        assert kwargs["group"] == "cap-study-model-123-prod-coding_astra"
+        assert not case.results
+        case.events.append("checked")
+
+    from cap_harbor import protected_answers
+
+    monkeypatch.setattr(policy, "_latest", lambda *_: case.row)
+    monkeypatch.setattr(controller, "_confirm_dispatch", authorize)
+    monkeypatch.setattr(controller, "_terminal", lambda *_: False)
+    monkeypatch.setattr(controller.Controller, "_prepare", lambda *_: None)
+    monkeypatch.setattr(controller.WorkspaceAccess, "provision", provision)
+    monkeypatch.setattr(controller.WorkspaceAccess, "release", lambda *_: case.events.append("released"))
+    monkeypatch.setattr(controller.grader_access, "acquire", lambda *_: case.events.append("grader"))
+    monkeypatch.setattr(controller.grader_access, "release", lambda *_: case.events.append("ungrade"))
+    monkeypatch.setattr(runtime, "_clients", lambda *_: ((readers.LEFT, readers.RIGHT), {}))
+    monkeypatch.setattr(reader_checks, "check_pair", check)
+    monkeypatch.setattr(protected_answers, "pin_reference", lambda *args, **kwargs: case.events.append("pinned") or 3)
+    monkeypatch.setattr(runtime.time, "sleep", lambda _: case.control.process())
     return case
 
 
@@ -136,7 +187,7 @@ def test_incomplete_or_inconsistent_negatives_cannot_certify_a_protected_grader(
     installed.rewards[("c0", "weak")] = bad
     with pytest.raises(RuntimeError):
         ka.main(installed.argv)
-    assert not installed.spark.records
+    assert installed.results and not installed.spark.records
 
 
 def test_grader_only_receipt_checks_the_sealed_reader_pair(installed):
@@ -144,7 +195,98 @@ def test_grader_only_receipt_checks_the_sealed_reader_pair(installed):
     receipt, = installed.spark.records
     assert receipt["overall_trust_status"] == "warn" and receipt["gate_cal_run_id"] is None
     assert receipt["study_lock_digest"] == installed.binding["study_lock_digest"]
+    assert installed.events == ["verified launch", "open", "grader", "verified launch", "checked", "pinned",
+                                "ungrade", "released"]
+    installed.request.checked(installed.workspace, grader.RUN)
+    assert installed.request.activation not in installed.workspace.files
+    assert installed.request.measurement_status not in installed.workspace.files
     installed.access.assert_not_called()
+
+
+def test_reader_failure_is_retryable_only_after_withdrawal(installed, monkeypatch):
+    def denied(*args, **kwargs):
+        raise reader_checks.ReaderCheckError("membership", "modeled-data")
+
+    req, w = installed.request, installed.workspace
+    with monkeypatch.context() as local:
+        local.setattr(reader_checks, "check_pair", denied)
+        with pytest.raises(policy.ReaderError, match="membership"):
+            ka.main(installed.argv)
+    assert not installed.results and not installed.spark.records
+    installed.control.process()
+    assert policy.decode(w.files[req.status]) == dict(req.status_record("blocked", issue="membership"), side="modeled-data")
+    assert req.measurement_status not in w.files and req.activation not in w.files
+    # The Job service issues a fresh ID for the separately confirmed retry.
+    from dataclasses import replace
+
+    retry = grader.RUN + 1
+    installed.request = replace(req, run=str(retry))
+    installed.run.run_id = retry
+    installed.argv = [value.replace(str(grader.RUN), str(retry)) for value in installed.argv]
+    w.jobs.get_run = lambda run_id, include_history: installed.run if run_id == retry and include_history else None
+    ka.main(installed.argv)
+    req.checked(w, retry)
+    receipt, = installed.spark.records
+    assert receipt["known_answer_job_run_id"] == retry and installed.events.count("open") == 2
+
+
+def test_cleanup_attention_never_attributes_a_prior_error_to_the_wrong_reader(installed, monkeypatch):
+    def stop(*args, **kwargs):
+        raise reader_checks.ReaderCheckError("membership", "current")
+
+    def failed(*args):
+        raise policy.ReaderError("cleanup")
+
+    req, files = installed.request, installed.workspace.files
+    monkeypatch.setattr(reader_checks, "check_pair", stop)
+    with pytest.raises(policy.ReaderError, match="membership"):
+        ka.main(installed.argv)
+    with monkeypatch.context() as local:
+        local.setattr(controller.WorkspaceAccess, "release", failed)
+        with pytest.raises(policy.ReaderError, match="cleanup"):
+            installed.control.process()
+    assert policy.decode(files[req.status]) == req.status_record("attention", issue="cleanup")
+    installed.control.process()
+    assert policy.decode(files[req.status]) == dict(req.status_record("blocked", issue="membership"), side="current")
+    assert not installed.results and not installed.spark.records
+
+
+@pytest.mark.parametrize("change", ["old_approval", "stale_approval", "spent", "latest", "owner"])
+def test_unapproved_check_never_opens_a_lease(installed, change):
+    req, files = installed.request, installed.workspace.files
+    if change == "old_approval":
+        files[req.approval] = policy.encode(req.consent(readers.OWNER))
+    elif change == "stale_approval":
+        files[req.approval] = policy.encode(req.consent("another", protected=True))
+    elif change == "spent":
+        files[req.measurement_status] = b"{}"
+    elif change == "latest":
+        installed.row["revision_num"] += 1
+    else:
+        installed.row["study_locked_by"] = "another"
+    with pytest.raises(RuntimeError):
+        ka.main(installed.argv)
+    assert not installed.events and not installed.results and not installed.spark.records
+    assert req.status not in files and req.activation not in files
+
+
+@pytest.mark.parametrize("change", ["wrong_run", "cleanup", "ambiguous"])
+def test_grader_cannot_publish_without_exact_cleanup(installed, monkeypatch, change):
+    run = ka.run_known_answer_check
+
+    def drift(**kwargs):
+        report = run(**kwargs)
+        req, files = installed.request, installed.workspace.files
+        doc = policy.decode(files[req.status])
+        doc.update({"wrong_run": {"run": "12"}, "cleanup": {"state": "attention"},
+                    "ambiguous": {"issue": "cleanup"}}[change])
+        files[req.status] = policy.encode(doc)
+        return report
+
+    monkeypatch.setattr(ka, "run_known_answer_check", drift)
+    with pytest.raises(RuntimeError, match="verified grader"):
+        ka.main(installed.argv)
+    assert installed.results and not installed.spark.records
 
 
 @pytest.mark.parametrize("slug", ["c0", "c1"])

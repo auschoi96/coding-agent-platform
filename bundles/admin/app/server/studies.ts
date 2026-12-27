@@ -2056,8 +2056,9 @@ export function registerStudyRoutes(
     if (!approving) return review;
     if (
       !isPlainObject(req.body) ||
-      Object.keys(req.body).length !== (review.protectedGrading ? 4 : 3) ||
+      Object.keys(req.body).length !== (review.protectedGrading ? 5 : 3) ||
       req.body.protectedGrading !== review.protectedGrading ||
+      req.body.verifyBeforeLaunch !== review.protectedGrading ||
       req.body.approve !== true ||
       req.body.revision !== study.revision_num ||
       !review.pair ||
@@ -2090,9 +2091,13 @@ export function registerStudyRoutes(
         `INSERT INTO IDENTIFIER(:table)
          (action_id, clicked_at, clicked_by, action_name, target_resource, params_sha256, params_summary, confirm_token_id, status)
          SELECT :digest, current_timestamp(), current_user(), 'approve_reader_access', 'studio-readers',
-                :digest, 'one measurement', :digest, 'approved'
+                :digest, :summary, :digest, 'approved'
          WHERE NOT EXISTS (SELECT 1 FROM IDENTIFIER(:table) WHERE action_name = 'approve_reader_access' AND action_id = :digest)`,
-        { table: env.catalog + '.cap_obs.app_actions_v1', digest }
+        {
+          table: env.catalog + '.cap_obs.app_actions_v1',
+          digest,
+          summary: review.protectedGrading ? 'verify access before launch and one measurement' : 'one measurement',
+        }
       );
       await putReaderDecision(req, approval.path, approval.body);
     } catch {

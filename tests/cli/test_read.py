@@ -411,6 +411,68 @@ def test_status_does_not_suggest_paid_calibration_with_different_cases(studies, 
     assert "eval calibrate" in run("status pilot", capsys).out
 
 
+@pytest.fixture
+def protected(studies):
+    pair = "d" * 64
+    plan = {"arms": [{"name": "modeled-data", "reader_pair": pair}]}
+    studies.row.update(
+        purpose_brief={"execution": {"kind": "data"}}, arms_plan=plan,
+        claims_matrix={"measurement_mode": "pilot", "sealed_suite_digest": "3" * 64,
+                       "rows": [{"task_slug": "q", "protected_answer": {"question_id": "private"}}]},
+    )
+    studies.launches.append({
+        "kind": "known_answer", "status": "succeeded", "runId": "41",
+        "grader": {"state": "eligible", "tested": 14, "falsePasses": 0, "suiteDigest": "3" * 64},
+    })
+    access = {
+        "studyId": "pilot", "revision": 3, "state": "approved", "protectedGrading": True, "pair": pair,
+        "plan": plan, "readers": [{"label": "private"}], "preflight": {"state": "released", "seconds": 24, "run": "41"},
+    }
+    studies.routes[STUDY + "/reader-access"] = access
+    return access
+
+
+def test_status_and_studio_show_only_safe_diagnosis_and_exact_retry(studies, protected, capsys):
+    from harnessops.studio import _Interview
+
+    assert "eval run pilot --preview" in run("status pilot", capsys).out
+    studies.launches[0]["status"] = "failed"
+    protected["preflight"].update(state="blocked", issue="membership", side="modeled-data")
+    session = _Interview(SimpleNamespace(), studies, [], study=studies.row)
+    session.reader_status(prepare=True)
+    text = capsys.readouterr().err
+    assert "Modeled data" in text and "SQL engine" in text and "eval known-answer pilot" in text
+    assert "eval run" not in text and "private" not in text and protected["pair"] not in text
+    protected["preflight"]["run"] = "42"
+    assert "eval known-answer" not in run("status pilot", capsys).out
+    protected["preflight"]["issue"] = "private-error"
+    text = run("status pilot --format json", capsys).out
+    assert "private" not in text and "eval run" not in text and "eval known-answer" not in text
+
+
+@pytest.mark.parametrize("state", ["cleaning", "attention", "checking", "blocked", "missing", "unavailable"])
+def test_no_paid_advice_for_missing_or_incomplete_reader_check(state, protected, studies, capsys):
+    if state == "missing":
+        del protected["preflight"]
+    elif state == "unavailable":
+        studies.routes[STUDY + "/reader-access"] = HttpError(403)
+    else:
+        protected["preflight"]["state"] = state
+    snapshot = json.loads(run("status pilot --format json", capsys).out)
+    assert "eval run" not in snapshot["nextAction"]
+    assert snapshot["waitingFor"] == ("cleanup" if state == "cleaning" else None)
+    assert "private" not in json.dumps(snapshot)
+    studies.publish()
+    assert "eval results" in run("status pilot", capsys).out or state in {"cleaning", "attention"}
+
+
+def test_pilot_failure_before_scores_does_not_suggest_another_paid_launch(studies, protected, capsys):
+    studies.launches.append({"kind": "measurement", "runId": "51", "status": "failed"})
+    text = run("status pilot", capsys).out
+    assert "before scores" in text and "eval reuse pilot" in text
+    assert "eval run" not in text and "eval known-answer" not in text
+
+
 def test_known_answer_checks_executed_and_round_reports_are_not_scores(studies, capsys):
     studies.launches.extend(
         [

@@ -22,6 +22,7 @@ from requests.exceptions import ReadTimeout
 from cap_harbor import ontology_access, reader_checks as checks, sandbox_lifecycle
 
 WAREHOUSE = "a" * 16
+GROUP = "cap-study-model-42-prod-coding_astra"
 TABLES = (("source.raw.a", "source.raw.b"), ("model.gold.x", "model.gold.y"))
 ANSWERS = ("sealed.key.first", "more.key.last")
 PRIVATE = "synthetic-private-detail"
@@ -33,6 +34,11 @@ DENIED = {"state": "FAILED", "sql_state": "42501", "error": {"error_code": "BAD_
 
 def _statement(status, **extra):
     return {"statement_id": "synthetic-id", "status": status, **extra}
+
+
+def _membership(client_id, member="true"):
+    return _statement(SUCCESS, result={"data_array": [[client_id, member]], "row_count": 1},
+                      manifest={"total_row_count": 1, "total_chunk_count": 1, "truncated": False})
 
 
 def _forbidden():
@@ -52,12 +58,13 @@ class _Transport:
         self.tables = []
         self.streams = []
         self.responses = {name: _statement(SUCCESS) for name in own}
+        self.responses[GROUP] = _membership(config.client_id)
         self.visible = {name: True for name in own}
         self.visible.update({name.split(".")[0]: True for name in own})
         self.first = None
 
     def do(self, method, path, *, headers, body=None, query=None, raw=False):
-        assert headers["X-Databricks-Workspace-Id"] == "42"
+        assert headers.get("X-Databricks-Workspace-Id") == self._cfg.workspace_id
         if (method, path) == ("POST", SQL):
             if not self.statements and self.first:
                 self.first()
@@ -121,7 +128,7 @@ def pair(monkeypatch):
 
 
 def _check(pair, **kwargs):
-    return checks.check_pair(pair, **{"warehouse_id": WAREHOUSE, "tables": TABLES, "protected": ANSWERS, **kwargs})
+    return checks.check_pair(pair, **{"warehouse_id": WAREHOUSE, "group": GROUP, "tables": TABLES, "protected": ANSWERS, **kwargs})
 
 
 def _fails(pair, issue, *, probed=False, **kwargs):
@@ -135,6 +142,7 @@ def _fails(pair, issue, *, probed=False, **kwargs):
     if not probed:
         for client in pair:
             client.sandbox.create_sandbox.assert_not_called()
+    return caught.value
 
 
 def test_both_readers_exact_targets_no_rows_and_disposable_tools(pair, capsys):
@@ -154,7 +162,12 @@ def test_both_readers_exact_targets_no_rows_and_disposable_tools(pair, capsys):
     for i, client in enumerate(pair):
         transport = client.api_client
         names = TABLES[i] + TABLES[1 - i] + ANSWERS
-        assert transport.statements == [{
+        assert transport.statements[0] == {
+            "statement": "SELECT current_user(), is_account_group_member(:group_name)", "row_limit": 1,
+            "warehouse_id": WAREHOUSE, "wait_timeout": "50s", "on_wait_timeout": "CANCEL",
+            "parameters": [{"name": "group_name", "value": GROUP}],
+        }
+        assert transport.statements[1:] == [{
             "statement": "SELECT 1 FROM IDENTIFIER(:target) WHERE FALSE LIMIT 0", "row_limit": 1,
             "warehouse_id": WAREHOUSE, "wait_timeout": "50s", "on_wait_timeout": "CANCEL",
             "parameters": [{"name": "target", "value": "`" + name.replace(".", "`.`") + "`"}],
@@ -180,8 +193,9 @@ def test_pinned_sdk_short_clients_and_streamed_catalog_status_only(pair, monkeyp
     monkeypatch.setattr(Config, "_resolve_host_metadata", lambda self: None)
 
     class Offline(BaseAdapter):
-        def __init__(self, own):
+        def __init__(self, own, client_id):
             self.own = own
+            self.client_id = client_id
             self.streams = []
 
         def send(self, request, *, timeout, stream, **kwargs):
@@ -193,7 +207,7 @@ def test_pinned_sdk_short_clients_and_streamed_catalog_status_only(pair, monkeyp
             if url.path == SQL:
                 assert timeout == 55 and not stream
                 name = json.loads(request.body)["parameters"][0]["value"].replace("`", "")
-                body = _statement(SUCCESS if name in self.own else DENIED)
+                body = _membership(self.client_id) if name == GROUP else _statement(SUCCESS if name in self.own else DENIED)
             elif url.path.startswith(UC):
                 assert timeout == 10
                 if url.path.startswith(UC + "/catalogs/"):
@@ -216,7 +230,7 @@ def test_pinned_sdk_short_clients_and_streamed_catalog_status_only(pair, monkeyp
     for client, own in zip(pair, TABLES):
         strategy = Mock(return_value=lambda: {})
         strategy.auth_type.return_value = "oauth-m2m"
-        client.config = Config(**vars(client.config), credentials_strategy=strategy, http_adapter=Offline(own),
+        client.config = Config(**vars(client.config), credentials_strategy=strategy, http_adapter=Offline(own, client.config.client_id),
                                http_timeout_seconds=15, retry_timeout_seconds=1)
     assert _check(pair) is None
     for client in pair:
@@ -235,6 +249,8 @@ def test_pinned_sdk_short_clients_and_streamed_catalog_status_only(pair, monkeyp
     ({"protected": ("model.key.z",)}, "isolation"), ({"protected": ("system.key.z",)}, "isolation"),
     ({"protected": (ANSWERS[0], ANSWERS[0])}, "access"),
     ({"warehouse_id": "wh\n"}, "warehouse"), ({"warehouse_id": ""}, "warehouse"),
+    ({"group": None}, "model"), ({"group": GROUP + "'"}, "model"), ({"group": "account users"}, "model"),
+    ({"group": GROUP.replace("42", "43")}, "model"), ({"group": GROUP.replace("astra", "other")}, "model"),
     ({"domains": ("tools",)}, "tools"), ({"domains": ("tools", "A" * 64)}, "tools"),
     ({"domains": ("tools", PRIVATE)}, "tools"),
 ])
@@ -250,7 +266,61 @@ def test_larger_asymmetric_pair_checks_every_approved_object(pair, sizes):
         client.api_client = _Transport(own, client.config)
     assert _check(pair, tables=tables, protected=ANSWERS[:1]) is None
     for client in pair:
-        assert len(client.api_client.statements) == len(client.api_client.tables) == sum(sizes) + 1
+        assert len(client.api_client.statements) == len(client.api_client.tables) + 1 == sum(sizes) + 2
+
+
+def test_named_group_is_bound_for_both_readers_without_workspace_override(pair):
+    group = "cap-study-model-42-test-2-coding_default"
+    for client in pair:
+        client.config.workspace_id = None
+        client.api_client.responses[group] = client.api_client.responses.pop(GROUP)
+    assert _check(pair, group=group) is None
+    for client in pair:
+        assert client.api_client.statements[0]["parameters"] == [{"name": "group_name", "value": group}]
+
+
+@pytest.mark.parametrize("index,side", [(0, "current"), (1, "modeled-data")])
+@pytest.mark.parametrize("change,issue", [
+    (lambda r: _membership(PRIVATE), "identity"),
+    (lambda r: _membership(r, "false"), "membership"),
+    (lambda r: _membership(r, None), "membership"),
+    (lambda r: _membership(r, "TRUE"), "membership"),
+    (lambda r: _membership(r, True), "membership"),
+    (lambda r: _statement(SUCCESS), "execution"),
+    (lambda r: _statement(DENIED), "execution"),
+    (lambda r: _statement(SUCCESS, result={"data_array": [[r, "true"], [r, "true"]]}), "execution"),
+    (lambda r: _statement(SUCCESS, result={"data_array": [[r, "true", PRIVATE]]}), "execution"),
+    (lambda r: _statement(SUCCESS, result={"data_array": [{r: 1, "true": 2}]}), "execution"),
+    (lambda r: {**_membership(r), "manifest": {"truncated": True}}, "execution"),
+    (lambda r: {**_membership(r), "manifest": {"format": "CSV"}}, "execution"),
+    (lambda r: {**_membership(r), "manifest": {"schema": {"column_count": 3}}}, "execution"),
+    (lambda r: {**_membership(r), "manifest": {"total_row_count": 2}}, "execution"),
+    (lambda r: {**_membership(r), "result": {"data_array": [[r, "true"]], "next_chunk_index": 1}}, "execution"),
+    (lambda r: {**_membership(r), "status": {**SUCCESS, "error": {"message": PRIVATE}}}, "execution"),
+    (lambda r: {**_membership(r), "status": {**SUCCESS, "sql_state": "42501"}}, "execution"),
+    (lambda r: _statement({**DENIED, "error": {"error_code": "UNAUTHENTICATED"}}), "credential"),
+    (lambda r: Unauthenticated(PRIVATE), "credential"),
+    (lambda r: _forbidden(), "warehouse"),
+    (lambda r: ReadTimeout(PRIVATE), "timeout"),
+    (lambda r: RuntimeError(PRIVATE), "execution"),
+])
+def test_membership_must_be_positive_for_the_actual_reader_before_either_table_probe(pair, index, side, change, issue):
+    client = pair[index]
+    client.api_client.responses[GROUP] = change(client.config.client_id)
+    error = _fails(pair, issue)
+    assert error.side == side and client.config.client_id not in str(error)
+    assert all(len(c.api_client.statements) == 1 and not c.api_client.tables for c in pair)
+
+
+def test_no_single_side_on_shared_failure_and_no_late_membership(pair):
+    for client in pair:
+        api = client.api_client
+        api.after_cancel = api.responses[GROUP]
+        api.responses[GROUP] = _statement({"state": "RUNNING"})
+    assert _fails(pair, "timeout").side is None
+    for client in pair:
+        api = client.api_client
+        assert len(api.cancelled) == len(api.polled) == len(api.statements) == 1
 
 
 @pytest.mark.parametrize("name", [
@@ -389,7 +459,7 @@ def test_metadata_can_fail_even_after_sql_denial(pair, target, visible, reason):
 def test_isolation_takes_priority_over_simultaneous_unavailability(pair):
     pair[0].api_client.responses[ANSWERS[-1]] = TimeoutError(PRIVATE)
     pair[1].api_client.responses[ANSWERS[-1]] = _statement(SUCCESS)
-    _fails(pair, "isolation")
+    assert _fails(pair, "isolation").side == "modeled-data"
 
 
 def test_hidden_metadata_needs_confirmed_existence_and_a_separate_sql_denial(pair):

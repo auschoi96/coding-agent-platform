@@ -4,7 +4,7 @@ import { readerPlan, type ReaderReview, type ReaderSide, type ReaderStudy } from
 import { READER_PIN, studioArmPinError } from '../shared/studio-arm-pins';
 import { canonicalJsonStringify, STUDY_ID_RE, type StudyArmsPlan, type StudySpecRevision } from '../shared/study-types';
 import { ENV_NAME_RE, parseJsonStrict } from './input-edits';
-import { PLAIN_CATALOG_RE, type ApiCall } from './install-record';
+import { PLAIN_CATALOG_RE, type ApiCall, type SqlRunner } from './install-record';
 import { readerModelEnabled } from './assistant/studio-discovery';
 import { VolumeReadError } from './volume-stream';
 import { protectedQuestions } from '../shared/study-types';
@@ -56,7 +56,7 @@ const enrollment = z.strictObject({
   grading: z.strictObject({ table_id: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/) }).optional(),
 });
 const grants = z.array(z.enum(['warehouse', 'catalog', 'schema', 'model'])).max(4);
-const progress = z.strictObject({
+const statusRecord = z.strictObject({
   version: z.literal(1),
   pair: z.string().regex(READER_PIN),
   lock: z.string().regex(READER_PIN),
@@ -65,6 +65,10 @@ const progress = z.strictObject({
   issue: z
     .enum([
       'reader',
+      'membership',
+      'execution',
+      'credential',
+      'identity',
       'warehouse',
       'model',
       'tools',
@@ -77,7 +81,14 @@ const progress = z.strictObject({
       'handoff',
     ])
     .optional(),
-  seconds: z.int().nonnegative().optional(),
+  seconds: z.int().nonnegative(),
+});
+const preflight = statusRecord.extend({
+  run: id,
+  side: z.enum(['current', 'modeled-data']).optional(),
+});
+const progress = statusRecord.extend({
+  seconds: statusRecord.shape.seconds.optional(),
   needed: z.tuple([grants, grants]).optional(),
   handoff: id.optional(),
 });
@@ -129,16 +140,20 @@ export async function readerProfile(env: ReaderEnv, studyId: string, read: ReadR
   return { profile, pair: sha(bytes), root };
 }
 
-export function readerApproval(
-  env: ReaderEnv,
-  study: Pick<StudySpecRevision, 'study_id' | 'revision_num' | 'study_lock_digest' | 'owner_user'>,
-  pair: string
-) {
+type ApprovalStudy = Pick<
+  StudySpecRevision,
+  'study_id' | 'revision_num' | 'study_lock_digest' | 'owner_user' | 'claims_matrix'
+>;
+
+export const READER_CHECK_NOTICE =
+  'This model-free check temporarily activates both readers and the protected grader, verifies their access and removes the added access before testing the controls. Measurement requires separate approval. Compute charges may apply.';
+
+export function readerApproval(env: ReaderEnv, study: ApprovalStudy, pair: string) {
   const lock = study.study_lock_digest;
   if (!lock || !READER_PIN.test(lock) || !READER_PIN.test(pair) || !study.owner_user)
     throw new Error('Missing study seal.');
   const record = {
-    version: 1,
+    ...(protectedQuestions(study.claims_matrix) ? { version: 2, verifyBeforeLaunch: true } : { version: 1 }),
     study_id: study.study_id,
     revision: study.revision_num,
     lock,
@@ -149,6 +164,20 @@ export function readerApproval(
     path: '/Volumes/' + env.catalog + '/cap_evals/study_config/reader-approval-' + lock + '-' + pair + '.json',
     body: Buffer.from(canonicalJsonStringify(record), 'utf8'),
   };
+}
+
+// The approval file is on a shared volume. Also require the owner's recorded
+// decision. The controller independently verifies the Delta commit author.
+export async function hasReaderApproval(env: ReaderEnv, study: ApprovalStudy, pair: string, sql: SqlRunner) {
+  const digest = sha(readerApproval(env, study, pair).body);
+  const rows = await sql(
+    `SELECT clicked_by FROM IDENTIFIER(:table)
+      WHERE action_name = 'approve_reader_access' AND action_id = :digest
+        AND params_sha256 = :digest AND target_resource = 'studio-readers'
+        AND status = 'approved' AND clicked_by = current_user() LIMIT 2`,
+    { table: env.catalog + '.cap_obs.app_actions_v1', digest }
+  );
+  return rows.length === 1 && rows[0][0] === study.owner_user;
 }
 
 async function optional(read: ReadReaderFile, path: string) {
@@ -166,7 +195,10 @@ export async function reviewReaders(
   { read, enabled }: ReaderSource,
   now = Date.now()
 ): Promise<ReaderReview> {
-  const ref = { studyId: study.study_id, revision: study.revision_num };
+  const ref: Pick<ReaderReview, 'studyId' | 'revision' | 'preflight'> = {
+    studyId: study.study_id,
+    revision: study.revision_num,
+  };
   if (
     study.purpose_brief?.execution?.kind !== 'data' ||
     study.purpose_brief.execution.verification !== 'live_workspace' ||
@@ -186,17 +218,9 @@ export async function reviewReaders(
       PLAIN_CATALOG_RE.test(env.catalog) &&
       ENV_NAME_RE.test(env.target)
     ) {
-      const path =
-        '/Volumes/' +
-        env.catalog +
-        '/cap_ops/inputs/_studio_readers/' +
-        env.target +
-        '/status/' +
-        lock +
-        '-' +
-        pinned +
-        '.json';
-      const status = await optional(read, path);
+      const dir = '/Volumes/' + env.catalog + '/cap_ops/inputs/_studio_readers/' + env.target + '/status/';
+      const name = lock + '-' + pinned + '.json';
+      const status = await optional(read, dir + name);
       if (status) {
         const live = progress.parse(parseJsonStrict(status.toString('utf8'), 'reader progress'));
         if (live.pair !== pinned || live.lock !== lock || live.revision !== study.revision_num)
@@ -209,6 +233,17 @@ export async function reviewReaders(
           needed: live.needed,
           handoff: live.handoff,
         };
+      }
+      // A check has its own lease. Its release never consumes the measurement.
+      if (protectedQuestions(study.claims_matrix)) {
+        const bytes = await optional(read, dir + 'check-' + name);
+        if (bytes) {
+          const check = preflight.parse(parseJsonStrict(bytes.toString('utf8'), 'reader check'));
+          if (check.pair !== pinned || check.lock !== lock || check.revision !== study.revision_num)
+            return { ...ref, state: 'changed' };
+          const { run, state, seconds, issue, side } = check;
+          ref.preflight = { run, state, seconds, ...(issue && { issue }), ...(side && { side }) };
+        }
       }
     }
     const { profile, pair } = await readerProfile(env, study.study_id, read);

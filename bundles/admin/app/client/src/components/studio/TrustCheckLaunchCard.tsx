@@ -17,7 +17,7 @@ import {
 import { AlertTriangle, Play, ShieldCheck, X } from 'lucide-react';
 import { studioText } from '@/lib/studio-language';
 import { escapeInvisibleChars } from '@/lib/format';
-import type { StudySpecRevision } from '../../../../shared/study-types';
+import type { StudyArmsPlan, StudySpecRevision } from '../../../../shared/study-types';
 import { DataComparisonReview, READER_CALIBRATION_NOTICE } from './Step7ComponentsReview';
 import { StudioLaunchResult } from './StudioLaunchResult';
 import { REPEATABILITY_NOTICE } from '@/lib/trust-check-actions';
@@ -42,6 +42,7 @@ export interface TrustCheckLaunchCardProps {
 
 export function TrustCheckLaunchCard({ launch, study, guided = false, busy = false }: TrustCheckLaunchCardProps) {
   const { state, setAckUnknownCost, confirmPending, dismiss } = launch;
+  const pair = study?.claims_matrix?.measurement_mode === 'pilot' && study.arms_plan?.arms[0]?.reader_pair;
 
   if (state.kind === 'idle') return null;
   if (state.kind === 'submitted')
@@ -92,8 +93,14 @@ export function TrustCheckLaunchCard({ launch, study, guided = false, busy = fal
           </Button>
         </AlertTitle>
         <AlertDescription className="space-y-1 text-xs">
-          <div>{guided ? studioText(state.error) : state.error}</div>
-          {state.nextAction && (
+          <div>
+            {pair
+              ? 'Refresh reader access and check recent activity. Verify approval and cleanup before confirming another check.'
+              : guided
+                ? studioText(state.error)
+                : state.error}
+          </div>
+          {!pair && state.nextAction && (
             <div className="text-muted-foreground">{guided ? studioText(state.nextAction) : state.nextAction}</div>
           )}
         </AlertDescription>
@@ -116,6 +123,27 @@ export function TrustCheckLaunchCard({ launch, study, guided = false, busy = fal
 
   const { prepared, ackUnknownCost } = state;
   const { card } = prepared;
+  if (pair) {
+    const pins = (card.params_summary ?? '')
+      .split(' ')
+      .filter((s) => s.startsWith('isolated_readers=') || s.startsWith('verify_before_launch='));
+    if (
+      state.launchKind !== 'known_answer' ||
+      card.action_name !== 'launch_known_answer' ||
+      pins.length !== 2 ||
+      !pins.includes('isolated_readers=' + pair) ||
+      !pins.includes('verify_before_launch=true')
+    )
+      return (
+        <Alert variant="destructive" data-testid="trust-check-launch-error">
+          <AlertTitle>Reader verification is missing from the reviewed check.</AlertTitle>
+          <AlertDescription>Review temporary access and prepare the known-answer check again.</AlertDescription>
+          <Button type="button" variant="outline" size="sm" onClick={dismiss}>
+            Dismiss
+          </Button>
+        </Alert>
+      );
+  }
   const controlFile = card.arms.find((arm) => arm.name === 'known-bad')?.instructions_file;
   const isConfirming = state.kind === 'confirming';
   const confirmDisabled = busy || isConfirming || (card.requires_unknown_cost_ack && !ackUnknownCost);
@@ -214,6 +242,23 @@ export function TrustCheckLaunchCard({ launch, study, guided = false, busy = fal
   );
 }
 
+export function ReaderMeasurementPlan({ plan, protectedStudy }: { plan: StudyArmsPlan; protectedStudy: boolean }) {
+  if (!protectedStudy) return <DataComparisonReview plan={plan} />;
+  return (
+    <div className="space-y-1 text-sm" data-testid="data-comparison-review">
+      <p>
+        Current data vs. modeled data ·{' '}
+        {plan.job_key === 'cap_harbor_codex' ? 'Codex · Astra · High reasoning' : 'Claude Code · Native model'}
+      </p>
+      <p>
+        Both readers use the same model and read-only Ontology tools. Studio repeats the live access and isolation
+        checks before model calls. Only the grader can read the protected reference. Studio removes added access after
+        scoring.
+      </p>
+    </div>
+  );
+}
+
 // Keep the signed plan and cost disclosures consistent across both explicit confirmations.
 export function StudyLaunchPlan({
   card,
@@ -244,6 +289,7 @@ export function StudyLaunchPlan({
     </>
   );
   const dataPlan = study?.arms_plan?.arms[0]?.reader_pair ? study.arms_plan : null;
+  const protectedStudy = !!dataPlan && study?.claims_matrix?.measurement_mode === 'pilot';
   const dataMeasurement = measurement && dataPlan;
   const configurations = card.arms.length + 1;
   const tasks =
@@ -290,7 +336,7 @@ export function StudyLaunchPlan({
   const check = dataMeasurement ? (
     <div className="space-y-2 text-sm">
       {!guided && scope}
-      <DataComparisonReview plan={dataMeasurement} />
+      <ReaderMeasurementPlan plan={dataMeasurement} protectedStudy={protectedStudy} />
       <p>
         In the first round, Studio must verify that each setup completed a fresh Ontology search or page lookup on at
         least one scored task. Tool or domain discovery alone is insufficient. A search with no hits counts only as
@@ -298,6 +344,12 @@ export function StudyLaunchPlan({
       </p>
       <p>If either setup lacks this evidence, scoring stops. First-round charges may apply.</p>
     </div>
+  ) : protectedStudy && card.action_name === 'launch_known_answer' ? (
+    <p className="text-sm" data-testid="reader-check-review">
+      This known-answer check temporarily activates both live readers and the protected grader. Studio checks identity,
+      data isolation and grader access, then removes added access before testing synthetic controls. No model calls.
+      Compute charges may apply. Paid measurement requires separate confirmation.
+    </p>
   ) : dataPlan && card.action_name === 'launch_eval_run' ? (
     <p className="text-sm">{READER_CALIBRATION_NOTICE}</p>
   ) : (
@@ -367,9 +419,11 @@ export function StudyLaunchPlan({
         {card.has_invisible_unicode && (
           <p role="alert">This plan contains hidden characters. Review the original setup before continuing.</p>
         )}
-        {card.trial_only_model_notes?.map((note) => (
-          <p key={note}>{studioText(note)}</p>
-        ))}
+        {card.trial_only_model_notes
+          ?.filter((note) => !protectedStudy || !checking || !card.cost_basis_note.includes(note))
+          .map((note) => (
+            <p key={note}>{studioText(note)}</p>
+          ))}
         <details className="text-xs text-muted-foreground">
           <summary className="cursor-pointer">Cost and approval details</summary>
           <p>

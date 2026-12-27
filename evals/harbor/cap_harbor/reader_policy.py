@@ -21,7 +21,8 @@ from databricks.sdk.service import jobs
 
 from cap_harbor.study_receipts import _valid_reader_plan
 
-ISSUES = ("reader", "warehouse", "model", "tools", "isolation", "access", "approval", "cleanup", "timeout", "handoff", "grader")
+ISSUES = ("reader", "warehouse", "model", "tools", "isolation", "access", "approval", "cleanup", "timeout", "handoff", "grader",
+          "membership", "execution", "credential", "identity")
 ID = re.compile(r"[1-9][0-9]{0,18}")
 PIN = re.compile(r"[a-f0-9]{64}")
 STUDY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")
@@ -39,8 +40,9 @@ READER_SCOPES = ("sandbox", "sql:restricted-query", "unity-catalog:read")
 class ReaderError(RuntimeError):
     """A safe category only. Never format a platform error or query result."""
 
-    def __init__(self, issue="approval"):
+    def __init__(self, issue="approval", side=None):
         self.issue = issue if issue in ISSUES else "access"
+        self.side = side if side in SIDES else None
         super().__init__("Studio reader check stopped (" + self.issue + ")")
 
 
@@ -110,8 +112,9 @@ def live_run(w, run_id):
     return run
 
 
-def live_harbor(run):
-    task, = (t for t in run.tasks or [] if t.task_key == "harbor")
+def live_task(run, *, preflight=False):
+    key = "known_answer_check" if preflight else "harbor"
+    task, = (t for t in run.tasks or [] if t.task_key == key)
     current = task.status.state if task.status else None
     legacy = task.state.life_cycle_state if task.state else None
     require((current or legacy) and current in (None, jobs.RunLifecycleStateV2State.RUNNING)
@@ -189,11 +192,12 @@ class Request:
     revision: int
     lock: str
     pair: str
+    preflight: bool = False
 
     def __post_init__(self):
         require(KIT_CATALOG.fullmatch(self.catalog) and ENV.fullmatch(self.env) and ID.fullmatch(self.run) and
                 STUDY.fullmatch(self.study) and type(self.revision) is int and self.revision > 0 and
-                PIN.fullmatch(self.lock) and PIN.fullmatch(self.pair))
+                PIN.fullmatch(self.lock) and PIN.fullmatch(self.pair) and type(self.preflight) is bool)
 
     @property
     def root(self):
@@ -201,7 +205,15 @@ class Request:
 
     @property
     def status(self):
+        return self.check_status if self.preflight else self.measurement_status
+
+    @property
+    def measurement_status(self):
         return f"{self.root}/status/{self.lock}-{self.pair}.json"
+
+    @property
+    def check_status(self):
+        return f"{self.root}/status/check-{self.lock}-{self.pair}.json"
 
     @property
     def activation(self):
@@ -215,17 +227,20 @@ class Request:
         require(index in (0, 1))
         return f"{self.catalog}.cap_evals.cap_studio_reader_{self.run}_{index}"
 
-    def notice(self, w, event, *, seconds=None):
+    def notice(self, w, event, *, seconds=None, side=None):
         require(event in ("open", "running", "close", *ISSUES))
         if event == "open":
             w.files.create_directory(inbox(self.catalog))
         marker = {"version": 1}
         if event == "running" and seconds is not None:
             marker["seconds"] = max(0, int(seconds))
+        if event in ISSUES and side in SIDES:
+            marker["side"] = side
         write(w, f"{inbox(self.catalog)}/{event}-{self.run}.json", marker)
 
-    def consent(self, owner):
-        return {"version": 1, "study_id": self.study, "revision": self.revision, "lock": self.lock, "pair": self.pair,
+    def consent(self, owner, *, protected=False):
+        return {"version": 2 if protected else 1, **({"verifyBeforeLaunch": True} if protected else {}),
+                "study_id": self.study, "revision": self.revision, "lock": self.lock, "pair": self.pair,
                 "owner": sha(owner.encode())}
 
     def profile(self, w):
@@ -234,8 +249,17 @@ class Request:
         return validate_profile(raw, str(w.get_workspace_id()), self.catalog, self.env, self.study)
 
     def status_record(self, state, seconds=0, issue=None):
-        return {"version": 1, "lock": self.lock, "pair": self.pair, "revision": self.revision, "state": state,
+        return {"version": 1, **({"run": self.run} if self.preflight else {}),
+                "lock": self.lock, "pair": self.pair, "revision": self.revision, "state": state,
                 "seconds": max(0, int(seconds)), **({"issue": issue} if issue in ISSUES else {})}
+
+    def checked(self, w, run_id):
+        record = decode(read(w, self.check_status, limit=2048))
+        require(type(run_id) is int and ID.fullmatch(str(run_id))
+                and type(record.get("seconds")) is int and 0 <= record["seconds"] <= 14400
+                and type(record.get("revision")) is int and type(record.get("version")) is int
+                and record == {"version": 1, "run": str(run_id), "state": "released", "lock": self.lock,
+                               "pair": self.pair, "revision": self.revision, "seconds": record["seconds"]}, "cleanup")
 
 
 def inbox(catalog):
@@ -306,21 +330,58 @@ def check_seal(req, params, row, calibration):
     return row["owner_user"]
 
 
+def _latest(spark, catalog, study):
+    from pyspark.sql import functions as F
+
+    latest = (spark.table(catalog + ".cap_evals.study_specs_v1").where(F.col("study_id") == study)
+              .orderBy(F.col("revision_num").desc()).limit(2).collect())
+    require(latest and (len(latest) == 1 or latest[0].revision_num != latest[1].revision_num))
+    return latest[0]
+
+
+def preflight_study(w, spark, catalog, environment, run_id, raw, suite):
+    """Before the first control, verify the actual sealed study without relying on a calibration that does not exist yet."""
+    from cap_harbor import study_receipts
+
+    require(KIT_CATALOG.fullmatch(catalog) and ENV.fullmatch(environment) and ID.fullmatch(run_id)
+            and SUITE.fullmatch(suite) and SUITE.fullmatch(suite)[1] == environment
+            and isinstance(raw, str) and 0 < len(raw) <= 1024)
+    binding = decode(raw)
+    require(set(binding) == set(FIELDS) - {"study_run_kind"} and STUDY.fullmatch(binding["study_id"])
+            and type(binding["study_revision"]) is int)
+    row = _latest(spark, catalog, binding["study_id"])
+    spec = study_receipts._pilot_spec(row, catalog + ".cap_evals.study_specs_v1")
+    require(spec.get("protected_questions") and row["study_id"] == binding["study_id"]
+            and row["status"] == "study_locked" and row["owner_user"] and row["study_locked_by"] == row["owner_user"]
+            and row["revision_num"] == binding["study_revision"] and row["study_lock_digest"] == binding["study_lock_digest"]
+            and row["value_card_digest"] == binding["value_card_digest"]
+            and decode(row["claims_matrix_json"])["suite_name"] == suite
+            and spec["sealed_suite_digest"] == binding["study_suite_digest"])
+    plan = decode(row["arms_plan_json"])
+    req = Request(catalog, environment, run_id, binding["study_id"], binding["study_revision"],
+                  binding["study_lock_digest"], plan["arms"][0]["reader_pair"], preflight=True)
+    profile = req.profile(w)
+    require(profile["suite"] == suite and profile["model"] == plan["current_model"] and "grading" in profile)
+    owner = row["owner_user"]
+    require(read(w, req.approval, limit=2048) == encode(req.consent(owner, protected=True)))
+    require(read(w, req.measurement_status, optional=True, limit=2048) is None)
+    return req, profile, owner, spec["protected_questions"]
+
+
 def verify_study(w, req, params, spark):
     from pyspark.sql import functions as F
 
+    require(not req.preflight)
     profile = req.profile(w)
     require(profile["model"] == params["model"] and profile["suite"] == params["suite"])
-    latest = (spark.table(req.catalog + ".cap_evals.study_specs_v1").where(F.col("study_id") == req.study)
-              .orderBy(F.col("revision_num").desc()).limit(2).collect())
-    require(latest and (len(latest) == 1 or latest[0].revision_num != latest[1].revision_num))
+    latest = _latest(spark, req.catalog, req.study)
     receipts = (spark.table(req.catalog + ".cap_evals.study_calibration_v1")
                 .where((F.col("study_id") == req.study) & (F.col("study_lock_digest") == req.lock)
                        & (F.col("value_card_digest") == params["value_card_digest"]))
                 .orderBy(F.col("recorded_at").desc()).limit(2).collect())
     require(receipts and (len(receipts) == 1 or receipts[0].recorded_at != receipts[1].recorded_at))
-    owner = check_seal(req, params, latest[0], receipts[0])
-    matrix = decode(latest[0]["claims_matrix_json"])
+    owner = check_seal(req, params, latest, receipts[0])
+    matrix = decode(latest["claims_matrix_json"])
     if "grading" in profile or matrix.get("measurement_mode") == "pilot":
         from cap_harbor import study_receipts
 
@@ -334,5 +395,6 @@ def verify_study(w, req, params, spark):
                 and 0 <= receipt["known_answer_fp_upper_bound"] <= 0.25
                 and all(receipt[k] is None for k in ("gate_cal_run_id", "aa_verdict", "known_good_verdict", "known_bad_verdict")),
                 "grader")
-    require(read(w, req.approval, limit=2048) == encode(req.consent(owner)))
+        req.checked(w, receipt["known_answer_job_run_id"])
+    require(read(w, req.approval, limit=2048) == encode(req.consent(owner, protected="grading" in profile)))
     return profile, owner

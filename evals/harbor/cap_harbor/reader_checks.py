@@ -22,31 +22,39 @@ from databricks.sdk.service import catalog, sql
 from requests.exceptions import Timeout as RequestTimeout
 
 from cap_harbor import ontology_access
-from cap_harbor.reader_policy import IDENT, is_uuid
+from cap_harbor.reader_policy import ENV, ID, IDENT, SIDES, is_uuid
 from harbor_job import _short_timeout_api_client
 
 _MAX_TABLES = 64
 _SQL_SECONDS = 120
 _SELECT = "SELECT 1 FROM IDENTIFIER(:target) WHERE FALSE LIMIT 0"
+_MEMBERSHIP = "SELECT current_user(), is_account_group_member(:group_name)"
+_MODEL_GROUP = re.compile(rf"cap-study-model-({ID.pattern})-{ENV.pattern}-coding_(?:astra|default)")
 _TIMEOUTS = (TimeoutError, DeadlineExceeded, RequestTimeout)
-_ISSUES = frozenset({"warehouse", "reader", "isolation", "access", "tools", "timeout", "cleanup"})
+_ISSUES = frozenset({"warehouse", "reader", "isolation", "access", "tools", "timeout", "cleanup",
+                     "model", "membership", "execution", "credential", "identity"})
 
 
 class ReaderCheckError(RuntimeError):
     """The controller may report issue without handling SDK error details."""
 
-    def __init__(self, issue: str):
+    def __init__(self, issue: str, side: str | None = None):
         self.issue = issue if type(issue) is str and issue in _ISSUES else "access"
+        self.side = side if type(side) is str and side in SIDES else None
         super().__init__(f"READER_CHECK_UNAVAILABLE: {self.issue}")
 
 
-def _validate(clients, warehouse_id, tables, protected, domains) -> None:
+def _validate(clients, warehouse_id, tables, protected, domains, group) -> None:
     if (not os.environ.get("DATABRICKS_RUNTIME_VERSION") or type(clients) is not tuple or len(clients) != 2
             or any(c.config.auth_type != "oauth-m2m" or not is_uuid(c.config.client_id) for c in clients)
             or clients[0].config.client_id == clients[1].config.client_id
             or len({c.config.workspace_id for c in clients}) != 1
             or len({ontology_access._host(c).lower() for c in clients}) != 1):
         raise ReaderCheckError("reader")
+    match = _MODEL_GROUP.fullmatch(group) if type(group) is str else None
+    workspace = clients[0].config.workspace_id
+    if not match or (workspace is not None and str(workspace) != match[1]):
+        raise ReaderCheckError("model")
     if type(warehouse_id) is not str or not re.fullmatch(r"[a-f0-9]{16}", warehouse_id):
         raise ReaderCheckError("warehouse")
     if type(domains) is not tuple or len(domains) != 2 or any(type(d) is not str for d in domains):
@@ -83,18 +91,23 @@ def _remaining(deadline: float) -> float:
     return remaining
 
 
-def _select(api: sql.StatementExecutionAPI, warehouse: str, name: str, deadline: float) -> sql.StatementResponse:
+def _execute(api, warehouse, deadline, statement, parameter) -> sql.StatementResponse:
     wait = min(50, int(_remaining(deadline)))
     if wait < 5:  # Smaller nonzero waits are invalid. Zero would be asynchronous.
         raise TimeoutError
     reply = api.execute_statement(
-        statement=_SELECT, warehouse_id=warehouse, wait_timeout=f"{wait}s",
+        statement=statement, warehouse_id=warehouse, wait_timeout=f"{wait}s",
         on_wait_timeout=sql.ExecuteStatementRequestOnWaitTimeout.CANCEL, row_limit=1,
-        parameters=[sql.StatementParameterListItem(name="target", value=".".join(f"`{p}`" for p in name.split(".")))],
+        parameters=[parameter],
     )
     if type(reply.statement_id) is not str or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", reply.statement_id):
-        raise ReaderCheckError("access")
+        raise ValueError
     return reply
+
+
+def _select(api: sql.StatementExecutionAPI, warehouse: str, name: str, deadline: float) -> sql.StatementResponse:
+    target = ".".join(f"`{p}`" for p in name.split("."))
+    return _execute(api, warehouse, deadline, _SELECT, sql.StatementParameterListItem(name="target", value=target))
 
 
 def _cancel(client: WorkspaceClient, statement_id: str) -> None:
@@ -111,6 +124,52 @@ def _cancel(client: WorkspaceClient, statement_id: str) -> None:
                                                   sql.StatementState.FAILED, sql.StatementState.SUCCEEDED):
             return
     raise ValueError
+
+
+def _terminal(client, reply, deadline):
+    state = reply.status.state if reply.status else None
+    if state in (None, sql.StatementState.PENDING, sql.StatementState.RUNNING):
+        # A late result can confirm teardown, never grant access.
+        _cancel(client, reply.statement_id)
+        if state is None:
+            raise ValueError
+        raise TimeoutError
+    _remaining(deadline)
+    if state is sql.StatementState.CANCELED:
+        raise TimeoutError
+
+
+def _membership(client, *, group, warehouse_id, deadline):
+    """The SQL engine must see the exact reader and its approved account group."""
+    api = sql.StatementExecutionAPI(_short_timeout_api_client(client, timeout_seconds=55))
+    try:
+        reply = _execute(api, warehouse_id, deadline, _MEMBERSHIP,
+                         sql.StatementParameterListItem(name="group_name", value=group))
+    except (PermissionDenied, NotFound):
+        raise ReaderCheckError("warehouse") from None
+    _terminal(client, reply, deadline)
+    status, result, manifest = reply.status, reply.result, reply.manifest
+    if status.error and status.error.error_code is sql.ServiceErrorCode.UNAUTHENTICATED:
+        raise ReaderCheckError("credential")
+    if status.error and status.error.error_code is sql.ServiceErrorCode.DEADLINE_EXCEEDED:
+        raise TimeoutError
+    if (status.state is not sql.StatementState.SUCCEEDED or status.error or status.sql_state is not None
+            or not result or result.external_links or result.next_chunk_index is not None or result.next_chunk_internal_link
+            or result.row_count not in (None, 1) or result.row_offset not in (None, 0) or result.chunk_index not in (None, 0)
+            or (manifest and (manifest.truncated or manifest.total_row_count not in (None, 1)
+                              or manifest.total_chunk_count not in (None, 1) or len(manifest.chunks or []) > 1
+                              or manifest.format not in (None, sql.Format.JSON_ARRAY)
+                              or (manifest.schema and manifest.schema.column_count not in (None, 2))))):
+        raise ReaderCheckError("execution")
+    # SDK JSON_ARRAY encodes each non-null SQL value as a string.
+    rows = result.data_array
+    if type(rows) is not list or len(rows) != 1 or type(rows[0]) is not list or len(rows[0]) != 2:
+        raise ReaderCheckError("execution")
+    identity, member = rows[0]
+    if identity != client.config.client_id:
+        raise ReaderCheckError("identity")
+    if member != "true":
+        raise ReaderCheckError("membership")
 
 
 def _readable(reply: sql.StatementResponse) -> bool:
@@ -172,14 +231,7 @@ def _permissions(client, own, other, *, protected, warehouse_id, deadline, witne
             # Rejection before statement acceptance concerns the warehouse.
             # A missing table instead arrives in the execution status.
             raise ReaderCheckError("warehouse") from None
-        state = reply.status.state if reply.status else None
-        if state in (None, sql.StatementState.PENDING, sql.StatementState.RUNNING):
-            # A late result can confirm teardown, never grant access.
-            _cancel(client, reply.statement_id)
-            raise ReaderCheckError("timeout" if state else "access")
-        _remaining(deadline)
-        if state is sql.StatementState.CANCELED:
-            raise TimeoutError
+        _terminal(client, reply, deadline)
         if _readable(reply) != (name in own):
             raise ReaderCheckError("access" if name in own else "isolation")
 
@@ -222,13 +274,14 @@ def _ontology(client, scope: str, other: str) -> None:
 def _both(pool: ThreadPoolExecutor, check, clients, scopes, fallback: str) -> None:
     def worker(side):
         try:
-            check(clients[side], scopes[side], scopes[1 - side])
+            args = () if scopes is None else (scopes[side], scopes[1 - side])
+            check(clients[side], *args)
         except ontology_access.UnconfirmedSandboxCleanup:
             return "cleanup"
         except _TIMEOUTS:
             return "timeout"
         except Unauthenticated:
-            return "reader"
+            return "credential" if scopes is None else "reader"
         except ReaderCheckError as exc:
             return exc.issue
         except Exception:
@@ -239,13 +292,15 @@ def _both(pool: ThreadPoolExecutor, check, clients, scopes, fallback: str) -> No
     if left or right:
         # Never hide a confirmed exposure behind the peer's timeout.
         issue = next((category for category in ("cleanup", "isolation") if category in (left, right)), left or right)
-        raise ReaderCheckError(issue)
+        side = None if left == right else SIDES[0 if left == issue else 1]
+        raise ReaderCheckError(issue, side)
 
 
 def check_pair(
     clients: tuple[WorkspaceClient, WorkspaceClient],
     *,
     warehouse_id: str,
+    group: str,
     tables: tuple[tuple[str, ...], tuple[str, ...]],
     protected: tuple[str, ...],
     domains: tuple[str, str] = ("tools", "tools"),
@@ -265,20 +320,23 @@ def check_pair(
         # both workers, never independently in racing worker threads.
         logging.disable(max(previous, logging.CRITICAL))
         with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
-            _validate(clients, warehouse_id, tables, protected, domains)
+            _validate(clients, warehouse_id, tables, protected, domains, group)
             stage = "access"
             with ThreadPoolExecutor(max_workers=2) as pool:
+                deadline = time.monotonic() + _SQL_SECONDS
+                membership = partial(_membership, group=group, warehouse_id=warehouse_id, deadline=deadline)
+                _both(pool, membership, clients, None, "execution")
                 permissions = partial(_permissions, warehouse_id=warehouse_id, protected=protected, witnessed_keys=witnessed_keys is True,
-                                      deadline=time.monotonic() + _SQL_SECONDS)
+                                      deadline=deadline)
                 _both(pool, permissions, clients, tables, "access")
                 _both(pool, _ontology, clients, domains, "tools")
     except ReaderCheckError as exc:
-        failure = exc.issue
+        failure, side = exc.issue, exc.side
     except Exception:
-        failure = stage
+        failure, side = stage, None
     else:
         return
     finally:
         logging.disable(previous)
     # Leave the exception handler first so even __context__ carries no SDK error.
-    raise ReaderCheckError(failure) from None
+    raise ReaderCheckError(failure, side) from None

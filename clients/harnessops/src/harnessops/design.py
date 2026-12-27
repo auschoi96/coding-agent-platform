@@ -326,10 +326,120 @@ def benchmark(client, sid):
     return study, installed
 
 
+READER_CHECK_NOTICE = (
+    "Each separately confirmed known-answer check temporarily activates both readers and the protected grader. "
+    "Readers join the dedicated model group only during use. The SQL engine checks each identity and membership. "
+    "Studio verifies live access and isolation, removes the added access, then tests synthetic controls. "
+    "No model calls. Compute charges may apply. Measurement needs separate confirmation and rechecks access."
+)
+_READER_ISSUES = {
+    "reader": "Check that both dedicated readers are active and assigned to this workspace.",
+    "membership": "Model group membership was not verified. Allow time for account and workspace changes "
+                  "to reach the SQL engine. Check the controller’s group manager role.",
+    "execution": "The execution check failed. Check the SQL engine, warehouse access and effective model EXECUTE.",
+    "credential": "Check the controller’s permission to manage short-lived reader credentials.",
+    "identity": "The active identity could not be verified. Check the assigned reader and its workspace access.",
+    "warehouse": "Check CAN_USE on the evaluation warehouse for the dedicated model group.",
+    "model": "Check the model opt-in, kill switch and dedicated group assignment with setup --study.",
+    "tools": "Check availability of the required read-only Ontology tools.",
+    "isolation": "Check that each reader can see only its side and neither can see protected answers.",
+    "grader": "Check the grader’s access to the registered reference and its version.",
+    "access": "Check each reader’s approved data access and parent usage.",
+    "approval": "Check the owner’s approval for this locked study.",
+    "cleanup": "Removal of temporary access is unverified. Ask an admin to check it now.",
+    "timeout": "The access window or check timed out.",
+    "handoff": "The access handoff could not be verified.",
+}
+_CHECK_STATES = {
+    "preparing": "Preparing temporary access for the known-answer check.",
+    "checking": "Checking both readers, isolation and grader access.",
+    "running": "The live access check is running.",
+    "cleaning": "Removing temporary access from the known-answer check.",
+    "released": "Temporary access for the known-answer check was released.",
+    "blocked": "The reader check failed.",
+    "attention": "Reader cleanup needs administrator attention.",
+}
+
+
+def protected_study(study):
+    return any("protected_answer" in r for r in (study.get("claims_matrix") or {}).get("rows", ()))
+
+
+def reader_status(data, study):
+    """Only controller codes, timing and the public Job run can enter a status snapshot."""
+    if not isinstance(data, dict) or data.get("state") not in (
+        "missing", "unavailable", "expired", "changed", "available", "approved", *_CHECK_STATES
+    ):
+        raise CliError("Could not verify reader status. Review access before continuing.")
+    result = {"state": data["state"]}
+    if data["state"] == "approved" and protected_study(study):
+        plan = study.get("arms_plan") or {}
+        arms = plan.get("arms") or []
+        if (
+            data.get("protectedGrading") is not True or len(arms) != 1
+            or not isinstance(data.get("pair"), str) or not re.fullmatch("[0-9a-f]{64}", data["pair"])
+            or data["pair"] != arms[0].get("reader_pair") or not same(data.get("plan"), plan)
+        ):
+            result["state"] = "changed"
+    if "issue" in data:
+        result["issue"] = data["issue"]
+    if "preflight" in data:
+        check = data["preflight"]
+        if (
+            not isinstance(check, dict)
+            or set(check) - {"run", "state", "issue", "side", "seconds"}
+            or not isinstance(check.get("run"), str)
+            or not re.fullmatch(r"[1-9][0-9]{0,17}", check["run"])
+            or not isinstance(check.get("state"), str) or check["state"] not in _CHECK_STATES
+            or type(check.get("seconds")) is not int or not 0 <= check["seconds"] <= 14400
+            or ("side" in check and check["side"] not in ("current", "modeled-data"))
+        ):
+            raise CliError("Could not verify the reader check. Review access before continuing.")
+        result["preflight"] = check
+    if any("issue" in row and (not isinstance(row["issue"], str) or row["issue"] not in _READER_ISSUES)
+           for row in (result, result.get("preflight", {}))):
+        raise CliError("Could not verify the reader diagnosis. Review access before continuing.")
+    return result
+
+
+def reader_message(access):
+    check = access.get("preflight") or {}
+    parts = []
+    if check:
+        parts.append(_CHECK_STATES[check["state"]])
+        if check.get("side"):
+            parts.append("Current data." if check["side"] == "current" else "Modeled data.")
+        if check["seconds"] and check["state"] == "released" and not check.get("issue"):
+            unit = "second" if check["seconds"] == 1 else "seconds"
+            parts.append(f"Access preparation took {check['seconds']} {unit}.")
+    for row in (check, access):
+        if row.get("issue"):
+            parts.append(_READER_ISSUES[row["issue"]])
+    return " ".join(parts)
+
+
+def reader_check_released(access, run):
+    check = access.get("preflight") or {}
+    return (access["state"] == "approved" and not access.get("issue") and check.get("state") == "released"
+            and not check.get("issue") and not check.get("side") and check.get("run") == run)
+
+
+def can_retry_reader_check(access, known):
+    check = access.get("preflight") or {}
+    return (
+        access["state"] == "approved" and not access.get("issue")
+        and known.get("status") == "failed" and "run" in check and check["run"] == known.get("runId")
+        and (reader_check_released(access, known["runId"])
+             or check["state"] == "blocked" and check.get("issue") != "cleanup")
+    )
+
+
 def _readers(client, study):
     access = client.get(path_for(study["study_id"]) + "/reader-access")
     if (
-        access.get("studyId") != study["study_id"]
+        not isinstance(access, dict)
+        or access.get("studyId") != study["study_id"]
+        or type(access.get("revision")) is not int
         or access.get("revision") != study["revision_num"]
     ):
         raise CliError("The reader review is stale. Check the registered readers.")
@@ -352,26 +462,33 @@ def access(args, client):
         from .reader_request import prepare_readers
 
         return prepare_readers(args, client, study, data)
+    status = reader_status(data, study)
     if not args.approve:
-        return data
+        message = reader_message(status)
+        if status["state"] != data["state"]:
+            raise CliError("The reader approval does not match this locked study.")
+        return {**data, **({"diagnosis": message} if message else {})}
     if (
         study["status"] != "study_locked"
         or data["state"] != "available"
+        or data.get("issue") or data.get("preflight")
         or not re.fullmatch("[0-9a-f]{64}", data.get("pair") or "")
         or not data.get("expiresAt")
         or len(data.get("readers", [])) != 2
         or data.get("plan") != study["arms_plan"]
     ):
         raise CliError("Review the sealed study and the registered access pair first.")
-    grading = any("protected_answer" in r for r in (study.get("claims_matrix") or {}).get("rows", ()))
-    if data.get("protectedGrading") is not (True if grading else None):
+    grading = protected_study(study)
+    if data.get("protectedGrading") is not (True if grading else None) or (
+        grading and (len(study["arms_plan"]["arms"]) != 1 or study["arms_plan"]["arms"][0].get("reader_pair") != data["pair"])
+    ):
         raise CliError("Check the registered grader against the sealed questions before approving.")
     pause = review(
         args,
-        "Approve temporary access for one measurement. This does not launch it." + (
-            " Include parent usage and SELECT on the one registered reference for cap-eval only. "
-            "Studio removes added privileges after scoring." if grading else ""
-        ),
+        ("Approve temporary access for verification and one measurement. " + READER_CHECK_NOTICE +
+         " Only cap-eval receives temporary parent usage and SELECT on the one registered reference. "
+         "Studio removes only added permissions and credentials after each use. Approval starts no work.")
+        if grading else "Approve temporary access for one measurement. This does not launch it.",
         data,
         "approve access",
     )
@@ -380,10 +497,12 @@ def access(args, client):
     result = client.post(
         root + "/reader-access",
         {"revision": study["revision_num"], "pair": data["pair"], "approve": True,
-         **({"protectedGrading": True} if grading else {})},
+         **({"protectedGrading": True, "verifyBeforeLaunch": True} if grading else {})},
     )
     if (
         result.get("state") != "approved"
+        or result.get("issue")
+        or (grading and (result.get("studyId") != args.study_id or result.get("protectedGrading") is not True))
         or result.get("pair") != data["pair"]
         or result.get("revision") != study["revision_num"]
     ):
@@ -392,6 +511,7 @@ def access(args, client):
         "state": "approved",
         "studyId": args.study_id,
         "expiresAt": data["expiresAt"],
+        **({"next": f"Review and confirm eval known-answer {args.study_id} separately."} if grading else {}),
     }
 
 

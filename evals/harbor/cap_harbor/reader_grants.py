@@ -25,17 +25,63 @@ _ASSIGNMENT_SECONDS = 30
 _PROPAGATION_SECONDS = 120
 
 
-def _uc(w, kind, name, app_id, *, effective=False):
+def _assignments(w, kind, name, principal, effective):
     endpoint = "effective-permissions" if effective else "permissions"
-    result = w.api_client.do("GET", f"{_UC}{endpoint}/{kind}/{name}", query={"principal": app_id})
+    query = {"principal": principal} if principal is not None else {}
+    result = w.api_client.do("GET", f"{_UC}{endpoint}/{kind}/{name}", query=query)
     require(isinstance(result, dict) and not result.get("next_page_token") and not result.get("has_more"), "access")
+    rows = result.get("privilege_assignments", [])
+    if kind == "model_service":
+        require(result.keys() <= {"privilege_assignments", "next_page_token", "has_more"} and isinstance(rows, list)
+                and all(isinstance(row, dict) and isinstance(row.get("principal"), str) and row["principal"]
+                        and isinstance(row.get("privileges"), list) for row in rows), "model")
+        if not effective:
+            require(len(rows) <= 1 and all(row["principal"] == principal
+                    and len(set(row["privileges"])) == len(row["privileges"]) for row in rows), "model")
+    return rows
+
+
+def _uc(w, kind, name, app_id, *, effective=False, group=None):
     grants = set()
-    for assignment in result.get("privilege_assignments", []):
+    for assignment in _assignments(w, kind, name, app_id, effective):
         if not effective and assignment["principal"] != app_id:
             continue
         for item in assignment["privileges"]:
+            if kind == "model_service" and group and item["privilege"] == "EXECUTE":
+                # A parent grant or a different group can survive a service kill.
+                require(assignment["principal"] in (app_id, group)
+                        and not {"inherited_from_name", "inherited_from_type"} & item.keys(), "execution")
             grants.add(item["privilege"] if effective else item)
     return grants
+
+
+def _service(w, model, group):
+    # Ownership need not appear as an explicit grant.
+    service = "model-services/" + model
+    record = w.ai_gateway.get_model_service(name=service)
+    require(record.name == service and record.effective_owner and record.effective_owner == record.effective_owner.strip()
+            and record.effective_owner.lower() != group.lower(), "model")
+    return record
+
+
+def _model_groups(w, model, group, readers):
+    # Principal filters need not expand memberships. Check both readers' other
+    # groups against one effective ACL for this service, including parent grants.
+    names = [{name.lower() for name in memberships} for memberships in readers]
+    found = False
+    for row in _assignments(w, "model_service", model, None, True):
+        principal = row["principal"].lower()
+        for item in row["privileges"]:
+            if item["privilege"] == "READ_METADATA":
+                continue
+            if principal == group.lower():
+                require(not found and row["principal"] == group and item == {"privilege": "EXECUTE"}, "model")
+                found = True
+            affected = [side for side, groups in zip(policy.SIDES, names) if principal in groups]
+            if affected:
+                raise ReaderError("execution", affected[0] if len(affected) == 1 else None)
+    # A missing or partial ACL cannot rule out alternate groups.
+    require(found, "model")
 
 
 def _change(w, kind, name, app_id, privilege, *, add, acknowledged=None):
@@ -136,24 +182,33 @@ def _group_members(w, role):
     return account, workspace
 
 
+class _PendingMembership(ReaderError):
+    """The approved membership has not reached both SCIM views yet."""
+
+
 def _wait_for_model(check, seconds, expires=None):
     # One monotonic budget for both readers. Activation also has a wall-clock
     # cutoff. Withdrawal must still be verified after the lease has expired.
-    issue = "cleanup" if expires is None else "model"
+    default = "cleanup" if expires is None else "model"
+    issue, side = default, None
     deadline = time.monotonic() + seconds
     while (expires is None or time.time() < expires) and time.monotonic() < deadline:
         try:
             result = check()
+            issue, side = default, None
+        except _PendingMembership as exc:
+            result, issue, side = None, exc.issue, exc.side
         except (DeadlineExceeded, TimeoutError):
-            raise ReaderError(issue) from None
+            raise ReaderError(default) from None
         remaining = deadline - time.monotonic()
         if expires is not None:
             remaining = min(remaining, expires - time.time())
-        require(remaining > 0, issue)
+        if remaining <= 0:
+            break
         if result is not None:
             return result
         time.sleep(min(3, remaining))
-    raise ReaderError(issue)
+    raise ReaderError(issue, side)
 
 
 def assigned_group(w, role, warehouse_id, expires):
@@ -174,6 +229,26 @@ def _verify_sp(principal, name, excluded):
             and policy.is_uuid(principal.application_id) and principal.application_id not in excluded
             and not principal.roles and not any((g.display or "").lower() == "admins" for g in principal.groups or []),
             "reader")
+
+
+def _reader_step(index, fallback, check, *args):
+    """Leave the handler before raising so SDK errors cannot follow the diagnostic."""
+    try:
+        return check(*args)
+    except ReaderError as exc:
+        fallback = exc.issue
+    except Exception:
+        pass
+    raise ReaderError(fallback, policy.SIDES[index]) from None
+
+
+def _reader_model(w, model, app, group=None):
+    # A principal filter may omit group EXECUTE. It can still disqualify a
+    # reader, as can a direct grant or inheritance from the catalog/schema.
+    effective = _uc(w, "model_service", model, app, effective=True, group=group)
+    direct = _uc(w, "model_service", model, app)
+    allowed = {"READ_METADATA", "EXECUTE"} if group else {"READ_METADATA"}
+    require(direct <= {"READ_METADATA"} and effective <= allowed, "execution" if group else "model")
 
 
 def _scope(req, model):
@@ -227,8 +302,11 @@ def model_group(w, req, model, kit_folder, runner):
     offered = agent["config"]["models"]["model_services"]
     require(isinstance(disabled, list) and names.isdisjoint(disabled) and isinstance(offered, list)
             and not names.isdisjoint(offered), "model")
-    group, = w.api_client.do("GET", _GROUPS.rstrip("/"),
-                             query={"filter": f'displayName eq "{name}"', "attributes": "id,displayName"})["Resources"]
+    page = w.api_client.do("GET", _GROUPS.rstrip("/"),
+                           query={"filter": f'displayName eq "{name}"', "attributes": "id,displayName"})
+    require(page.get("totalResults", 1) == 1 and page.get("startIndex", 1) == 1
+            and not page.get("has_more") and not page.get("next_page_token"), "model")
+    group, = page["Resources"]
     require(group["displayName"] == name and policy.ID.fullmatch(group["id"]), "model")
     _, resource, _ = _scope(req, model)["model"]
     require(_uc(w, "model_service", resource, name) == {"EXECUTE"} and
@@ -258,7 +336,8 @@ class WorkspaceAccess:
             if item["pending"] == operation:
                 item["pending"] = None
                 self.persist()
-            raise ReaderError({"model": "model", "credential": "reader", "identity": "reader"}.get(operation, "access")) from None
+            issue = {"model": "membership", "credential": "credential", "identity": "identity"}
+            raise ReaderError(issue.get(operation, "access")) from None
 
     def _principal(self, spec, item, index):
         w = self.w
@@ -266,10 +345,11 @@ class WorkspaceAccess:
             app_id = spec["application_id"]
             require(policy.is_uuid(app_id) and app_id not in self.excluded
                     and not spec["label"].lower().startswith(("cap-", "databricks", "app-")), "reader")
-            sp, = w.service_principals.list(filter=f'applicationId eq "{app_id}"')
-            sp = w.service_principals.get(id=sp.id)
+            match, = w.service_principals.list(filter=f'applicationId eq "{app_id}"')
+            require(policy.ID.fullmatch(match.id) and match.application_id == app_id, "identity")
+            sp = w.service_principals.get(id=match.id)
             _verify_sp(sp, spec["label"], self.excluded)
-            require(sp.application_id == app_id, "reader")
+            require(sp.id == match.id and sp.application_id == app_id, "identity")
         else:
             # An explicit opt-in temporary data group is prepared by the
             # data owner. The controller cannot grant data privileges.
@@ -291,10 +371,19 @@ class WorkspaceAccess:
         item.update(id=sp.id, app=sp.application_id, name=sp.display_name)
         self.persist()
         self.excluded.add(sp.application_id)
-        actual = w.service_principals.get(id=sp.id)
-        _verify_sp(actual, sp.display_name, self.reserved)
-        require(actual.application_id == sp.application_id, "reader")
-        return {g.display for g in actual.groups or [] if g.display} | {"users", "account users"}
+        require(all(other["id"] != sp.id for other in self.lease["items"][:-1]), "identity")
+        return self._reader_groups(item, None if item.get("temporary") else sp)
+
+    def _reader_groups(self, item, actual=None):
+        if actual is None:
+            actual = self.w.service_principals.get(id=item["id"])
+            _verify_sp(actual, item["name"], self.reserved)
+            require(actual.id == item["id"] and actual.application_id == item["app"], "identity")
+        groups = {g.display for g in actual.groups or []}
+        require(all(name and name == name.strip() for name in groups), "identity")
+        if item.get("temporary"):
+            groups.add(item["group_name"])
+        return groups | {"users", "account users"}
 
     def _credential(self, index, item):
         """Make a short-lived M2M credential only in the workspace. Never log SDK bodies."""
@@ -305,10 +394,10 @@ class WorkspaceAccess:
         with self._mutation(item, "credential"):
             created = w.service_principal_secrets_proxy.create(service_principal_id=item["id"], lifetime=f"{lifetime}s",
                                                               scopes=list(policy.READER_SCOPES))
-        require(created.id and created.secret, "reader")
+        require(created.id and created.secret, "credential")
         item.update(credential=created.id, pending=None)
         self.persist()
-        require(set(created.scopes or []) == set(policy.READER_SCOPES), "reader")
+        require(set(created.scopes or []) == set(policy.READER_SCOPES), "credential")
         expiry = Timestamp()
         expiry.FromJsonString(created.expire_time)
         require(time.time() < expiry.seconds <= self.lease["expires"], "timeout")
@@ -319,23 +408,34 @@ class WorkspaceAccess:
                                                  schema_name="cap_evals", value=created.secret, expire_time=expiry, comment=marker))
         _change(w, "secret", secret, self.eval_id, "READ_SECRET", add=True)
 
-    def _propagated(self, role, model):
-        # Membership can appear in account SCIM, workspace SCIM and UC at
-        # different times. Only retry missing visibility, never a changed ACL.
+    def _join(self, item, role, acknowledged):
+        item["model_group"] = role
+        with self._mutation(item, "model"):
+            _membership(self.w, role["id"], item["id"], add=True)
+            item["model_unconfirmed"] = True
+            acknowledged()
+
+    def _propagated(self, role, model, groups):
+        # Only retry SCIM visibility, never a changed ACL.
         w = self.w
         members = _group_members(w, role)
         if members is None:
             return None
         _group_warehouse(w, self.warehouse_id, role["name"])
         require(_uc(w, "model_service", model, role["name"]) == {"EXECUTE"}, "model")
-        for item in self.lease["items"]:
-            if not all(item["id"] in view for view in members):
-                return None
-            effective = _uc(w, "model_service", model, item["app"], effective=True)
-            require(effective <= {"READ_METADATA", "EXECUTE"}, "model")
-            if "EXECUTE" not in effective:
-                return None
-            require(_uc(w, "model_service", model, item["app"]) <= {"READ_METADATA"}, "model")
+        missing = [side for side, item in zip(policy.SIDES, self.lease["items"], strict=True)
+                   if any(item["id"] not in view for view in members)]
+        if missing:
+            raise _PendingMembership("membership", missing[0] if len(missing) == 1 else None)
+        _model_groups(w, model, role["name"], groups)
+        for index, item in enumerate(self.lease["items"]):
+            # Recheck the identity after propagation. Its own SCIM listing
+            # can lag the two authoritative group views, but no other group
+            # may have changed since the negative checks.
+            current = _reader_step(index, "identity", self._reader_groups, item)
+            if current - {role["name"]} != groups[index]:
+                raise ReaderError("identity", policy.SIDES[index])
+            _reader_step(index, "execution", _reader_model, w, model, item["app"], role["name"])
         return True
 
     def provision(self, profile):
@@ -354,29 +454,37 @@ class WorkspaceAccess:
         model = scope["model"][1]
         original = assigned_group(w, role, self.warehouse_id, expires)
         require(_uc(w, "model_service", model, role["name"]) == {"EXECUTE"}, "model")
+        owner = _service(w, model, role["name"]).effective_owner.lower()
+        memberships = []
         for index, spec in enumerate(profile["readers"]):
             require(time.time() < expires, "timeout")
             item = {"added": [], "pending": None}
             self.lease["items"].append(item)
-            groups = self._principal(spec, item, index)
-            require(role["name"] not in groups and all(item["id"] not in view for view in original), "model")
+            groups = _reader_step(index, "identity", self._principal, spec, item, index)
+            if role["name"] in groups or any(item["id"] in view for view in original):
+                raise ReaderError("model", policy.SIDES[index])
+            memberships.append(groups)
             app_id = item["app"]
+            if owner in {app_id, item["id"], item["name"].lower(), *(g.lower() for g in groups)}:
+                raise ReaderError("execution", policy.SIDES[index])
             levels = _warehouse(w, self.warehouse_id, app_id, effective=True, groups=groups)
             require(levels <= {"CAN_USE"}, "warehouse")
             missing = [] if levels else ["warehouse"]
             for key, (kind, resource, privilege) in scope.items():
+                if key == "model":
+                    _reader_step(index, "execution", _reader_model, w, model, app_id)
+                    missing.append(key)
+                    continue
                 have = _uc(w, kind, resource, app_id, effective=True)
                 require(not (have & {"MANAGE", "ALL_PRIVILEGES"}), "isolation")
-                # A pre-existing independent permission could outlive a
-                # service kill. Preserve it and decline this reader.
-                require(key != "model" or have <= {"READ_METADATA"}, "model")
                 if privilege not in have:
                     require(privilege not in _uc(w, kind, resource, app_id), "access")
                     missing.append(key)
             item["needed"] = missing
             self.persist()
 
-        for item in self.lease["items"]:
+        _model_groups(w, model, role["name"], memberships)
+        for index, item in enumerate(self.lease["items"]):
             app_id = item["app"]
             for key in item["needed"]:
                 # Retain the original diagnosis for Studio. The leased model
@@ -397,14 +505,10 @@ class WorkspaceAccess:
                     views = _group_members(w, role)
                     require(views is not None and all(item["id"] not in view for view in views), "model")
                     _group_warehouse(w, self.warehouse_id, role["name"])
-                    require(_uc(w, "model_service", model, app_id, effective=True) <= {"READ_METADATA"}, "model")
+                    _reader_step(index, "execution", _reader_model, w, model, app_id)
                     require(_uc(w, "model_service", model, role["name"]) == {"EXECUTE"}, "model")
                     require(time.time() < expires, "model")
-                    item["model_group"] = role
-                    with self._mutation(item, key):
-                        _membership(w, role["id"], item["id"], add=True)
-                        item["model_unconfirmed"] = True
-                        acknowledged()
+                    _reader_step(index, "membership", self._join, item, role, acknowledged)
                 else:
                     kind, name, privilege = scope[key]
                     require(privilege not in _uc(w, kind, name, app_id), "access")
@@ -412,14 +516,14 @@ class WorkspaceAccess:
                     with self._mutation(item, key):
                         _change(w, kind, name, app_id, privilege, add=True, acknowledged=acknowledged)
 
-        # Let both writes propagate together. Issue neither credential until
-        # both readers have verified membership and effective model access.
-        _wait_for_model(lambda: self._propagated(role, model), _PROPAGATION_SECONDS, expires)
+        # SQL independently checks actual membership with each leased credential
+        # before either reader may proceed to the data and tool checks.
+        _wait_for_model(lambda: self._propagated(role, model, memberships), _PROPAGATION_SECONDS, expires)
         for item in self.lease["items"]:
             del item["model_unconfirmed"]
         self.persist()
         for index, item in enumerate(self.lease["items"]):
-            self._credential(index, item)
+            _reader_step(index, "credential", self._credential, index, item)
 
     def _remove_secret(self, index, item):
         w = self.w
