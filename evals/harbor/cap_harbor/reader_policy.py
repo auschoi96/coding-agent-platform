@@ -22,7 +22,7 @@ from databricks.sdk.service import jobs
 from cap_harbor.study_receipts import _valid_reader_plan
 
 ISSUES = ("reader", "warehouse", "model", "tools", "isolation", "access", "approval", "cleanup", "timeout", "handoff", "grader",
-          "membership", "execution", "credential", "identity")
+          "membership", "execution", "credential", "identity", "metadata")
 ID = re.compile(r"[1-9][0-9]{0,18}")
 PIN = re.compile(r"[a-f0-9]{64}")
 STUDY = re.compile(r"[a-z0-9][a-z0-9_-]{0,63}")

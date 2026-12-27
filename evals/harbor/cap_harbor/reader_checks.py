@@ -27,12 +27,12 @@ from harbor_job import _short_timeout_api_client
 
 _MAX_TABLES = 64
 _SQL_SECONDS = 120
-_MEMBERSHIP_DELAYS = (3, 7, 15, 25, 40, 60, 60, 60)
+_MEMBERSHIP_DELAYS = (3, 7, 15, 25, 40, 60, 60, 60, 60)
 _SELECT = "SELECT 1 FROM IDENTIFIER(:target) WHERE FALSE LIMIT 0"
 _MEMBERSHIP = "SELECT current_user(), is_account_group_member(:group_name)"
 _MODEL_GROUP = re.compile(rf"cap-study-model-({ID.pattern})-{ENV.pattern}-coding_(?:astra|default)")
 _TIMEOUTS = (TimeoutError, DeadlineExceeded, RequestTimeout)
-_ISSUES = frozenset({"warehouse", "reader", "isolation", "access", "tools", "timeout", "cleanup",
+_ISSUES = frozenset({"warehouse", "reader", "isolation", "metadata", "access", "tools", "timeout", "cleanup",
                      "model", "membership", "execution", "credential", "identity"})
 
 
@@ -257,14 +257,14 @@ def _permissions(client, own, other, *, protected, warehouse_id, deadline, witne
         for name in dict.fromkeys(t.partition(".")[0] for t in group):
             _remaining(deadline)
             if _visible(uc, name, workspace_id=client.config.workspace_id) != expected:
-                raise ReaderCheckError("access" if expected else "isolation")
+                raise ReaderCheckError("access" if expected else "metadata")
         for name in group:
             _remaining(deadline)
             # This branch is reached only after a definite SQL denial. A
             # false result is usable only together with positive existence
             # from the other reader or the protected operator check.
             if _visible(uc, name, denied_and_present=name in other or (name in protected and witnessed_keys)) != expected:
-                raise ReaderCheckError("access" if expected else "isolation")
+                raise ReaderCheckError("access" if expected else "metadata")
     _remaining(deadline)
 
 
@@ -307,7 +307,7 @@ def _both(pool: ThreadPoolExecutor, check, clients, scopes, fallback: str) -> No
     left, right = pool.map(worker, (0, 1))
     if left or right:
         # Never hide a confirmed exposure behind the peer's timeout.
-        issue = next((category for category in ("cleanup", "isolation") if category in (left, right)), left or right)
+        issue = next((category for category in ("cleanup", "isolation", "metadata") if category in (left, right)), left or right)
         side = None if left == right else SIDES[0 if left == issue else 1]
         raise ReaderCheckError(issue, side)
 

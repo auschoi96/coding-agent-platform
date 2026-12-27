@@ -73,6 +73,7 @@ const statusRecord = z.strictObject({
       'model',
       'tools',
       'isolation',
+      'metadata',
       'access',
       'grader',
       'approval',

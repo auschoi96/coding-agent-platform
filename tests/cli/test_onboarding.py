@@ -291,6 +291,33 @@ def test_managed_mcp_checks_share_parents_and_never_guess_group_access(workspace
     assert not workspace.api_client.calls and "private" not in json.dumps(report.rows)
 
 
+@pytest.mark.parametrize("state", ["released", "blocked", "attention"])
+def test_stale_reader_review_cannot_clear_or_misdiagnose_a_new_run(state):
+    service = Service()
+    read = service.get
+    def get(path):
+        if path.endswith("/reader-access"):
+            check = {"run":"111", "state":state, "seconds":2}
+            if state != "released":
+                check["issue"] = "cleanup" if state == "attention" else "membership"
+            return {"studyId":"pilot", "revision":1,"state":"approved","preflight":check}
+        if path.endswith("/launch-history"):
+            return {"studyId":"pilot","revision":1, "studyLockDigest":"a"*64,"valueCardDigest":"b"*64,
+                    "launches":[{"kind":"known_answer","runId":"222","status":"failed"}]}
+        result = read(path)
+        if "study" in result:
+            result["study"].update(study_lock_digest="a"*64, value_card_digest="b"*64)
+        return result
+
+    service.get = get
+    report = setup.Report()
+    setup._delegated(report, service, "pilot", "test_kit")
+    status, = (r for r in report.rows if r["requirement"] == "Reader verification and cleanup")
+    assert status["status"] == ("missing" if state == "attention" else "unverified")
+    assert "membership" not in status["next"] and "released" not in status["next"]
+    assert ("cleanup" in status["next"].lower()) == (state=="attention")
+
+
 @pytest.mark.parametrize(
     ("job", "model"),
     [("cap_harbor_codex", "coding_codex"), ("cap_harbor_regression", "coding_default")],

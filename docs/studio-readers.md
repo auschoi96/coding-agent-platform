@@ -217,10 +217,12 @@ Only the runner receives temporary secret access. The controller checks membersh
 workspace, then the SQL engine independently confirms the group under each reader. A filtered list
 of grants on an individual identity can omit group privileges. SQL can also take several minutes to
 recognize new membership. If the correct identity reports that it is not yet a member, Studio repeats
-only that read, up to eight times within the same access window. It never repeats a grant or accepts an
+only that read, up to nine times within the same access window. It never repeats a grant or accepts an
 unverified identity. Zero-row SQL checks require a positive read on the assigned side and permission
 denials for the opposite side and grading tables. A timeout or a missing table cannot establish a
-denial. These checks cannot establish row-filter accuracy, data equivalence or task solvability.
+denial. A positive name lookup after SQL denial stops the study with a metadata warning. This is a
+different finding from permission to read rows. These checks cannot establish row-filter accuracy,
+data equivalence or task solvability.
 
 Each setup gets the three read-only Unity Ontology tools for domain listing, search and asset
 information. A live query workflow needs its own approved query route in the benchmark. The

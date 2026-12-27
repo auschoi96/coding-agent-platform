@@ -10,6 +10,7 @@ import { getStudyTemplateAsset } from '@app/server/assistant/study-templates';
 import { benchmarkPatterns, benchmarkPrompt } from '@app/shared/benchmark-patterns';
 import { unavailableStudioInventory } from '@app/shared/studio-readiness';
 import * as studioReaders from '@app/server/studio-readers';
+import * as studioHistory from '@app/server/studio-launch-history';
 import { createDefaultReadDenylistObo } from '@app/server/studies';
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
@@ -4607,6 +4608,15 @@ describe('Studio checks the current workspace before making promises', () => {
         expect(text).toContain('harnessops --profile PROFILE eval access STUDY_ID --prepare-readers');
         expect(text).not.toMatch(/private-|"registration":|"needed":|"pair":/);
       }
+      row.study_lock_digest = 'a'.repeat(64);
+      row.value_card_digest = 'b'.repeat(64);
+      const history = vi.spyOn(studioHistory, 'readStudioLaunchHistory').mockResolvedValue({
+        studyId: 'delivery',
+        revision: 3,
+        studyLockDigest: row.study_lock_digest,
+        valueCardDigest: row.value_card_digest,
+        launches: [{ kind: 'known_answer', status: 'failed', runId: '888876542' }],
+      });
       review.mockResolvedValue({
         studyId: 'delivery',
         revision: 3,
@@ -4626,7 +4636,18 @@ describe('Studio checks the current workspace before making promises', () => {
       expect(prompts[2]).toContain('"issue":"membership"');
       expect(prompts[2]).toContain('"side":"modeled-data"');
       expect(prompts[2]).not.toMatch(/private-|888876542/);
+      history.mockResolvedValue({
+        studyId: 'delivery',
+        revision: 3,
+        studyLockDigest: row.study_lock_digest,
+        valueCardDigest: row.value_card_digest,
+        launches: [{ kind: 'known_answer', status: 'failed', runId: '888876543' }],
+      });
+      const stale = await app.invoke('GET', '/api/cc/studies/:id/readiness', { params: { id: 'delivery' }, headers });
+      expect(stale.body).toMatchObject({ readiness: { inventory: { readers: { unverifiedCheck: true } } } });
+      expect(JSON.stringify(stale.body)).not.toMatch(/membership|88887654|Check released/);
     } finally {
+      vi.restoreAllMocks();
       review.mockRestore();
     }
   });

@@ -541,6 +541,7 @@ it('does not offer ordinary consent when the sealed questions require protected 
 it.each([
   ['blocked', 'membership', 'SQL engine', '811', true],
   ['blocked', 'execution', 'EXECUTE', '811', true],
+  ['blocked', 'metadata', 'restricted catalog or object name', '811', true],
   ['blocked', 'identity', 'active identity', '811', true],
   ['blocked', 'credential', 'short-lived reader credentials', '811', true],
   ['blocked', 'cleanup', 'Removal of temporary access', '811', false],

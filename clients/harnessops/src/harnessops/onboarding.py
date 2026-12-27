@@ -462,9 +462,9 @@ def _delegated(report, client, study, catalog, ws=None, trial=None):
                 "Review eval access and confirm the two isolated readers, grading key and expiry with the data owner.",
             )
             if access and access.get("preflight") and state == "approved":
-                from .design import reader_message, reader_status
+                from .design import current_reader_status, reader_message
 
-                checked = _try(lambda: reader_status(access, saved))
+                checked = _try(lambda: current_reader_status(client, access, saved))
                 check = (checked or {}).get("preflight", {})
                 if check.get("state") != "released" or check.get("issue") or check.get("side"):
                     report.add(

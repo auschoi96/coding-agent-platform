@@ -21,6 +21,7 @@ export type DiscoveryState = 'checked' | 'unavailable' | 'partial';
 type ReaderCheck = Omit<NonNullable<ReaderReview['preflight']>, 'run'>;
 type ReaderInventory = Pick<ReaderReview, 'state' | 'issue' | 'minutes' | 'seconds' | 'modelPolicy'> & {
   preflight?: ReaderCheck;
+  unverifiedCheck?: boolean;
 };
 
 // The Job ID is needed by the launch controls only. Never pass the profile,
@@ -28,6 +29,7 @@ type ReaderInventory = Pick<ReaderReview, 'state' | 'issue' | 'minutes' | 'secon
 export function readerInventory(review: ReaderInventory): ReaderInventory {
   const { state, issue, minutes, seconds, modelPolicy, preflight } = review;
   const result: ReaderInventory = { state, issue, minutes, seconds, modelPolicy };
+  if (review.unverifiedCheck) result.unverifiedCheck = true;
   if (preflight) {
     const { state, seconds, issue, side } = preflight;
     result.preflight = { state, seconds, issue, side };
@@ -48,6 +50,8 @@ export const readerDiagnosis = {
     'Ask an admin to verify the dedicated model group in this workspace, its execution permission and the kill switch. Use setup --study with this study ID to check the assignment.',
   tools: 'The required read-only Ontology tools could not be verified.',
   isolation: 'Studio could not verify that each reader sees only its assigned data.',
+  metadata:
+    'A reader could confirm a restricted catalog or object name after the SQL checks passed. Review metadata visibility with the data owner. This does not establish access to rows.',
   access: 'The required data access could not be verified.',
   grader: 'Studio could not verify the protected reference. Check its version, approved table and question IDs.',
   approval: 'The approval is missing or no longer valid for this study.',
@@ -168,7 +172,7 @@ function environmentChecks(
       resource: 'Warehouse and data isolation',
       status: released
         ? 'Check released'
-        : readers?.state === 'approved' && !readers.issue && !readers.preflight?.issue
+        : readers?.state === 'approved' && !readers.unverifiedCheck && !readers.issue && !readers.preflight?.issue
           ? 'Check at runtime'
           : 'Review needed',
       detail:
@@ -390,17 +394,19 @@ export function assessStudioReadiness(
     readers?.issue === 'cleanup' ||
     check?.issue === 'cleanup'
       ? 'Cleanup is unverified. Ask an administrator to check temporary access before any further launch.'
-      : readers?.state === 'blocked' || readers?.issue
-        ? (readers.issue && readerDiagnosis[readers.issue]) ||
-          'Reader setup blocked the measurement. Review access before a new study.'
-        : readers?.state === 'cleaning'
-          ? 'Wait for temporary reader access to be removed.'
-          : check && (check.state !== 'released' || check.issue)
-            ? readerCheckMessage(check) +
-              (check.state === 'blocked'
-                ? ' Resolve the issue. Only after eval status confirms a failed run and cleanup, review and confirm eval known-answer again on the locked study.'
-                : ' Measurement is on hold.')
-            : undefined;
+      : readers?.unverifiedCheck
+        ? 'The latest reader check could not be matched to a completed run. Review eval status and wait for confirmed cleanup before continuing.'
+        : readers?.state === 'blocked' || readers?.issue
+          ? (readers.issue && readerDiagnosis[readers.issue]) ||
+            'Reader setup blocked the measurement. Review access before a new study.'
+          : readers?.state === 'cleaning'
+            ? 'Wait for temporary reader access to be removed.'
+            : check && (check.state !== 'released' || check.issue)
+              ? readerCheckMessage(check) +
+                (check.state === 'blocked'
+                  ? ' Resolve the issue. Only after eval status confirms a failed run and cleanup, review and confirm eval known-answer again on the locked study.'
+                  : ' Measurement is on hold.')
+              : undefined;
   if (readerProblem) reasons.push(readerProblem);
   if (blocker && !readersAssigned) reasons.push(blocker);
   if (readersAssigned && inventory.readers?.state === 'available' && !protectedQuestions(study.claims_matrix))

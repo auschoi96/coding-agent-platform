@@ -369,6 +369,8 @@ _READER_ISSUES = {
     "model": "Check the model opt-in, kill switch and dedicated group assignment with setup --study.",
     "tools": "Check availability of the required read-only Ontology tools.",
     "isolation": "Check that each reader can see only its side and neither can see protected answers.",
+    "metadata": "A reader could confirm a restricted catalog or object name after the SQL checks passed. "
+                "Review metadata visibility with the data owner. No data read is implied.",
     "grader": "Check the grader’s access to the registered reference and its version.",
     "access": "Check each reader’s approved data access and parent usage.",
     "approval": "Check the owner’s approval for this locked study.",
@@ -427,6 +429,25 @@ def reader_status(data, study):
            for row in (result, result.get("preflight", {}))):
         raise CliError("Could not verify the reader diagnosis. Review access before continuing.")
     return result
+
+
+def current_reader_status(client, data, study):
+    """Verify terminal evidence only where the client has no launch history yet."""
+    checked = reader_status(data, study)
+    check = checked.get("preflight", {})
+    if check.get("state") not in {"blocked","released"} or check.get("issue") == "cleanup":
+        return checked
+    from .launch import _history
+
+    try:
+        launches = _history(client, path_for(study["study_id"]), study)
+        known, = (row for row in launches if row.get("kind") == "known_answer")
+        if (known.get("runId") == check["run"] and
+                (known.get("status") == "failed" or (known.get("status") == "succeeded" and check["state"] == "released"))):
+            return checked
+    except (CliError, KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return {"state":"unavailable"}
 
 
 def reader_message(access):
@@ -489,11 +510,11 @@ def access(args, client):
         from .reader_request import prepare_readers
 
         return prepare_readers(args, client, study, data)
-    status = reader_status(data, study)
+    status = current_reader_status(client, data, study)
     if not args.approve:
         message = reader_message(status)
         if status["state"] != data["state"]:
-            raise CliError("The reader approval does not match this locked study.")
+            raise CliError("Could not match reader access to this study and its latest run. Review eval status before continuing.")
         return {**data, **({"diagnosis": message} if message else {})}
     if (
         study["status"] != "study_locked"
