@@ -282,7 +282,6 @@ def test_named_group_is_bound_for_both_readers_without_workspace_override(pair):
 @pytest.mark.parametrize("index,side", [(0, "current"), (1, "modeled-data")])
 @pytest.mark.parametrize("change,issue", [
     (lambda r: _membership(PRIVATE), "identity"),
-    (lambda r: _membership(r, "false"), "membership"),
     (lambda r: _membership(r, None), "membership"),
     (lambda r: _membership(r, "TRUE"), "membership"),
     (lambda r: _membership(r, True), "membership"),
@@ -312,6 +311,17 @@ def test_membership_must_be_positive_for_the_actual_reader_before_either_table_p
     assert all(len(c.api_client.statements) == 1 and not c.api_client.tables for c in pair)
 
 
+def test_late_group_check_stops_before_lease_expiry(pair, monkeypatch):
+    clock = SimpleNamespace(monotonic=lambda: 0, time=lambda: 100, sleep=Mock())
+    monkeypatch.setattr(checks, "time", clock)
+    for client in pair:
+        client.api_client.responses[GROUP] = _membership(client.config.client_id, "false")
+    assert _fails(pair, "membership", expires_at=107).side is None
+    clock.sleep.assert_not_called()
+    _fails(pair, "timeout", expires_at=100)
+    assert all(len(c.api_client.statements) == 1 for c in pair)
+
+
 def test_no_single_side_on_shared_failure_and_no_late_membership(pair):
     for client in pair:
         api = client.api_client
@@ -321,6 +331,33 @@ def test_no_single_side_on_shared_failure_and_no_late_membership(pair):
     for client in pair:
         api = client.api_client
         assert len(api.cancelled) == len(api.polled) == len(api.statements) == 1
+
+
+@pytest.mark.parametrize("outcome", ["ready", "absent", "different", "denied"])
+def test_late_sql_group_visibility_does_not_restart_the_lease_or_repeat_other_work(pair, monkeypatch, outcome):
+    waits = []
+    client = pair[1]
+    api = client.api_client
+    api.responses[GROUP] = _membership(client.config.client_id, "false")
+
+    def wait(seconds):
+        waits.append(seconds)
+        assert all(not c.api_client.tables and not c.sandbox.create_sandbox.called for c in pair)
+        if len(waits) == 2 and outcome != "absent":
+            api.responses[GROUP] = _forbidden() if outcome == "denied" else _membership(
+                PRIVATE if outcome == "different" else client.config.client_id)
+
+    monkeypatch.setattr(checks, "time", SimpleNamespace(monotonic=lambda: sum(waits), sleep=wait))
+    if outcome == "ready":
+        assert _check(pair) is None
+        assert all(c.sandbox.create_sandbox.call_count == 1 for c in pair)
+    else:
+        reason = {"absent": "membership", "different": "identity", "denied": "warehouse"}[outcome]
+        assert _fails(pair, reason).side == "modeled-data"
+        assert all(not c.api_client.tables for c in pair)
+    assert waits == list(checks._MEMBERSHIP_DELAYS if outcome == "absent" else checks._MEMBERSHIP_DELAYS[:2])
+    assert sum(s["statement"] == checks._MEMBERSHIP for s in api.statements) == 1 + len(waits)
+    assert sum(s["statement"] == checks._MEMBERSHIP for s in pair[0].api_client.statements) == 1
 
 
 @pytest.mark.parametrize("name", [
@@ -434,7 +471,7 @@ def test_deadline_never_uses_async_or_accepts_late_success(pair, monkeypatch):
     clock = SimpleNamespace(now=0)
     clock.monotonic = lambda: clock.now
     monkeypatch.setattr(checks, "time", clock)
-    pair[0].api_client.first = lambda: setattr(clock, "now", checks._SQL_SECONDS - 4)
+    pair[0].api_client.first = lambda: setattr(clock, "now", checks._SQL_SECONDS + sum(checks._MEMBERSHIP_DELAYS) - 4)
     _fails(pair, "timeout")
     assert len(pair[0].api_client.statements) == 1
     assert all(int(body["wait_timeout"][:-1]) >= 5 for c in pair for body in c.api_client.statements)

@@ -27,6 +27,7 @@ from harbor_job import _short_timeout_api_client
 
 _MAX_TABLES = 64
 _SQL_SECONDS = 120
+_MEMBERSHIP_DELAYS = (3, 7, 15, 25, 40, 60, 60, 60)
 _SELECT = "SELECT 1 FROM IDENTIFIER(:target) WHERE FALSE LIMIT 0"
 _MEMBERSHIP = "SELECT current_user(), is_account_group_member(:group_name)"
 _MODEL_GROUP = re.compile(rf"cap-study-model-({ID.pattern})-{ENV.pattern}-coding_(?:astra|default)")
@@ -139,7 +140,7 @@ def _terminal(client, reply, deadline):
         raise TimeoutError
 
 
-def _membership(client, *, group, warehouse_id, deadline):
+def _membership_once(client, *, group, warehouse_id, deadline):
     """The SQL engine must see the exact reader and its approved account group."""
     api = sql.StatementExecutionAPI(_short_timeout_api_client(client, timeout_seconds=55))
     try:
@@ -168,8 +169,23 @@ def _membership(client, *, group, warehouse_id, deadline):
     identity, member = rows[0]
     if identity != client.config.client_id:
         raise ReaderCheckError("identity")
-    if member != "true":
+    if member not in ("true", "false"):
         raise ReaderCheckError("membership")
+    return member == "true"
+
+
+def _membership(client, *, group, warehouse_id, deadline):
+    # Workspace and account SCIM may agree before the warehouse observes a
+    # new member. Retry only a well-formed false for the right SQL identity.
+    # Never repeat a mutation, a permission error, or a malformed response.
+    for delay in (0, *_MEMBERSHIP_DELAYS):
+        if delay:
+            if _remaining(deadline) < delay + 5:
+                break
+            time.sleep(delay)
+        if _membership_once(client, group=group, warehouse_id=warehouse_id, deadline=deadline):
+            return
+    raise ReaderCheckError("membership")
 
 
 def _readable(reply: sql.StatementResponse) -> bool:
@@ -305,6 +321,7 @@ def check_pair(
     protected: tuple[str, ...],
     domains: tuple[str, str] = ("tools", "tools"),
     witnessed_keys: bool = False,
+    expires_at: int | None = None,
 ) -> None:
     """Check two already identity-bound readers in a dedicated Job process.
 
@@ -322,13 +339,26 @@ def check_pair(
         with open(os.devnull, "w") as sink, contextlib.redirect_stdout(sink), contextlib.redirect_stderr(sink):
             _validate(clients, warehouse_id, tables, protected, domains, group)
             stage = "access"
+
+            def sql_deadline(wait=0):
+                end = time.monotonic() + _SQL_SECONDS + wait
+                if expires_at is not None:
+                    if type(expires_at) is not int:
+                        raise ReaderCheckError("timeout")
+                    end = min(end, time.monotonic() + expires_at - time.time())
+                return end
+
             with ThreadPoolExecutor(max_workers=2) as pool:
-                deadline = time.monotonic() + _SQL_SECONDS
+                # No fixed wait for a ready reader. Keep the full data-check
+                # budget after a delay so large inventories still get tested.
+                deadline = sql_deadline(sum(_MEMBERSHIP_DELAYS))
                 membership = partial(_membership, group=group, warehouse_id=warehouse_id, deadline=deadline)
                 _both(pool, membership, clients, None, "execution")
                 permissions = partial(_permissions, warehouse_id=warehouse_id, protected=protected, witnessed_keys=witnessed_keys is True,
-                                      deadline=deadline)
+                                      deadline=min(deadline, sql_deadline()))
                 _both(pool, permissions, clients, tables, "access")
+                if expires_at is not None and time.time() >= expires_at:
+                    raise ReaderCheckError("timeout")
                 _both(pool, _ontology, clients, domains, "tools")
     except ReaderCheckError as exc:
         failure, side = exc.issue, exc.side
