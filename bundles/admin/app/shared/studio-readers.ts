@@ -60,6 +60,7 @@ export interface ReaderReview {
     | 'model'
     | 'tools'
     | 'isolation'
+    | 'metadata'
     | 'grader'
     | 'access'
     | 'approval'

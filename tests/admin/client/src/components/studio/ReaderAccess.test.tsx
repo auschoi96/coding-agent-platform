@@ -541,6 +541,7 @@ it('does not offer ordinary consent when the sealed questions require protected 
 it.each([
   ['blocked', 'membership', 'SQL engine', '811', true],
   ['blocked', 'execution', 'EXECUTE', '811', true],
+  ['blocked', 'metadata', 'restricted catalog or object name', '811', true],
   ['blocked', 'identity', 'active identity', '811', true],
   ['blocked', 'credential', 'short-lived reader credentials', '811', true],
   ['blocked', 'cleanup', 'Removal of temporary access', '811', false],
@@ -579,6 +580,32 @@ it.each([
     expect(posts()).toEqual([]);
   }
 );
+
+it.each(['membership', 'cleanup'])('displays the active retry separately from earlier %s', async (issue) => {
+  const history = {
+    ...launchHistory('running'),
+    launches: [{ kind: 'known_answer', runId: '812', status: 'running', replacesChecks: ['811'] }],
+  };
+  fetchMock.mockImplementation((path) =>
+    Promise.resolve(
+      Response.json(
+        path === historyUrl
+          ? history
+          : {
+              ...profile,
+              state: 'approved',
+              protectedGrading: true,
+              preflight: { run: '811', state: 'blocked', issue, seconds: 3 },
+            }
+      )
+    )
+  );
+  await mount(protectedStudy);
+  expect(content().includes('Waiting for reader status from the new check.')).toBe(issue === 'membership');
+  expect(content().includes('Removal of temporary access')).toBe(issue === 'cleanup');
+  expect(content()).not.toContain('Model group membership');
+  expect(posts()).toEqual([]);
+});
 
 it('does not assume cleanup when a queued check ends before activation', async () => {
   const history = { ...launchHistory('failed'), launches: [{ kind: 'known_answer', runId: '811', status: 'failed' }] };

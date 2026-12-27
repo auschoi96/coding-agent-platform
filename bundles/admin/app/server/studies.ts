@@ -942,6 +942,7 @@ export function validateArmsPlan(raw: unknown, catalog?: string): StudyArmsPlan 
   const pinError = studioArmPinError({ ...raw, arms: raw.arms }, catalog);
   if (pinError) throw new StudyRefused(pinError, 400);
   const arms: StudyArmsPlan['arms'] = [];
+  const selectedServices = new Set<string>();
   for (let i = 0; i < raw.arms.length; i += 1) {
     const a: unknown = raw.arms[i];
     if (!isPlainObject(a)) throw new StudyRefused(`arms_plan.arms[${i}] must be an object.`, 400);
@@ -974,7 +975,26 @@ export function validateArmsPlan(raw: unknown, catalog?: string): StudyArmsPlan 
     const subagentsDir = typeof a.subagents_dir === 'string' ? a.subagents_dir.trim() : '';
     const instructionsFile = typeof a.instructions_file === 'string' ? a.instructions_file.trim() : '';
     const claudeDropinsDir = typeof a.claude_dropins_dir === 'string' ? a.claude_dropins_dir.trim() : '';
-    const mcpServers = typeof a.mcp_servers === 'string' ? a.mcp_servers.trim() : '';
+    const services =
+      typeof a.mcp_servers === 'string'
+        ? a.mcp_servers
+            .split(',')
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+    if (
+      a.mcp_servers !== undefined &&
+      (typeof a.mcp_servers !== 'string' ||
+        (!!a.mcp_servers.trim() && !services.length) ||
+        services.some((s) => !/^[A-Za-z0-9_]{1,255}(?:\.[A-Za-z0-9_]{1,255}){2}$/.test(s)))
+    )
+      throw new StudyRefused('Each MCP service needs a three-part Unity Catalog name.', 400);
+    if (new Set(services.map((s) => s.toLowerCase())).size !== services.length)
+      throw new StudyRefused('List each MCP service only once per setup.', 400);
+    for (const service of services) selectedServices.add(service);
+    if (selectedServices.size > 32)
+      throw new StudyRefused('Choose up to 32 distinct MCP services for this study.', 400);
+    const mcpServers = services.join(',');
     const cmdArgv = typeof a.command_argv_json === 'string' ? a.command_argv_json.trim() : '';
     const cmdReqs = typeof a.command_setup_requirements === 'string' ? a.command_setup_requirements.trim() : '';
     const cmdWheelhouse = typeof a.command_pip_find_links === 'string' ? a.command_pip_find_links.trim() : '';

@@ -157,7 +157,9 @@ def _discover_tools(host, path, required, auth, *, access=False):
             if not isinstance(cursor, str) or not cursor.strip() or cursor in cursors:
                 raise ValueError
             cursors.add(cursor)
-        if not remaining:
+        # A general service check still requires a discoverable tool. A
+        # successful handshake with an empty catalog is insufficient.
+        if not remaining and (required or result["tools"]):
             return post, request_id + 1
         if not isinstance(cursor, str) or not cursor:
             return None
@@ -223,10 +225,34 @@ def check_access(host, path, required, scope, *, auth):
     return _domain_access(*session, scope)
 
 
+def check_services(host, services, *, auth):
+    """Discover managed tools only. No server-provided URL or tool arguments are accepted."""
+    if (len(host) > 253 or not _HOST.fullmatch(host) or not re.fullmatch(r"[!-~]+", auth)
+            or not 1 <= len(services) <= 32 or len(set(services)) != len(services)
+            or any(not re.fullmatch(r"[A-Za-z0-9_]{1,255}(?:\.[A-Za-z0-9_]{1,255}){2}", name) for name in services)):
+        raise ValueError
+    from concurrent.futures import ThreadPoolExecutor
+
+    deadline = time.monotonic() + 35  # The Sandbox enforces a 40-second command limit.
+    def discover(name):
+        if time.monotonic() >= deadline:
+            return False
+        return bool(_tool_session(host, "/ai-gateway/mcp-services/" + name, [], auth, access=True))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for start in range(0, len(services), 4):
+            if not all(pool.map(discover, services[start:start + 4])) or time.monotonic() >= deadline:
+                return "tools_unavailable"
+    return "verified"
+
+
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["access"]:
+    if sys.argv[1:2] in (["access"], ["services"]):
         try:
-            marker = check_access(*sys.argv[2:], auth=sys.stdin.read().strip())
+            if sys.argv[1] == "services":
+                marker = check_services(sys.argv[2], sys.argv[3:], auth=sys.stdin.read().strip())
+            else:
+                marker = check_access(*sys.argv[2:], auth=sys.stdin.read().strip())
         except Exception:
             marker = "unavailable"
         print(marker)

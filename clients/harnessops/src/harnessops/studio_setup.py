@@ -181,6 +181,18 @@ def _plan(study, proposed, info, catalog):
     # not establish trial permissions, domain visibility or reader isolation.
     ontology = inventory.get("ontology", {})
     target = execution.get("target", "")
+    if (execution.get("kind") == "tool" and target.lower() != _SERVER
+            and re.fullmatch(r"[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){2}", target)):
+        _require(
+            isinstance(published.get("tools"), list)
+            and published["tools"].count(target) == 1
+            and plan.get("shipped_components") == "none"
+            and arm.get("mcp_servers") == target
+            and not ({"reader_pair", "mcp_tools"} & arm.keys())
+            and "ontology_domain" not in plan
+            and arm.get("model", plan.get("current_model")) == plan.get("current_model")
+        )
+        return plan
     _require(
         execution.get("kind") == "tool"
         and (

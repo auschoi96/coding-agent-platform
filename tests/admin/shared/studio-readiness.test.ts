@@ -40,6 +40,47 @@ function fixture(id = 'first_measurement_v1'): StudySpecRevision {
   };
 }
 describe('Studio prepares isolated configurations', () => {
+  it('derives the environment from the selected workflow without disclosing private settings', () => {
+    const study = fixture();
+    const inventory = unavailableStudioInventory();
+    inventory.published = {
+      state: 'checked',
+      tools: ['kit.tools.search'],
+      skills: [],
+      agents: [{ harness: 'codex', model: 'kit.cap_gateway.demo' }],
+    };
+    study.purpose_brief!.execution = { kind: 'offline', harness: 'codex', verification: 'offline' };
+    study.arms_plan = {
+      job_key: 'cap_harbor_codex',
+      baseline_only: true,
+      attempts: 2,
+      shipped_components: 'none',
+      arms: [],
+    };
+    const resources = () => assessStudioReadiness(study, inventory).environmentChecks!;
+    expect(resources().map((item) => item.resource)).toEqual(['Sandbox and model', 'Acceptance checks']);
+    study.arms_plan = {
+      ...study.arms_plan,
+      baseline_only: undefined,
+      arms: [{ name: 'search', mcp_servers: 'kit.tools.search' }],
+    };
+    expect(resources()).toContainEqual(
+      expect.objectContaining({ role: 'Trial', resource: 'MCP services', status: 'Configured' })
+    );
+    study.arms_plan.arms = [{ name: 'driver', agent: 'command', command_argv_json: 'private-argument' }];
+    study.environment = { mode: 'custom_image', image_slug: 'private-image' };
+    expect(resources().map((r) => r.resource)).toEqual([
+      'Sandbox and model',
+      'Runtime image and packages',
+      'Workflow files and entry point',
+      'Acceptance checks',
+    ]);
+    expect(JSON.stringify(resources())).not.toMatch(/private-|kit.tools/);
+    study.purpose_brief!.execution = { kind: 'workspace', harness: 'codex', verification: 'live_workspace' };
+    expect(resources()).toContainEqual(
+      expect.objectContaining({ resource: 'Workspace access', status: 'Review needed' })
+    );
+  });
   it('keeps a safe reader diagnosis in assistant inventory without Job or reader identifiers', () => {
     const study = fixture('data_comparison_v1');
     const inventory = unavailableStudioInventory();

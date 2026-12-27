@@ -138,6 +138,16 @@ function installedCandidate(
       return;
     return { name: 'with-ontology', mcp_servers: STUDIO_MCP_SERVER, mcp_tools: STUDIO_MCP_TOOLS };
   }
+  if (
+    intent.kind === 'tool' &&
+    intent.target &&
+    intent.target.toLowerCase() !== STUDIO_MCP_SERVER &&
+    /^[A-Za-z0-9_]+(?:\.[A-Za-z0-9_]+){2}$/.test(intent.target) &&
+    inventory.published.state === 'checked' &&
+    inventory.published.tools.filter((name) => name === intent.target).length === 1
+  ) {
+    return { name: 'with-tool', mcp_servers: intent.target };
+  }
   if (intent.kind === 'skill' && inventory.installedSkills?.state === 'checked') {
     const paths = inventory.installedSkills.paths.filter((p) => requestedSkill(intent.target, p));
     if (paths.length === 1) return { name: 'with-skill', skills: paths[0] };
@@ -208,6 +218,18 @@ export function setupDescription(plan?: StudyArmsPlan | null): string | null {
         : 'Without a domain name, the runner checks only the three tools and domain access remains unknown. ') +
       'This check does not verify pages or source data. It grants no access.'
     );
+  if (
+    arm?.mcp_servers &&
+    !arm.mcp_tools &&
+    !arm.reader_pair &&
+    plan?.shipped_components === 'none' &&
+    plan.arms.length === 1 &&
+    !arm.skills &&
+    !arm.subagents_dir &&
+    arm.name === 'with-tool'
+  ) {
+    return 'Only the second setup gets the selected MCP service. Review all tools it exposes. Discovery cannot establish that the agent used a tool or returned a correct answer.';
+  }
   if (arm?.name === 'with-skill' && arm.skills && plan?.shipped_components === 'none')
     return (
       'Only the second setup gets the installed skill ' + arm.skills + '. The runner will load it for this evaluation.'

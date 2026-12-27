@@ -478,8 +478,8 @@ def test_deadline_never_uses_async_or_accepts_late_success(pair, monkeypatch):
 
 
 @pytest.mark.parametrize("target,visible,reason", [
-    ("model", True, "isolation"), ("more", True, "isolation"), ("sealed", True, "isolation"),
-    (TABLES[1][-1], True, "isolation"), (ANSWERS[-1], True, "isolation"),
+    ("model", True, "metadata"), ("more", True, "metadata"), ("sealed", True, "metadata"),
+    (TABLES[1][-1], True, "metadata"), (ANSWERS[-1], True, "metadata"),
     ("source", _forbidden(), "access"), (TABLES[0][-1], False, "access"),
     (ANSWERS[-1], 0, "access"), (TABLES[1][0], None, "access"), (ANSWERS[0], False, "access"),
     ("model", NotFound(PRIVATE), "access"), (ANSWERS[0], NotFound(PRIVATE), "access"),

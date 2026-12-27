@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from .errors import CliError, safe_text
-from .review import checked_study, render_decision, review, study_id
+from .review import checked_study, render_decision, review, study_id, text_field
 from .studio_design import checked_outcome, outcome_lines, same
 
 
@@ -144,7 +144,19 @@ def design(args, client):
             blockers=info.get("blockers"),
             suggestedSetup=info.get("suggestedPlan"),
         )
+        if "environmentChecks" in info:
+            result["environmentChecks"] = environment_checks(info["environmentChecks"])
     return result
+
+
+def environment_checks(rows):
+    fields = ("role", "resource", "status", "detail")
+    if (not isinstance(rows, list) or len(rows) > 8
+            or any(not isinstance(row, dict) or set(row) != set(fields)
+                   or not all(isinstance(row[field], str) and 0 < len(row[field]) <= 256 for field in fields)
+                   for row in rows)):
+        raise CliError("Could not verify the study environment. Refresh the saved design.")
+    return [{field: text_field(row[field]) for field in fields} for row in rows]
 
 
 def readiness(client, study):
@@ -172,6 +184,20 @@ def _receipt(client, result, sid, revision, state):
             "Could not confirm the saved change. Check eval status before continuing."
         )
     return {"studyId": sid, "revision": revision, "state": state}
+
+
+def _copied_plan(plan, attempts):
+    # The service trims each name and removes empty CSV entries on a
+    # new draft. Only that normalization is allowed on the existing arms.
+    arms = []
+    for arm in plan["arms"]:
+        saved = dict(arm)
+        if "mcp_servers" in saved:
+            values = [s.strip() for s in saved.pop("mcp_servers").split(",") if s.strip()]
+            if values:
+                saved["mcp_servers"] = ",".join(values)
+        arms.append(saved)
+    return {**plan, "arms":arms,"attempts": attempts}
 
 
 def reuse(args, client):
@@ -220,7 +246,7 @@ def reuse(args, client):
         raise CliError("Could not confirm the copied business outcome. Inspect the new draft before continuing.")
     if count:
         if (
-            copy.get("arms_plan") != {**src["arms_plan"], "attempts": count}
+            copy.get("arms_plan") != _copied_plan(src["arms_plan"], count)
             or copy.get("value_card") != {**src["value_card"], "planned_attempts": count}
             or copy.get("metrics") != src.get("metrics")
             or (copy.get("claims_matrix") or {}).get("measurement_mode") is not None
@@ -343,6 +369,8 @@ _READER_ISSUES = {
     "model": "Check the model opt-in, kill switch and dedicated group assignment with setup --study.",
     "tools": "Check availability of the required read-only Ontology tools.",
     "isolation": "Check that each reader can see only its side and neither can see protected answers.",
+    "metadata": "A reader could confirm a restricted catalog or object name after the SQL checks passed. "
+                "Review metadata visibility with the data owner. No data read is implied.",
     "grader": "Check the grader’s access to the registered reference and its version.",
     "access": "Check each reader’s approved data access and parent usage.",
     "approval": "Check the owner’s approval for this locked study.",
@@ -401,6 +429,25 @@ def reader_status(data, study):
            for row in (result, result.get("preflight", {}))):
         raise CliError("Could not verify the reader diagnosis. Review access before continuing.")
     return result
+
+
+def current_reader_status(client, data, study):
+    """Verify terminal evidence only where the client has no launch history yet."""
+    checked = reader_status(data, study)
+    check = checked.get("preflight", {})
+    if check.get("state") not in {"blocked","released"} or check.get("issue") == "cleanup":
+        return checked
+    from .launch import _history
+
+    try:
+        launches = _history(client, path_for(study["study_id"]), study)
+        known, = (row for row in launches if row.get("kind") == "known_answer")
+        if (known.get("runId") == check["run"] and
+                (known.get("status") == "failed" or (known.get("status") == "succeeded" and check["state"] == "released"))):
+            return checked
+    except (CliError, KeyError, TypeError, ValueError, AttributeError):
+        pass
+    return {"state":"unavailable"}
 
 
 def reader_message(access):
@@ -463,11 +510,11 @@ def access(args, client):
         from .reader_request import prepare_readers
 
         return prepare_readers(args, client, study, data)
-    status = reader_status(data, study)
+    status = current_reader_status(client, data, study)
     if not args.approve:
         message = reader_message(status)
         if status["state"] != data["state"]:
-            raise CliError("The reader approval does not match this locked study.")
+            raise CliError("Could not match reader access to this study and its latest run. Review eval status before continuing.")
         return {**data, **({"diagnosis": message} if message else {})}
     if (
         study["status"] != "study_locked"

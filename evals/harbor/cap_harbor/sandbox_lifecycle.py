@@ -146,6 +146,26 @@ class TrialSandbox:
         self._marker: Path | None = None
 
     @classmethod
+    def for_check(cls, api, run_id: str, *, saved=None) -> TrialSandbox:
+        """Use a separate namespace for the governed model-free checks."""
+        if not re.fullmatch(r"[1-9][0-9]{0,18}", run_id):
+            raise ValueError("Invalid check run")
+        lease = cls(api)
+        prefix = f"hcheck-{run_id}-"
+        label = f"check-{run_id}-"
+        if saved is None:
+            lease._id = prefix + uuid.uuid4().hex
+            lease.label = label + uuid.uuid4().hex
+        else:
+            if (not re.fullmatch(prefix + "[a-f0-9]{32}", saved["id"])
+                    or not re.fullmatch(label + "[a-f0-9]{32}", saved["label"])):
+                raise ValueError("Invalid environment check marker")
+            lease._id, lease.label = saved["id"], saved["label"]
+            lease._attempted = lease._closed = True
+        lease.name = f"sandboxes/{lease._id}"
+        return lease
+
+    @classmethod
     def from_marker(cls, client, journal: ReaderJournal, directory: int, leaf: str) -> TrialSandbox:
         """Recover only a Job-created lease. A fresh live match is still required before every mutation."""
         if not journal.bound_to(client):

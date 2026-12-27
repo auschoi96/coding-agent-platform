@@ -633,6 +633,29 @@ def test_withdrawal_waits_for_both_readers_after_expiry(w, monkeypatch, lag):
     assert sum(path == grants._GROUPS + "600" for _, path in w.events) == 4
 
 
+def test_slow_effective_grant_cache_is_observed_without_another_removal(w, monkeypatch):
+    w.access().provision(w.profile)
+    start = w.now
+    original = w.do
+    reads = []
+
+    def delayed(method, path, **kwargs):
+        reply = original(method, path, **kwargs)
+        if (method == "GET" and not w.model_members and path.endswith("effective-permissions/" + MODEL)
+                and kwargs["query"]["principal"] == LEFT):
+            reads.append(w.now)
+            if w.now - start < 300:
+                reply["privilege_assignments"][0]["privileges"].append({"privilege":"EXECUTE"})
+        return reply
+
+    monkeypatch.setattr(w,"do",delayed)
+    w.access().release()
+    assert 300 <= w.now - start < grants._WITHDRAWAL_SECONDS
+    assert len(reads) < 25 and reads[-2] >= start + 300
+    assert sum(path == grants._GROUPS + "600" for _,path in w.events) == 4
+    assert all(not item["added"] and "credential" not in item for item in w.lease["items"])
+
+
 @pytest.mark.parametrize("lag", ["workspace", "effective", "unassigned"])
 def test_withdrawal_timeout_keeps_journal_and_retry_is_read_only(w, lag):
     w.access().provision(w.profile)
@@ -645,7 +668,7 @@ def test_withdrawal_timeout_keeps_journal_and_retry_is_read_only(w, lag):
     start = w.now
     with pytest.raises(ReaderError, match="cleanup"):
         w.access().release()
-    assert w.now - start == grants._PROPAGATION_SECONDS
+    assert w.now - start == grants._WITHDRAWAL_SECONDS
     assert not w.model_members and not w.direct and not w.secrets
     assert all(i["added"] == ["model"] and i["removals"]["model"] == "acknowledged"
                for i in json.loads(w.journal[-1])["items"])
@@ -707,7 +730,7 @@ def test_incomplete_or_late_proof_cannot_clear_the_journal(w, monkeypatch, fault
                 if fault == "uc":
                     reply["next_page_token"] = "more"
                 elif fault == "late":
-                    w.now += grants._PROPAGATION_SECONDS
+                    w.now += grants._WITHDRAWAL_SECONDS
         return reply
 
     monkeypatch.setattr(w, "do", ambiguous)

@@ -236,7 +236,7 @@ def _intake(proposal: dict, selected: list[str], requested_id: str | None) -> Dr
         0,
         1,
         changes,
-        {k: status[k] for k in ("execution", "blockers", "nextAction") if k in status},
+        {k: status[k] for k in ("execution", "blockers", "nextAction", "environmentChecks") if k in status},
     )
 
 

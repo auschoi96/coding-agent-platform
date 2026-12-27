@@ -1323,6 +1323,12 @@ def main(argv: list[str] | None = None) -> None:
         if a.ontology_access:
             raise ValueError("Protected questions require the registered reader check")
         before_grading = partial(reader_runtime.preflight, pilot, a)
+    elif a.study_pilot and not a.ontology_access:
+        from cap_harbor import study_environment
+
+        dependencies = study_environment.requirements(pilot.plan, a.image_schema)
+        if dependencies.services or dependencies.image:
+            before_grading = partial(study_environment.check, pilot, a)
     if a.ontology_access:
         from cap_harbor.ontology_access import validate_scope
 

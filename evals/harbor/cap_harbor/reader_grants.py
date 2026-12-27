@@ -23,6 +23,7 @@ _UC = "/api/2.1/unity-catalog/"
 _PATCH = "urn:ietf:params:scim:api:messages:2.0:PatchOp"
 _ASSIGNMENT_SECONDS = 30
 _PROPAGATION_SECONDS = 120
+_WITHDRAWAL_SECONDS = 360
 
 
 def _assignments(w, kind, name, principal, effective):
@@ -192,6 +193,7 @@ def _wait_for_model(check, seconds, expires=None):
     default = "cleanup" if expires is None else "model"
     issue, side = default, None
     deadline = time.monotonic() + seconds
+    delay = 3
     while (expires is None or time.time() < expires) and time.monotonic() < deadline:
         try:
             result = check()
@@ -207,7 +209,11 @@ def _wait_for_model(check, seconds, expires=None):
             break
         if result is not None:
             return result
-        time.sleep(min(3, remaining))
+        time.sleep(min(delay, remaining))
+        # The direct revocations have already run. Space out readbacks
+        # while effective grants converge instead of replaying any change.
+        if expires is None:
+            delay = min(delay * 2, 20)
     raise ReaderError(issue, side)
 
 
@@ -643,15 +649,15 @@ class WorkspaceAccess:
             for item in items:
                 # Preserve independent grants. Never revoke a model privilege
                 # directly, or accept a missing assignment as proof of denial.
-                require(_uc(self.w, "model_service", model, item["app"]) <= {"READ_METADATA"}, "cleanup")
                 effective = _uc(self.w, "model_service", model, item["app"], effective=True)
                 require(effective <= {"READ_METADATA", "EXECUTE"}, "cleanup")
                 if "EXECUTE" in effective:
                     return None
+                require(_uc(self.w, "model_service", model, item["app"]) <= {"READ_METADATA"}, "cleanup")
             clean = True
             return True if previous else None
 
-        _wait_for_model(withdrawn, _PROPAGATION_SECONDS)
+        _wait_for_model(withdrawn, _WITHDRAWAL_SECONDS)
         for item in credentials:
             del item["credential"]
             item.pop("credential_revoked", None)

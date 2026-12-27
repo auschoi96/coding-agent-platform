@@ -205,6 +205,12 @@ def _show(study, draft, case=None) -> None:
     ):
         _say("Use /setup to review missing defaults, or /step 7 to discuss a specific setup.")
     if draft:
+        checks = draft.readiness.get("environmentChecks")
+        if isinstance(checks, list) and checks:
+            _say("What Harbor needs to run")
+            for check in checks[:8]:
+                if isinstance(check, dict) and all(isinstance(check.get(k), str) for k in ("role", "resource", "status")):
+                    _say("  " + " · ".join(_text(check[key]) for key in ("role", "resource", "status")))
         if view.get("status") == "card_locked" and rows and not view.get("environment"):
             _say("The requested environment still needs review. These cases alone cannot start preparation.")
         for blocker in draft.readiness.get("blockers", []):

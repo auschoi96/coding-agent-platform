@@ -168,7 +168,7 @@ def preflight_binding(pilot, a):
 
 def _wait_released(w, req):
     # Publication is blocked until the controller has withdrawn the temporary rights.
-    deadline = time.monotonic() + 420
+    deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
         raw = policy.read(w, req.check_status, optional=True, limit=2048)
         if raw:

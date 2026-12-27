@@ -1075,7 +1075,31 @@ export function registerAssistantRoutes(
           (path, limit) => asUser(req, () => readVolumeStreamBounded(path, limit))
         )
       );
-      inventory = { ...inventory, readers: readerInventory(review) };
+      const readers = readerInventory(review);
+      const check = review.preflight;
+      if (check && (check.state === 'released' || check.state === 'blocked') && check.issue !== 'cleanup') {
+        // An operator can retry in another client. The prior terminal record
+        // may still be visible until the new controller has started.
+        const history = await readStudioLaunchHistory(req, asUser, env, id, {
+          oboRunSql: deps.runSql,
+          spApiCall: spApiCallImpl,
+        }).catch(() => undefined);
+        const current = history?.launches.find((r) => r.kind === 'known_answer');
+        if (
+          !history ||
+          history.studyId !== id ||
+          history.revision !== latest.revision_num ||
+          history.studyLockDigest !== latest.study_lock_digest ||
+          history.valueCardDigest !== latest.value_card_digest ||
+          !current ||
+          current.runId !== check.run ||
+          !(current.status === 'failed' || (check.state === 'released' && current.status === 'succeeded'))
+        ) {
+          delete readers.preflight;
+          readers.unverifiedCheck = true;
+        }
+      }
+      inventory = { ...inventory, readers };
     }
     return { latest, readiness: assessStudioReadiness(latest, inventory) };
   }

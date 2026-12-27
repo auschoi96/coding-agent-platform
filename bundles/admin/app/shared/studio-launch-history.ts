@@ -151,11 +151,25 @@ export function graderBlocker(
       return 'The grader check could not be verified. Check its completion and coverage before starting consistency.';
   }
 }
+export const environmentIssue = z.enum(['binding', 'identity', 'mcp', 'control_package', 'image_package', 'cleanup']);
+
+export function environmentGuidance(issue: z.infer<typeof environmentIssue>) {
+  return {
+    binding: 'Reopen the study and verify its locked revision and installed Job.',
+    identity: 'Check the trial identity and its workspace access with setup --study.',
+    mcp: 'Check trial access to the selected MCP services and their tool lists.',
+    control_package: 'Verify the control Sandbox starts without the package being tested.',
+    image_package: 'Verify the pinned Sandbox image, registry access and exact package version.',
+    cleanup: 'Have an administrator verify Sandbox removal before continuing.',
+  }[issue];
+}
+
 const record = z
   .object({
     kind: z.enum(['known_answer', 'calibration', 'measurement']),
     status: z.enum(['pending', 'running', 'succeeded', 'failed', 'partial', 'unknown']),
     runId: jobId.nullable(),
+    environmentIssue: environmentIssue.optional(),
     replacesChecks: z.array(jobId).min(1).max(49).optional(),
     reservation: digest.optional(),
     progress: knownAnswerProgress.optional(),
@@ -188,6 +202,7 @@ const record = z
         (r.access.scope === 'domain' || !['domain_not_visible', 'ambiguous_domain'].includes(r.access.state)))
   )
   .refine((r) => !r.progress || (r.kind === 'known_answer' && r.status === 'running'))
+  .refine((r) => !r.environmentIssue || (r.kind === 'known_answer' && r.status === 'failed'))
   .refine((r) => !r.grader || (r.kind === 'known_answer' && r.status === 'succeeded'))
   .refine((r) => r.runId !== null || ['unknown', 'pending', 'partial'].includes(r.status));
 

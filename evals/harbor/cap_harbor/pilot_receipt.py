@@ -46,6 +46,7 @@ class Pilot:
     binding: dict
     checksums: dict[str, str]
     questions: dict | None = None
+    plan: dict | None = None
 
 
 def _live(w, a, catalog, argv):
@@ -135,7 +136,7 @@ def _study(spark, a, catalog, binding, checksums=None):
         checksums = _installed(a, questions=questions)
     _require(spec["task_slugs"] == sorted(checksums)
              and receipts.pilot_suite_digest(checksums.values()) == spec["sealed_suite_digest"])
-    return checksums, questions
+    return checksums, questions, plan
 
 
 def _installed(a, report=None, *, questions=None):
@@ -207,8 +208,8 @@ def prepare(a, argv) -> Pilot:
         from pyspark.sql import SparkSession
 
         spark = SparkSession.builder.getOrCreate()
-        checksums, questions = _study(spark, a, catalog, binding)
-        return Pilot(w, spark, catalog, tuple(argv), run, binding, checksums, questions)
+        checksums, questions, plan = _study(spark, a, catalog, binding)
+        return Pilot(w, spark, catalog, tuple(argv), run, binding, checksums, questions, plan)
     except Exception:
         pass
     raise RuntimeError("Could not verify the sealed pilot and known-answer Job.") from None

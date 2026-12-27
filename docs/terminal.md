@@ -16,6 +16,18 @@ harnessops --profile team doctor
 
 Running `harnessops --profile team` alone also opens setup. The checks are read-only. They can wake the SQL warehouse. They never start a trial, call a model or grant access. The operator who can inspect permissions should also run setup. Use `setup --study STUDY_ID` to include the study's selected model and any registered reader pair.
 
+Studio lists the dependencies it identified for each design under **What Harbor needs to run**. Setup checks the selected managed MCP services and their parent permissions for the trial identity. An inconclusive grant listing needs verification in the actual environment. Access through the operator account cannot establish trial access.
+
+For a sealed first readout, the known-answer Job uses one temporary Sandbox to discover tools on explicitly selected managed MCP services. It does not invoke arbitrary tools. A comparison with a pinned SDK checks the package version in the exact candidate image and its absence from the control. These checks use compute and make no model calls. Restricted tool and reader comparisons keep their own narrower checks. A customer driver, services inherited from the workspace, access to underlying data and external dependencies can still require separate verification. A successful check cannot establish answer quality.
+
+Select each full, three-part MCP service name once per setup. A study supports up to 32 distinct names. Review all exposed tools before enabling a service. An explicit service comparison grants the candidate the whole selected tool set unless a narrower selection is shown.
+
+### Recover an interrupted environment check
+
+Studio records temporary check Sandboxes under `/Volumes/<kit_catalog>/cap_evals/harbor_runs/_known_answer/_environment/<suite_digest>/<run_id>.json`. The next explicitly approved environment check for that suite verifies the old Job ended and matches both generated identifiers before attempting removal. There is no idle cleanup Job. A stopped Sandbox or an empty listing alone cannot establish deletion.
+
+If cleanup remains unverified, an authorized operator must check the marker privately under the existing workspace controls. Verify the workspace, trial identity, original known-answer Job, task and terminal state. Compare the exact generated Sandbox ID and independent label with the original creation record. Use the operator's authorized audit view to verify removal of that same resource after creation and the absence of any later creation with the same ID. Require a fresh direct lookup to confirm it is gone. If either record is missing or ambiguous, leave the marker in place and escalate to the workspace owner. Only after confirming deletion, record the evidence privately, verify the marker bytes are unchanged and remove that one marker under the normal maintenance approval. Never delete by prefix or clear an entire directory. Review the setup again in Studio before proceeding.
+
 | Check | What to review when blocked |
 |---|---|
 | User | Workspace sign-in, app and warehouse use, OAuth scopes, approval group, access to the study, conversation and staging areas |

@@ -497,6 +497,25 @@ def test_failed_known_answer_watch_waits_for_the_matching_reader_cleanup(studies
     assert snapshot["waitingFor"] is None and "eval known-answer" in snapshot["nextAction"]
 
 
+def test_retry_hides_old_terminal_status_but_never_a_cleanup_warning(studies, protected, capsys):
+    studies.launches[0].update(status="running",runId="42")
+    protected["preflight"].update(run="41",state="blocked",issue="membership")
+    output = run("status pilot",capsys).out
+    assert "42" in output and "reader check failed" not in output
+    protected["preflight"].update(issue="cleanup")
+    assert "Cleanup is unverified" in run("status pilot",capsys).out
+
+
+def test_failed_environment_check_has_fixed_recovery_only(studies, capsys):
+    studies.launches.append({"kind":"known_answer","runId":"551","status":"failed","environmentIssue":"mcp"})
+    snapshot = json.loads(run("status pilot --format json", capsys).out)
+    assert "discover tools" in snapshot["nextAction"] and "eval run" not in snapshot["nextAction"]
+    studies.launches[0]["environmentIssue"] = "private-diagnostic"
+    assert cli.main(["--profile","team","eval","status","pilot"]) == 1
+    output = capsys.readouterr()
+    assert "private-diagnostic" not in output.out + output.err and "verify" in output.err
+
+
 def test_known_answer_checks_executed_and_round_reports_are_not_scores(studies, capsys):
     studies.launches.extend(
         [

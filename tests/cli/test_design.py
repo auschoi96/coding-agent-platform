@@ -16,6 +16,23 @@ PLAN = {
 }
 
 
+def test_saved_environment_only_exposes_reviewed_fields():
+    from harnessops.design import environment_checks
+    row = {"role":"Trial", "resource":"MCP services", "status":"Configured", "detail":"Verify tool access."}
+    assert environment_checks([row]) == [row]
+    for bad in ([dict(row, credential="private")], [dict(row, role={})], [row] * 9):
+        with pytest.raises(CliError):
+            environment_checks(bad)
+
+
+def test_reuse_preserves_service_order_while_normalizing_legacy_spacing():
+    from harnessops.design import _copied_plan
+    arm = {"name":"lookup", "mcp_servers":"kit.tools.b, kit.tools.a,"}
+    before = dict(PLAN, arms=[arm])
+    assert _copied_plan(before,1) == dict(PLAN,attempts=1,arms=[dict(arm, mcp_servers="kit.tools.b,kit.tools.a")])
+    assert before["arms"][0]["mcp_servers"] == "kit.tools.b, kit.tools.a,"
+
+
 class Workspace:
     user = "person@example.org"
 
