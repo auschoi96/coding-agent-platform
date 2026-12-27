@@ -487,6 +487,16 @@ def test_terminal_check_without_controller_receipt_keeps_measurement_blocked(stu
     assert "eval reuse" not in run("status pilot", capsys).out
 
 
+def test_failed_known_answer_watch_waits_for_the_matching_reader_cleanup(studies, protected, capsys):
+    studies.launches[0]["status"] = "failed"
+    protected["preflight"].update(state="checking")
+    snapshot = json.loads(run("status pilot --format json", capsys).out)
+    assert snapshot["waitingFor"] == "cleanup" and "eval watch" in snapshot["nextAction"]
+    protected["preflight"].update(state="blocked", issue="membership")
+    snapshot = json.loads(run("status pilot --format json", capsys).out)
+    assert snapshot["waitingFor"] is None and "eval known-answer" in snapshot["nextAction"]
+
+
 def test_known_answer_checks_executed_and_round_reports_are_not_scores(studies, capsys):
     studies.launches.extend(
         [

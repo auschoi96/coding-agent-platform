@@ -352,7 +352,8 @@ _READER_ISSUES = {
 }
 _CHECK_STATES = {
     "preparing": "Preparing temporary access for the known-answer check.",
-    "checking": "Checking both readers, isolation and grader access.",
+    "checking": "Checking both readers, isolation and grader access. Studio waits for the SQL engine to see "
+                "new group membership. This can take several minutes.",
     "running": "The live access check is running.",
     "cleaning": "Removing temporary access from the known-answer check.",
     "released": "Temporary access for the known-answer check was released.",

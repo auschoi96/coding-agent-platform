@@ -215,7 +215,10 @@ temporary group membership for `CAN_USE` on the warehouse and `EXECUTE` on the s
 are short-lived and scoped to Sandbox operations, restricted SQL and read-only catalog access.
 Only the runner receives temporary secret access. The controller checks membership in the account and
 workspace, then the SQL engine independently confirms the group under each reader. A filtered list
-of grants on an individual identity can omit group privileges. Zero-row SQL checks require a positive read on the assigned side and permission
+of grants on an individual identity can omit group privileges. SQL can also take several minutes to
+recognize new membership. If the correct identity reports that it is not yet a member, Studio repeats
+only that read, up to eight times within the same access window. It never repeats a grant or accepts an
+unverified identity. Zero-row SQL checks require a positive read on the assigned side and permission
 denials for the opposite side and grading tables. A timeout or a missing table cannot establish a
 denial. These checks cannot establish row-filter accuracy, data equivalence or task solvability.
 

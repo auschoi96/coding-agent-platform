@@ -232,7 +232,7 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
             event = "access"
             role = f"cap-study-model-{profile['workspace_id']}-{req.env}-{profile['model'].split('.')[-1]}"
             check_pair(clients, warehouse_id=profile["warehouse_id"], witnessed_keys=True,
-                       group=role,
+                       group=role, expires_at=ticket["expires"],
                        tables=tuple(tuple(r["tables"]) for r in profile["readers"]),
                        protected=tuple(profile["protected"]), domains=tuple(r["domain"] for r in profile["readers"]))
             grading = None

@@ -664,6 +664,9 @@ def _reader_next(snapshot, launches):
     if snapshot["launches"] is None or any(row["status"] in {"pending", "running", "partial", "unknown"} for row in launches):
         return None
     known = next((row for row in launches if row["kind"] == "known_answer"), None)
+    if (known and known["status"] == "failed" and known.get("runId") == check.get("run")
+            and check.get("state") in {"preparing", "checking", "running"}):
+        return "cleanup", f"The check stopped. Wait for temporary access cleanup with eval watch {sid}."
     if (known and known["status"] in {"failed", "succeeded"}
             and (not check or (check.get("run") != known.get("runId") and check.get("state") in {"released", "blocked"}))
             and state in {"available", "approved"} and not access.get("issue")):
