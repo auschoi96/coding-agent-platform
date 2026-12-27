@@ -36,7 +36,8 @@ METASTORE_BLOCK = (
 )
 RESTRICTED_SANDBOX_NOTICE = (
     "Each trial Sandbox gets restricted SQL and AI Gateway access only. Studio checks the registered data "
-    "boundaries and denies direct catalog API access. The reader accounts can have wider permissions outside the Sandbox."
+    "boundaries and denies direct catalog API access. For Codex, the managed command proxy allows only this workspace "
+    "host, including its private address. The reader accounts can have wider permissions outside the Sandbox."
 )
 PREPARE_RESTRICTED = (
     "Use eval access STUDY_ID --prepare-readers without --allow-synthetic-names to prepare a restricted Sandbox request "
@@ -178,7 +179,11 @@ class _Reader:
     catalog: str
     app: str
     identifier: str
-    groups: frozenset[str]
+    memberships: frozenset[tuple[str, str]]
+
+    @property
+    def groups(self):
+        return _DEFAULT_GROUPS | {name.lower() for _, name in self.memberships}
 
 
 def _reader(ws, label, name, reserved):
@@ -200,7 +205,7 @@ def _reader(ws, label, name, reserved):
         and not sp.roles,
         _IDENTITY,
     )
-    groups = set(_DEFAULT_GROUPS)
+    memberships = set()
     access = {item.value for item in sp.entitlements or []}
     for member in sp.groups or []:
         display = member.display
@@ -219,13 +224,21 @@ def _reader(ws, label, name, reserved):
             and group.display_name == display
             and not group.roles
             and not group.groups
-            and display.lower() not in groups,
+            and all(display.lower() != other.lower() for _, other in memberships),
+            _IDENTITY,
+        )
+        # Confirm the account membership and rule out unchecked parent groups.
+        account = ws.api_client.do("GET", "/api/2.0/account/scim/v2/Groups/" + member.value)
+        _require(
+            account["id"] == member.value and account["displayName"] == display
+            and not any(account.get(k) for k in ("roles", "groups", "entitlements", "has_more", "next_page_token"))
+            and any(m["value"] == sp.id for m in account["members"]),
             _IDENTITY,
         )
         access.update(entry.value for entry in group.entitlements or [])
-        groups.add(display.lower())
+        memberships.add((member.value, display))
     _require(access == _ENTITLEMENTS, _IDENTITY)
-    return _Reader(label, name, sp.application_id, sp.id, frozenset(groups))
+    return _Reader(label, name, sp.application_id, sp.id, frozenset(memberships))
 
 
 def _warehouse(ws, warehouse, readers):
@@ -322,14 +335,24 @@ def _check_owner(owner, readers):
         _require(owner.lower() not in {reader.app, reader.identifier, reader.label.lower(), *reader.groups}, _ISOLATION)
 
 
-def _metastore_rights(ws, store, readers, *, broad):
-    # Ownership and delegated privileges are independent. A named owner
-    # doesn't rule out broad permissions inherited by a reader.
-    for reader in readers:
-        rights = _privileges(ws, "metastore", store.metastore_id, reader.app, reader.groups)
-        _require(rights <= {"USE_MARKETPLACE_ASSETS"}, _ISOLATION)
+def _metastore_grants(ws, metastore, principal, groups=()):
+    effective = _privileges(ws, "metastore", metastore, principal, groups)
+    direct = _privileges(ws, "metastore", metastore, principal, direct=True)
+    _require(direct <= effective <= {"USE_MARKETPLACE_ASSETS"}, _ISOLATION)
+
+
+def _metastore_rights(ws, store, readers, model_group, *, broad):
     if store.owner is not None and not broad:
         _check_owner(store.owner, readers)
+        _require(store.owner.lower() != model_group.lower(), _ISOLATION)
+    # Filtered reader results can omit group grants. Use exact account names
+    # for UC, excluding the workspace-only "users" group.
+    groups = {"account users"}
+    for reader in readers:
+        _metastore_grants(ws, store.metastore_id, reader.app, reader.groups)
+        groups.update(name for _, name in reader.memberships)
+    for name in sorted(groups):
+        _metastore_grants(ws, store.metastore_id, name)
 
 
 def _object(info, name, metastore, readers, *, limited=False):
@@ -502,7 +525,7 @@ def _confirm_missing_group(ws, name):
     )
 
 
-def _execution(ws, registration, kit, target, service, metastore, readers):
+def _execution(ws, registration, kit, model_group, service, metastore, readers):
     warehouse = _warehouse(ws, registration["warehouse"], readers)
     gateway = f"{kit}.cap_gateway"
     model = f"{gateway}.{service}"
@@ -523,17 +546,18 @@ def _execution(ws, registration, kit, target, service, metastore, readers):
         effective = _privileges(ws, "model_service", model, reader.app, reader.groups)
         direct = _privileges(ws, "model_service", model, reader.app, direct=True)
         _require(direct <= effective <= {"READ_METADATA"}, _MODEL)
-    name = f"cap-study-model-{registration['workspace']}-{target}-{service}"
     missing = False
     try:
-        binding = _privileges(ws, "model_service", model, name, direct=True)
+        binding = _privileges(ws, "model_service", model, model_group, direct=True)
     except NotFound:
         # UC can report a missing principal or a missing service. Only the
         # dedicated group may be absent in a first-time operator proposal.
-        _confirm_missing_group(ws, name)
+        _confirm_missing_group(ws, model_group)
         _require(ws.ai_gateway.get_model_service(name=resource) == record, _TARGET)
         missing = True
         binding = set()
+    else:
+        _metastore_grants(ws, metastore, model_group)
     _require(binding <= {"EXECUTE"}, _MODEL)
     return {
         "state": "needs_setup",
@@ -598,8 +622,9 @@ def build_reader_plan(
         reserved = _controller(ws, kit, target, warehouse)
         readers = [_reader(ws, label, name, reserved) for label, name in sides]
         _require(len({r.app for r in readers}) == len({r.identifier for r in readers}) == 2, _IDENTITY)
-        _metastore_rights(ws, store, readers, broad=broad)
-        report = _execution(ws, registration, kit, target, service, store.metastore_id, readers)
+        model_group = f"cap-study-model-{workspace}-{target}-{service}"
+        _metastore_rights(ws, store, readers, model_group, broad=broad)
+        report = _execution(ws, registration, kit, model_group, service, store.metastore_id, readers)
         identities = set()
         grading = _protected(ws, protected, store.metastore_id, readers, identities, grading=protected_grading)
         if grading:

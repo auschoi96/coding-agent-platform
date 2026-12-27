@@ -72,10 +72,21 @@ def test_scoped_handoff_matches_each_reader_and_cannot_lose_the_binding(tmp_path
         yield readers
     monkeypatch.setattr(reader_runtime, "acquire", acquire)
     workspace = SimpleNamespace(config=SimpleNamespace(host=HOST))
-    args = SimpleNamespace(protected_questions=["q"], trial_client_id="trial", code_dir=str(tmp_path))
-    arms = [SimpleNamespace(name=name) for name in sides]
+    args = SimpleNamespace(protected_questions=["q"], trial_client_id="trial", code_dir=str(tmp_path), agent="codex")
+    arms = [SimpleNamespace(name=name, mcp_tools=SPEC["mcp_tools"], reader_pair=PAIR) for name in sides]
+    plans = []
+    for arm in arms:
+        root = tmp_path / arm.name
+        managed, tier = root / "codex-settings", root / "codex-policy-tier"
+        managed.mkdir(parents=True)
+        tier.mkdir()
+        (managed / "managed_config.toml").write_text(job.codex_managed_config(HOST, dbx.SANDBOX_TOKEN_COMMAND, []))
+        (tier / "requirements.toml").write_text('allowed_sandbox_modes = ["workspace-write"]\n')
+        plans.append(SimpleNamespace(arm=arm, local_out=root, settings_dirs=[str(managed), str(tier)]))
     paths = []
-    with job._reader_environments(workspace, args, {}, arms, [], "", {}) as (envs, _, reader):
+    with job._reader_environments(workspace, args, {}, arms, plans, "", {}) as (envs, _, reader):
+        assert all(p.verify_codex_sql for p in plans)
+        assert len({results.digest([Path(d) for d in p.settings_dirs]) for p in plans}) == 1
         for name, env in envs.items():
             source = env["CAP_STUDIO_SOURCE"]
             assert json.loads(source) == {"catalog": catalogs[name], "warehouse": "a" * 16}
@@ -104,12 +115,13 @@ def restricted_pilot(installed, monkeypatch):
     return _protected_pilot(installed, monkeypatch, restricted=True)
 
 
-def _protected_pilot(s, monkeypatch, *, restricted):
+def _protected_pilot(s, monkeypatch, *, restricted, **window):
     """Reseal the real protected fixture with the new profile bytes, retaining its offline Jobs and grader."""
     s.restricted = restricted
     req, files = s.request, s.workspace.files
     path = f"{req.root}/profiles/{req.study}.json"
     profile = reader_policy.decode(files[path])
+    profile.update(window)
     profile["restricted_sandbox" if restricted else "allow_synthetic_names"] = True
     files[path] = reader_policy.encode(profile)
     pair = reader_policy.sha(files[path])
@@ -214,6 +226,62 @@ def test_restricted_check_then_measurement_waits_for_its_own_withdrawal(restrict
     assert status == req.status_record("released", status["seconds"], restricted=True, visibility="hidden")
     assert req.activation not in files and files[req.check_status] == preflight
     assert s.request.checked(s.workspace, int(s.request.run), restricted=True) == "hidden"
+
+
+@pytest.mark.parametrize("expiry", [None, "before_close", "during_recheck"])
+def test_paid_pair_uses_original_window_until_actual_close(installed, monkeypatch, tmp_path, expiry):
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    s = _protected_pilot(installed, monkeypatch, restricted=True, minutes=120, expires_at=now + 150 * 60)
+    req, args = _checked_measurement(s, monkeypatch, "hidden")
+    files = s.workspace.files
+    binding = reader_runtime._binding
+    args.run_id, args.volume, args.results_table = "job-37", s.volume, "kit.cap_evals.harbor_trials"
+    append = Mock(return_value=2)
+    monkeypatch.setattr(results, "append", append)
+
+    def measure():
+        nonlocal now
+        with reader_runtime.acquire(s.workspace, args, {}, ()) as readers:
+            assert readers.expires_at == now + 120 * 60
+            s.control.process()
+            assert reader_policy.decode(files[req.status])["state"] == "running"
+            now += 40 * 60
+            # A new lease cannot start, but the existing one may still finish.
+            with pytest.raises(reader_policy.ReaderError, match="timeout"):
+                req.profile(s.workspace)
+            if expiry == "before_close":
+                now = readers.expires_at
+            elif expiry == "during_recheck":
+                def expire_during_binding(*args):
+                    nonlocal now
+                    now = readers.expires_at
+                    return binding(*args)
+                monkeypatch.setattr(reader_runtime, "_binding", expire_during_binding)
+        assert s.events[-2:] == ["ungrade", "released"] and req.activation not in files
+        assert reader_policy.decode(files[req.status])["state"] == "released"
+        plans, rows = [], []
+        for name in reader_policy.SIDES:
+            arm = arms.Arm(name, f"job-37-{name}", s.plan["current_model"], (), (), "", reader_pair=req.pair)
+            output = tmp_path / name
+            output.mkdir()
+            plans.append(job.ArmPlan(arm, output, [], [], [], [], []))
+            rows.append(dict(run_id=arm.run_id, labels={"arm_config_digest": "config"}, policy_digest="policy",
+                             model=arm.model, harness_version="test"))
+        job._publish_reader_pair(args, plans, rows, Mock(), s.spark)
+
+    if expiry is None:
+        measure()
+        append.assert_called_once()
+        assert append.call_args.kwargs == {"fresh": True}
+        assert arms.manifest_path(s.volume, args.run_id).exists()
+    else:
+        with pytest.raises(reader_policy.ReaderError, match="timeout"):
+            measure()
+        s.control.process()
+        append.assert_not_called()
+        assert not arms.manifest_path(s.volume, args.run_id).exists()
+        assert req.activation not in files and reader_policy.decode(files[req.status])["issue"] == "timeout"
 
 
 @pytest.mark.parametrize("preflight", [True, False])

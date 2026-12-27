@@ -204,7 +204,32 @@ def test_grader_only_receipt_checks_the_sealed_reader_pair(installed):
     installed.access.assert_not_called()
 
 
-def test_reader_failure_is_retryable_only_after_withdrawal(installed, monkeypatch):
+@pytest.mark.parametrize("phase", ["checking", "controls"])
+def test_receipt_requires_a_fresh_measurement_window_after_preflight(installed, monkeypatch, phase):
+    req, w = installed.request, installed.workspace
+    profile = req.profile(w)
+    last_start = profile["expires_at"] - profile["minutes"] * 60
+    now = last_start - 60
+    monkeypatch.setattr(runtime.time, "time", lambda: now)
+    module, name = (reader_checks, "check_pair") if phase == "checking" else (ka, "run_known_answer_check")
+    original = getattr(module, name)
+
+    def delay(*args, **kwargs):
+        nonlocal now
+        result = original(*args, **kwargs)
+        now = last_start
+        return result
+
+    monkeypatch.setattr(module, name, delay)
+    with pytest.raises(RuntimeError, match="verified grader"):
+        ka.main(installed.argv)
+    # Active checks can finish. Publication must not reuse their admission time.
+    req.checked(w, grader.RUN)
+    assert req.activation not in w.files and installed.results and not installed.spark.records
+
+
+@pytest.mark.parametrize("fresh_window", [True, False])
+def test_reader_failure_is_retryable_only_after_withdrawal(installed, monkeypatch, fresh_window):
     def denied(*args, **kwargs):
         raise reader_checks.ReaderCheckError("membership", "modeled-data")
 
@@ -225,6 +250,15 @@ def test_reader_failure_is_retryable_only_after_withdrawal(installed, monkeypatc
     installed.run.run_id = retry
     installed.argv = [value.replace(str(grader.RUN), str(retry)) for value in installed.argv]
     w.jobs.get_run = lambda run_id, include_history: installed.run if run_id == retry and include_history else None
+    if not fresh_window:
+        profile = req.profile(w)
+        monkeypatch.setattr(runtime.time, "time", lambda: profile["expires_at"] - profile["minutes"] * 60)
+        with pytest.raises(policy.ReaderError, match="timeout"):
+            ka.main(installed.argv)
+        assert not installed.results and not installed.spark.records
+        assert installed.events.count("open") == 1 and installed.request.activation not in w.files
+        assert f"{installed.control.queue}/open-{retry}.json" not in w.files
+        return
     ka.main(installed.argv)
     req.checked(w, retry)
     receipt, = installed.spark.records

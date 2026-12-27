@@ -68,17 +68,29 @@ def _service(w, model, group, metastore_id):
 
 
 def _metastore_reader(w, store, role, app, identities, *, restricted):
-    """Only inspect this reader. Include the group it will join even before SCIM reflects membership."""
+    """Ownership can apply through the planned model group even before the reader joins."""
     store_id, owner = store
     if owner is not None:
         if owner.lower() == "account users":
             require(restricted is True, "metastore")
         else:
-            require(owner.lower() not in identities | {role["name"].lower(), role["id"]}, "metastore")
+            require(owner.lower() not in identities | {role["name"].lower(), role["id"]}, "isolation")
+    _metastore_grants(w, store_id, app)
+
+
+def _metastore_grants(w, store_id, principal):
     # A restricted Sandbox never excuses a delegated metastore privilege.
-    effective = _uc(w, "metastore", store_id, app, effective=True)
-    direct = _uc(w, "metastore", store_id, app)
+    effective = _uc(w, "metastore", store_id, principal, effective=True)
+    direct = _uc(w, "metastore", store_id, principal)
     require(direct <= effective <= {"USE_MARKETPLACE_ASSETS"}, "isolation")
+
+
+def _metastore_groups(w, store_id, role, memberships):
+    # A reader filter can omit group grants. Check each account principal once
+    # per pass, including the prospective membership. "users" is workspace-only.
+    groups = {"account users", role["name"]}.union(*memberships) - {"users"}
+    for name in sorted(groups):
+        _metastore_grants(w, store_id, name)
 
 
 def _model_groups(w, model, group, readers):
@@ -401,11 +413,23 @@ class WorkspaceAccess:
             actual = self.w.service_principals.get(id=item["id"])
             _verify_sp(actual, item["name"], self.reserved)
             require(actual.id == item["id"] and actual.application_id == item["app"], "identity")
-        groups = {g.display for g in actual.groups or []}
-        require(all(name and name == name.strip() for name in groups), "identity")
+        groups = {"users", "account users"}
+        role = item.get("model_group")
+        for membership in actual.groups or []:
+            name = membership.display
+            require(name and name == name.strip(), "identity")
+            if name.lower() in {"users", "account users"}:
+                continue
+            if role and name == role["name"]:
+                # Both authoritative views are checked separately during propagation.
+                require(membership.value == role["id"], "identity")
+            else:
+                require(_in_group(self.w, membership.value, name, actual.id), "identity")
+            groups.add(name)
         if item.get("temporary"):
+            require(_in_group(self.w, item["group_id"], item["group_name"], actual.id), "identity")
             groups.add(item["group_name"])
-        return groups | {"users", "account users"}
+        return groups
 
     def _check_lease(self, profile):
         flags = policy.reader_flags(profile)
@@ -415,7 +439,7 @@ class WorkspaceAccess:
         require(profile["workspace_id"] == self.lease["workspace"] and profile["model"] == self.lease["model"]
                 and len(profile["readers"]) == 2, "isolation")
         store = profile.get("verified_store")
-        require(isinstance(store, tuple) and len(store) == 2 and policy.is_uuid(store[0]), "metastore")
+        require(isinstance(store, tuple) and len(store) == 2 and policy.is_uuid(store[0]), "isolation")
 
     def _check_reader(self, profile, index, item, groups, model_owner):
         app = item["app"]
@@ -431,14 +455,20 @@ class WorkspaceAccess:
         self._check_lease(profile)
         role = profile["model_group"]
         store = policy.reader_metastore(self.w, self.lease["workspace"], restricted=profile.get("restricted_sandbox", False))
-        require((store.metastore_id, store.owner) == profile["verified_store"], "metastore")
+        # A changed binding invalidates this lease, even when broad ownership was removed.
+        require((store.metastore_id, store.owner) == profile["verified_store"], "isolation")
         model = _scope(self.req, profile["model"])["model"][1]
         owner = _service(self.w, model, role["name"], store.metastore_id).effective_owner.lower()
         require(len(self.lease["items"]) == 2, "identity")
+        views = _group_members(self.w, role)
+        require(views is not None and all(item["id"] in view for item in self.lease["items"] for view in views), "membership")
+        memberships = []
         for index, item in enumerate(self.lease["items"]):
             require(item["model_group"] == role, "model")
             groups = _reader_step(index, "identity", self._reader_groups, item)
             self._check_reader(profile, index, item, groups, owner)
+            memberships.append(groups)
+        _metastore_groups(self.w, store.metastore_id, role, memberships)
 
     def _credential(self, index, item):
         """Make a short-lived M2M credential only in the workspace. Never log SDK bodies."""
@@ -548,6 +578,7 @@ class WorkspaceAccess:
             item["needed"] = missing
             self.persist()
 
+        _metastore_groups(w, profile["verified_store"][0], role, memberships)
         _model_groups(w, model, role["name"], memberships)
         for index, item in enumerate(self.lease["items"]):
             app_id = item["app"]

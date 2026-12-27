@@ -250,6 +250,13 @@ def test_system_owner_stops_before_controller_reader_or_inventory_checks(metadat
     ]
 
 
+def assert_metastore_scope(metadata, *groups):
+    expected = {LEFT, RIGHT, "account users", MODEL_GROUP, *groups}
+    for api in ("permissions", "effective-permissions"):
+        reads = [q["principal"] for _, path, q in metadata.calls if path == UC + api + "/metastore/" + STORE]
+        assert set(reads) == expected and len(reads) == len(expected)
+
+
 def grading_table(metadata):
     table = metadata.responses[UC + "tables/" + PRIVATE]
     table.update(data_source_format="DELTA", columns=[
@@ -272,7 +279,7 @@ def test_real_planner_pins_the_single_protected_table_and_scoped_profile(metadat
     assert "broadMetastoreOwner" not in profile
     for path in ("metastore_summary", "tables/" + PRIVATE):
         assert sum(resource == UC + path for _, resource, _ in metadata.calls) == 1
-    assert {q["principal"] for _, path, q in metadata.calls if path.endswith("/metastore/" + STORE)} == {LEFT, RIGHT}
+    assert_metastore_scope(metadata)
 
 
 @pytest.mark.parametrize("options", [
@@ -349,7 +356,7 @@ def test_unassigned_or_different_owner_still_checks_both_readers(metadata, owner
         summary["owner"] = owner
     assert not metadata.build()[1]["warnings"]
     assert sum(path == UC + "metastore_summary" for _, path, _ in metadata.calls) == 1
-    assert {q["principal"] for _, path, q in metadata.calls if path.endswith("/metastore/" + STORE)} == {LEFT, RIGHT}
+    assert_metastore_scope(metadata)
 
 
 @pytest.mark.parametrize("owner", [False, 1, {}, [], "", " ", "other\nowner", " ambiguous "])
@@ -413,11 +420,39 @@ def refuses(m, **kwargs):
     return text
 
 
+def reader_group(m):
+    group = "Scoped Readers"
+    m.principals[0]["groups"] = [{"display": "users"}, {"display": group, "value": "8"}]
+    m.responses[SCIM + "Groups/8"] = {"displayName": group, "id": "8"}
+    m.responses[ACCOUNT_GROUPS + "/8"] = {"displayName": group, "id": "8", "members": [{"value": "1"}]}
+    return group
+
+
+@pytest.mark.parametrize("principal", [LEFT, "Scoped Readers", "account users", MODEL_GROUP])
+@pytest.mark.parametrize("direct", [True, False])
+def test_restricted_plan_rejects_metastore_grants_even_when_reader_filter_omits_them(metadata, principal, direct):
+    reader_group(metadata)
+    metadata.responses[UC + "metastore_summary"]["owner"] = "account users"
+    grading_table(metadata)
+    if direct:
+        metadata.direct[principal, STORE] = [{"principal": principal, "privileges": ["MANAGE"]}]
+    else:
+        metadata.effective[principal, STORE] = [grant(principal, "MANAGE")]
+    assert "isolated" in refuses(metadata, protected_grading=True, restricted_sandbox=True)
+
+
+@pytest.mark.parametrize("change", [{"groups": [{"value": "99"}]}, {"members": []}])
+def test_plan_requires_verified_non_nested_account_membership(metadata, change):
+    reader_group(metadata)
+    metadata.responses[ACCOUNT_GROUPS + "/8"].update(change)
+    assert "group memberships" in refuses(metadata)
+
+
 def test_scoped_group_and_existing_execution_access_are_counted_once(metadata):
     m = metadata
-    group = "scoped-readers"
-    m.principals[0]["groups"] = [{"display": group, "value": "8"}]
-    m.responses[SCIM + "Groups/8"] = {"displayName": group, "id": "8"}
+    group = reader_group(m)
+    m.direct["account users", STORE] = [{"principal": "account users", "privileges": ["USE_MARKETPLACE_ASSETS"]}]
+    m.effective["account users", STORE] = [grant("account users", "USE_MARKETPLACE_ASSETS")]
     m.effective[LEFT, "original.sales.items"] = [grant(group, "SELECT")]
     m.effective[LEFT, "kit"] = [grant(group, "USE_CATALOG")]
     m.effective[LEFT, "kit.cap_gateway"] = [grant(group, "USE_SCHEMA")]
@@ -431,6 +466,7 @@ def test_scoped_group_and_existing_execution_access_are_counted_once(metadata):
     assert report["modelGroupExecute"] is True and report["modelOptIn"] == "verify"
     assert report["state"] == "needs_setup"
     assert group not in json.dumps(report)
+    assert_metastore_scope(m, group)
 
 
 def test_other_supported_service_and_reused_suite(metadata):
@@ -565,6 +601,7 @@ def test_two_dedicated_unambiguous_principals_are_mandatory(metadata, change):
 def test_membership_cannot_hide_broad_or_unverified_roles(metadata, extra):
     metadata.principals[0]["groups"] = [{"value": "8", "display": "dedicated"}]
     metadata.responses[SCIM + "Groups/8"] = {"id": "8", "displayName": "dedicated", **extra}
+    metadata.responses[ACCOUNT_GROUPS + "/8"] = {"id": "8", "displayName": "dedicated", "members": [{"value": "1"}]}
     refuses(metadata)
 
 
@@ -686,10 +723,7 @@ def test_workspace_admin_metadata_only_proposal_requires_inventory_warning_and_r
     assert report["state"] == "needs_setup"
     assert len(report["warnings"]) == 1
     assert any("completeness" in warning for warning in report["warnings"])
-    assert {query["principal"] for _, path, query in metadata.calls if path.endswith("/metastore/" + STORE)} == {
-        LEFT,
-        RIGHT,
-    }
+    assert_metastore_scope(metadata)
     assert not any(query.get("principal") == OPERATOR for _, _, query in metadata.calls)
     assert all(value not in json.dumps(report) for value in (LEFT, RIGHT, PRIVATE, OPERATOR, "curated", "original"))
 
@@ -888,6 +922,8 @@ def test_model_group_not_found_requires_confirmed_account_absence(metadata, page
     assert report["state"] == "needs_setup" and report["modelOptIn"] == "required"
     assert report["modelGroupExecute"] is False and report["runtimeCheckRequired"] is True
     assert MODEL_GROUP not in json.dumps(report)
+    assert not any(q.get("principal") == MODEL_GROUP and path.endswith("/metastore/" + STORE)
+                   for _, path, q in metadata.calls)
     assert [q for _, path, q in metadata.calls if path == ACCOUNT_GROUPS] == [
         {"filter": f'displayName eq "{MODEL_GROUP}"', "attributes": "id,displayName"}
     ]

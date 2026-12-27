@@ -75,6 +75,14 @@ side and the reference. Each reader must be able to resolve its own control. A t
 cannot establish permission denial. These checks cover the registered objects and selected
 controls. They cannot establish that every search result or knowledge page is isolated.
 
+For Codex, Studio starts the command shell as the existing Sandbox user. The managed command
+proxy permits only the verified workspace hostname. It supports private resolution of that
+hostname and disables upstream proxies. Both setups receive the same policy. The runtime
+checks the signed-in SQL identity and assigned catalog with the pinned Codex sandbox command
+before invoking the model. A failed connection or missing verification keeps the comparison
+from reporting an incorrect business answer for an infrastructure failure. The check uses the
+existing trial Sandbox and a short SQL statement. The approval screen discloses the scope.
+
 If `account users` owns the metastore, every service principal inherits that membership.
 Creating another principal or removing an individual grant cannot remove it. Studio stops
 ordinary registrations in this environment. The restricted option for protected questions

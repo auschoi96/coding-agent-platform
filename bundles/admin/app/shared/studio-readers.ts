@@ -80,7 +80,7 @@ export interface ReaderReview {
 }
 
 export const RESTRICTED_SANDBOX_NOTICE =
-  'Each trial Sandbox gets restricted SQL and AI Gateway access only. Studio checks the registered data boundaries and denies direct catalog API access. The reader accounts can have wider permissions outside the Sandbox.';
+  'Each trial Sandbox gets restricted SQL and AI Gateway access only. Studio checks the registered data boundaries and denies direct catalog API access. For Codex, the managed command proxy allows only this workspace host, including its private address. The reader accounts can have wider permissions outside the Sandbox.';
 
 export function readerModelPolicyNotice(policy: ReaderReview['modelPolicy']) {
   if (policy === 'enabled')

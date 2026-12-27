@@ -91,8 +91,9 @@ def _ready(w, req, started):
 
 def _check_ticket(ticket, profile, forbidden):
     ids = ticket["readers"]
-    require(type(ticket["expires"]) is int and time.time() < ticket["expires"] <= profile["expires_at"]
-            and ticket["expires"] <= time.time() + profile["minutes"] * 60, "timeout")
+    now = time.time()
+    require(type(ticket["expires"]) is int and now < ticket["expires"] < profile["expires_at"]
+            and ticket["expires"] <= now + profile["minutes"] * 60, "timeout")
     require(isinstance(ids, list) and len(ids) == 2 and all(policy.is_uuid(i) for i in ids)
             and len(set(ids)) == 2 and set(ids).isdisjoint(forbidden), "reader")
     for client_id, role in zip(ids, profile["readers"], strict=True):
@@ -144,10 +145,10 @@ def _clients(w, req, ticket, restricted=False):
     return tuple(clients), creds
 
 
-def _verify(w, req, params):
+def _verify(w, req, params, admitted_at=None):
     from pyspark.sql import SparkSession
 
-    return policy.verify_study(w, req, params, SparkSession.builder.getOrCreate())[0]
+    return policy.verify_study(w, req, params, SparkSession.builder.getOrCreate(), admitted_at=admitted_at)[0]
 
 
 @contextlib.contextmanager
@@ -162,8 +163,8 @@ def acquire(w, a, study_labels, arms):
     except Exception:
         raise ReaderError() from None
 
-    def recheck():
-        require(_verify(w, req, params) == profile)
+    def recheck(admitted_at):
+        require(_verify(w, req, params, admitted_at) == profile)
         require(_binding(w, a, study_labels, arms) == (req, params, runner))
 
     with _access(w, a, req, runner, profile, getattr(a, "protected_questions", None), started, recheck) as readers:
@@ -174,12 +175,14 @@ def acquire(w, a, study_labels, arms):
         _wait_released(w, req, readers.visibility, restricted=True)
 
 
-def preflight_binding(pilot, a):
+def preflight_binding(pilot, a, *, admitted_at=None):
+    """New runs and receipt publication need a fresh window. Only an active ticket pins admission."""
     from cap_harbor import pilot_receipt
 
     require(pilot.questions and pilot_receipt._live(pilot.workspace, a, pilot.catalog, pilot.argv) == pilot.run)
     req, profile, _, questions = policy.preflight_study(
         pilot.workspace, pilot.spark, pilot.catalog, a.environment, a.job_run_id, a.study_pilot, a.suite,
+        admitted_at=admitted_at,
     )
     require(questions == pilot.questions and req.preflight)
     return req, profile
@@ -225,8 +228,8 @@ def preflight(pilot, a):
         req, profile = preflight_binding(pilot, a)
         restricted = policy.reader_flags(profile)["restricted"]
 
-        def recheck():
-            require(preflight_binding(pilot, a) == (req, profile))
+        def recheck(admitted_at):
+            require(preflight_binding(pilot, a, admitted_at=admitted_at) == (req, profile))
 
         try:
             with _access(pilot.workspace, a, req, a.eval_application_id, profile, pilot.questions, started, recheck) as readers:
@@ -263,6 +266,8 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
             ticket = _ready(w, req, started)
             event = "reader"
             _check_ticket(ticket, profile, {runner, a.trial_client_id})
+            # Controller.start fixes expiry at admission plus the sealed duration.
+            admitted_at = ticket["expires"] - profile["minutes"] * 60
             event = "identity"
             clients, creds = _clients(w, req, ticket, restricted)
             event = "access"
@@ -290,7 +295,7 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
                 version = pin_reference(SparkSession.builder.getOrCreate(), profile, questions, w=w)
                 require(type(version) is int and version >= 0, "grader")
                 grading = profile, version
-            recheck()
+            recheck(admitted_at)
             require(policy.encode(policy.decode(policy.read(w, req.activation))) == policy.encode(ticket))
             require(time.time() < ticket["expires"], "timeout")
             req.notice(w, "running", seconds=time.monotonic() - started, visibility=visibility)
@@ -320,7 +325,7 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
             raise ReaderError(event)
         try:
             if restricted:
-                recheck()
+                recheck(admitted_at)
             require(policy.encode(policy.decode(policy.read(w, req.activation))) == policy.encode(ticket), "access")
             require(time.time() < ticket["expires"], "timeout")
         except ReaderError as exc:

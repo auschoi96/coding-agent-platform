@@ -313,10 +313,14 @@ class Request:
                 4: self.restricted_approval}[consent["version"]]
         require(read(w, path, limit=2048) == encode(consent))
 
-    def profile(self, w):
+    def profile(self, w, *, admitted_at=None):
         raw = read(w, f"{self.root}/profiles/{self.study}.json")
         require(sha(raw) == self.pair)
-        return validate_profile(raw, str(w.get_workspace_id()), self.catalog, self.env, self.study)
+        profile = validate_profile(raw, str(w.get_workspace_id()), self.catalog, self.env, self.study, now=admitted_at)
+        if admitted_at is not None:
+            # The full window must fit at admission and the same lease must still be live.
+            require(admitted_at <= time.time() < admitted_at + profile["minutes"] * 60, "timeout")
+        return profile
 
     def status_record(self, state, seconds=0, issue=None, *, synthetic=False, visibility=None, restricted=False):
         require(type(synthetic) is bool and type(restricted) is bool and not (synthetic and restricted))
@@ -426,7 +430,7 @@ def _latest(spark, catalog, study):
     return latest[0]
 
 
-def preflight_study(w, spark, catalog, environment, run_id, raw, suite):
+def preflight_study(w, spark, catalog, environment, run_id, raw, suite, *, admitted_at=None):
     """Before the first control, verify the actual sealed study without relying on a calibration that does not exist yet."""
     from cap_harbor import study_receipts
 
@@ -447,7 +451,7 @@ def preflight_study(w, spark, catalog, environment, run_id, raw, suite):
     plan = decode(row["arms_plan_json"])
     req = Request(catalog, environment, run_id, binding["study_id"], binding["study_revision"],
                   binding["study_lock_digest"], plan["arms"][0]["reader_pair"], preflight=True)
-    profile = req.profile(w)
+    profile = req.profile(w, admitted_at=admitted_at)
     require(profile["suite"] == suite and profile["model"] == plan["current_model"] and "grading" in profile)
     owner = row["owner_user"]
     req.require_consent(w, owner, profile)
@@ -455,11 +459,11 @@ def preflight_study(w, spark, catalog, environment, run_id, raw, suite):
     return req, profile, owner, spec["protected_questions"]
 
 
-def verify_study(w, req, params, spark):
+def verify_study(w, req, params, spark, *, admitted_at=None):
     from pyspark.sql import functions as F
 
     require(not req.preflight)
-    profile = req.profile(w)
+    profile = req.profile(w, admitted_at=admitted_at)
     require(profile["model"] == params["model"] and profile["suite"] == params["suite"])
     latest = _latest(spark, req.catalog, req.study)
     receipts = (spark.table(req.catalog + ".cap_evals.study_calibration_v1")

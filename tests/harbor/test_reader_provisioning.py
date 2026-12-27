@@ -55,6 +55,7 @@ class Workspace:
         self.readers = [{"application_id": LEFT, "label": "First"}, {"application_id": RIGHT, "label": "Second"}]
         self.sp = {str(i): dict(id=str(i), applicationId=r["application_id"], displayName=r["label"], active=True)
                    for i, r in enumerate(self.readers, 101)}
+        self.data_group = {"id": "911", "displayName": "Original Readers", "members": [{"value": "101"}]}
         self.members = {"900"}
         self.model_members = set()
         self.killed = False
@@ -115,6 +116,8 @@ class Workspace:
             else:
                 self.model_members.remove(op["path"].split('"')[1])
             return {}
+        if path == "/api/2.0/account/scim/v2/Groups/911" and method == "GET":
+            return self.data_group
         if path == "/api/2.0/account/scim/v2/Groups/500":
             if method == "GET":
                 return dict(id="500", displayName="cap-study-data-42-demo-1", members=[{"value": m} for m in self.members])
@@ -193,7 +196,8 @@ class Workspace:
                         if key == MODEL]}
                 app = query["principal"]
                 if target.startswith("metastore/"):
-                    assert target == "metastore/" + STORE and app in {LEFT, RIGHT, TEMP}
+                    assert target == "metastore/" + STORE and app in {
+                        LEFT, RIGHT, TEMP, "Original Readers", "account users", MODEL_ROLE["name"], "cap-study-data-42-demo-1"}
                     self.metastore_reads.append((app, effective))
                 values = [{"privilege": p} if effective else p for who, key, p in rows if (who, key) == (app, target)]
                 if not self.killed and target == MODEL:
@@ -244,10 +248,13 @@ def restricted(w):
 
 def test_v4_issues_only_driver_scopes_to_the_pair_and_cleanup_needs_no_metastore(restricted):
     w = restricted
+    w.sp["101"]["groups"] = [{"display": "users"}]
+    w.effective.add(("account users", "metastore/" + STORE, "USE_MARKETPLACE_ASSETS"))
     w.access().provision(w.profile)
     assert set(DRIVER_SCOPES) == {"sandbox", "sql:restricted-query", "ai-gateway"}
     assert w.issued_scopes == [(sid, list(DRIVER_SCOPES)) for sid in ("101", "102")]
-    assert w.metastore_reads == [(app, effective) for app in (LEFT, RIGHT) for effective in (True, False)] * 2
+    principals = (LEFT, RIGHT, "account users", MODEL_ROLE["name"])
+    assert w.metastore_reads == [(app, effective) for app in principals for effective in (True, False)] * 2
     assert len(w.secrets) == 2
     w.metastores = None
     w.access().release()
@@ -284,6 +291,34 @@ def test_v4_mismatches_block_both_readers_before_mutations(restricted, change):
     assert not w.events and not w.issued_scopes
 
 
+@pytest.mark.parametrize("owner,issue", [("Account Users", "metastore"), (LEFT, "isolation"), (MODEL_ROLE["name"], "isolation")])
+def test_only_broad_unrestricted_ownership_reports_metastore(w, owner, issue):
+    w.store["owner"] = owner
+    w.profile["verified_store"] = (STORE, owner)
+    with pytest.raises(ReaderError, match=issue):
+        w.access().provision(w.profile)
+    assert not w.events
+
+
+@pytest.mark.parametrize("principal", ["Original Readers", "account users", MODEL_ROLE["name"]])
+def test_group_metastore_rights_block_before_grants_even_with_empty_reader_filters(restricted, principal):
+    w = restricted
+    w.sp["101"]["groups"] = [{"display": "Original Readers", "value": "911"}]
+    w.direct.add((principal, "metastore/" + STORE, "CREATE_CATALOG"))
+    with pytest.raises(ReaderError, match="isolation"):
+        w.access().provision(w.profile)
+    assert (principal, False) in w.metastore_reads and not w.events
+
+
+@pytest.mark.parametrize("change", [{"groups": [{"value": "99"}]}, {"members": []}])
+def test_unverified_or_nested_group_cannot_supply_a_reader_membership(w, change):
+    w.sp["101"]["groups"] = [{"display": "Original Readers", "value": "911"}]
+    w.data_group.update(change)
+    with pytest.raises(ReaderError, match="isolation|identity"):
+        w.access().provision(w.profile)
+    assert not w.events
+
+
 @pytest.mark.parametrize("returned", [[], [*DRIVER_SCOPES, "unity-catalog:read"], [*DRIVER_SCOPES, "sandbox"],
                                       list(grants.policy.READER_SCOPES)])
 def test_rejected_v4_scope_receipt_revokes_both_issued_ids(restricted, monkeypatch, returned):
@@ -308,12 +343,15 @@ def test_rejected_v4_scope_receipt_revokes_both_issued_ids(restricted, monkeypat
 @pytest.mark.parametrize("change,issue", [
     (lambda w: w.binding.update(workspace_id=43), "isolation"),
     (lambda w: w.binding.update(metastore_id=LEFT), "isolation"),
-    (lambda w: (w.binding.update(metastore_id=LEFT), w.store.update(metastore_id=LEFT)), "metastore"),
-    (lambda w: w.store.update(owner="different"), "metastore"),
-    (lambda w: w.store.update(owner=None), "metastore"),
+    (lambda w: (w.binding.update(metastore_id=LEFT), w.store.update(metastore_id=LEFT)), "isolation"),
+    (lambda w: w.store.update(owner="owner@example.invalid"), "isolation"),
+    (lambda w: w.store.update(owner=None), "isolation"),
     (lambda w: setattr(w, "metastores", None), "access"),
     (lambda w: setattr(w, "model_store", LEFT), "model"),
     (lambda w: w.effective.add((RIGHT, "metastore/" + STORE, "MANAGE")), "isolation"),
+    (lambda w: w.effective.add(("account users", "metastore/" + STORE, "MANAGE")), "isolation"),
+    (lambda w: w.effective.add(("Original Readers", "metastore/" + STORE, "MANAGE")), "isolation"),
+    (lambda w: w.effective.add((MODEL_ROLE["name"], "metastore/" + STORE, "MANAGE")), "isolation"),
     (lambda w: w.direct.add((LEFT, "metastore/" + STORE, "CREATE_CATALOG")), "isolation"),
     (lambda w: w.sp["102"].update(applicationId=LEFT), "identity"),
 ])
@@ -321,6 +359,7 @@ def test_drift_after_issuance_withdraws_the_pair_and_grader_without_activation(r
     from test_reader_access import Files
 
     w = restricted
+    w.sp["101"]["groups"] = [{"display": "Original Readers", "value": "911"}]
     req = replace(REQ, preflight=True)
     profile = dict(w.profile, minutes=15)
     del profile["model_group"], profile["verified_store"]
@@ -731,6 +770,7 @@ def test_no_alternate_source_after_membership_even_if_reader_filter_is_empty(w, 
     (lambda w: w.sp["102"].update(groups=[{"display": "Other Readers"}]), "identity"),
     (lambda w: w.sp["101"].update(applicationId=RIGHT), "identity"),
     (lambda w: w.direct.add((RIGHT, MODEL, "EXECUTE")), "execution"),
+    (lambda w: w.direct.add((MODEL_ROLE["name"], "metastore/" + STORE, "MANAGE")), "isolation"),
     (lambda w: w.effective.add((RIGHT, MODEL, "MANAGE")), "execution"),
 ])
 def test_drift_during_propagation_never_issues_either_credential(w, monkeypatch, change, issue):

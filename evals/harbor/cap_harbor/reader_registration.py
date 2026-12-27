@@ -392,8 +392,8 @@ def _groups(w, principal):
         require(name.lower() not in {"admins", "account admins", "account_admin"}
                 and not name.lower().startswith("cap-") and policy.ID.fullmatch(membership.value), "reader")
         group = w.groups.get(id=membership.value)
-        require(group.id == membership.value and group.display_name == name and not group.roles and not group.groups,
-                "reader")
+        require(group.id == membership.value and group.display_name == name and not group.roles and not group.groups
+                and grants._in_group(w, membership.value, name, principal.id), "reader")
         names.add(name)
         access.update(e.value for e in group.entitlements or [])
     require(access == {"workspace-access", "databricks-sql-access"}, "reader")
@@ -439,10 +439,11 @@ def _readers(w, args, profile, reserved, excluded, role, store):
             # Even a preexisting inherited EXECUTE can survive the model kill switch.
             allowed = {"READ_METADATA"} if key == "model" else {privilege}
             require(direct <= effective <= allowed, "model" if key == "model" else "isolation")
+    grants._metastore_groups(w, store[0], role, memberships)
     grants._model_groups(w, scope["model"][1], role["name"], memberships)
 
 
-def _authorize(w, spark, args, binding, packet, delivery):
+def _authorize(w, spark, args, binding, packet, delivery, *, expected_store=None):
     profile = packet["profile"]
     workspace = profile["workspace_id"]
     owner, user_id, committed = _audit(spark, args.catalog, policy.sha(delivery.raw), packet["owner"])
@@ -453,6 +454,8 @@ def _authorize(w, spark, args, binding, packet, delivery):
     require(profile["expires_at"] <= committed / 1000 + 86400, "timeout")
     identities = _operator(w, args, workspace, owner, user_id)
     store = policy.reader_metastore(w, workspace, restricted=profile.get("restricted_sandbox", False))
+    metastore = (store.metastore_id, store.owner)
+    require(expected_store is None or metastore == expected_store, "isolation")
     if "grading" in profile:
         # No implicit access based on a supplied table name or a reader's rights.
         # Only an operator who can delegate this particular resource may enroll it.
@@ -479,7 +482,6 @@ def _authorize(w, spark, args, binding, packet, delivery):
     codex = _study(spark, args, packet, owner)
     _runner(w, args, codex)
     role = _model_group(w, args, profile["model"], committed)
-    metastore = (store.metastore_id, store.owner)
     _readers(w, args, profile, *identities, role, metastore)
     return _Approval(committed, owner, user_id, identities, codex, role, metastore)
 
@@ -526,7 +528,7 @@ def _register(w, args, argv):
 
     # The lifecycle Job may be processing a separate lease. Registration
     # never inspects, signals, dispatches or reconciles lifecycle work.
-    require(_authorize(w, spark, args, binding, packet, delivery) == approval)
+    require(_authorize(w, spark, args, binding, packet, delivery, expected_store=approval.metastore) == approval)
     check_inputs()
     if existing is None:
         w.files.create_directory(directory)
@@ -536,7 +538,7 @@ def _register(w, args, argv):
         require(_operator(w, args, workspace, approval.owner, approval.user_id) == approval.identities)
         require(_study(spark, args, packet, approval.owner) == approval.codex)
         store = policy.reader_metastore(w, workspace, restricted=profile.get("restricted_sandbox", False))
-        require((store.metastore_id, store.owner) == approval.metastore, "metastore")
+        require((store.metastore_id, store.owner) == approval.metastore, "isolation")
         # Directory creation, identity lookup and SQL can outlast the attempt.
         # This is the last remote read before the create-only write.
         parent, task = _attempt(w, args)

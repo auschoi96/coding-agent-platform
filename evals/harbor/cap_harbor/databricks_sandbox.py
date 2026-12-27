@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import re
@@ -1090,6 +1091,34 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             raise RuntimeError(f"Failed to install Claude Code's managed MCP config: {result.stderr or result.stdout}")
         self.logger.info(f"Installed managed MCP servers: {', '.join(s['name'] for s in self._mcp_servers)}")
 
+    @property
+    def scoped_codex(self) -> bool:
+        return self._restricted and self._codex_managed_config is not None
+
+    async def verify_codex_query(self, binary: str, env: dict[str, str]) -> None:
+        """Test the trial's shell after installation and before the first inference request."""
+        from cap_harbor import reader_sql
+
+        try:
+            if not self.scoped_codex or not self._studio_source or self.default_user != reader_sql.READER_USER:
+                raise ValueError
+            config = self._client.config
+            cmd = reader_sql.check_command(binary, config.host.rstrip("/"), config.client_id, self._studio_source)
+            result = await self.exec(cmd, env=env, timeout_sec=38)
+            if result.return_code == 0 and result.stdout == "verified\n" and not result.stderr:
+                receipt = self.trial_paths.trial_dir / "runtime-evidence.json"
+                if receipt.is_symlink():
+                    raise ValueError
+                evidence = json.loads(receipt.read_bytes())
+                if (evidence["trial"] == self._trial_name() and evidence["arm"] == self._trial_arm
+                        and evidence["tools_list_verified"] is True):
+                    evidence["codex_sql_verified"] = True
+                    receipt.write_text(json.dumps(evidence, sort_keys=True) + "\n")
+                    return
+        except Exception:
+            pass
+        raise SandboxBuildFailedError("Could not verify SQL in the restricted Codex shell")
+
     async def _install_codex_settings(self) -> None:
         """Install the kit's Codex managed config, model catalog and (when enabled) policy tier under /etc/codex/.
 
@@ -1105,6 +1134,11 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         installed = [(src, dst) for src, dst in files if src is not None]
         if not installed:
             return
+        remote_checks = []
+        if self.scoped_codex:
+            from cap_harbor.reader_sql import verify_policy
+
+            verify_policy(self._client.config.host.rstrip("/"), self._codex_managed_config, self._codex_requirements)
         with tempfile.TemporaryDirectory(prefix="harbor-codex-attr-") as tmp:
             for src, dst in installed:
                 if dst == _CODEX_MANAGED_CONFIG and getattr(self, "_trial_run_id", None):
@@ -1116,9 +1150,10 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                     )
                     tagged_src = Path(tmp) / "managed_config.toml"
                     tagged_src.write_text(rendered, encoding="utf-8")
-                    await self.upload_file(tagged_src, dst)
-                else:
-                    await self.upload_file(src, dst)
+                    src = tagged_src
+                if self.scoped_codex:
+                    remote_checks.append(f"{hashlib.sha256(src.read_bytes()).hexdigest()}  {dst}")
+                await self.upload_file(src, dst)
         d = shlex.quote(_CODEX_ETC_DIR)
         targets = " ".join(shlex.quote(dst) for _, dst in installed)
         stale: list[str] = []
@@ -1127,6 +1162,9 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         if self._codex_managed_config and not self._codex_config:
             stale.append(shlex.quote(_CODEX_CONFIG))
         cleanup = f" && rm -f {' '.join(stale)}" if stale else ""
+        if remote_checks:
+            expected = shlex.quote("\n".join(remote_checks))
+            cleanup += f" && printf '%s\\n' {expected} | sha256sum --check --status"
         result = await self.exec(
             f"chown root:root {d} {targets} && chmod 0755 {d} && chmod 0644 {targets}{cleanup} && ls -l {d}",
             user="root",

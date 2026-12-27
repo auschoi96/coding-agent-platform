@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import shlex
 import subprocess
 import sys
 import tomllib
@@ -15,12 +16,14 @@ from types import SimpleNamespace
 import pytest
 from harbor.agents.factory import AgentFactory
 from harbor.agents.installed.codex import Codex
-from harbor.environments.base import ExecResult
+from harbor.environments.base import ExecResult, SandboxBuildFailedError
 from harbor.models.agent.context import AgentContext
 from harbor.models.trial.config import AgentConfig
 
 import harbor_job
 from cap_harbor import arms as arms_
+from cap_harbor import reader_sql
+from cap_harbor.reader_policy import ReaderError
 from cap_harbor.codex_agent import CAP_CODEX_BIN, CAP_CODEX_DIR, CapCodexAgent
 from cap_harbor.databricks_sandbox import (
     SANDBOX_TOKEN_COMMAND,
@@ -193,6 +196,89 @@ def test_cap_codex_agent_run_standard_tier_uses_workspace_write_and_zero_static_
     for call in env.exec_calls:
         for key in ("OPENAI_API_KEY", "CODEX_API_KEY", "DATABRICKS_BEARER", "OPENAI_BASE_URL"):
             assert key not in call["env"]
+
+
+def test_restricted_cli_policy_is_in_the_snapshot_and_only_allows_the_workspace(tmp_path):
+    host = "https://test.workspace.example"
+    settings = tmp_path / "codex-settings"
+    settings.mkdir()
+    managed = settings / "managed_config.toml"
+    managed.write_text(harbor_job.codex_managed_config(host, SANDBOX_TOKEN_COMMAND, []))
+    tier = harbor_job.write_codex_policy_tier(REPO / "policies/codex/standard", tmp_path / "codex-policy-tier", [])
+    requirements = tier / "requirements.toml"
+    previous = requirements.read_bytes()
+    plan = SimpleNamespace(local_out=tmp_path, settings_dirs=[str(settings), str(tier)])
+    before = digest([settings, tier])
+    reader_sql.bind_policy(plan, host)
+    assert plan.verify_codex_sql and digest([settings, tier]) != before
+    assert requirements.read_bytes().startswith(previous)
+    assert tomllib.loads(requirements.read_text())["network_proxy"] == {
+        "enabled": True, "managed_allowed_domains_only": True, "allow_local_binding": True,
+        "allow_upstream_proxy": False, "domains": {"test.workspace.example": "allow"},
+    }
+    assert tomllib.loads(managed.read_text())["shell_environment_policy"] == {
+        "set": {"DATABRICKS_CONFIG_FILE": "/run/lakebox/databrickscfg"}}
+    with pytest.raises(ReaderError):
+        reader_sql.bind_policy(plan, host)
+    for other in ["http://test.workspace.example", "https://admin@workspace.example", "https://test.workspace.example/path",
+                  "https://*.workspace.example", "https://127.0.0.1", "https://test.localhost", "https://other.example"]:
+        with pytest.raises(ReaderError):
+            reader_sql.verify_policy(other, managed, requirements)
+    with requirements.open("a") as stream:
+        stream.write('"*.example" = "allow"\n')
+    with pytest.raises(ReaderError):
+        reader_sql.verify_policy(host, managed, requirements)
+
+
+@pytest.mark.parametrize("outcome", ["verified", "timeout", "extra", "unavailable", "wrong_arm"])
+def test_codex_verifies_bound_sql_before_inference_and_restores_user(tmp_path, outcome):
+    trial = tmp_path / "trial"
+    trial.mkdir()
+    receipt = trial / "runtime-evidence.json"
+    receipt.write_text(json.dumps({"trial": trial.name, "arm": "wrong" if outcome == "wrong_arm" else "current",
+                                   "tools_list_verified": True}))
+    env = object.__new__(DatabricksSandboxEnvironment)
+    env._restricted = True
+    env._studio_source = '{"catalog":"original","warehouse":"0123456789abcdef"}'
+    env._codex_managed_config = tmp_path / "settings"
+    env._trial_arm = "current"
+    env._client = SimpleNamespace(config=SimpleNamespace(host="https://workspace.example", client_id="reader-example"))
+    env.trial_paths = SimpleNamespace(trial_dir=trial)
+    env.default_user = None
+    calls = []
+    async def execute(command, **opts):
+        assert env.default_user == "sandbox-agent"
+        if "CODEX_RUNTIME_ID" in command:
+            return ExecResult(stdout="CODEX_RUNTIME_ID 1000 1000\n", stderr="", return_code=0)
+        if " sandbox -- " in command:
+            calls.append("check")
+            args = shlex.split(command)
+            assert args[:9] == [CAP_CODEX_BIN, "-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"',
+                                "sandbox", "--", "python3", "-I"]
+            assert "reader-example" not in command and "query.py" not in command
+            if outcome == "timeout":
+                raise TimeoutError("sensitive")
+            return ExecResult(stdout="verified\n" if outcome != "extra" else "verified\nsensitive",
+                              stderr="", return_code=int(outcome == "unavailable"))
+        if CAP_CODEX_BIN + " exec " in command:
+            calls.append("inference")
+            assert "--sandbox workspace-write" in command
+        return ExecResult(stdout="", stderr="", return_code=0)
+
+    env.exec = execute
+    agent = CapCodexAgent(logs_dir=tmp_path, model_name="openai/cat.cap_gateway.coding_astra", version="0.166.0",
+                          reasoning_effort="high")
+    run = agent.run("Use the assigned data", env, AgentContext())
+    if outcome == "verified":
+        asyncio.run(run)
+        assert calls == ["check", "inference"]
+        assert json.loads(receipt.read_text())["codex_sql_verified"] is True
+    else:
+        with pytest.raises(SandboxBuildFailedError) as error:
+            asyncio.run(run)
+        assert calls == ["check"] and "sensitive" not in str(error.value)
+        assert "codex_sql_verified" not in json.loads(receipt.read_text())
+    assert env.default_user is None
 
 
 def test_cap_codex_agent_run_places_sandbox_flags_before_resume_last(tmp_path):

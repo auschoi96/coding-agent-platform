@@ -832,6 +832,7 @@ class ArmPlan:
     copy_workers: int = 32
     # Out-of-tree local wheelhouse snapshot (staged outside local_out so copy_out never exports private wheels to harbor_runs/).
     wheelhouse_snapshot: Path | None = None
+    verify_codex_sql: bool = False
 
 
 @dataclass
@@ -2042,7 +2043,7 @@ def finalize_arm(plan: ArmPlan, a, secrets: tuple[str, ...], model_mismatches, *
     if hasattr(plan.arm, "native_settings") and plan.arm.native_settings():
         from cap_harbor.native_study import check_evidence
 
-        check_evidence(plan.local_out, plan.arm)
+        check_evidence(plan.local_out, plan.arm, verify_codex_sql=plan.verify_codex_sql)
     if paired:
         # The pair owns scrubbing even on interruption. Keep all files local
         # until both arms pass and the access context exits successfully.
@@ -2458,6 +2459,13 @@ def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
                 config = clients[name].config
                 require(config.client_secret == secret, "credential")
                 require(sorted(config.get_scopes()) == sorted(DRIVER_SCOPES), "sandbox_scope")
+            if getattr(a, "agent", None) == "codex":
+                from cap_harbor import native_study, reader_sql
+
+                require(len(plans) == 2 and tuple(p.arm.name for p in plans) == SIDES, "sandbox_scope")
+                for plan in plans:
+                    reader_sql.bind_policy(plan, w.config.host.rstrip("/"))
+                native_study.check_matching_settings(*plans)
         envs, reader_ids = {}, {}
         cleanup = ExitStack()
         try:
@@ -2929,7 +2937,8 @@ def main(argv: list[str] | None = None) -> int:
 
                     try:
                         required = plans if paired else [plans[1]]
-                        verified = [observed_lookup(p.local_out, p.arm, a.agent, lookup_targets) for p in required]
+                        verified = [observed_lookup(p.local_out, p.arm, a.agent, lookup_targets,
+                                                    verify_codex_sql=p.verify_codex_sql) for p in required]
                         lookup_verified = all(verified)
                     except Exception:
                         # Do not expose logs, model text or customer records.
