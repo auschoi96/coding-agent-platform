@@ -524,6 +524,7 @@ def synthetic(studies, protected):
 @pytest.fixture
 def restricted(synthetic):
     synthetic.pop("allowSyntheticNames")
+    synthetic["readers"] = [{"mode": "existing", "label": label} for label in ("private-current", "private-modeled")]
     synthetic.update(restrictedSandbox=True, broadMetastoreOwner=True, minutes=30, expiresAt=int(read.time.time()) + 7200)
     synthetic["preflight"]["visibility"] = "hidden"
     return synthetic
@@ -545,7 +546,9 @@ def test_only_verified_hidden_visibility_for_restricted_sandboxes(studies, restr
     assert ("eval results" if measurement else "eval run") in snapshot["nextAction"]
     text = run("status pilot", capsys).out
     assert "stayed hidden" in text and "do not measure answer quality" in text
-    assert RESTRICTED_SANDBOX_NOTICE in text and "private" not in text
+    assert RESTRICTED_SANDBOX_NOTICE in text
+    assert "private" not in text.replace(RESTRICTED_SANDBOX_NOTICE, "")
+    assert all(r["label"] not in json.dumps(snapshot) for r in restricted["readers"])
     record = studies.routes[STUDY + "/reader-access"]
     record.get("preflight", record)["visibility"] = "names_only"
     text = run("status pilot", capsys).out
