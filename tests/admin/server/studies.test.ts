@@ -4,6 +4,7 @@ import { stagedDispatch, studioDispatch } from '@app/server/studio-proof';
 import { stagingUserHashOf } from '@app/server/skills-staging';
 import { legacyStudioTaskRepo } from '@app/shared/studio-task-repo';
 import { proofId as fixtureProof } from './studio-operation-fixture';
+import { protectedMatrix } from './protected-reader-fixture';
 import * as studioDiscovery from '@app/server/assistant/studio-discovery';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
@@ -850,7 +851,7 @@ describe('Isolated candidate study plans', () => {
   };
   const plan = { ...makeValidArms(), shipped_components: 'none' as const, arms: [sdk] };
 
-  it('binds one access decision to the current owner, enrollment bytes, seal and workspace', async () => {
+  it.each([false, true])('binds one reader decision to the owner and seal (protected %s)', async (grading) => {
     const { app, dispatch } = createFakeApp();
     const owner = 'owner@example.invalid';
     const url = '/api/cc/studies/data-study/reader-access';
@@ -874,6 +875,7 @@ describe('Isolated candidate study plans', () => {
         { label: 'Right', temporary_group_id: '911', domain: 'tools', tables: ['right.sales.t1'] },
       ],
       protected: ['private.answers.expected'],
+      ...(grading && { grading: { table_id: '12345678-1234-4321-8765-000000000002' } }),
     };
     const raw = Buffer.from(JSON.stringify(profile));
     const pair = createHash('sha256').update(raw).digest('hex');
@@ -883,17 +885,17 @@ describe('Isolated candidate study plans', () => {
         shipped_components: 'none',
         current_model: profile.model,
         reasoning_effort: 'high',
-        attempts: 4,
+        attempts: grading ? 2 : 4,
         n_concurrent: 2,
         arms: [{ ...tools, name: 'modeled-data', reader_pair: pair }],
       },
       BASE_ENV.catalog
     );
-    const card = makeValidCard();
+    const card = makeValidCard({ planned_attempts: arms_plan.attempts });
     const shape = {
       value_card_digest: computeValueCardDigest(card),
       metrics: makeValidMetrics(),
-      claims_matrix: makeValidMatrix(),
+      claims_matrix: grading ? protectedMatrix(profile.suite!, 'C1') : makeValidMatrix(),
       environment: makeValidEnv(),
       arms_plan,
     };
@@ -923,14 +925,18 @@ describe('Isolated candidate study plans', () => {
     ];
     const root = '/Volumes/test_cat/cap_ops/inputs/_studio_readers/prod';
     const policyPath = root + '/profiles/data-study.json';
-    const consentPath = '/Volumes/test_cat/cap_evals/study_config/reader-approval-' + lock + '-' + pair + '.json';
+    const prefix = '/Volumes/test_cat/cap_evals/study_config/reader-approval-';
+    const legacyPath = prefix + lock + '-' + pair + '.json';
+    const consentPath = grading ? prefix + 'v2-' + lock + '-' + pair + '.json' : legacyPath;
     const files = new Map<string, Uint8Array>();
+    if (grading) files.set(legacyPath, Buffer.from('previous measurement-only decision'));
     let actor = owner;
     let enabled = true;
     let audited = false;
     const sql: SqlRunner = (st, params) => {
       if (st.includes('INSERT INTO')) {
         expect(st).toContain("'approve_reader_access'");
+        expect(params?.summary).toBe(grading ? 'verify access before launch and one measurement' : 'one measurement');
         expect(params?.table).toBe('test_cat.cap_obs.app_actions_v1');
         expect(params?.digest).toMatch(/^[a-f0-9]{64}$/);
         audited = true;
@@ -966,7 +972,8 @@ describe('Isolated candidate study plans', () => {
       },
     });
     const get = () => dispatch('GET', url);
-    const body = { pair, revision: 3, approve: true };
+    const consent = { pair, revision: 3, approve: true };
+    const body = { ...consent, ...(grading && { protectedGrading: true, verifyBeforeLaunch: true }) };
     const approve = (overrides = {}) => dispatch('POST', url, { headers, body: { ...body, ...overrides } });
     expect((await get()).body).toMatchObject({ state: 'missing' });
     files.set(policyPath, raw);
@@ -987,6 +994,8 @@ describe('Isolated candidate study plans', () => {
     });
     expect(JSON.stringify(review)).not.toMatch(/private|application_id|temporary_group_id|\.t1/);
     expect((await dispatch('POST', url, { body })).status).toBe(400);
+    expect((await dispatch('POST', url, { headers, body: { ...consent, protectedGrading: true } })).status).toBe(409);
+    expect((await approve({ verifyBeforeLaunch: false })).status).toBe(409);
     for (const invalid of [{ approve: false }, { revision: 2 }, { pair: 'e'.repeat(64) }, { principal: 'someone' }])
       expect((await approve(invalid)).status).toBe(409);
     files.set(policyPath, Buffer.from(JSON.stringify({ ...profile, minutes: 30 })));
@@ -994,12 +1003,13 @@ describe('Isolated candidate study plans', () => {
     files.set(policyPath, raw);
     expect(put).not.toHaveBeenCalled();
     expect((await approve()).body).toMatchObject({ state: 'approved' });
+    if (grading) expect(files.get(legacyPath)?.toString()).toBe('previous measurement-only decision');
     expect(put).toHaveBeenCalledTimes(1);
     expect((await approve()).status).toBe(409);
     expect(put).toHaveBeenCalledTimes(1);
     expect(Buffer.from(files.get(consentPath)!).toString()).toBe(
       canonicalJsonStringify({
-        version: 1,
+        ...(grading ? { version: 2, verifyBeforeLaunch: true } : { version: 1 }),
         study_id: 'data-study',
         revision: 3,
         lock,
@@ -1007,6 +1017,34 @@ describe('Isolated candidate study plans', () => {
         owner: createHash('sha256').update(owner).digest('hex'),
       })
     );
+    const checkPath = root + '/status/check-' + lock + '-' + pair + '.json';
+    const progress = { run: '234', seconds: 3, issue: 'identity', state: 'blocked', side: 'current' };
+    const status = { version: 1, revision: 3, pair, lock, ...progress };
+    files.set(checkPath, Buffer.from(JSON.stringify(status)));
+    const checked = (await get()).body;
+    expect(checked).toMatchObject({ state: 'approved' });
+    if (grading) {
+      expect(checked).toHaveProperty('preflight', progress);
+      for (const invalid of [
+        { run: 234 },
+        { side: 'private' },
+        { needed: [[], []] },
+        { seconds: -1 },
+        { issue: 'private' },
+      ]) {
+        files.set(checkPath, Buffer.from(JSON.stringify({ ...status, ...invalid })));
+        expect((await get()).body).toEqual({ studyId: 'data-study', revision: 3, state: 'unavailable' });
+      }
+      files.delete(checkPath);
+      const approved = files.get(consentPath)!;
+      const { verifyBeforeLaunch: _verify, ...record } = JSON.parse(Buffer.from(approved).toString()) as Record<
+        string,
+        unknown
+      >;
+      files.set(consentPath, Buffer.from(canonicalJsonStringify({ ...record, version: 1 })));
+      expect((await get()).body).toMatchObject({ state: 'changed' });
+      files.set(consentPath, approved);
+    } else expect(checked).not.toHaveProperty('preflight');
     files.set(
       root + '/status/' + lock + '-' + pair + '.json',
       Buffer.from(JSON.stringify({ version: 1, revision: 3, pair, lock, state: 'attention', issue: 'cleanup' }))

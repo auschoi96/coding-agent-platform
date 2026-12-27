@@ -1317,6 +1317,12 @@ def main(argv: list[str] | None = None) -> None:
     if not dry and (not a.trial_secret or not a.trial_client_id):
         raise ValueError("--trial-secret and --trial-client-id are required unless --dry-run=true")
     before_grading = None
+    if a.study_pilot and pilot.questions:
+        from cap_harbor import reader_runtime
+
+        if a.ontology_access:
+            raise ValueError("Protected questions require the registered reader check")
+        before_grading = partial(reader_runtime.preflight, pilot, a)
     if a.ontology_access:
         from cap_harbor.ontology_access import validate_scope
 

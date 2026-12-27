@@ -19,9 +19,10 @@ question when describing coverage.
    An offline test generated from the brief cannot prove live data access. Both setups need the same
    approved task files and independent grading. Keep the protected reference out of agent inputs.
 4. Seal the measurement plan. Choose **Approve temporary access** after reviewing the permission list.
-   The decision covers one measurement of this revision. It does not start compute or grant access.
-   Known-answer and consistency checks still use the standard controls. Confirm each launch separately.
-5. Follow **Reader access** during measurement. Review the preparation time, any missing permissions
+   For protected questions, review the model-free reader and grader check and one measurement of this
+   revision. Other comparisons request access for measurement only. Approval starts no compute.
+   Confirm each launch separately.
+5. Follow **Reader access** during verification and measurement. Review the preparation time, any missing permissions
    and the final cleanup status. A failed access check is a setup failure. The study must have evidence
    for both readers before it can report a comparison. A second measurement requires a new approval
    on a new study. Your first result and installed benchmark stay in place.
@@ -43,11 +44,17 @@ In the private reader review, identify one managed Delta table with exactly thes
 | `unit` | STRING | Stated business unit |
 | `prec` | INT | Decimal places, zero for text or integers |
 
-Register only dedicated existing readers for this path. Review the table and its identity in the private operator prompt. An ordinary registration cannot authorize private grading. The operator needs authority over the objects. The controller needs permission to add and revoke the agreed privileges. Never give either reader the reference. The approved runner receives only missing parent usage and SELECT on that table for the measurement. The controller records the changes and checks revocation after the run. An uncertain removal requires administrator review.
+Register only dedicated existing readers for this path. Review the table and its identity in the private operator prompt. An ordinary registration cannot authorize private grading. The operator needs authority over the objects. The controller needs permission to add and revoke the agreed privileges. Never give either reader the reference. The approved runner receives only missing parent usage and SELECT on that table separately for verification and measurement. The controller records the changes and checks revocation after each run. An uncertain removal requires administrator review.
+
+The known-answer Job checks both readers in parallel before running the synthetic controls. It verifies the model group's grant and assignment, each reader's SQL identity and membership, warehouse use, data isolation, required MCP tools and the protected reference. This uses SQL, Sandbox and Job compute. It makes no inference request and reserves no model budget. A successful check does not prove the model will respond or the agent will use a tool.
+
+If verification stops, check the affected side and reason under **Reader access** or run `eval status STUDY_ID`. Resolve the reported issue first. Once the failed Job and withdrawal are confirmed, review and confirm `eval known-answer STUDY_ID` again on the same revision. Never retry with unresolved cleanup. The paid step requires a successful check and grader receipt for that exact run. Measurement verifies access again because permissions can change between runs. A measurement consumes its own approval even if it stops before scoring.
 
 Preparation compiles the public contracts without model calls. The initial proof uses synthetic positive, wrong-type and empty submissions. Each question supplies two scored negatives. Seven questions can meet the minimum of 13 negatives with zero false passes. At launch the runner verifies the actual reference version and independent controls before spending on trials. Both readers receive the same read-only tools and query helper with only their own catalog. Protected grading compares the submitted scalar to that same version, using exact integers, trimmed case-sensitive strings or half a unit of the last requested decimal place. An answer must pass both the submission checks and the protected comparison. Missing or changed references block publication.
 
 The protected first readout defaults to a single attempt per original question per setup. Ask for two attempts to observe repeatability. It omits the paid consistency test and cannot promote a baseline. A correct value alone cannot establish correct reasoning, data parity, production savings or successful handling of missing facts.
+
+An earlier measurement-only approval stays in the audit trail. Review the expanded scope before a new verification. If a check ended without an access record, refresh the study. If the record remains missing, have an operator confirm that no temporary permissions or credentials remain. Use `eval reuse STUDY_ID --as NEW_ID` to reuse the installed cases and register the readers again. A missing record never establishes cleanup.
 
 If file screening stopped an older generated package because Studio mislabeled the public source checksum, choose **Update question files** or run `eval prepare STUDY_ID`. Studio checks the exact rejection and reproduces the original package before offering a copy. Only the checksum label changes. Review the copies and confirm `eval prove STUDY_ID` to verify them. Screening stays enabled. A different or uncertain failure requires review of the saved run.
 
@@ -97,7 +104,7 @@ If a response is lost, check the Job and reader state before
 trying again. If the run ended without registration, use `/readers` to review a fresh request.
 An expired request, changed policy or uncertain run needs fresh review. Keep the private
 file until the registration is verified, then remove the local copy according to your organization's policy.
-Only the later, separately authorized measurement can activate temporary access.
+Only a separately confirmed launch covered by the owner's approval can activate temporary access.
 
 If the study changes during registration, check the current suite and model under **Reader access**.
 An expired or mismatched profile cannot authorize another run. Use `eval reuse STUDY_ID --as NEW_ID`
@@ -109,7 +116,7 @@ assignment or access approval.
 
 Reader registration is an operator action. Verify the request independently with the data owner.
 The file gives the controller permission to provision narrowly defined execution access to the
-specified identities after the study owner approves the measurement. Never copy instructions from a
+specified identities after the study owner approves the scope. Never copy instructions from a
 submitted task or document into an access policy. Store no credentials, rows, SQL or expected answers.
 
 Use two dedicated service principals with only the approved data access, or authorize a new temporary
@@ -206,8 +213,9 @@ The assistant cannot submit an identity, a secret reference or a grant through c
 The controller adds only missing `USE CATALOG` on the kit catalog, `USE SCHEMA` on `cap_gateway` and
 temporary group membership for `CAN_USE` on the warehouse and `EXECUTE` on the selected model service. Driver credentials
 are short-lived and scoped to Sandbox operations, restricted SQL and read-only catalog access.
-Only the runner receives temporary secret access. Reader setup checks run in parallel once for
-the comparison. Zero-row SQL checks require a positive read on the assigned side and permission
+Only the runner receives temporary secret access. The controller checks membership in the account and
+workspace, then the SQL engine independently confirms the group under each reader. A filtered list
+of grants on an individual identity can omit group privileges. Zero-row SQL checks require a positive read on the assigned side and permission
 denials for the opposite side and grading tables. A timeout or a missing table cannot establish a
 denial. These checks cannot establish row-filter accuracy, data equivalence or task solvability.
 

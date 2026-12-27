@@ -83,22 +83,23 @@ def _verify_authors(w, req, owner, versions, history):
     ))
 
 
-def _confirm_dispatch(w, spark, req, job_id, job_key, owner, params):
+def _confirm_dispatch(w, spark, req, job_id, job_key, owner, params, *, protected=False):
     from pyspark.sql import functions as F
 
     table = req.catalog + ".cap_obs.app_actions_v1"
     audit = spark.table(table).select("action_name", "action_id", "target_resource", "status", "params_summary",
                                       "params_sha256", "clicked_by", "result_run_id",
                                       F.col("_metadata.row_commit_version").alias("commit"))
-    digest = policy.sha(policy.encode(req.consent(owner)))
+    digest = policy.sha(policy.encode(req.consent(owner, protected=protected)))
+    action = "launch_known_answer" if req.preflight else "launch_eval_run"
     approval, = (audit.where((F.col("action_id") == digest) & (F.col("params_sha256") == digest)
                              & (F.col("action_name") == "approve_reader_access")
                              & (F.col("status") == "approved") & (F.col("target_resource") == "studio-readers"))
                  .limit(2).collect())
-    launch, = (audit.where((F.col("result_run_id") == req.run) & (F.col("action_name") == "launch_eval_run")
+    launch, = (audit.where((F.col("result_run_id") == req.run) & (F.col("action_name") == action)
                            & (F.col("status") == "succeeded") & (F.col("target_resource") == f"{job_key}:{job_id}"))
                .limit(2).collect())
-    start, = (audit.where((F.col("action_id") == launch.action_id) & (F.col("action_name") == "launch_eval_run")
+    start, = (audit.where((F.col("action_id") == launch.action_id) & (F.col("action_name") == action)
                           & (F.col("status") == "started") & (F.col("target_resource") == launch.target_resource))
               .limit(2).collect())
     require(approval.clicked_by == start.clicked_by == launch.clicked_by == owner and
@@ -107,18 +108,53 @@ def _confirm_dispatch(w, spark, req, job_id, job_key, owner, params):
     history = spark.sql(f"DESCRIBE HISTORY `{req.catalog}`.cap_obs.app_actions_v1").where(F.col("version").isin(versions)).limit(4).collect()
     _verify_authors(w, req, owner, versions, history)
     fields = launch.params_summary.split()
+    operation = ({"verify_before_launch": "true", "dry_run": "false"} if req.preflight else
+                 {"study_run_kind": "measurement", "study_suite": params["study_suite_digest"][:12],
+                  "arms": "current,modeled-data", "model": params["model"]})
     for k, v in {"job": job_key, "study": req.study, "study_rev": req.revision, "study_lock": req.lock[:12],
-                 "suite": params["suite"], "study_run_kind": "measurement", "study_suite": params["study_suite_digest"][:12],
-                 "arms": "current,modeled-data", "isolated_readers": req.pair, "model": params["model"]}.items():
+                 "suite": params["suite"], "isolated_readers": req.pair, **operation}.items():
         require([x for x in fields if x.startswith(k + "=")] == [f"{k}={v}"])
+
+
+def _authorize_preflight(w, args, run, params, spark):
+    """The same known-answer Job, exact owner-authored launch and separate recorded check consent."""
+    from cap_harbor import pilot_receipt
+
+    listed, = w.jobs.list(name="cap-known-answer")
+    job = w.jobs.get(job_id=run.job_id)
+    policy.live_task(run, preflight=True)
+    require(listed.job_id == job.job_id == run.job_id and job.settings.name == "cap-known-answer"
+            and job.settings.max_concurrent_runs == 1 and job.run_as_user_name == args.eval_id
+            and not job.has_more and not job.next_page_token
+            and run.original_attempt_run_id in (None, run.run_id) and not run.has_more and not run.next_page_token
+            and not (run.overriding_parameters and run.overriding_parameters.as_dict())
+            and not run.schedule and not (run.trigger_info and run.trigger_info.as_dict())
+            and len(run.repair_history or []) <= 1)
+    live, = run.tasks
+    task, = job.settings.tasks
+    require(live.task_key == task.task_key == "known_answer_check" and live.attempt_number == 0
+            and all(t.max_retries in (None, 0) and not t.retry_on_timeout for t in (live, task))
+            and live.disable_auto_optimization is not False and task.disable_auto_optimization is True
+            and task.python_wheel_task.package_name == "cap_kit_evals" and task.python_wheel_task.entry_point == "run"
+            and task.python_wheel_task.parameters[0] == pilot_receipt._SCRIPT
+            and len(job.settings.parameters) == len(pilot_receipt._DEFAULTS)
+            and {p.name:p.default for p in job.settings.parameters} == pilot_receipt._DEFAULTS
+            and params == dict(pilot_receipt._DEFAULTS, suite=params["suite"], study_pilot=params["study_pilot"]))
+    req, profile, owner, _ = policy.preflight_study(w, spark, args.catalog, args.env, str(run.run_id),
+                                                   params["study_pilot"], params["suite"])
+    require(profile["warehouse_id"] == args.warehouse, "warehouse")
+    _confirm_dispatch(w, spark, req, job.job_id, "cap_known_answer", owner, params, protected=True)
+    return req, profile
 
 
 def _authorize(w, args, run_id):
     from pyspark.sql import SparkSession
 
     run = policy.live_run(w, run_id)
-    policy.live_harbor(run)
     params = policy.run_params(run)
+    if params.get("study_pilot"):
+        return _authorize_preflight(w, args, run, params, SparkSession.builder.getOrCreate())
+    policy.live_task(run)
     req = policy.request_for(run_id, args.catalog, params)
     job = w.jobs.get(job_id=run.job_id)
     codex = str(job.job_id) == args.codex
@@ -129,7 +165,7 @@ def _authorize(w, args, run_id):
             and params["model"].startswith("openai/" if codex else "anthropic/"))
     spark = SparkSession.builder.getOrCreate()
     profile, owner = policy.verify_study(w, req, params, spark)
-    _confirm_dispatch(w, spark, req, job.job_id, key, owner, params)
+    _confirm_dispatch(w, spark, req, job.job_id, key, owner, params, protected="grading" in profile)
     require(profile["warehouse_id"] == args.warehouse, "warehouse")
     # Only existence, never a table definition, a reference value or a row.
     # The two readers independently witness one another's positive tables.
@@ -140,7 +176,8 @@ def _terminal(w, run_id):
     run = w.jobs.get_run(run_id=int(run_id))
     require(run.run_id == int(run_id))
     # A parent can spend a while in the gate after the Harbor task exits.
-    task, = (t for t in run.tasks if t.task_key == "harbor")
+    key = "known_answer_check" if len(run.tasks) == 1 and run.tasks[0].task_key == "known_answer_check" else "harbor"
+    task, = (t for t in run.tasks if t.task_key == key)
     for entry in (run, task):
         if entry.status and entry.status.state in (jobs.RunLifecycleStateV2State.TERMINATING,
                                                   jobs.RunLifecycleStateV2State.TERMINATED):
@@ -168,7 +205,9 @@ class Controller:
 
     def _status(self, req, lease, state, issue=None):
         status = req.status_record(state, lease.get("ready_seconds", 0), issue)
-        if len(lease["items"]) == 2 and all("needed" in item for item in lease["items"]):
+        if req.preflight and issue and issue == lease.get("issue") and lease.get("side") in policy.SIDES:
+            status["side"] = lease["side"]
+        if not req.preflight and len(lease["items"]) == 2 and all("needed" in item for item in lease["items"]):
             status["needed"] = [item["needed"] for item in lease["items"]]
         if state in ("released", "blocked") and any(i.get("deactivated") for i in lease["items"]):
             status["handoff"] = req.run
@@ -212,16 +251,33 @@ class Controller:
         self._status(req, lease, state, lease.get("issue"))
         self.w.files.delete(f"{self.root}/pending/{req.run}.json")
 
-    def start(self, run_id, active):
+    def start(self, run_id, active, *, timed_out=False):
         req, profile = _authorize(self.w, self.args, run_id)
-        if policy.read(self.w, req.status, optional=True, limit=2048):
-            return  # Already spent or in recovery. Replays cannot acquire again.
+        previous = policy.read(self.w, req.status, optional=True, limit=2048)
+        if previous:
+            if not req.preflight:
+                return  # Measurement approval is single-use.
+            record = policy.decode(previous)
+            prior = record["run"]
+            if prior == req.run:
+                return
+            require(policy.ID.fullmatch(prior) and record["lock"] == req.lock and record["pair"] == req.pair
+                    and record["revision"] == req.revision and record["state"] in ("blocked","released")
+                    and policy.read(self.w, f"{self.root}/pending/{prior}.json", optional=True) is None, "cleanup")
+        if timed_out:
+            # The first wake-up was delayed past the runner's wait. No
+            # journal, activation or prior grant may be inferred from events.
+            require(req.preflight and policy.read(self.w, req.activation, optional=True) is None
+                    and all(policy.read(self.w, f"{self.root}/{folder}/{req.run}.json", optional=True) is None
+                            for folder in ("pending", "history")), "cleanup")
+            policy.write(self.w, req.status, req.status_record("blocked", issue="timeout"), replace=bool(previous))
+            return
         if any(spec.get("application_id") in active for spec in profile["readers"]):
-            policy.write(self.w, req.status, req.status_record("blocked", issue="reader"))
+            policy.write(self.w, req.status, req.status_record("blocked", issue="reader"), replace=bool(previous))
             return
         grading = "grading" in profile
         if grading and self.args.eval_id in active:
-            policy.write(self.w, req.status, req.status_record("blocked", issue="grader"))
+            policy.write(self.w, req.status, req.status_record("blocked", issue="grader"), replace=bool(previous))
             return
         now = int(time.time())
         lease = {"request": asdict(req), "started": now, "expires": now + profile["minutes"] * 60, "warehouse": self.args.warehouse,
@@ -230,7 +286,7 @@ class Controller:
             lease["protected_grading"] = True
         policy.write(self.w, f"{self.root}/pending/{req.run}.json", lease)
         try:
-            policy.write(self.w, req.status, req.status_record("preparing"))
+            policy.write(self.w, req.status, req.status_record("preparing"), replace=bool(previous))
             self._prepare(req, profile)
             policy.arm_watch(self.w, req.catalog)
             access = self._access(req, lease)
@@ -253,6 +309,8 @@ class Controller:
                 active.add(self.args.eval_id)
         except Exception as exc:
             issue = exc.issue if isinstance(exc, ReaderError) else "access"
+            if isinstance(exc, ReaderError) and exc.side:
+                lease["side"] = exc.side
             self.finish(req, lease, issue)
             raise ReaderError(issue) from None
 
@@ -291,6 +349,11 @@ class Controller:
                         if type(marker.get("seconds")) is int and 0 <= marker["seconds"] <= 14400:
                             lease["ready_seconds"] = marker["seconds"]
                 issue = next((i for i in policy.ISSUES if i in signals), None)
+                if req.preflight and issue and not lease.get("closing"):
+                    with contextlib.suppress(Exception):
+                        notice = policy.decode(policy.read(self.w, f"{self.queue}/{issue}-{run}.json", limit=128))
+                        if notice.get("side") in policy.SIDES:
+                            lease["side"] = notice["side"]
                 if lease["expires"] <= time.time():
                     issue = issue or "timeout"
                 if not issue and "close" not in signals and not lease.get("closing") and _terminal(self.w, run):
@@ -316,11 +379,11 @@ class Controller:
             if run in failed:
                 continue  # Retain a close request through transient recovery failure.
             try:
-                if "open" in signals and run not in seen and not (signals - {"open", "sweep"}):
+                if "open" in signals and run not in seen and not (signals - {"open", "sweep", "timeout"}):
                     if stopped:
                         continue
                     try:
-                        self.start(run, active)
+                        self.start(run, active, timed_out="timeout" in signals)
                     except (ReaderError, NotFound, KeyError, TypeError, ValueError):
                         # A stale or unauthorized wake-up never overrides
                         # another approved run or replays its own approval.

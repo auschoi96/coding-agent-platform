@@ -4607,6 +4607,25 @@ describe('Studio checks the current workspace before making promises', () => {
         expect(text).toContain('harnessops --profile PROFILE eval access STUDY_ID --prepare-readers');
         expect(text).not.toMatch(/private-|"registration":|"needed":|"pair":/);
       }
+      review.mockResolvedValue({
+        studyId: 'delivery',
+        revision: 3,
+        state: 'approved',
+        protectedGrading: true,
+        pair: 'private-pair',
+        preflight: { run: '888876542', state: 'blocked', issue: 'membership', side: 'modeled-data', seconds: 30 },
+      });
+      await app.invoke('POST', '/api/cc/assistant/chat', {
+        headers,
+        body: {
+          message: 'Why did the reader check stop?',
+          pageContext: { pathname: '/evals', studio: { studyId: 'delivery', revision: 3, step: 3 } },
+        },
+      });
+      expect(prompts).toHaveLength(3);
+      expect(prompts[2]).toContain('"issue":"membership"');
+      expect(prompts[2]).toContain('"side":"modeled-data"');
+      expect(prompts[2]).not.toMatch(/private-|888876542/);
     } finally {
       review.mockRestore();
     }

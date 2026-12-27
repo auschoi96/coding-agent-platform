@@ -19,7 +19,7 @@ import {
   Skeleton,
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, Play, RefreshCw, ShieldCheck } from 'lucide-react';
-import { DataComparisonReview } from './Step7ComponentsReview';
+import { ReaderVerification, type ReaderVerificationResult } from './ReaderAccess';
 import { ActivityNotice, StudioLaunchResult, TrialAccess } from './StudioLaunchResult';
 import { MeasurementProgress, MeasurementStopped, MeasurementSubmitted } from './MeasurementProgress';
 import { incompleteLaunch, useStudyActivity, useStudioOnce } from '@/lib/study-submission';
@@ -28,7 +28,7 @@ import { isStudyStatusLaunchable } from '@/lib/studies';
 import { KitContext } from '@/lib/kit';
 import { formatTrustPct, selectLatestMatchingCalibrationReceipt } from '@/lib/trust-check';
 import { useStudyLaunch } from '@/lib/use-study-launch';
-import { StudyLaunchPlan, UnknownCost } from '@/components/studio/TrustCheckLaunchCard';
+import { ReaderMeasurementPlan, StudyLaunchPlan, UnknownCost } from '@/components/studio/TrustCheckLaunchCard';
 import { PILOT_LIMIT } from '../../../../shared/study-calibration';
 import type { TrustCheckLoadState } from '@/components/studio/TrustCheckPanel';
 import { studioArmPinError } from '../../../../shared/studio-arm-pins';
@@ -46,7 +46,30 @@ export interface Step9LaunchPanelProps {
   onGoStep8?: () => void;
 }
 
-export function Step9LaunchPanel({
+export function Step9LaunchPanel(props: Step9LaunchPanelProps) {
+  const { study, guided = false, visible = true, canEdit } = props;
+  const pilot = study.claims_matrix?.measurement_mode === 'pilot';
+  const studioOnce = useStudioOnce(guided || pilot);
+  const activity = useStudyActivity(
+    study,
+    visible && studioOnce && canEdit && isStudyStatusLaunchable(study.status),
+    'measurement'
+  );
+  const run =
+    pilot && study.arms_plan?.arms[0]?.reader_pair && !activity.measurement && activity.known?.status === 'succeeded'
+      ? (activity.known.runId ?? undefined)
+      : undefined;
+  return (
+    <ReaderVerification study={study} run={run}>
+      {(reader) => <MeasurementPanel {...props} activity={activity} studioOnce={studioOnce} reader={reader} />}
+    </ReaderVerification>
+  );
+}
+
+function MeasurementPanel({
+  activity,
+  studioOnce,
+  reader,
   study,
   trustLoadState,
   canEdit,
@@ -56,19 +79,18 @@ export function Step9LaunchPanel({
   onMeasurementStarted,
   onRefreshCalibrations,
   onGoStep8,
-}: Step9LaunchPanelProps) {
+}: Step9LaunchPanelProps & {
+  activity: ReturnType<typeof useStudyActivity>;
+  studioOnce: boolean;
+  reader: ReaderVerificationResult;
+}) {
   const kit = useContext(KitContext);
   const catalog = kit?.catalog?.trim() || undefined;
   const dataPlan = study.arms_plan?.arms[0]?.reader_pair !== undefined ? study.arms_plan : null;
   const pilot = study.claims_matrix?.measurement_mode === 'pilot';
-  const studioOnce = useStudioOnce(guided || pilot);
-  const activity = useStudyActivity(
-    study,
-    visible && studioOnce && canEdit && isStudyStatusLaunchable(study.status),
-    'measurement'
-  );
   const calibrations = trustLoadState.kind === 'ready' ? trustLoadState.calibrations : [];
   const latest = selectLatestMatchingCalibrationReceipt(study, calibrations);
+  const protectedStudy = pilot && !!dataPlan;
   // A newly finished consistency job can precede its saved verdict. An older
   // passing receipt for the same lock cannot stand in for that verdict.
   const staleCalibration = pilot
@@ -85,9 +107,9 @@ export function Step9LaunchPanel({
     guided,
     studioOnce,
     calibrations,
-    canEdit: canEdit && !staleCalibration,
+    canEdit: canEdit && !staleCalibration && !reader.reason,
     catalog,
-    beforeConfirm: visible ? activity.verify : () => Promise.resolve(false),
+    beforeConfirm: async () => visible && (await activity.verify()) && (!protectedStudy || (await reader.verify())),
     onLaunchSucceeded: (runId) => {
       if (guided || dataPlan) onMeasurementStarted?.(runId);
       if (!guided) onRefreshCalibrations?.();
@@ -98,6 +120,8 @@ export function Step9LaunchPanel({
   const title = guided ? 'Review your measurement' : 'Step 9 — Study-Bound Measurement Launch';
   const { contextResult, state } = launch;
   const guidance = (text: string) => (guided ? studioText(text) : text);
+  const protectedError =
+    protectedStudy && 'Check recent activity, reader access and the matching grader receipt before measuring.';
   if (studioOnce && state.kind !== 'confirmed' && state.kind !== 'submitting_confirm' && state.kind !== 'preparing') {
     const measured = activity.measurement;
     if (measured?.stopped && measured.runId)
@@ -139,11 +163,16 @@ export function Step9LaunchPanel({
     }
     if (state.kind === 'submitted' || activity.pendingMeasurement)
       return <MeasurementSubmitted refresh={activity.refresh} />;
+    if (reader.reason) return <ActivityNotice message={reader.reason} refresh={activity.refresh} />;
     if (activity.problem) return <ActivityNotice message={activity.problem} refresh={activity.refresh} />;
     if (staleCalibration)
       return (
         <ActivityNotice
-          message="I couldn’t match the latest consistency check to its saved result. Measurement is on hold."
+          message={
+            pilot
+              ? 'I couldn’t match the latest known-answer check to its saved result. Measurement is on hold.'
+              : 'I couldn’t match the latest consistency check to its saved result. Measurement is on hold.'
+          }
           refresh={() => {
             activity.refresh();
             onRefreshCalibrations?.();
@@ -183,8 +212,8 @@ export function Step9LaunchPanel({
               {guided ? 'I couldn’t verify the saved checks' : 'Unable to verify Step 8 calibration receipts'}
             </AlertTitle>
             <AlertDescription className="space-y-1 text-xs">
-              <div>{guidance(trustLoadState.error)}</div>
-              {trustLoadState.nextAction && (
+              <div>{protectedError || guidance(trustLoadState.error)}</div>
+              {!protectedError && trustLoadState.nextAction && (
                 <div className="text-muted-foreground">{guidance(trustLoadState.nextAction)}</div>
               )}
             </AlertDescription>
@@ -327,7 +356,7 @@ export function Step9LaunchPanel({
           per task
         </p>
       )}
-      {dataPlan && !isConfirmStep && <DataComparisonReview plan={dataPlan} />}
+      {dataPlan && !isConfirmStep && <ReaderMeasurementPlan plan={dataPlan} protectedStudy={protectedStudy} />}
     </div>
   );
   return (
@@ -439,8 +468,10 @@ export function Step9LaunchPanel({
             </Button>
           </AlertTitle>
           <AlertDescription className="space-y-1 text-xs">
-            <div>{guidance(state.error)}</div>
-            {state.nextAction && <div className="text-muted-foreground">{guidance(state.nextAction)}</div>}
+            <div>{protectedError || guidance(state.error)}</div>
+            {!protectedError && state.nextAction && (
+              <div className="text-muted-foreground">{guidance(state.nextAction)}</div>
+            )}
           </AlertDescription>
         </Alert>
       )}

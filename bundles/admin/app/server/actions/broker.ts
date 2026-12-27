@@ -85,7 +85,14 @@ import {
 } from '../../shared/study-calibration';
 import { graderBlocker, type StudioLaunchHistory } from '../../shared/studio-launch-history';
 import { ontologyAccessScope } from '../studio-access';
-import { reviewReaders, type ReaderSource, type ReaderEnv } from '../studio-readers';
+import {
+  hasReaderApproval,
+  READER_CHECK_NOTICE,
+  reviewReaders,
+  type ReaderSource,
+  type ReaderEnv,
+} from '../studio-readers';
+import type { ReaderReview } from '../../shared/studio-readers';
 import {
   STUDY_CALIBRATION_TABLE,
   STUDY_ID_RE,
@@ -1955,6 +1962,8 @@ export interface StudyEvidence {
   history: (id: string) => Promise<StudioLaunchHistory>;
 }
 
+export type ReaderCheck = { pair: string; retryAfter?: string };
+
 export async function resolveAndVerifyStudyBindingObo(opts: {
   installation?: StudioInstallation;
   evidence?: StudyEvidence;
@@ -1986,7 +1995,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
     | 'pre_registered_claim'
   >;
   expectedBinding?: StudyLaunchBinding;
-}): Promise<StudyLaunchBinding> {
+}): Promise<{ binding: StudyLaunchBinding; readerCheck?: ReaderCheck }> {
   if (!PLAIN_CATALOG_RE.test(opts.catalog)) {
     throw new ActionRefused('Invalid catalog name for study binding lookup', 500, 'Check CAP_CATALOG configuration.');
   }
@@ -2165,40 +2174,52 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
         driftCode
       );
   }
-  if (purpose?.execution?.kind === 'data' || armsPlan?.arms?.[0]?.reader_pair !== undefined) {
+  const pilot = claimsMatrix.measurement_mode === 'pilot';
+  const protectedStudy = protectedQuestions(claimsMatrix);
+  let readerCheck: ReaderCheck | undefined;
+  let preflight: ReaderReview['preflight'];
+  if (protectedStudy || purpose?.execution?.kind === 'data' || armsPlan?.arms?.[0]?.reader_pair !== undefined) {
     const access = opts.readers;
+    const pair = armsPlan?.arms?.[0]?.reader_pair;
+    const refused = () =>
+      new ActionRefused(
+        'This comparison needs a current, unused reader approval from the study owner.',
+        409,
+        'Open the saved study, review the two readers and approve temporary access before preparing a launch.',
+        driftCode
+      );
     if (
       !access?.read ||
       access.user !== owner ||
       owner !== sealer ||
       access.env.catalog !== opts.catalog ||
       purpose?.execution?.kind !== 'data' ||
-      !armsPlan?.arms?.[0]?.reader_pair ||
-      (
-        await reviewReaders(
-          access.env,
-          {
-            study_id: opts.study_id,
-            revision_num: revNum,
-            owner_user: owner,
-            study_lock_digest: storedLockDigest,
-            value_card: valueCard,
-            purpose_brief: purpose,
-            claims_matrix: claimsMatrix,
-            arms_plan: armsPlan,
-          },
-          access.read
-        )
-      ).state !== 'approved'
+      !pair ||
+      (protectedStudy && !pilot)
     )
-      throw new ActionRefused(
-        'This comparison needs a current, unused reader approval from the study owner.',
-        409,
-        'Open the saved study, review the two readers and approve temporary access before preparing a launch.',
-        driftCode
-      );
+      throw refused();
+    const study = {
+      study_id: opts.study_id,
+      revision_num: revNum,
+      owner_user: owner,
+      study_lock_digest: storedLockDigest,
+      value_card: valueCard,
+      purpose_brief: purpose,
+      claims_matrix: claimsMatrix,
+      arms_plan: armsPlan,
+    };
+    const review = await reviewReaders(access.env, study, access.read);
+    if (review.state !== 'approved') throw refused();
+    if (protectedStudy) {
+      if (
+        !review.protectedGrading ||
+        !(await hasReaderApproval(access.env, study, pair, opts.oboRunSql).catch(() => false))
+      )
+        throw refused();
+      preflight = review.preflight;
+      if (opts.mode === 'known_answer') readerCheck = { pair };
+    }
   }
-  const pilot = claimsMatrix.measurement_mode === 'pilot';
   if (claimsMatrix.measurement_mode !== undefined && !pilot) throw studyInstallationRefusal();
   if (
     pilot &&
@@ -2206,7 +2227,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
       !opts.evidence ||
       !claimsMatrix.sealed_suite_digest ||
       !pilotEligible(valueCard, armsPlan, claimsMatrix) ||
-      (purpose?.execution?.kind === 'data') !== protectedQuestions(claimsMatrix) ||
+      (purpose?.execution?.kind === 'data') !== protectedStudy ||
       (opts.mode === 'eval' &&
         (!opts.evalParams || opts.evalParams.calibration_mode || opts.study_run_kind !== 'measurement')))
   )
@@ -2450,15 +2471,56 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
       (resolvedSuiteDigest !== undefined && resolvedSuiteDigest !== live.suiteDigest)
     )
       throw studyInstallationRefusal();
-    if (opts.mode === 'eval' && (pilot || opts.study_run_kind === 'calibration') && opts.installation) {
+    if (
+      readerCheck ||
+      (opts.mode === 'eval' && (pilot || opts.study_run_kind === 'calibration') && opts.installation)
+    ) {
       const history = await opts.evidence.history(opts.study_id).catch(() => undefined);
-      const known = history?.launches.find((r) => r.kind === 'known_answer');
       if (
         !history ||
         history.studyId !== opts.study_id ||
         history.revision !== revNum ||
         history.studyLockDigest !== storedLockDigest ||
-        history.valueCardDigest !== storedCardDigest ||
+        history.valueCardDigest !== storedCardDigest
+      )
+        throw studyInstallationRefusal();
+      const known = history.launches.find((r) => r.kind === 'known_answer');
+      if (readerCheck) {
+        // An empty history and no controller record are both required for a
+        // first launch. Only a terminal failure with matching cleanup can retry.
+        if (history.launches.length || preflight) {
+          if (
+            history.launches.length !== 1 ||
+            known?.status !== 'failed' ||
+            !known.runId ||
+            preflight?.run !== known.runId ||
+            !(
+              (preflight.state === 'blocked' && preflight.issue !== 'cleanup') ||
+              (preflight.state === 'released' && !preflight.issue)
+            )
+          )
+            throw new ActionRefused(
+              'A new reader check requires a failed known-answer run and confirmed cleanup.',
+              409,
+              'Refresh the run and access review. If a finished check has no access record, have an admin verify cleanup, then reuse the setup under a new study ID.',
+              driftCode
+            );
+          readerCheck.retryAfter = known.runId;
+        }
+      } else if (
+        protectedStudy &&
+        (preflight?.state !== 'released' ||
+          preflight.issue ||
+          preflight.run !== known?.runId ||
+          preflight.run !== pilotRun)
+      ) {
+        throw new ActionRefused(
+          'Reader and grader access has not been verified and released for this exact known-answer run.',
+          409,
+          'Review the reader check and cleanup status before starting measurement.',
+          driftCode
+        );
+      } else if (
         history.launches.length !== 1 ||
         !known?.runId ||
         known.status !== 'succeeded' ||
@@ -2509,7 +2571,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
     }
   }
 
-  return resolved;
+  return { binding: resolved, readerCheck };
 }
 
 /**
@@ -2730,7 +2792,7 @@ export function buildKnownAnswerJobParameters(params: LaunchKnownAnswerInput): R
   return out;
 }
 
-export function computeKnownAnswerParamsSha256(params: LaunchKnownAnswerInput): string {
+export function computeKnownAnswerParamsSha256(params: LaunchKnownAnswerInput, readerCheck?: ReaderCheck): string {
   const canonical = JSON.stringify({
     action_name: 'launch_known_answer',
     job_key: params.job_key,
@@ -2742,12 +2804,20 @@ export function computeKnownAnswerParamsSha256(params: LaunchKnownAnswerInput): 
     ...(params.study_revision !== undefined ? { study_revision: params.study_revision } : {}),
     ...(params.value_card_digest !== undefined ? { value_card_digest: params.value_card_digest } : {}),
     ...(params.study_lock_digest !== undefined ? { study_lock_digest: params.study_lock_digest } : {}),
+    ...(readerCheck && {
+      isolated_readers: readerCheck.pair,
+      verify_before_launch: true,
+      retry_after: readerCheck.retryAfter,
+    }),
     estimated_cost_usd: 0,
   });
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
 }
 
-export function buildKnownAnswerParamsSummary(params: LaunchKnownAnswerInput): {
+export function buildKnownAnswerParamsSummary(
+  params: LaunchKnownAnswerInput,
+  readerPair?: string
+): {
   summary: string;
   hasInvisibleUnicode: boolean;
 } {
@@ -2759,6 +2829,7 @@ export function buildKnownAnswerParamsSummary(params: LaunchKnownAnswerInput): {
     ...(params.study_id ? [`study=${params.study_id}`] : []),
     ...(params.study_revision !== undefined ? [`study_rev=${params.study_revision}`] : []),
     ...(params.study_lock_digest ? [`study_lock=${params.study_lock_digest.slice(0, 12)}`] : []),
+    ...(readerPair ? ['isolated_readers=' + readerPair, 'verify_before_launch=true'] : []),
     `dry_run=${params.dry_run ? 'true' : 'false'}`,
     'est_cost=$0.00',
   ];
@@ -4906,13 +4977,14 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     await verifyApproverObo(oboRunSql, env.workspaceId, env.target);
 
     let studyBinding: StudyLaunchBinding | undefined;
+    let readerCheck: ReaderCheck | undefined;
     let params: LaunchKnownAnswerInput = rawParams;
     if (studioOnce && rawParams.suite_digest !== undefined)
       throw new ActionRefused('Studio requires the observed task checksums.', 400, 'Leave the suite digest unset.');
     const obo = studioOnce ? requireOboApiCall(oboApiCall) : undefined;
     const installation = obo ? (await reviewStudyInstallation(obo, oboRunSql, params.suite)).binding : undefined;
     if (rawParams.study_id) {
-      studyBinding = await resolveAndVerifyStudyBindingObo({
+      ({ binding: studyBinding, readerCheck } = await resolveAndVerifyStudyBindingObo({
         evidence,
         installation,
         readers: { env, user: clickedBy, read: readReaders },
@@ -4926,7 +4998,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         study_lock_digest: rawParams.study_lock_digest,
         study_suite_digest: rawParams.suite_digest,
         study_run_kind: 'calibration',
-      });
+      }));
       if (
         studyBinding.measurement_mode === 'pilot' &&
         (rawParams.check_id !== undefined || rawParams.dry_run || rawParams.suite_digest !== undefined)
@@ -4954,8 +5026,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     await ensureActiveRunCapacitySp(spApiCall, jobId, params.job_key, null);
 
     const targetResource = `${params.job_key}:${jobId}`;
-    const paramsSha256 = computeKnownAnswerParamsSha256(params);
-    const { summary, hasInvisibleUnicode: hasInvisible } = buildKnownAnswerParamsSummary(params);
+    const paramsSha256 = computeKnownAnswerParamsSha256(params, readerCheck);
+    const { summary, hasInvisibleUnicode: hasInvisible } = buildKnownAnswerParamsSummary(params, readerCheck?.pair);
 
     if (obo && installation) await readStudyInstallation(env, obo, installation);
     const { confirmToken, confirmTokenId, expiresAt } = confirmStore.sign({
@@ -4982,7 +5054,10 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       ...(installation ? { studio_once: true, ...installation } : {}),
       n_concurrent: 1,
       estimated_cost_usd: estimatedCostUsd,
-      cost_basis_note: 'Deterministic known-answer check (zero LLM calls; $0.00 model spend)',
+      cost_basis_note: readerCheck
+        ? READER_CHECK_NOTICE + ' No model calls. $0.00 model spend.'
+        : 'Deterministic known-answer check (zero LLM calls; $0.00 model spend)',
+      ...(readerCheck && { trial_only_model_notes: [READER_CHECK_NOTICE] }),
       spend_counting_note: SPEND_COUNTING_NOTE,
       requires_unknown_cost_ack: false,
       unknown_cost_warning: null,
@@ -5076,7 +5151,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         ? await reviewStudyInstallation(effectiveOboApiCall, oboRunSql, params.suite)
         : undefined;
     if (rawParams.study_id) {
-      studyBinding = await resolveAndVerifyStudyBindingObo({
+      ({ binding: studyBinding } = await resolveAndVerifyStudyBindingObo({
         evidence,
         installation: review?.binding,
         readers: { env, user: clickedBy, read: readReaders },
@@ -5091,7 +5166,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         study_suite_digest: rawParams.study_suite_digest,
         study_run_kind: rawParams.study_run_kind ?? (rawParams.calibration_mode ? 'calibration' : 'measurement'),
         evalParams: rawParams,
-      });
+      }));
       await verifyStudyImage(rawParams);
       params = {
         ...rawParams,
@@ -5469,11 +5544,12 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       }
       // G5: Re-resolve locked study revision (+ calibration receipt for measurement runs) at confirm
       // BEFORE spend check, 'started' audit insert, or jobs/run-now to block TOCTOU plan drift.
+      let readerCheck: ReaderCheck | undefined;
       if (payload.study_binding) {
         if (studioOnce && !payload.studio_installation && (kaParams ?? evalParams!)?.suite.startsWith('envs/'))
           throw studyInstallationRefusal();
         if (payload.action_name === 'launch_known_answer' && kaParams) {
-          await resolveAndVerifyStudyBindingObo({
+          ({ readerCheck } = await resolveAndVerifyStudyBindingObo({
             evidence,
             installation: payload.studio_installation,
             readers: { env, user: clickedBy, read: readReaders },
@@ -5488,7 +5564,19 @@ export function createActionBroker(deps: ActionBrokerDeps) {
             study_suite_digest: payload.study_binding.study_suite_digest,
             study_run_kind: payload.study_binding.study_run_kind,
             expectedBinding: payload.study_binding,
-          });
+          }));
+          if (
+            readerCheck &&
+            (!payload.studio_once ||
+              payload.params_summary !== buildKnownAnswerParamsSummary(kaParams, readerCheck.pair).summary ||
+              payload.params_sha256 !== computeKnownAnswerParamsSha256(kaParams, readerCheck))
+          )
+            throw new ActionRefused(
+              'The reviewed reader check has changed.',
+              409,
+              'Review temporary access and confirm a new known-answer check.',
+              'STUDY_PLAN_DRIFT'
+            );
         } else if (evalParams) {
           await resolveAndVerifyStudyBindingObo({
             evidence,
@@ -5874,6 +5962,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           binding.study_lock_digest,
           payload.action_name,
           binding.study_run_kind,
+          // Each confirmed failure can authorize only one subsequent check.
+          ...(readerCheck?.retryAfter ? [readerCheck.retryAfter] : []),
         ]);
         // The Jobs key also binds the exact reviewed inputs and caller. Never
         // accept a different caller's run or an earlier set of control files.
@@ -5915,6 +6005,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       }
 
       let runId = '';
+      const protectedLaunch =
+        !!readerCheck || (payload.study_binding?.measurement_mode === 'pilot' && !!evalParams?.arms[0]?.reader_pair);
       let runNowErrorCode: AppActionErrorCode = 'RUN_NOW_FAILED';
       try {
         const launched = (await spApiCall('POST', '/api/2.2/jobs/run-now', undefined, {
@@ -5942,11 +6034,11 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           error_code: runNowErrorCode,
         }).catch(() => undefined);
         throw new ActionRefused(
-          payload.studio_suite_key
+          protectedLaunch || payload.studio_suite_key
             ? 'The launch outcome is unknown.'
             : `Failed to launch ${payload.job_key}: ${errMsg}`,
           502,
-          payload.studio_suite_key
+          protectedLaunch || payload.studio_suite_key
             ? 'Check for an existing evaluation before continuing.'
             : 'Check the job permissions and retry.'
         );
@@ -5970,7 +6062,9 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           result_ref: resultRef,
         });
       } catch (e) {
-        auditWarning = `Run ${runId} launched and 'started' row is recorded, but post-launch 'succeeded' audit write failed: ${errorMessage(e)}`;
+        auditWarning = protectedLaunch
+          ? 'The run launched, but its final audit record could not be confirmed. Check study activity before continuing.'
+          : `Run ${runId} launched and 'started' row is recorded, but post-launch 'succeeded' audit write failed: ${errorMessage(e)}`;
       }
 
       return {

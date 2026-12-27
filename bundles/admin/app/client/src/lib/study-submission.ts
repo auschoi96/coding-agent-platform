@@ -11,7 +11,7 @@ import { useContext, useEffect, useRef, useState, useSyncExternalStore } from 'r
 import { KitContext } from './kit';
 import type { ContextView } from './types';
 import type { ConfirmActionResponse } from '../../../shared/action-types';
-import type { StudySpecRevision } from '../../../shared/study-types';
+import { protectedQuestions, type StudySpecRevision } from '../../../shared/study-types';
 
 type Kind = 'measurement' | 'known_answer' | 'calibration';
 interface Submission {
@@ -183,6 +183,7 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
   const [reload, setReload] = useState(0);
   const run = String(submission?.result?.run_id ?? '').replace(/^job-/, '');
   const requested = submission?.kind;
+  const protectedCheck = requested === 'known_answer' && phase === 'trust' && protectedQuestions(study.claims_matrix);
   const scope = JSON.stringify([key, enabled, reload, requested, submission?.state, run]);
   const [snapshot, setSnapshot] = useState<{
     scope: string;
@@ -222,7 +223,10 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
         );
         if (signal.aborted) return;
         const expected = records.find((r) => r.kind === requested);
-        const waiting = requested && (!expected || (run && run !== expected.runId));
+        // A separately confirmed retry can originate in the terminal. Only
+        // the server's verified predecessor chain can supersede this tab's ID.
+        const replaced = protectedCheck && run && expected?.replacesChecks?.includes(run);
+        const waiting = requested && (!expected || (run && run !== expected.runId && !replaced));
         if (waiting && expected?.runId) throw new Error('Another request was recorded.');
         const prior = unresolved.current;
         if (prior?.key === key) {
@@ -291,7 +295,19 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
       scheduler.stop();
       clearTimeout(deadline);
     };
-  }, [scope, enabled, key, phase, requested, run, study_id, revision_num, study_lock_digest, value_card_digest]);
+  }, [
+    scope,
+    enabled,
+    key,
+    phase,
+    requested,
+    run,
+    study_id,
+    revision_num,
+    study_lock_digest,
+    value_card_digest,
+    protectedCheck,
+  ]);
 
   const current = enabled && snapshot?.scope === scope ? snapshot : undefined;
   const records = current?.records;

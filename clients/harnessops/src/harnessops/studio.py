@@ -335,7 +335,7 @@ class _Interview:
         self.step = _resume_step(study)
         _say(read.render_status(summary))
         _show(study, None)
-        if ((study.get("purpose_brief") or {}).get("execution") or {}).get("kind") == "data":
+        if "readers" not in summary and ((study.get("purpose_brief") or {}).get("execution") or {}).get("kind") == "data":
             self.reader_status()
         if self.conversation:
             _say("Conversation resumed. Previous replies are history only. Unsaved proposals are unavailable.")
@@ -433,7 +433,7 @@ class _Interview:
         return None
 
     def reader_status(self, *, prepare=False) -> None:
-        from .design import _readers
+        from .design import _readers, protected_study, reader_message, reader_status
         from .reader_request import prepare_readers
 
         study = self.study
@@ -442,6 +442,19 @@ class _Interview:
             return
         sid = study["study_id"]
         try:
+            if study.get("study_lock_digest") and protected_study(study):
+                # Reuse the lock-checked launch history. A stale controller
+                # record alone cannot establish which check can be retried.
+                current = read.status(argparse.Namespace(study_id=sid), self.client)
+                if current["revision"] != study["revision_num"] or "readers" not in current:
+                    _say("Reopen the saved study to verify access and recent activity.")
+                    return
+                readers = current["readers"]
+                _say(f"Reader access · {readers['state']}")
+                if message := reader_message(readers):
+                    _say(message)
+                _say(current["nextAction"])
+                return
             access = _readers(self.client, study)
             if (
                 access.get("state") == "missing"
@@ -464,9 +477,11 @@ class _Interview:
                 "cleaning": "Temporary reader access is being removed.",
                 "running": "A reader comparison is running.",
             }.get(access.get("state"), "Verify reader status and any required operator action.")
+            if message := reader_message(reader_status(access, study)):
+                _say(message)
             _say(f"{summary} Use eval access {sid} for details.")
-        except CliError as exc:
-            _say(str(exc))
+        except CliError:
+            _say(f"Studio couldn’t verify reader access. Check eval access {sid} privately.")
 
     def command(self, message: str) -> dict | None:
         if message == "/save":

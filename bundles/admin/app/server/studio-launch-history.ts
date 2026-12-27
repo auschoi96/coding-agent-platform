@@ -17,6 +17,7 @@ import {
   type StudioLaunchRecord,
 } from '../shared/studio-launch-history';
 import {
+  protectedQuestions,
   projectStudyArmsPlanToBrokerArms,
   STUDY_ID_RE,
   STUDY_SPECS_EXPLICIT_COLUMNS,
@@ -27,10 +28,12 @@ import {
   ActionRefused,
   APP_ACTIONS_TABLE,
   EXPECTED_BROKER_JOB_NAMES,
+  buildKnownAnswerParamsSummary,
   buildJobParameters,
   buildParamsSummary,
   computeKnownAnswerParamsSha256,
   computeParamsSha256,
+  type ReaderCheck,
   validateCalibrationArms,
 } from './actions/broker';
 import { buildRepairJobParameters, isActiveLifeCycleState } from './actions/rejudge';
@@ -455,6 +458,8 @@ type Audit = {
   estimate: string;
   terminal?: string;
   runId?: string;
+  readerCheck?: ReaderCheck;
+  replacesChecks?: string[];
 };
 
 async function receipts(sql: SqlRunner, env: Env, id: string) {
@@ -493,6 +498,10 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       !isDeepStrictEqual(validateArmsPlan(arms_plan, env.catalog), arms_plan))
   )
     throw new Error('Unverified reader plan');
+  const protectedPair =
+    paired && claims_matrix.measurement_mode === 'pilot' && protectedQuestions(claims_matrix)
+      ? arms_plan.arms[0].reader_pair
+      : undefined;
 
   // Audit success means dispatch only. Pair each reservation with its own outcome before choosing
   // the latest launch. An unresolved reservation, even an older one, must never look like absence.
@@ -533,13 +542,18 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
     const kind = known ? 'known_answer' : fields.includes('study_run_kind=calibration') ? 'calibration' : 'measurement';
     const key = known ? 'cap_known_answer' : arms_plan.job_key;
     const readerPins = fields.filter((field) => field.startsWith('isolated_readers='));
-    const expectedPins = paired && kind === 'measurement' ? ['isolated_readers=' + arms_plan.arms[0].reader_pair] : [];
+    // Legacy checks have neither disclosure nor pair. Never infer verification
+    // from the sealed pair alone or accept either field on an ordinary check.
+    const verification = fields.filter((field) => field.startsWith('verify_before_launch='));
+    const readerCheck = known && protectedPair && verification.length ? { pair: protectedPair } : undefined;
+    const expectedPair = paired && kind === 'measurement' ? arms_plan.arms[0].reader_pair : readerCheck?.pair;
     if (
       target.split(':')[0] !== key ||
       !fields.includes('job=' + key) ||
       (!fields.includes('suite=' + claims_matrix.suite_name) && !fields.some((f) => f.startsWith('suites='))) ||
       (!known && !fields.includes('study_run_kind=' + kind)) ||
-      !isDeepStrictEqual(readerPins, expectedPins) ||
+      !isDeepStrictEqual(verification, readerCheck ? ['verify_before_launch=true'] : []) ||
+      !isDeepStrictEqual(readerPins, expectedPair ? ['isolated_readers=' + expectedPair] : []) ||
       !matchesStudioEffort(summary, known ? undefined : arms_plan.reasoning_effort)
     )
       throw new Error('Wrong configuration');
@@ -550,7 +564,7 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       const reservation = createHash('sha256')
         .update(JSON.stringify([user, study_lock_digest, action, at, kind, hash]))
         .digest('hex');
-      byAction.set(action, { kind, start: at, target, hash, summary, estimate, reservation });
+      byAction.set(action, { kind, start: at, target, hash, summary, estimate, reservation, readerCheck });
     } else if (
       prev &&
       !prev.terminal &&
@@ -580,6 +594,19 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
     const prior = latest.get(action.kind);
     if (prior && (prior.start === action.start || prior.terminal !== 'succeeded'))
       throw new Error('Conflicting launches');
+    if (prior && action.readerCheck) {
+      if (
+        !prior.readerCheck ||
+        prior.target !== action.target ||
+        !prior.runId ||
+        !numericId.safeParse(prior.runId).success ||
+        prior.runId === action.runId ||
+        (action.runId && prior.replacesChecks?.includes(action.runId))
+      )
+        throw new Error('Unverified retry');
+      action.readerCheck.retryAfter = prior.runId;
+      action.replacesChecks = [...(prior.replacesChecks ?? []), prior.runId];
+    }
     latest.set(action.kind, action);
   }
   return {
@@ -671,10 +698,10 @@ async function statusOf(
     (kind === 'calibration' && key !== 'cap_harbor_codex' && !history.paired) ||
     sameSetups(history.plan, run, params, action);
   if (kind === 'known_answer') {
-    // The check receives no study parameters. Recompute the full broker hash using the sealed
+    // Recompute the full broker hash using the sealed
     // identity and actual run parameters. The shortened digest in the audit text alone is insufficient.
-    const hash = computeKnownAnswerParamsSha256({
-      job_key: 'cap_known_answer',
+    const check = {
+      job_key: 'cap_known_answer' as const,
       suite,
       check_id: params.check_id || undefined,
       suite_digest: params.suite_digest || undefined,
@@ -682,12 +709,14 @@ async function statusOf(
       study_revision: identity.revision,
       study_lock_digest: identity.studyLockDigest,
       value_card_digest: identity.valueCardDigest,
-    });
+    };
     if (
       params.dry_run !== 'false' ||
       (params.study_pilot || undefined) !== history.pilot ||
       (history.pilot && (params.check_id || params.suite_digest || params.sandbox_check || params.diagnose_lookup)) ||
-      hash !== action.hash ||
+      computeKnownAnswerParamsSha256(check, action.readerCheck) !== action.hash ||
+      (action.readerCheck &&
+        buildKnownAnswerParamsSummary(check, action.readerCheck.pair).summary !== action.summary) ||
       (history.paired &&
         (params.arms ||
           params.reader_pair ||
@@ -802,6 +831,7 @@ async function statusOf(
     kind,
     status,
     runId,
+    ...(action.replacesChecks && status !== 'unknown' && { replacesChecks: action.replacesChecks }),
     ...(progress && { progress }),
     ...(grader && { grader }),
     ...(calibration && { calibration }),

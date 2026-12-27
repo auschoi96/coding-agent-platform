@@ -320,6 +320,11 @@ class World:
                     self.metastore_reads.append(query["principal"])
                 elif resource not in {"catalog/kit", "schema/kit.cap_gateway", "model_service/" + self.model}:
                     pytest.fail("unexpected data object lookup")
+                if not query:
+                    assert resource == "model_service/" + self.model and endpoint == "effective-permissions/"
+                    return {"privilege_assignments": [
+                        {"principal": name, "privileges": [{"privilege": p} for p in rights]}
+                        for (key, name), rights in (self.direct | self.effective).items() if key == resource]}
                 key = resource, query["principal"]
                 rights = (self.direct if endpoint == "permissions/" else self.effective).get(key, [])
                 if endpoint == "effective-permissions/":
@@ -518,6 +523,16 @@ def test_ordinary_group_can_supply_sql_access_but_not_an_admin_role(world, admin
         assert world.blobs[PROFILE] == encode(world.profile)
 
 
+@pytest.mark.parametrize("principal,side", [("Original Readers", "current"), ("account users", None)])
+@pytest.mark.parametrize("privilege", ["EXECUTE", "MANAGE", "ALL_PRIVILEGES"])
+def test_registration_checks_other_group_grants_even_if_the_reader_filter_is_empty(world, principal, side, privilege):
+    world.principals["41"]["groups"] = [{"display": "Original Readers", "value": "911"}]
+    world.effective[("model_service/" + world.model, principal)] = [privilege]
+    with pytest.raises(policy.ReaderError, match="execution") as exc:
+        world.register()
+    assert exc.value.side == side and exc.value.__context__ is None and not world.writes
+
+
 @pytest.mark.parametrize("owner", [None, "account users", "Account Users", "independent"])
 def test_metastore_grants_are_checked_for_both_readers_regardless_of_owner(world, owner):
     world.store["owner"] = owner
@@ -644,6 +659,8 @@ def test_only_an_original_dedicated_registration_task_may_read_the_packet(world,
     lambda w: w.effective.update({("model_service/" + w.model, RIGHT): ["EXECUTE"]}),
     lambda w: w.effective.update({("catalog/kit", LEFT): ["ALL_PRIVILEGES"]}),
     lambda w: setattr(w, "model_owner", LEFT),
+    lambda w: setattr(w, "model_owner", w.model_group["displayName"]),
+    lambda w: w.effective.update({("model_service/" + w.model, w.model_group["displayName"]): ["MANAGE"]}),
     lambda w: w.model_group.update(members=[{"value": "42"}]),
     lambda w: w.model_group.update(members=[{"value": "93"}]),
     lambda w: w.model_group.update(roles=[{"value": "admin"}]),

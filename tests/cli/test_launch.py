@@ -147,6 +147,125 @@ def test_pilot_runs_only_the_two_measured_setups(monkeypatch, capsys):
     assert "56" in text and "First readout" in text and "Price unknown" in text
 
 
+def protected_broker(kind="measurement"):
+    broker = pilot()
+    pair = "1" * 64
+    arms = [{"reader_pair": pair, "name": "modeled-data"}]
+    broker.study["arms_plan"]["arms"] = arms
+    for row in broker.study["claims_matrix"]["rows"]:
+        row["protected_answer"] = {"question_id": row["task_slug"]}
+    if kind == "known_answer":
+        check = Broker(kind, 0)
+        broker.kind = kind
+        broker.card, broker.preview = check.card, check.preview
+        broker.preview["pilot"] = True
+        broker.card["study_binding"].update(measurement_mode="pilot", study_suite_digest="c"*64)
+        suite = broker.study["claims_matrix"]["suite_name"]
+        broker.card["suite"] = broker.preview["request"]["params"]["suite"] = suite
+        broker.card["params_summary"] += " verify_before_launch=true"
+        broker.history = [{"kind": kind, "status": "failed", "runId": "789"}]
+    else:
+        broker.preview["request"]["params"]["arms"] = deepcopy(arms)
+        broker.card["arms"] = deepcopy(arms)
+    broker.card["params_summary"] += " isolated_readers=" + pair
+    broker.access = {
+        "studyId": "sample", "revision": 4, "state": "approved", "protectedGrading": True,
+        "pair": pair, "plan": broker.study["arms_plan"],
+        "preflight": {"run": "789", "state": "released", "seconds": 23},
+    }
+    get = broker.get
+    broker.get = lambda path, params=None: deepcopy(broker.access) if path.endswith("/reader-access") else get(path, params)
+    return broker
+
+
+@pytest.mark.parametrize("change", [
+    {"state": "blocked", "issue": "membership"}, {"state": "cleaning"}, {"state": "attention"},
+    {"state": "preparing"}, {"state": "running"}, {"state": "checking"}, {"issue": "execution"},
+    {"run": "790"}, {"run": 789}, {"seconds": True}, {"side": "private-error"}, {"issue": "private-error"},
+])
+def test_protected_measurement_requires_matching_clean_release(change):
+    broker = protected_broker()
+    broker.access["preflight"].update(change)
+    with pytest.raises(CliError) as error:
+        launch(args(unattended=True), broker)
+    assert "private-error" not in str(error.value)
+    assert not broker.posts
+
+
+@pytest.mark.parametrize("field", ["pair", "plan", "revision", "preflight", "protectedGrading"])
+def test_no_legacy_or_unbound_access_for_protected_measurement(field):
+    broker = protected_broker()
+    del broker.access[field]
+    with pytest.raises(CliError):
+        launch(args(unattended=True), broker)
+    assert not broker.posts
+
+
+def test_protected_measurement_rechecks_release_at_confirmation(monkeypatch):
+    broker = protected_broker()
+    choices = iter(["launch measurement", "accept unknown cost"])
+
+    def respond():
+        broker.access["preflight"]["state"] = "cleaning"
+        return next(choices)
+
+    monkeypatch.setattr("builtins.input", respond)
+    with pytest.raises(CliError, match="cleanup"):
+        launch(args(), broker)
+    assert len(broker.posts) == 1
+    broker.access["preflight"]["state"] = "released"
+    monkeypatch.setattr("builtins.input", lambda: next(choices))
+    choices = iter(["launch measurement", "accept unknown cost"])
+    assert launch(args(), broker)["state"] == "submitted"
+
+
+@pytest.mark.parametrize("first, state", [(True, None), (False, "blocked"), (False, "released")])
+def test_known_answer_uses_existing_explicit_confirmation_for_protected_readers(first, state, monkeypatch):
+    broker = protected_broker("known_answer")
+    if first:
+        broker.history.clear()
+        broker.access.pop("preflight")
+    elif state == "blocked":
+        broker.access["preflight"].update(state=state, issue="membership", side="current")
+    preview = launch(args("known_answer", unattended=True), broker)
+    assert "No model calls" in preview["review"]["readerCheck"]
+    assert preview["review"]["estimateUsd"] == 0 and len(broker.posts) == 1
+    monkeypatch.setattr("builtins.input", lambda: "launch known answer")
+    assert launch(args("known_answer"), broker)["state"] == "submitted"
+    assert [path.rsplit("/", 1)[-1] for path, _ in broker.posts] == ["prepare", "prepare", "confirm"]
+
+
+@pytest.mark.parametrize("fault", ["prior", "cleanup", "no-check", "wrong-run", "running", "measurement", "no-pin"])
+def test_no_unsafe_known_answer_retry(fault):
+    broker = protected_broker("known_answer")
+    if fault == "prior":
+        broker.history.clear()
+    elif fault == "cleanup":
+        broker.access["preflight"].update(state="blocked", issue="cleanup")
+    elif fault == "no-check":
+        del broker.access["preflight"]
+    elif fault == "wrong-run":
+        broker.access["preflight"]["run"] = "790"
+    elif fault == "running":
+        broker.history[0]["status"] = "running"
+    elif fault == "measurement":
+        broker.history.append({"kind": "measurement", "runId": "500", "status": "failed"})
+    else:
+        broker.card["params_summary"] = "dry_run=false"
+    with pytest.raises(CliError):
+        launch(args("known_answer", unattended=True), broker)
+    assert not any(path.endswith("/confirm") for path, _ in broker.posts)
+
+
+def test_uncertain_retry_cannot_be_reported_as_the_old_check(monkeypatch):
+    broker = protected_broker("known_answer")
+    broker.lost = True
+    monkeypatch.setattr("builtins.input", lambda: "launch known answer")
+    with pytest.raises(CliError, match="uncertain"):
+        launch(args("known_answer"), broker)
+    assert len(broker.posts) == 2
+
+
 @pytest.mark.parametrize("fault", ["missing","stale","other","unverified","false-pass","access","count","calibration","mode"])
 def test_direct_pilot_cannot_lose_the_grader_or_change_mode(fault):
     broker=pilot()

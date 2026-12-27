@@ -337,16 +337,20 @@ def test_delayed_watch_has_no_idle_work_and_recovers_exact_warehouse(pair,monkey
     assert not any(tick in k or p.inbox("kit") in k for k in s.w.files)
 
 
-def test_old_and_new_status_must_both_allow_handoff():
-    task = NS(task_key="harbor", attempt_number=0, status=NS(state=jobs.RunLifecycleStateV2State.RUNNING),
+@pytest.mark.parametrize("preflight", [True, False])
+def test_old_and_new_status_must_both_allow_handoff(preflight):
+    task = NS(task_key="known_answer_check" if preflight else "harbor", attempt_number=0,
+              status=NS(state=jobs.RunLifecycleStateV2State.RUNNING),
               state=NS(life_cycle_state=jobs.RunLifeCycleState.RUNNING))
     run = NS(run_id=17,trigger=jobs.TriggerType.ONE_TIME,attempt_number=0,tasks=[task],status=None,state=None)
     workspace=NS(jobs=NS(get_run=lambda run_id:run))
-    p.live_harbor(run)
+    p.live_task(run, preflight=preflight)
+    with pytest.raises(ValueError):
+        p.live_task(run, preflight=not preflight)
     assert not controller._terminal(workspace,"17")
     task.status.state = jobs.RunLifecycleStateV2State.TERMINATING
     with pytest.raises(p.ReaderError):
-        p.live_harbor(run)
+        p.live_task(run, preflight=preflight)
     assert controller._terminal(workspace,"17")
 
 
@@ -377,3 +381,30 @@ def test_busy_reader_gets_an_immediate_durable_refusal(pair):
     assert not pair.audit and pair.state() == "blocked"
     assert p.decode(pair.w.files[pair.req.status])["issue"] == "reader"
     assert pair.req.activation not in pair.w.files
+
+
+@pytest.mark.parametrize("problem,side", [("credential", "current"), ("identity", "modeled-data")])
+def test_reader_client_failure_reports_only_the_affected_side(monkeypatch, problem, side):
+    s = setup()
+    monkeypatch.setenv("DATABRICKS_RUNTIME_VERSION", "synthetic")
+    w = NS(config=NS(auth_type="runtime", host="https://example.invalid"))
+    private = "synthetic-private-detail"
+
+    def get(name, include_value):
+        assert include_value and name in (s.req.secret(0), s.req.secret(1))
+        if problem == "credential":
+            raise RuntimeError(private)
+        return NS(effective_value=private)
+
+    def create(config):
+        assert config.scopes == list(p.READER_SCOPES)
+        me = NS(user_name=LEFT, roles=[], groups=[])
+        return NS(config=config, current_user=NS(me=lambda: me))
+
+    w.secrets_uc = NS(get_secret=get)
+    monkeypatch.setattr(runtime, "WorkspaceClient", create)
+    monkeypatch.setattr(runtime, "Config", lambda **kw: NS(group_id=None, **kw))
+    with pytest.raises(p.ReaderError) as exc:
+        runtime._clients(w, s.req, {"readers": [LEFT, RIGHT]})
+    assert (exc.value.issue, exc.value.side) == (problem, side)
+    assert exc.value.__context__ is None and private not in str(exc.value)

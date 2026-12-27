@@ -8,6 +8,7 @@ import { plannedMetrics } from '@app/shared/studio-metrics';
 import { READER_PERMISSIONS, readerPlan, type ReaderReview } from '@app/shared/studio-readers';
 import type { StudySpecRevision } from '@app/shared/study-types';
 import { installTestDom, mountReact } from '../../lib/test-dom';
+import { protectedMatrix } from '../../../../server/protected-reader-fixture';
 
 vi.mock('@databricks/appkit-ui/react', () => ({ Button: 'button' }));
 
@@ -109,6 +110,7 @@ const profile: ReaderReview = {
   expiresAt: now / 1000 + 7200,
 };
 const row = draft.claims_matrix!.rows[0];
+const protectedStudy = { ...sealed, claims_matrix: protectedMatrix(suite, 'accuracy') };
 const task = {
   taskRelPath: 'tasks/logistics/arrival',
   taskSlug: row.task_slug,
@@ -498,6 +500,98 @@ it('posts only the reviewed revision and pair after a separate check and click, 
   expect(onApproved).toHaveBeenCalledOnce();
   await advance(600_000);
   expect(fetchMock).toHaveBeenCalledTimes(2);
+});
+
+it('asks separately for live verification on protected studies and grants no launch', async () => {
+  fetchMock.mockImplementation((_, init) =>
+    Promise.resolve(
+      Response.json({
+        ...profile,
+        protectedGrading: true,
+        state: init?.method === 'POST' ? 'approved' : 'available',
+      })
+    )
+  );
+  await mount(protectedStudy);
+  expect(content()).toContain('temporarily activates both readers and the protected grader');
+  expect(content()).toContain('removes added access before testing synthetic controls');
+  expect(content()).toContain('Compute charges may apply');
+  expect(content()).not.toContain('controls with no live data');
+  expect(control(approve)?.disabled).toBe(true);
+  check();
+  expect(posts()).toEqual([]);
+  await click(approve, true);
+  expect(posts()).toHaveLength(1);
+  expect(JSON.parse(posts()[0][1]?.body as string)).toEqual({
+    revision: 3,
+    pair,
+    approve: true,
+    protectedGrading: true,
+    verifyBeforeLaunch: true,
+  });
+  expect(content()).toContain('Confirm each launch separately');
+});
+
+it('does not offer ordinary consent when the sealed questions require protected access', async () => {
+  await mount(protectedStudy);
+  expect(control(approve)).toBeUndefined();
+  expect(content()).toContain('no longer match');
+});
+
+it.each([
+  ['blocked', 'membership', 'SQL engine', '811', true],
+  ['blocked', 'execution', 'EXECUTE', '811', true],
+  ['blocked', 'identity', 'active identity', '811', true],
+  ['blocked', 'credential', 'short-lived reader credentials', '811', true],
+  ['blocked', 'cleanup', 'Removal of temporary access', '811', false],
+  ['attention', 'cleanup', 'administrator attention', '811', false],
+  ['cleaning', undefined, 'Wait for confirmed cleanup', '811', false],
+  ['released', undefined, 'was released', '811', true],
+  ['blocked', 'membership', 'SQL engine', '812', false],
+] as const)(
+  'diagnoses %s/%s and offers a retry only for a matched failed run after cleanup (%s, %s)',
+  async (state, issue, hint, run, retry) => {
+    const history = {
+      ...launchHistory('failed'),
+      launches: [{ kind: 'known_answer', runId: '811', status: 'failed' }],
+    };
+    fetchMock.mockImplementation((path) =>
+      Promise.resolve(
+        Response.json(
+          path === historyUrl
+            ? history
+            : {
+                ...profile,
+                state: 'approved',
+                protectedGrading: true,
+                preflight: { run, state, issue, side: issue && 'modeled-data', seconds: 17, error: 'private details' },
+              }
+        )
+      )
+    );
+    await mount(protectedStudy);
+    expect(content()).toContain(hint);
+    if (issue) expect(content()).toContain('Modeled data.');
+    expect(content().includes('eval known-answer delivery-study')).toBe(retry);
+    expect(content().includes('eval reuse delivery-study')).toBe(run === '812');
+    expect(content()).not.toMatch(/private details|811|812|eval run/);
+    expect(control(approve)).toBeUndefined();
+    expect(posts()).toEqual([]);
+  }
+);
+
+it('does not assume cleanup when a queued check ends before activation', async () => {
+  const history = { ...launchHistory('failed'), launches: [{ kind: 'known_answer', runId: '811', status: 'failed' }] };
+  fetchMock.mockImplementation((path) =>
+    Promise.resolve(
+      Response.json(path === historyUrl ? history : { ...profile, state: 'approved', protectedGrading: true })
+    )
+  );
+  await mount(protectedStudy);
+  expect(content()).toContain('confirm that no temporary access remains');
+  expect(content()).toContain('eval reuse delivery-study --as NEW_ID');
+  expect(content()).not.toMatch(/eval known-answer|eval run/);
+  expect(posts()).toEqual([]);
 });
 
 it('clears consent on refresh and when the open revision changes', async () => {

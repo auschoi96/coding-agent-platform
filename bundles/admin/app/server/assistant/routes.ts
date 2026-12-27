@@ -102,7 +102,12 @@ import {
   taskInstructions,
   visibleDraftContext,
 } from './studio-skills';
-import { assessStudioReadiness, unavailableStudioInventory, type StudioInventory } from '../../shared/studio-readiness';
+import {
+  assessStudioReadiness,
+  readerInventory,
+  unavailableStudioInventory,
+  type StudioInventory,
+} from '../../shared/studio-readiness';
 import { readerRequestCommand } from '../../shared/studio-readers';
 import { readerSource, reviewReaders } from '../studio-readers';
 import { STEP_7_GUIDE } from './study-templates';
@@ -501,6 +506,7 @@ const READER_GUIDANCE = [
     ' to inspect the exact two existing reader identities and prepare a private proposal for a human operator. The app also offers Download access request for an admin. Neither path activates access. Never choose identities, request IDs, tables, answers or credentials in chat, or grant permissions. If registration is missing after sealing, ask the operator to check the original pair.',
   'Explain readers.modelPolicy in plain language when supplied. For the selected kit model, enabled means configuration only. It cannot verify that the dedicated account group exists or that readers have effective permissions. The value not_enabled means disabled or not configured for readers. The value unverified means Studio could not check the policy. For a model issue ask the operator to check the opt-in, publication, dedicated group and kill switch. Never bypass a kill switch.',
   'For reader setup, recommend setup --study STUDY_ID. A dedicated group existing in the account does not prove workspace assignment. If missing, an admin can review eval access STUDY_ID --connect-group for the empty group. The kit manages warehouse use through this group. If cleanup needs attention, check eval access and resolve it before any retry. Do not claim assignment, effective access or successful cleanup from a plan alone.',
+  'For protected questions, use readers.preflight to explain the known-answer check. Name the affected side and the specific check that stopped. A missing access confirmation does not prove a denied model call. After a failed check, wait for confirmed cleanup and review the cause, then retry just the check in the saved study if Studio offers it. Never suggest paying to debug access. A released check alone cannot establish grader success, model inference or a measured result.',
   'An administrator verifies the scope and registers the reader pair. The owner reviews scope and expiry and approves temporary access separately from launch. At runtime each reader must read its own side and be denied the other side and protected references. Only the three read-only Unity Ontology tools are configured on both sides. Cleanup removes only temporary access. Require actual evidence for separation, retrieval on both sides, answer quality and cleanup. Never promise Genie answers or SQL tools.',
 ].join(' ');
 
@@ -1060,7 +1066,7 @@ export function registerAssistantRoutes(
       throw new StudyRefused('Review restricted setup fields.', 403);
     let inventory = await inventoryFor(req, query, terms);
     if (execution?.kind === 'data') {
-      const { state, issue, minutes, seconds, modelPolicy } = await reviewReaders(
+      const review = await reviewReaders(
         env,
         latest,
         readerSource(
@@ -1069,7 +1075,7 @@ export function registerAssistantRoutes(
           (path, limit) => asUser(req, () => readVolumeStreamBounded(path, limit))
         )
       );
-      inventory = { ...inventory, readers: { state, issue, minutes, seconds, modelPolicy } };
+      inventory = { ...inventory, readers: readerInventory(review) };
     }
     return { latest, readiness: assessStudioReadiness(latest, inventory) };
   }

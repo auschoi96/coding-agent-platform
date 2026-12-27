@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { StudyCalibrationReceipt, StudySpecRevision } from '../shared/study-types';
+import { protectedQuestions, type StudyCalibrationReceipt, type StudySpecRevision } from '../shared/study-types';
 import { isStudyStatusLaunchable } from '../shared/study-launch-validation';
 import { buildStep9MeasurementRequest, resolveStep9LaunchContext } from '../shared/study-launch-actions';
 import {
@@ -12,6 +12,7 @@ import {
 import { MAX_EVAL_CONCURRENT } from '../shared/action-types';
 import { PILOT_LIMIT, selectLatestMatchingCalibrationReceipt } from '../shared/study-calibration';
 import { ActionRefused } from './actions/refusal';
+import { READER_CHECK_NOTICE } from './studio-readers';
 
 // This projection neither stages files nor prepares a signed confirmation. The
 // broker re-reads the sealed study and guardrails at both prepare and confirm.
@@ -70,6 +71,7 @@ export function launchPreview(
       kind,
       cases,
       ...(pilot && { pilot: true }),
+      ...(pilot && protectedQuestions(study.claims_matrix) && { caution: READER_CHECK_NOTICE }),
       request: { ...buildKnownAnswerPrepareRequest(study), studio_once: true },
     };
   }

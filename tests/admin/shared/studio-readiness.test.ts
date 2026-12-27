@@ -11,6 +11,7 @@ import {
   offlineBlocker,
   parseStudioExecution,
   proposedSdkComparison,
+  readerInventory,
   publishedToolComparison,
   studioSetupError,
   unavailableStudioInventory,
@@ -39,6 +40,46 @@ function fixture(id = 'first_measurement_v1'): StudySpecRevision {
   };
 }
 describe('Studio prepares isolated configurations', () => {
+  it('keeps a safe reader diagnosis in assistant inventory without Job or reader identifiers', () => {
+    const study = fixture('data_comparison_v1');
+    const inventory = unavailableStudioInventory();
+    const review = {
+      state: 'approved',
+      pair: 'private-pair',
+      handoff: 'private-handoff',
+      preflight: {
+        run: '987654',
+        state: 'blocked',
+        side: 'current',
+        seconds: 20,
+        issue: 'membership',
+        error: 'private',
+      },
+    } as const;
+    inventory.readers = review;
+    const result = assessStudioReadiness(study, inventory);
+    expect(result.inventory.readers).toEqual(readerInventory(review));
+    expect(result.inventory.readers?.preflight).toEqual({
+      state: 'blocked',
+      side: 'current',
+      seconds: 20,
+      issue: 'membership',
+    });
+    expect(JSON.stringify(result)).not.toMatch(/private-pair|private-handoff|987654|"error"/);
+    expect(result.nextAction).toContain('SQL engine');
+    expect(result.nextAction).toContain('eval known-answer');
+    expect(result.nextAction).not.toContain('eval run');
+    expect(result.blockers).toContain(result.nextAction);
+  });
+
+  it.each(['cleaning', 'attention', 'released'] as const)('never infers a passing check from %s', (state) => {
+    const inventory = unavailableStudioInventory();
+    inventory.readers = { state: 'approved', preflight: { state, seconds: 0 } };
+    const result = assessStudioReadiness(fixture('data_comparison_v1'), inventory);
+    expect(result.nextAction).not.toMatch(/eval run|eval known-answer|approved for one measurement/);
+    expect(result.nextAction).toMatch(/cleanup|Cleanup|receipt/);
+  });
+
   it('keeps offline generation disabled without calling an approved comparison design-only', () => {
     const study = fixture('data_comparison_v1');
     const inventory = unavailableStudioInventory();
