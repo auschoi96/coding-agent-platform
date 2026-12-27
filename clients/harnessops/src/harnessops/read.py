@@ -7,7 +7,7 @@ import time
 from .design import (
     _readers,
     can_retry_reader_check,
-    matching_reader_launch,
+    matched_reader_evidence,
     protected_study,
     reader_check_released,
     reader_message,
@@ -627,14 +627,7 @@ def status(args, client: Client, *, verified: set | None = None) -> dict:
         if isinstance(owner, str) and owner.lower() == client.user:
             try:
                 access = reader_status(_readers(client, raw), raw)
-                check = access.get("preflight") or {}
-                if (check.get("state") in {"blocked", "released"} and check.get("issue") != "cleanup"
-                        and not matching_reader_launch(check, launches)):
-                    del access["preflight"]
-                    if not launches and access["state"] in {"available", "approved"} and not access.get("issue"):
-                        # Do not confuse stale evidence with a first launch.
-                        access["state"] = "unavailable"
-                snapshot["readers"] = access
+                snapshot["readers"] = matched_reader_evidence(access, launches)
             except CliError:
                 pass
     snapshot["waitingFor"], snapshot["nextAction"] = _next(snapshot)

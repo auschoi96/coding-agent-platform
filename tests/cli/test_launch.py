@@ -266,6 +266,20 @@ def test_both_launches_require_exact_synthetic_binding_and_disclosure(kind, faul
     assert all(path.endswith("/prepare") for path, _ in broker.posts)
 
 
+@pytest.mark.parametrize("kind", ["known_answer", "measurement"])
+def test_refused_launch_hides_superseded_evidence_and_retains_cleanup_warning(kind):
+    broker = synthetic_broker(kind)
+    broker.history = [{"kind": "known_answer", "runId": "790", "status": "failed"}]
+    broker.access["preflight"] = {"run": "789", "state": "released", "seconds": 23, "visibility": "names_only"}
+    with pytest.raises(CliError, match="matching check") as stopped:
+        launch(args(kind, unattended=True), broker)
+    assert all(text not in str(stopped.value) for text in ("was released", "verified that", "23 seconds"))
+    broker.access["preflight"] = {"run": "789", "state": "attention", "seconds": 0, "issue": "cleanup"}
+    with pytest.raises(CliError, match="Removal of temporary access is unverified"):
+        launch(args(kind, unattended=True), broker)
+    assert not broker.posts
+
+
 @pytest.mark.parametrize("visibility", [None, True, "unknown", ""])
 def test_synthetic_measurement_needs_verified_visibility(visibility):
     broker = synthetic_broker("measurement")

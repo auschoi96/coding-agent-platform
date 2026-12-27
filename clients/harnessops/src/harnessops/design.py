@@ -514,12 +514,21 @@ def reader_status(data, study):
     return result
 
 
-def matching_reader_launch(check, launches):
-    """A previous check can still be visible when a retry never reaches the controller."""
+def matched_reader_evidence(access, launches):
+    """A retry may end before activation. Never attribute old evidence to it."""
+    check = access.get("preflight", {})
+    if check.get("state") not in {"blocked", "released"} or check.get("issue") == "cleanup":
+        return access
     known = [row for row in launches or () if row.get("kind") == "known_answer"]
-    return (len(known) == 1 and known[0].get("runId") == check["run"]
+    if (len(known) == 1 and known[0].get("runId") == check["run"]
             and (known[0].get("status") == "failed"
-                 or (known[0].get("status") == "succeeded" and check["state"] == "released")))
+                 or (known[0].get("status") == "succeeded" and check["state"] == "released"))):
+        return access
+    result = {k: v for k, v in access.items() if k != "preflight"}
+    if not launches and result["state"] in {"available", "approved"} and not result.get("issue"):
+        # Do not confuse stale evidence with a first launch.
+        result["state"] = "unavailable"
+    return result
 
 
 def current_reader_status(client, data, study):
@@ -532,7 +541,7 @@ def current_reader_status(client, data, study):
 
     try:
         launches = _history(client, path_for(study["study_id"]), study)
-        if matching_reader_launch(check, launches):
+        if "preflight" in matched_reader_evidence(checked, launches):
             return checked
     except (CliError, KeyError, TypeError, ValueError, AttributeError):
         pass

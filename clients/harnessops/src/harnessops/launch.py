@@ -10,6 +10,7 @@ from .design import (
     SYNTHETIC_NAMES_NOTICE,
     _readers,
     can_retry_reader_check,
+    matched_reader_evidence,
     protected_study,
     reader_check_released,
     reader_message,
@@ -90,7 +91,9 @@ def _check_history(client, root, study, preview, suite_digest=None):
             or kind == "known_answer" and (prior or access.get("preflight"))
             or kind == "measurement" and not reader_check_released(access, known.get("runId"))
         ):
-            diagnosis = reader_message(access)
+            # Refuse on the original record. The explanation must describe
+            # only the matching run, even if the retry never activated.
+            diagnosis = reader_message(matched_reader_evidence(access, prior))
             raise CliError(
                 (diagnosis + " " if diagnosis else "")
                 + f"Check eval status {study['study_id']} for reader approval, the matching check and cleanup."
