@@ -418,7 +418,8 @@ function sameSetups(plan: StudyArmsPlan, run: VerifiedRun, params: Record<string
       );
       if (
         !isDeepStrictEqual(actual, buildJobParameters(submitted)) ||
-        action.summary !== buildParamsSummary(submitted, price, action.allowSyntheticNames).summary
+        action.summary !==
+          buildParamsSummary(submitted, price, action.allowSyntheticNames, action.restrictedSandbox).summary
       )
         return false;
     }
@@ -439,7 +440,7 @@ function sameSetups(plan: StudyArmsPlan, run: VerifiedRun, params: Record<string
       !params.skills &&
       !params.mcp_servers &&
       !params.subagents_dir &&
-      computeParamsSha256(submitted, price, action.allowSyntheticNames) === action.hash
+      computeParamsSha256(submitted, price, action.allowSyntheticNames, action.restrictedSandbox) === action.hash
     );
   } catch {
     return false;
@@ -461,6 +462,7 @@ type Audit = {
   runId?: string;
   readerCheck?: ReaderCheck;
   allowSyntheticNames?: true;
+  restrictedSandbox?: true;
   replacesChecks?: string[];
 };
 
@@ -548,9 +550,13 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
     // from the sealed pair alone or accept either field on an ordinary check.
     const verification = fields.filter((field) => field.startsWith('verify_before_launch='));
     const names = fields.filter((field) => field.startsWith('synthetic_names='));
+    const scopes = fields.filter((field) => field.startsWith('restricted_sandbox='));
     const allowSyntheticNames = names.length ? (true as const) : undefined;
+    const restrictedSandbox = scopes.length ? (true as const) : undefined;
     const readerCheck =
-      known && protectedPair && verification.length ? { pair: protectedPair, allowSyntheticNames } : undefined;
+      known && protectedPair && verification.length
+        ? { pair: protectedPair, allowSyntheticNames, restrictedSandbox }
+        : undefined;
     const expectedPair = paired && kind === 'measurement' ? arms_plan.arms[0].reader_pair : readerCheck?.pair;
     if (
       target.split(':')[0] !== key ||
@@ -558,10 +564,10 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       (!fields.includes('suite=' + claims_matrix.suite_name) && !fields.some((f) => f.startsWith('suites='))) ||
       (!known && !fields.includes('study_run_kind=' + kind)) ||
       !isDeepStrictEqual(verification, readerCheck ? ['verify_before_launch=true'] : []) ||
-      (allowSyntheticNames &&
-        (!protectedPair ||
-          !(readerCheck || kind === 'measurement') ||
-          !isDeepStrictEqual(names, ['synthetic_names=true']))) ||
+      ((allowSyntheticNames || restrictedSandbox) &&
+        (!protectedPair || !(readerCheck || kind === 'measurement') || (allowSyntheticNames && restrictedSandbox))) ||
+      !isDeepStrictEqual(names, allowSyntheticNames ? ['synthetic_names=true'] : []) ||
+      !isDeepStrictEqual(scopes, restrictedSandbox ? ['restricted_sandbox=true'] : []) ||
       !isDeepStrictEqual(readerPins, expectedPair ? ['isolated_readers=' + expectedPair] : []) ||
       !matchesStudioEffort(summary, known ? undefined : arms_plan.reasoning_effort)
     )
@@ -583,6 +589,7 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
         reservation,
         readerCheck,
         allowSyntheticNames,
+        restrictedSandbox,
       });
     } else if (
       prev &&
@@ -617,6 +624,7 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       if (
         !prior.readerCheck ||
         prior.allowSyntheticNames !== action.allowSyntheticNames ||
+        prior.restrictedSandbox !== action.restrictedSandbox ||
         prior.target !== action.target ||
         !prior.runId ||
         !numericId.safeParse(prior.runId).success ||
@@ -627,7 +635,12 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       action.readerCheck.retryAfter = prior.runId;
       action.replacesChecks = [...(prior.replacesChecks ?? []), prior.runId];
     }
-    if (action.kind === 'measurement' && action.allowSyntheticNames !== latest.get('known_answer')?.allowSyntheticNames)
+    const known = latest.get('known_answer');
+    if (
+      action.kind === 'measurement' &&
+      (action.allowSyntheticNames !== known?.allowSyntheticNames ||
+        action.restrictedSandbox !== known?.restrictedSandbox)
+    )
       throw new Error('Mismatched reader visibility policy');
     latest.set(action.kind, action);
   }
@@ -711,6 +724,21 @@ async function statusOf(
     throw new Error('Wrong run');
   const params = buildRepairJobParameters(run.job_parameters);
   if (params.suite !== suite) throw new Error('Different suite');
+  // Reader scope is authenticated by the sealed profile and audited launch.
+  // Neither Job accepts a policy override, even when it matches the marker.
+  if (
+    history.paired &&
+    [
+      'restricted_sandbox',
+      'restrictedSandbox',
+      'synthetic_names',
+      'allow_synthetic_names',
+      'allowSyntheticNames',
+      'broadMetastoreOwner',
+      'broad_metastore_owner',
+    ].some((key) => key in params)
+  )
+    throw new Error('Unexpected reader policy parameter');
   const expected = ontologyAccessScope(history.plan);
   // Pre-upgrade jobs without a named domain have no check on record.
   if ((params.ontology_access || history.plan.ontology_domain) && params.ontology_access !== expected)
@@ -738,8 +766,12 @@ async function statusOf(
       (history.pilot && (params.check_id || params.suite_digest || params.sandbox_check || params.diagnose_lookup)) ||
       computeKnownAnswerParamsSha256(check, action.readerCheck) !== action.hash ||
       (action.readerCheck &&
-        buildKnownAnswerParamsSummary(check, action.readerCheck.pair, action.allowSyntheticNames).summary !==
-          action.summary) ||
+        buildKnownAnswerParamsSummary(
+          check,
+          action.readerCheck.pair,
+          action.allowSyntheticNames,
+          action.restrictedSandbox
+        ).summary !== action.summary) ||
       (history.paired &&
         (params.arms ||
           params.reader_pair ||
@@ -915,6 +947,7 @@ export async function readStudioLaunchHistory(req: Request, asUser: AsUser, env:
   return {
     ...studioLaunchHistory.parse({ ...history.identity, launches }),
     ...(history.latest.get('known_answer')?.allowSyntheticNames && { knownAnswerSyntheticNames: true as const }),
+    ...(history.latest.get('known_answer')?.restrictedSandbox && { knownAnswerRestrictedSandbox: true as const }),
   };
 }
 
@@ -923,13 +956,11 @@ export function registerStudioLaunchHistory(app: Application, asUser: AsUser, en
     res.setHeader('Cache-Control', 'no-store');
     const id = String(req.params.id);
     try {
-      const { knownAnswerSyntheticNames: _policy, ...history } = await readStudioLaunchHistory(
-        req,
-        asUser,
-        env,
-        id,
-        deps
-      );
+      const {
+        knownAnswerSyntheticNames: _policy,
+        knownAnswerRestrictedSandbox: _sandbox,
+        ...history
+      } = await readStudioLaunchHistory(req, asUser, env, id, deps);
       res.json(history);
     } catch (e) {
       const unauthenticated =

@@ -18,6 +18,7 @@ export interface TrustCheckControllerProps {
   study: StudySpecRevision;
   loadState: TrustCheckLoadState;
   canEdit: boolean;
+  readerHold?: boolean;
   guided?: boolean;
   visible?: boolean;
   busy?: boolean;
@@ -47,6 +48,7 @@ function ScopedTrustCheck({
   study,
   loadState,
   canEdit,
+  readerHold,
   guided = false,
   visible = true,
   busy = false,
@@ -69,7 +71,7 @@ function ScopedTrustCheck({
     catalog,
     guided,
     studioOnce,
-    canEdit: canEdit && (!studioOnce || isStudyStatusLaunchable(study.status)),
+    canEdit: canEdit && !readerHold && (!studioOnce || isStudyStatusLaunchable(study.status)),
     onLaunchSucceeded: onRefresh,
     beforeConfirm: visible ? activity.verify : () => Promise.resolve(false),
     knownAnswerCompleted,
@@ -112,6 +114,7 @@ function ScopedTrustCheck({
     );
   if (measurementId) return <p role="status">Opening your measurement…</p>;
   if (activity.pendingMeasurement) return <MeasurementSubmitted refresh={activity.refresh} />;
+  if (readerHold && activity.known?.status !== 'running' && activity.calibration?.status !== 'running') return null;
   // A response from the confirmation call is a dispatch receipt only. Never
   // advance to a paid check while activity is unknown or a run is pending.
   const incomplete = state.kind === 'confirmed' && incompleteLaunch(state.result);

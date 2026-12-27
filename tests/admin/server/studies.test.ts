@@ -102,7 +102,7 @@ function createFakeApp() {
   async function dispatch(
     method: string,
     reqPath: string,
-    opts: { headers?: Record<string, string>; body?: unknown } = {}
+    opts: { headers?: Record<string, string>; body?: unknown; query?: Record<string, string> } = {}
   ): Promise<{ status: number; body: unknown; cacheControl?: string }> {
     const route = routes.find((r) => r.method === method && r.pattern.test(reqPath));
     if (!route) throw new Error(`Route not found: ${method} ${reqPath}`);
@@ -119,6 +119,7 @@ function createFakeApp() {
     }
     const reqPartial: Partial<Request> = {
       params,
+      query: opts.query,
       body: opts.body,
       headers: lowerHeaders,
       header: ((name: string) => lowerHeaders[name.toLowerCase()]) as Request['header'],
@@ -865,10 +866,11 @@ describe('Isolated candidate study plans', () => {
   };
   const plan = { ...makeValidArms(), shipped_components: 'none' as const, arms: [sdk] };
 
-  it.each([1, 2, 3])('binds one reader decision to the owner and seal (v%s)', async (version) => {
+  it.each([1, 2, 3, 4])('binds one reader decision to the owner and seal (v%s)', async (version) => {
     const grading = version >= 2;
     const synthetic = version === 3;
-    const optIn = synthetic ? { allowSyntheticNames: true } : {};
+    const restricted = version === 4;
+    const optIn = restricted ? { restrictedSandbox: true } : synthetic ? { allowSyntheticNames: true } : {};
     const { app, dispatch } = createFakeApp();
     const owner = 'owner@example.invalid';
     const url = '/api/cc/studies/data-study/reader-access';
@@ -891,7 +893,9 @@ describe('Isolated candidate study plans', () => {
         },
         {
           label: 'Right',
-          ...(synthetic ? { application_id: '12345678-1234-4321-8765-000000000003' } : { temporary_group_id: '911' }),
+          ...(synthetic || restricted
+            ? { application_id: '12345678-1234-4321-8765-000000000003' }
+            : { temporary_group_id: '911' }),
           domain: 'tools',
           tables: ['right.sales.t1'],
         },
@@ -899,6 +903,7 @@ describe('Isolated candidate study plans', () => {
       protected: ['private.answers.expected'],
       ...(grading && { grading: { table_id: '12345678-1234-4321-8765-000000000002' } }),
       ...(synthetic && { allow_synthetic_names: true }),
+      ...(restricted && { restricted_sandbox: true }),
     };
     const raw = Buffer.from(JSON.stringify(profile));
     const pair = createHash('sha256').update(raw).digest('hex');
@@ -951,11 +956,15 @@ describe('Isolated candidate study plans', () => {
     const prefix = '/Volumes/test_cat/cap_evals/study_config/reader-approval-';
     const legacyPath = prefix + lock + '-' + pair + '.json';
     const consentPath = grading ? prefix + 'v' + version + '-' + lock + '-' + pair + '.json' : legacyPath;
+    const checkPath = root + '/status/check-' + lock + '-' + pair + '.json';
     const files = new Map<string, Uint8Array>();
     if (grading) files.set(legacyPath, Buffer.from('previous measurement-only decision'));
-    if (synthetic) files.set(prefix + 'v2-' + lock + '-' + pair + '.json', Buffer.from('previous strict decision'));
+    if (synthetic || restricted)
+      files.set(prefix + 'v2-' + lock + '-' + pair + '.json', Buffer.from('previous strict decision'));
+    if (restricted) files.set(prefix + 'v3-' + lock + '-' + pair + '.json', Buffer.from('previous synthetic decision'));
     let actor = owner;
     let enabled = true;
+    let now = Date.now();
     let audited = false;
     const sql: SqlRunner = (st, params) => {
       if (st.includes('INSERT INTO')) {
@@ -984,11 +993,14 @@ describe('Isolated candidate study plans', () => {
         return Promise.resolve();
       }
     );
+    const service = vi.fn().mockResolvedValue({});
     registerStudyRoutes(app, (_req, fn) => fn(), BASE_ENV, {
       oboRunSql: sql,
       getAuthenticate: () => () => {},
       putVolumeFile: put,
+      registryApiCall: service,
       readerModelEnabled: () => Promise.resolve(enabled),
+      nowIso: () => new Date(now).toISOString(),
       readReaderFile: (path) => {
         const bytes = files.get(path);
         if (!bytes) return Promise.reject(new volume.VolumeReadError('missing_file', 404, '', ''));
@@ -1002,10 +1014,31 @@ describe('Isolated candidate study plans', () => {
     const approve = (overrides = {}) => dispatch('POST', url, { headers, body: { ...body, ...overrides } });
     expect((await get()).body).toMatchObject({ state: 'missing' });
     files.set(policyPath, raw);
+    service.mockClear();
     actor = 'other@example.invalid';
     expect((await get()).status).toBe(403);
     expect((await approve()).status).toBe(403);
+    expect(service).not.toHaveBeenCalled();
     actor = owner;
+    service.mockResolvedValue({ owner: 'ACCOUNT USERS', id: 'private metadata' });
+    if (restricted) {
+      expect((await get()).body).toMatchObject({
+        state: 'available',
+        restrictedSandbox: true,
+        broadMetastoreOwner: true,
+      });
+    } else {
+      expect((await get()).body).toMatchObject({
+        studyId: 'data-study',
+        revision: 3,
+        state: 'blocked',
+        issue: 'metastore',
+      });
+      expect((await approve()).status).toBe(409);
+    }
+    expect(audited).toBe(false);
+    expect(put).not.toHaveBeenCalled();
+    service.mockResolvedValue({});
     const review = (await get()).body;
     enabled = false;
     expect((await get()).body).toMatchObject({ state: 'unavailable', issue: 'model' });
@@ -1015,15 +1048,19 @@ describe('Isolated candidate study plans', () => {
       state: 'available',
       pair,
       plan: arms_plan,
-      readers: [{ mode: 'existing' }, { mode: synthetic ? 'existing' : 'temporary' }],
+      readers: [{ mode: 'existing' }, { mode: synthetic || restricted ? 'existing' : 'temporary' }],
       ...optIn,
     });
     expect(JSON.stringify(review)).not.toMatch(/private|application_id|temporary_group_id|\.t1/);
     expect((await dispatch('POST', url, { body })).status).toBe(400);
     expect((await dispatch('POST', url, { headers, body: { ...consent, protectedGrading: true } })).status).toBe(409);
     expect((await approve({ verifyBeforeLaunch: false })).status).toBe(409);
-    if (synthetic) expect((await dispatch('POST', url, { headers, body: standard })).status).toBe(409);
-    else expect((await approve({ allowSyntheticNames: true })).status).toBe(409);
+    if (synthetic || restricted) expect((await dispatch('POST', url, { headers, body: standard })).status).toBe(409);
+    if (!synthetic) expect((await approve({ allowSyntheticNames: true })).status).toBe(409);
+    if (!restricted) expect((await approve({ restrictedSandbox: true })).status).toBe(409);
+    for (const restrictedSandbox of [false, null, 1, 'true'])
+      expect((await approve({ restrictedSandbox })).status).toBe(409);
+    expect((await approve({ restricted_sandbox: true })).status).toBe(409);
     for (const allowSyntheticNames of [false, null, 1, 'true'])
       expect((await approve({ allowSyntheticNames })).status).toBe(409);
     for (const invalid of [{ approve: false }, { revision: 2 }, { pair: 'e'.repeat(64) }, { principal: 'someone' }])
@@ -1032,7 +1069,40 @@ describe('Isolated candidate study plans', () => {
     expect((await approve()).status).toBe(409);
     files.set(policyPath, raw);
     expect(put).not.toHaveBeenCalled();
+    if (restricted) {
+      files.set(
+        checkPath,
+        Buffer.from(JSON.stringify({ version: 1, revision: 3, pair, lock, run: '234', seconds: 2, state: 'cleaning', ...optIn }))
+      );
+      expect((await approve()).status).toBe(409);
+      files.delete(checkPath);
+      expect(audited).toBe(false);
+    }
+    if (restricted) service.mockResolvedValue({ owner: 'account users' });
     expect((await approve()).body).toMatchObject({ state: 'approved' });
+    service.mockResolvedValue({ owner: 'account users' });
+    if (restricted) {
+      now = (profile.expires_at - profile.minutes * 60) * 1000;
+      expect((await get()).body).toMatchObject({ state: 'expired', restrictedSandbox: true });
+      expect((await approve()).status).toBe(409);
+      now -= 1;
+      expect((await get()).body).toMatchObject({ state: 'approved', restrictedSandbox: true });
+      const preview = await dispatch('GET', '/api/cc/studies/data-study', { query: { launch: 'known_answer' } });
+      expect(preview.status).toBe(200);
+      expect(preview.body).toHaveProperty(
+        'launch.caution',
+        expect.stringMatching(/restricted SQL and AI Gateway access only/)
+      );
+    } else
+      for (const launch of ['known_answer', 'measurement']) {
+        const stopped = await dispatch('GET', '/api/cc/studies/data-study', { query: { launch } });
+        expect(stopped.status).toBe(409);
+        expect(stopped.body).toHaveProperty('error', expect.stringMatching(/metastore/));
+      }
+    service.mockClear();
+    expect((await dispatch('GET', '/api/cc/studies/data-study')).status).toBe(200);
+    expect(service).not.toHaveBeenCalled();
+    service.mockResolvedValue({});
     if (grading) expect(files.get(legacyPath)?.toString()).toBe('previous measurement-only decision');
     expect(put).toHaveBeenCalledTimes(1);
     expect((await approve()).status).toBe(409);
@@ -1049,7 +1119,6 @@ describe('Isolated candidate study plans', () => {
         owner: createHash('sha256').update(owner).digest('hex'),
       })
     );
-    const checkPath = root + '/status/check-' + lock + '-' + pair + '.json';
     const progress = { run: '234', seconds: 3, issue: 'identity', state: 'blocked', side: 'current' };
     const status = { version: 1, revision: 3, pair, lock, ...progress, ...optIn };
     files.set(checkPath, Buffer.from(JSON.stringify(status)));
@@ -1057,11 +1126,11 @@ describe('Isolated candidate study plans', () => {
     expect(checked).toMatchObject({ state: 'approved' });
     if (grading) {
       expect(checked).toHaveProperty('preflight', progress);
-      if (synthetic) {
-        expect(checked).toHaveProperty('allowSyntheticNames', true);
+      if (synthetic || restricted) {
+        expect(checked).toMatchObject(optIn);
         const released = { version: 1, revision: 3, pair, lock, seconds: 2, state: 'released', ...optIn };
         const measurement = root + '/status/' + lock + '-' + pair + '.json';
-        for (const visibility of ['hidden', 'names_only']) {
+        for (const visibility of restricted ? ['hidden'] : ['hidden', 'names_only']) {
           files.set(checkPath, Buffer.from(JSON.stringify({ ...released, run: '234', visibility })));
           const result = (await get()).body;
           expect(result).toMatchObject({ ...optIn, state: 'approved', preflight: { visibility } });
@@ -1070,7 +1139,7 @@ describe('Isolated candidate study plans', () => {
           expect((await get()).body).toMatchObject({ ...optIn, state: 'released', visibility });
           files.delete(measurement);
         }
-        for (const issue of ['metadata', 'definition']) {
+        for (const issue of restricted ? ['sandbox_scope', 'definition'] : ['metadata', 'definition']) {
           files.set(checkPath, Buffer.from(JSON.stringify({ ...status, issue })));
           expect((await get()).body).toMatchObject({ ...optIn, preflight: { issue, state: 'blocked' } });
         }
@@ -1086,7 +1155,10 @@ describe('Isolated candidate study plans', () => {
         { issue: 'private' },
         { visibility: 'data' },
         { allowSyntheticNames: false },
-        ...(synthetic ? [{ state: 'released', issue: undefined, side: undefined }] : [{ visibility: 'names_only' }]),
+        { restrictedSandbox: false },
+        ...(restricted ? [{ allowSyntheticNames: true }] : []),
+        ...(!synthetic ? [{ visibility: 'names_only' }] : []),
+        ...(synthetic || restricted ? [{ state: 'released', issue: undefined, side: undefined }] : []),
       ]) {
         files.set(checkPath, Buffer.from(JSON.stringify({ ...status, ...invalid })));
         expect((await get()).body).toEqual({ studyId: 'data-study', revision: 3, state: 'unavailable' });

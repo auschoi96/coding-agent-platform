@@ -18,6 +18,7 @@ import { AlertTriangle, Play, ShieldCheck, X } from 'lucide-react';
 import { studioText } from '@/lib/studio-language';
 import { escapeInvisibleChars } from '@/lib/format';
 import type { StudyArmsPlan, StudySpecRevision } from '../../../../shared/study-types';
+import { RESTRICTED_SANDBOX_NOTICE } from '../../../../shared/studio-readers';
 import { DataComparisonReview, READER_CALIBRATION_NOTICE } from './Step7ComponentsReview';
 import { ReaderVerification, SyntheticNamesNotice, type ReaderVerificationResult } from './ReaderAccess';
 import { StudioLaunchResult } from './StudioLaunchResult';
@@ -155,12 +156,15 @@ function LaunchCard({
       ? !reader.matchesSummary(card) ||
         state.launchKind !== 'known_answer' ||
         card.action_name !== 'launch_known_answer'
-      : /(?:^|\s)synthetic_names(?:=|\s|$)/.test(card.params_summary ?? '')
+      : /(?:^|\s)(?:synthetic_names|restricted_sandbox)(?:=|\s|$)/.test(card.params_summary ?? '') ||
+        card.trial_only_model_notes?.some((note) => note.includes(RESTRICTED_SANDBOX_NOTICE))
   ) {
     return (
       <Alert variant="destructive" data-testid="trust-check-launch-error">
         <AlertTitle>{reader?.reason ?? 'The check does not match the approved reader policy.'}</AlertTitle>
-        <AlertDescription>Review temporary access and prepare the known-answer check again.</AlertDescription>
+        {!reader?.reason && (
+          <AlertDescription>Review temporary access and prepare the known-answer check again.</AlertDescription>
+        )}
         <Button type="button" variant="outline" size="sm" onClick={dismiss}>
           Dismiss
         </Button>
@@ -276,8 +280,8 @@ export function ReaderMeasurementPlan({ plan, protectedStudy }: { plan: StudyArm
       </p>
       <p>
         Both readers use the same model and read-only Ontology tools. Studio repeats the live access and isolation
-        checks before model calls. Only the grader can read the protected reference. Studio removes added access after
-        scoring.
+        checks before model calls. Only the grader can read the protected reference during the trials. Studio removes
+        added access after scoring.
       </p>
     </div>
   );
@@ -314,6 +318,9 @@ export function StudyLaunchPlan({
   );
   const dataPlan = study?.arms_plan?.arms[0]?.reader_pair ? study.arms_plan : null;
   const protectedStudy = !!dataPlan && study?.claims_matrix?.measurement_mode === 'pilot';
+  const restrictedNotice = protectedStudy && card.trial_only_model_notes?.at(-1) === RESTRICTED_SANDBOX_NOTICE && (
+    <p className="rounded-md border border-border p-3 text-sm">{RESTRICTED_SANDBOX_NOTICE}</p>
+  );
   const dataMeasurement = measurement && dataPlan;
   const configurations = card.arms.length + 1;
   const tasks =
@@ -461,10 +468,15 @@ export function StudyLaunchPlan({
           <p role="alert">This plan contains hidden characters. Review the original setup before continuing.</p>
         )}
         {card.trial_only_model_notes
-          ?.filter((note) => !protectedStudy || !checking || !card.cost_basis_note.includes(note))
+          ?.filter(
+            (note) =>
+              note !== RESTRICTED_SANDBOX_NOTICE &&
+              (!protectedStudy || !checking || !card.cost_basis_note.includes(note))
+          )
           .map((note) => (
             <p key={note}>{studioText(note)}</p>
           ))}
+        {restrictedNotice}
         <details className="text-xs text-muted-foreground">
           <summary className="cursor-pointer">Cost and approval details</summary>
           <p>
@@ -519,8 +531,11 @@ export function StudyLaunchPlan({
       {plan}
       {check}
       <p>{card.spend_counting_note}</p>
-      <p className="text-muted-foreground">{card.cost_basis_note}</p>
+      <p className="text-muted-foreground">
+        {restrictedNotice ? card.cost_basis_note.replaceAll(RESTRICTED_SANDBOX_NOTICE, '') : card.cost_basis_note}
+      </p>
       <p className="text-muted-foreground">{card.audit_notice}</p>
+      {restrictedNotice}
     </>
   );
 }

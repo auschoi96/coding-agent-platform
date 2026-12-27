@@ -450,6 +450,13 @@ function StudioContent({
     creatingNew ? null : activeStudy,
     'measurement'
   );
+  // Scope reader discovery to this caller and seal. Keep the readout and
+  // activity trackers mounted even when new launches are unavailable.
+  const [readerReview, setReaderReview] = useState<{ scope: string; hold: boolean }>();
+  const onLaunchHold = useCallback(
+    (hold: boolean) => setReaderReview({ scope: measurementScope, hold }),
+    [measurementScope]
+  );
   const busy = saving || trustSubmission?.state === 'pending' || measurementSubmission?.state === 'pending';
 
   useEffect(() => {
@@ -1357,6 +1364,7 @@ function StudioContent({
   const readerAccess = dataStudy && current && canEdit && (
     <ReaderAccess
       key={JSON.stringify([measurementScope, waitingForRun ?? submittedRun])}
+      onLaunchHold={onLaunchHold}
       submittedRun={!waitingForRun || waitingForRun === submittedRun ? submittedRun : undefined}
       resume={
         current.study_lock_digest && !receipt && measurementSubmission?.state !== 'pending'
@@ -1384,11 +1392,14 @@ function StudioContent({
       }
     />
   );
+  const readerHold =
+    !!readerAccess && (readerReview?.scope === measurementScope ? readerReview.hold : !!current?.study_lock_digest);
   const runPanels = current && (
     <>
       {runStep >= 8 && readerAccess}
       {runStep === 8 && (
         <TrustCheckController
+          readerHold={readerHold}
           guided={guidedRun}
           visible={inStudio}
           study={current}
@@ -1405,6 +1416,7 @@ function StudioContent({
       )}
       {runStep === 9 && (
         <Step9LaunchPanel
+          readerHold={readerHold}
           guided={guidedRun}
           visible={inStudio}
           study={current}

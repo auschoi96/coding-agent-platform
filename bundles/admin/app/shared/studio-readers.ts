@@ -33,6 +33,9 @@ export interface ReaderReview {
   protectedGrading?: true;
   /** Owner attested synthetic data and equivalent visibility of known names only. */
   allowSyntheticNames?: true;
+  /** Signed scope of a protected comparison. The sandbox still needs live verification. */
+  restrictedSandbox?: true;
+  broadMetastoreOwner?: true;
   visibility?: 'hidden' | 'names_only';
   preflight?: {
     run: string;
@@ -64,6 +67,8 @@ export interface ReaderReview {
     | 'model'
     | 'tools'
     | 'isolation'
+    | 'metastore'
+    | 'sandbox_scope'
     | 'metadata'
     | 'definition'
     | 'grader'
@@ -73,6 +78,9 @@ export interface ReaderReview {
     | 'timeout'
     | 'handoff';
 }
+
+export const RESTRICTED_SANDBOX_NOTICE =
+  'Each trial Sandbox gets restricted SQL and AI Gateway access only. Studio checks the registered data boundaries and denies direct catalog API access. The reader accounts can have wider permissions outside the Sandbox.';
 
 export function readerModelPolicyNotice(policy: ReaderReview['modelPolicy']) {
   if (policy === 'enabled')

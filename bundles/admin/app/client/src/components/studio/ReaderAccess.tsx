@@ -13,11 +13,20 @@ import { studioArmPinError } from '../../../../shared/studio-arm-pins';
 import { studioLaunchHistory, type StudioLaunchRecord } from '../../../../shared/studio-launch-history';
 import {
   READER_PERMISSIONS,
+  RESTRICTED_SANDBOX_NOTICE,
   readerModelPolicyNotice,
   readerRequestCommand,
   type ReaderReview,
 } from '../../../../shared/studio-readers';
-import { readerCheckMessage, readerDiagnosis, studioSetupError } from '../../../../shared/studio-readiness';
+import {
+  metastoreBlocked,
+  readerCheckMessage,
+  readerDiagnosis,
+  readerHoldMessage,
+  studioSetupError,
+  validReaderPolicy,
+  validReaderVisibility,
+} from '../../../../shared/studio-readiness';
 import {
   canonicalJsonStringify,
   protectedQuestions,
@@ -34,6 +43,7 @@ interface Props {
   onReviewCases?: () => void;
   onSeal?: (plan: StudyArmsPlan, suiteDigest: string) => void;
   onApproved?: () => void;
+  onLaunchHold?: (hold: boolean) => void;
 }
 
 const status = {
@@ -58,6 +68,8 @@ const permissions = {
   schema: 'Gateway schema use',
   model: 'model execution',
 } as const;
+
+const scopeWarning = 'rounded-md border border-warning-line bg-warning-subtle p-3 text-warning-foreground';
 
 type Profile = ReaderReview &
   Required<Pick<ReaderReview, 'plan' | 'pair' | 'suite' | 'readers' | 'warehouse' | 'minutes' | 'expiresAt'>>;
@@ -89,10 +101,9 @@ function hasProfile(review: ReaderReview): review is Profile {
         (side.mode === 'existing' || side.mode === 'temporary')
     ) &&
     review.visibility === undefined &&
-    (review.allowSyntheticNames === undefined ||
-      (review.allowSyntheticNames === true &&
-        review.protectedGrading === true &&
-        readers.every((side) => side.mode === 'existing'))) &&
+    validReaderPolicy(review) &&
+    ((!review.allowSyntheticNames && !review.restrictedSandbox) ||
+      (review.protectedGrading === true && readers.every((side) => side.mode === 'existing'))) &&
     readers[0].catalog !== readers[1].catalog
   );
 }
@@ -101,7 +112,8 @@ function matchesSeal(review: Profile, study: StudySpecRevision) {
   return Boolean(
     study.study_lock_digest &&
       review.protectedGrading === (protectedQuestions(study.claims_matrix) ? true : undefined) &&
-      (!review.allowSyntheticNames || study.claims_matrix?.measurement_mode === 'pilot') &&
+      (!(review.allowSyntheticNames || review.restrictedSandbox) ||
+        study.claims_matrix?.measurement_mode === 'pilot') &&
       study.claims_matrix?.suite_name === review.suite &&
       canonicalJsonStringify(study.arms_plan) === canonicalJsonStringify(review.plan)
   );
@@ -159,15 +171,16 @@ function RegistrationRequest({ review }: { review: ReaderReview }) {
   );
 }
 
-function validVisibility(allowed: ReaderReview['allowSyntheticNames'], visibility: ReaderReview['visibility']) {
-  return allowed === true
-    ? visibility === 'hidden' || visibility === 'names_only'
-    : allowed === undefined && visibility === undefined;
-}
-
-function VisibilityEvidence({ visibility }: { visibility: ReaderReview['visibility'] }) {
-  if (!validVisibility(true, visibility))
+function VisibilityEvidence({ visibility, restricted }: { visibility: ReaderReview['visibility']; restricted?: true }) {
+  if (!visibility || (restricted ? visibility !== 'hidden' : visibility !== 'hidden' && visibility !== 'names_only'))
     return <p role="alert">Visibility evidence is incomplete. Review reader access before continuing.</p>;
+  if (restricted)
+    return (
+      <p>
+        Verified inside the trial Sandboxes · Restricted names stayed hidden and direct catalog API access was denied.
+        This checks access only. Review answer scores separately.
+      </p>
+    );
   return (
     <p>
       Verified ·{' '}
@@ -246,6 +259,7 @@ function Scope({ profile }: { profile: Profile }) {
         </ul>
       </div>
       {profile.allowSyntheticNames && <SyntheticNamesNotice />}
+      {profile.restrictedSandbox && profile.state === 'available' && <p>{RESTRICTED_SANDBOX_NOTICE}</p>}
       <p>
         Each reader uses dedicated, short-lived credentials. Cleanup revokes these credentials and removes only the
         grants Studio added. Existing readers and preexisting grants are preserved.
@@ -356,6 +370,7 @@ export type ReaderVerificationResult = {
   reason?: string;
   loading: boolean;
   allowSyntheticNames?: true;
+  restrictedSandbox?: true;
   visibility?: ReaderReview['visibility'];
   matchesSummary: (card: ActionConfirmCardData) => boolean;
   verify: () => Promise<boolean>;
@@ -381,6 +396,7 @@ function useReaderVerification(study: StudySpecRevision, checking: boolean, run?
   function problem(review: ReaderReview | null, at?: number) {
     if (!review || review.studyId !== study.study_id || review.revision !== study.revision_num)
       return 'Could not verify reader access for this study. Refresh before measuring.';
+    if (metastoreBlocked(review)) return readerHoldMessage(review, protectedQuestions(study.claims_matrix));
     const check = review.preflight;
     if (
       review.state !== 'approved' ||
@@ -406,7 +422,7 @@ function useReaderVerification(study: StudySpecRevision, checking: boolean, run?
     if (checking && check.state === 'blocked' && check.issue !== 'cleanup') return undefined;
     if (check.state !== 'released' || check.issue !== undefined || check.side !== undefined)
       return readerCheckMessage(check) + ' Measurement is on hold.';
-    if (!validVisibility(review.allowSyntheticNames, check.visibility))
+    if (!validReaderVisibility(review, check.visibility))
       return 'The visibility evidence does not match the approved reader policy. Measurement is on hold.';
     return undefined;
   }
@@ -415,13 +431,30 @@ function useReaderVerification(study: StudySpecRevision, checking: boolean, run?
     reason,
     loading,
     allowSyntheticNames: reason ? undefined : data?.allowSyntheticNames,
+    restrictedSandbox: reason ? undefined : data?.restrictedSandbox,
     visibility: !reason && run && data?.allowSyntheticNames ? data.preflight?.visibility : undefined,
     matchesSummary(card) {
       const fields = typeof card.params_summary === 'string' ? card.params_summary.split(' ') : [];
+      if (
+        fields.some(
+          (field) => /^restricted[_-]?sandbox(?:=|$)/i.test(field) && !field.startsWith('restricted_sandbox=')
+        )
+      )
+        return false;
       function matches(key: string, value?: string) {
         const pins = fields.filter((field) => field === key || field.startsWith(key + '='));
         return value === undefined ? !pins.length : pins.length === 1 && pins[0] === key + '=' + value;
       }
+      const notes = card.trial_only_model_notes ?? [];
+      if (!Array.isArray(notes) || !notes.every((note) => typeof note === 'string')) return false;
+      const noticeCount = notes.join(' ').split(RESTRICTED_SANDBOX_NOTICE).length - 1;
+      const restricted = !!url && data?.restrictedSandbox === true;
+      if (
+        !matches('restricted_sandbox', restricted ? 'true' : undefined) ||
+        noticeCount !== Number(restricted) ||
+        (restricted && notes.at(-1) !== RESTRICTED_SANDBOX_NOTICE)
+      )
+        return false;
       if (!url) return matches('synthetic_names');
       if (
         reason ||
@@ -448,6 +481,7 @@ function useReaderVerification(study: StudySpecRevision, checking: boolean, run?
           const next = (await response.json()) as ReaderReview;
           if (
             !problem(next, Date.now()) &&
+            next.restrictedSandbox === data?.restrictedSandbox &&
             next.allowSyntheticNames === data?.allowSyntheticNames &&
             next.preflight?.visibility === data?.preflight?.visibility
           )
@@ -551,7 +585,7 @@ function matchingMeasurement(launches: StudioLaunchRecord[], expectedRun?: strin
 }
 
 function ReaderPanel(props: Props) {
-  const { study, disabled, submittedRun, resume, onLock, onReviewCases, onSeal, onApproved } = props;
+  const { study, disabled, submittedRun, resume, onLock, onReviewCases, onSeal, onApproved, onLaunchHold } = props;
   const { opened, visible } = useStudioVisibility();
   const url = `/api/cc/studies/${encodeURIComponent(study.study_id)}/reader-access`;
   const { data, loading, denied, reload } = useReviewRead<ReaderReview>(opened ? url : null, 30_000);
@@ -568,8 +602,17 @@ function ReaderPanel(props: Props) {
   const snapshot = posted ?? data;
   const stale = snapshot && (snapshot.studyId !== study.study_id || snapshot.revision !== study.revision_num);
   const review = stale ? null : snapshot;
-  const profile = review && hasProfile(review) ? review : null;
   const protectedStudy = protectedQuestions(study.claims_matrix);
+  const blocked = metastoreBlocked(review);
+  const profile = review && hasProfile(review) ? review : null;
+  const invalidScope =
+    review &&
+    (!validReaderPolicy(review) ||
+      (review.restrictedSandbox &&
+        (!protectedStudy || (['approved', 'available'].includes(review.state) && !profile))));
+  useLayoutEffect(() => {
+    if (review) onLaunchHold?.(blocked || !!invalidScope);
+  }, [review, blocked, invalidScope, onLaunchHold]);
   const check = protectedStudy ? review?.preflight : undefined;
   const sealed = study.status === 'study_locked';
   const deadline =
@@ -586,7 +629,7 @@ function ReaderPanel(props: Props) {
   }
   // A queued run can end before the controller writes anything. Check the
   // same run after each approved snapshot, using one bounded timer for both.
-  const approved = state === 'approved' && !review?.issue;
+  const approved = state === 'approved' && !review?.issue && !blocked;
   const [observed, setObserved] = useState<Measurement>();
   const ended = approved && observed && observed.status !== 'running' ? observed.status : undefined;
   const checkHistory =
@@ -626,7 +669,8 @@ function ReaderPanel(props: Props) {
       (check?.state === 'released' &&
         !check.issue &&
         !check.side &&
-        validVisibility(review?.allowSyntheticNames, check.visibility)));
+        review &&
+        validReaderVisibility(review, check.visibility)));
   // Pin the first verified run on resume. A refresh can discover cleanup
   // after it ends, but cannot revive the old submission.
   if (run && run.status !== observed?.status) setObserved(run);
@@ -676,6 +720,8 @@ function ReaderPanel(props: Props) {
 
   const problem =
     failure ||
+    (blocked && readerHoldMessage(review, protectedStudy)) ||
+    (invalidScope && STALE) ||
     (stale
       ? STALE
       : denied
@@ -717,6 +763,7 @@ function ReaderPanel(props: Props) {
           approve: true,
           ...(available.protectedGrading && { protectedGrading: true, verifyBeforeLaunch: true }),
           ...(available.allowSyntheticNames && { allowSyntheticNames: true }),
+          ...(available.restrictedSandbox && { restrictedSandbox: true }),
         }),
         signal: controller.signal,
       });
@@ -729,8 +776,18 @@ function ReaderPanel(props: Props) {
       if (
         next.studyId !== study.study_id ||
         next.revision !== study.revision_num ||
-        next.allowSyntheticNames !== available.allowSyntheticNames ||
         (next.pair !== undefined && next.pair !== available.pair)
+      ) {
+        setFailure(STALE);
+        return;
+      }
+      if (metastoreBlocked(next)) {
+        setPosted(next);
+        return;
+      }
+      if (
+        next.allowSyntheticNames !== available.allowSyntheticNames ||
+        next.restrictedSandbox !== available.restrictedSandbox
       ) {
         setFailure(STALE);
         return;
@@ -787,15 +844,20 @@ function ReaderPanel(props: Props) {
                         ? 'Temporary access approved for verification and one measurement. Confirm each launch separately.'
                         : status[state]}
               </p>
-              {review?.issue && <p>{readerDiagnosis[review.issue]}</p>}
+              {review?.issue && (
+                <p className={review.issue === 'sandbox_scope' ? scopeWarning : undefined}>
+                  {readerDiagnosis[review.issue]}
+                </p>
+              )}
               {state === 'released' &&
                 !review?.issue &&
-                (review?.allowSyntheticNames !== undefined || review?.visibility !== undefined) && (
+                (review?.allowSyntheticNames || review?.restrictedSandbox || review?.visibility !== undefined) && (
                   <VisibilityEvidence
+                    restricted={review.restrictedSandbox}
                     visibility={
                       protectedStudy &&
                       study.claims_matrix?.measurement_mode === 'pilot' &&
-                      review.allowSyntheticNames === true
+                      (review.allowSyntheticNames || review.restrictedSandbox)
                         ? review.visibility
                         : undefined
                     }
@@ -806,14 +868,21 @@ function ReaderPanel(props: Props) {
                 <div
                   role={check.issue || check.state === 'blocked' || check.state === 'attention' ? 'alert' : 'status'}
                 >
-                  <p>{readerCheckMessage(check)}</p>
+                  <p className={check.issue === 'sandbox_scope' ? scopeWarning : undefined}>
+                    {readerCheckMessage(check)}
+                  </p>
                   {matchingCheck &&
                     check.state === 'released' &&
                     !check.issue &&
                     !check.side &&
-                    (review?.allowSyntheticNames !== undefined || check.visibility !== undefined) && (
+                    (review?.allowSyntheticNames || review?.restrictedSandbox || check.visibility !== undefined) && (
                       <VisibilityEvidence
-                        visibility={approved && review?.allowSyntheticNames === true ? check.visibility : undefined}
+                        restricted={review?.restrictedSandbox}
+                        visibility={
+                          approved && (review?.allowSyntheticNames || review?.restrictedSandbox)
+                            ? check.visibility
+                            : undefined
+                        }
                       />
                     )}
                   {matchingCheck &&
@@ -880,13 +949,22 @@ function ReaderPanel(props: Props) {
                   </p>
                 )}
                 <p>{readerModelPolicyNotice(review.modelPolicy)}</p>
+                {protectedStudy && review.protectedGrading && (
+                  <>
+                    <p>
+                      New protected studies use two existing readers and restricted Sandboxes by default. Prepare the
+                      private request in the terminal. Registration alone cannot verify isolation.
+                    </p>
+                    <p>{RESTRICTED_SANDBOX_NOTICE}</p>
+                  </>
+                )}
                 <p>
                   Use <code>/readers</code> in terminal Studio to inspect the two existing reader identities and prepare
                   a private proposal for operator review. Or run this command, replacing <code>PROFILE</code> with your
                   Databricks profile.
                 </p>
                 <code className="block select-all rounded bg-muted p-2">{readerRequestCommand(study.study_id)}</code>
-                <RegistrationRequest review={review} />
+                {!protectedStudy && <RegistrationRequest review={review} />}
                 <p>
                   Preparing a request grants no access. After registration and plan sealing, approve temporary access
                   and confirm launch separately. The runner must verify each reader can read its own side and cannot

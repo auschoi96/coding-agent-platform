@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 
 from .errors import CliError, safe_text
+from .reader_plan import METASTORE_BLOCK, PREPARE_RESTRICTED, RESTRICTED_SANDBOX_NOTICE
 from .review import checked_study, render_decision, review, study_id, text_field
 from .studio_design import checked_outcome, outcome_lines, same
 
@@ -51,12 +52,12 @@ def register(subparsers):
             action.add_argument(
                 "--prepare-readers",
                 action="store_true",
-                help="Check existing readers and prepare a private registration request",
+                help="Check existing readers and prepare a private request. Protected questions use restricted Sandboxes by default",
             )
             p.add_argument(
                 "--allow-synthetic-names",
                 action="store_true",
-                help="With --prepare-readers only, attest synthetic data and allow equivalent visibility of known names only",
+                help="Legacy synthetic option with --prepare-readers only. Requires narrow ownership and explicit attestation",
             )
             action.add_argument(
                 "--register-readers",
@@ -263,6 +264,16 @@ def reuse(args, client):
             raise CliError(
                 "Could not confirm a fresh reader setup. Check the copied study before continuing."
             )
+        if protected_study(src):
+            # Reuse drops old proofs, never questions or their scoring bindings.
+            source = src["claims_matrix"]
+            copied = copy.get("claims_matrix") or {}
+            original = [{k: v for k, v in row.items() if k != "proof_status"} for row in source["rows"]]
+            if (copied.get("measurement_mode") is not None or copied.get("suite_name") != source.get("suite_name")
+                    or not same(copied.get("rows"), original)):
+                raise CliError("Could not confirm the original protected questions in the new draft. Review the copy.")
+            return {**receipt, "next": f"Review the copied questions and prepare a fresh restricted Sandbox request "
+                                     f"with eval access {dest} --prepare-readers."}
         return {**receipt, "next": f"Review the copied design and prepare fresh readers with studio resume {dest}."}
     return {**receipt, "next": "Review the copied design with eval design " + dest}
 
@@ -373,8 +384,16 @@ SYNTHETIC_SCOPE = (
     "equivalent visibility. Neither may see data or definitions from the other side, or the answer key."
 )
 SYNTHETIC_ATTESTATION = "for synthetic data with equivalent known names only"
-NAME_POLICY_FIELDS = frozenset({"allowSyntheticNames", "allow_synthetic_names", "synthetic_names"})
+_PROFILE_MODES = {"allow_synthetic_names": "allowSyntheticNames", "restricted_sandbox": "restrictedSandbox"}
+READER_POLICY_FIELDS = frozenset({
+    *_PROFILE_MODES, *_PROFILE_MODES.values(), "synthetic_names", "restricted-sandbox", "allow-synthetic-names",
+    "broadMetastoreOwner", "broad_metastore_owner",
+})
+READER_NOTICES = {"allowSyntheticNames": SYNTHETIC_SCOPE, "restrictedSandbox": RESTRICTED_SANDBOX_NOTICE}
 _READER_ISSUES = {
+    "metastore": METASTORE_BLOCK,
+    "sandbox_scope": "Studio could not verify the restricted Sandbox scope. Check Sandbox support for restricted "
+                     "SQL and AI Gateway access and confirm that direct catalog API access is denied.",
     "reader": "Check that both dedicated readers are active and assigned to this workspace.",
     "membership": "Model group membership was not verified. Allow time for account and workspace changes "
                   "to reach the SQL engine. Check the controller’s group manager role.",
@@ -411,8 +430,40 @@ def protected_study(study):
     return any("protected_answer" in r for r in (study.get("claims_matrix") or {}).get("rows", ()))
 
 
-def require_synthetic_study(study):
-    """Studio validates the protected question schema. The owner must attest the data source."""
+def paired_study(study):
+    # A fresh or reused comparison has no pinned pair until the owner seals it.
+    execution = (study.get("purpose_brief") or {}).get("execution") or {}
+    arms = (study.get("arms_plan") or {}).get("arms") or []
+    return execution.get("kind") == "data" or any(a.get("reader_pair") for a in arms)
+
+
+def metastore_blocked(access):
+    check = access.get("preflight") or {}
+    if access.get("state") in _CHECK_STATES:
+        return access["state"] == "blocked" and access.get("issue") == "metastore"
+    if isinstance(check, dict) and check:
+        if check.get("state") not in ("blocked", "released") or check.get("issue") == "cleanup":
+            return False
+        if check.get("issue") == "metastore":
+            return True
+    return (access.get("broadMetastoreOwner") is True and access.get("restrictedSandbox") is not True
+            and access.get("issue") != "cleanup" and
+            (access.get("state") != "missing" or access.get("protectedGrading") is not True))
+
+
+LEGACY_METASTORE_BLOCK = (
+    "The existing reader profile cannot isolate metadata under broad metastore ownership. "
+    "New service principals inherit the same authority. Reuse the study with eval reuse STUDY_ID --as NEW_ID. "
+    "For fresh registration, run eval access NEW_ID --prepare-readers and review the restricted Sandbox scope."
+)
+
+
+def metastore_message(study):
+    return LEGACY_METASTORE_BLOCK if protected_study(study) else METASTORE_BLOCK
+
+
+def require_protected_study(study):
+    """Studio validates the question schema. Both special profiles require the protected pilot."""
     execution = (study.get("purpose_brief") or {}).get("execution") or {}
     matrix = study.get("claims_matrix") or {}
     rows = matrix.get("rows") if isinstance(matrix.get("rows"), list) else []
@@ -429,22 +480,37 @@ def require_synthetic_study(study):
         or matrix.get("measurement_mode") != (None if draft else "pilot")
         or (not draft and not re.fullmatch("[0-9a-f]{64}", study.get("study_lock_digest") or ""))
     ):
-        raise CliError("Equivalent name visibility requires a synthetic data pilot with protected questions.")
+        raise CliError("This reader policy requires a data pilot with protected questions.")
 
 
-def _synthetic_review(data, study):
-    if "allow_synthetic_names" in data or "synthetic_names" in data:
-        raise CliError("Check the registered name visibility policy.")
-    if "allowSyntheticNames" not in data:
-        return False
-    require_synthetic_study(study)
-    if data["allowSyntheticNames"] is not True:
-        raise CliError("Check the registered name visibility policy.")
+def reader_mode(data, *, private=False):
+    """Return just the selected public policy field. Never infer it from ownership."""
+    keys = READER_POLICY_FIELDS.intersection(data)
+    if not private and data.get("broadMetastoreOwner") is True:
+        keys = keys - {"broadMetastoreOwner"}
+    if not keys:
+        return None
+    key = next(iter(keys))
+    if len(keys) != 1 or key not in (_PROFILE_MODES if private else READER_NOTICES) or data[key] is not True:
+        raise CliError("Check the reader policy. Supply only one supported option, with its exact name and value.")
+    return _PROFILE_MODES[key] if private else key
+
+
+def _review_mode(data, study):
+    mode = reader_mode(data)
+    plan = data.get("plan")
+    if isinstance(plan, dict) and any(READER_POLICY_FIELDS.intersection(part)
+                                      for part in (plan, *(plan.get("arms") or [])) if isinstance(part, dict)):
+        raise CliError("The reader policy must be bound by the registered pair digest.")
+    if not mode:
+        return None
+    require_protected_study(study)
+    if data.get("state") == "missing" and not data.get("preflight"):
+        raise CliError("A missing registration cannot establish the reader policy.")
     # A controller status can outlive the registered profile. Only a full
     # review of both existing readers can authorize a decision.
     if data["state"] in ("available", "approved"):
         readers = data.get("readers")
-        plan = data.get("plan")
         arms = plan.get("arms") if isinstance(plan, dict) else None
         if (
             data.get("protectedGrading") is not True
@@ -456,7 +522,7 @@ def _synthetic_review(data, study):
             or (study.get("study_lock_digest") and not same(plan, study.get("arms_plan")))
         ):
             raise CliError("Verify the protected question study and its two existing readers before continuing.")
-    return True
+    return mode
 
 
 def reader_status(data, study):
@@ -466,9 +532,14 @@ def reader_status(data, study):
     ):
         raise CliError("Could not verify reader status. Review access before continuing.")
     result = {"state": data["state"]}
-    synthetic = _synthetic_review(data, study)
-    if synthetic:
-        result["allowSyntheticNames"] = True
+    mode = _review_mode(data, study)
+    if data.get("broadMetastoreOwner") is True:
+        result["broadMetastoreOwner"] = True
+        if data["state"] == "missing" and data.get("protectedGrading") is True:
+            require_protected_study(study)
+            result["protectedGrading"] = True
+    if mode:
+        result[mode] = True
         if "seconds" in data:
             if type(data["seconds"]) is not int or not 0 <= data["seconds"] <= 14400:
                 raise CliError("Could not verify reader preparation time.")
@@ -499,10 +570,11 @@ def reader_status(data, study):
         result["preflight"] = dict(check)
     for row in (data, result.get("preflight", {})):
         if "visibility" in row and (
-            not synthetic or row["state"] not in _CHECK_STATES or row["visibility"] not in ("hidden", "names_only")
+            not mode or row["state"] not in _CHECK_STATES or row["visibility"] not in ("hidden", "names_only")
+            or mode == "restrictedSandbox" and row["visibility"] != "hidden"
         ):
             raise CliError("Could not verify reader visibility. Check reader access before continuing.")
-        if synthetic and row.get("state") == "released" and (
+        if mode and row.get("state") == "released" and (
             "visibility" not in row or "issue" in row or "side" in row
         ):
             raise CliError("Could not verify the released reader check and its visibility result.")
@@ -511,6 +583,15 @@ def reader_status(data, study):
     if any("issue" in row and (not isinstance(row["issue"], str) or row["issue"] not in _READER_ISSUES)
            for row in (result, result.get("preflight", {}))):
         raise CliError("Could not verify the reader diagnosis. Review access before continuing.")
+    # A measurement's own progress and cleanup take precedence over a
+    # previous check, even if its terminal diagnosis is still present.
+    if result["state"] in _CHECK_STATES and result.get("preflight", {}).get("issue") == "metastore":
+        del result["preflight"]
+    if metastore_blocked(data):
+        if data.get("broadMetastoreOwner") is True and mode != "restrictedSandbox":
+            result.update(state="blocked", issue="metastore")
+        if protected_study(study):
+            result["protectedGrading"] = True
     return result
 
 
@@ -541,16 +622,23 @@ def current_reader_status(client, data, study):
 
     try:
         launches = _history(client, path_for(study["study_id"]), study)
-        if "preflight" in matched_reader_evidence(checked, launches):
-            return checked
+        matched = matched_reader_evidence(checked, launches)
+        if "preflight" in matched or matched.get("issue") == "metastore":
+            return matched
     except (CliError, KeyError, TypeError, ValueError, AttributeError):
         pass
     return {"state":"unavailable"}
 
 
 def reader_message(access):
+    if metastore_blocked(access):
+        return LEGACY_METASTORE_BLOCK if access.get("protectedGrading") else METASTORE_BLOCK
     check = access.get("preflight") or {}
     parts = []
+    if access.get("restrictedSandbox"):
+        parts.append(RESTRICTED_SANDBOX_NOTICE)
+    elif access.get("state") == "missing" and access.get("broadMetastoreOwner"):
+        parts.append(PREPARE_RESTRICTED)
     if access.get("allowSyntheticNames"):
         parts.append("The owner attested to synthetic data. Only equivalent visibility of known names is allowed. "
                      "Data and definitions from the other side and the answer key remain restricted.")
@@ -567,6 +655,8 @@ def reader_message(access):
             outcome = ("restricted names stayed hidden" if row["visibility"] == "hidden"
                        else "both readers had equivalent visibility of known names only")
             parts.append(f"{phase} verified that {outcome}.")
+            if access.get("restrictedSandbox"):
+                parts.append("Access verification and cleanup do not measure answer quality.")
         if row.get("issue"):
             parts.append(_READER_ISSUES[row["issue"]])
     return " ".join(parts)
@@ -576,7 +666,8 @@ def reader_check_released(access, run):
     check = access.get("preflight") or {}
     return (access["state"] == "approved" and not access.get("issue") and check.get("state") == "released"
             and not check.get("issue") and not check.get("side") and check.get("run") == run
-            and (not access.get("allowSyntheticNames") or check.get("visibility") in ("hidden", "names_only")))
+            and (not access.get("allowSyntheticNames") or check.get("visibility") in ("hidden", "names_only"))
+            and (not access.get("restrictedSandbox") or check.get("visibility") == "hidden"))
 
 
 def can_retry_reader_check(access, known):
@@ -585,7 +676,7 @@ def can_retry_reader_check(access, known):
         access["state"] == "approved" and not access.get("issue")
         and known.get("status") == "failed" and "run" in check and check["run"] == known.get("runId")
         and (reader_check_released(access, known["runId"])
-             or check["state"] == "blocked" and check.get("issue") != "cleanup")
+             or check["state"] == "blocked" and check.get("issue") not in ("cleanup", "metastore"))
     )
 
 
@@ -599,23 +690,28 @@ def _readers(client, study):
     ):
         raise CliError("The reader review is stale. Check the registered readers.")
     owner = study.get("owner_user")
-    if "allowSyntheticNames" in access and (
+    if reader_mode(access) and (
         not isinstance(owner, str) or owner.lower() != client.user.lower()
         or (study.get("study_lock_digest") and study.get("study_locked_by") != owner)
     ):
-        raise CliError("Verify the signed-in owner of this synthetic study.")
+        raise CliError("Verify the signed-in owner of this protected study.")
     return access
 
 
 def access(args, client):
     if getattr(args, "allow_synthetic_names", False) and (
-        not getattr(args, "prepare_readers", False) or args.approve
+        not getattr(args, "prepare_readers", False) or getattr(args, "approve", False)
         or getattr(args, "connect_group", False) or getattr(args, "register_readers", None) is not None
     ):
         raise CliError("Use --allow-synthetic-names only with --prepare-readers.", code=2)
     root = path_for(args.study_id)
     study = checked_study(client.get(root), args.study_id)
     data = _readers(client, study)
+    if metastore_blocked(data) and (
+        getattr(args, "approve", False) or getattr(args, "connect_group", False) or getattr(args, "prepare_readers", False)
+        or getattr(args, "register_readers", None) is not None
+    ):
+        raise CliError(metastore_message(study))
     if getattr(args, "connect_group", False):
         from .reader_group import connect
 
@@ -629,12 +725,13 @@ def access(args, client):
 
         return prepare_readers(args, client, study, data)
     status = current_reader_status(client, data, study)
-    synthetic = status.get("allowSyntheticNames") is True
+    mode = reader_mode(status)
     if not args.approve:
-        message = reader_message(status)
-        if status["state"] != data["state"]:
+        message = metastore_message(study) if metastore_blocked(status) else reader_message(status)
+        if status["state"] != data["state"] and not metastore_blocked(status):
             raise CliError("Could not match reader access to this study and its latest run. Review eval status before continuing.")
-        public = {"studyId": args.study_id, "revision": data["revision"], **status} if synthetic else data
+        public = ({"studyId": args.study_id, "revision": data["revision"], **status}
+                  if mode or metastore_blocked(status) else data)
         return {**public, **({"diagnosis": message} if message else {})}
     if (
         study["status"] != "study_locked"
@@ -657,17 +754,17 @@ def access(args, client):
          " Only cap-eval receives temporary parent usage and SELECT on the one registered reference. "
          "Studio removes only added permissions and credentials after each use. Approval starts no work.")
         if grading else "Approve temporary access for one measurement. This does not launch it.",
-        {**data, "visibilityScope": SYNTHETIC_SCOPE} if synthetic else data,
+        {**data, "visibilityScope": READER_NOTICES[mode]} if mode else data,
         "approve access",
-        SYNTHETIC_ATTESTATION if synthetic else "",
+        SYNTHETIC_ATTESTATION if mode == "allowSyntheticNames" else "",
     )
     if pause:
         return pause
-    if synthetic:
+    if mode:
         current = checked_study(client.get(root), args.study_id, study["revision_num"])
         if not same(current, study) or not same(_readers(client, current), data):
-            raise CliError("The synthetic data review changed. Reopen the study and review access again.")
-    choice = {"allowSyntheticNames": True} if synthetic else {}
+            raise CliError("The reader review changed. Reopen the study and review access again.")
+    choice = {mode: True} if mode else {}
     result = client.post(
         root + "/reader-access",
         {"revision": study["revision_num"], "pair": data["pair"], "approve": True,
@@ -679,8 +776,8 @@ def access(args, client):
         or (grading and (result.get("studyId") != args.study_id or result.get("protectedGrading") is not True))
         or result.get("pair") != data["pair"]
         or result.get("revision") != study["revision_num"]
-        or _synthetic_review(result, study) != synthetic
-        or (synthetic and not same(result, {**data, "state": "approved"}))
+        or _review_mode(result, study) != mode
+        or (mode and not same(result, {**data, "state": "approved"}))
     ):
         raise CliError("Check the current reader review before trying again.")
     return {
@@ -705,10 +802,12 @@ def seal(args, client):
         )
     data = (study.get("purpose_brief") or {}).get("execution", {}).get("kind") == "data"
     plan = design_file(args.setup) if args.setup else study.get("arms_plan")
-    synthetic = False
+    mode = None
     if data:
         readers = _readers(client, study)
-        synthetic = _synthetic_review(readers, study)
+        if metastore_blocked(readers):
+            raise CliError(metastore_message(study))
+        mode = _review_mode(readers, study)
         if (
             readers.get("state") != "available"
             or not readers.get("plan")
@@ -770,7 +869,7 @@ def seal(args, client):
             "setup": plan,
             "provenCases": len(installed),
             "suiteDigest": digest,
-            **({"visibilityScope": SYNTHETIC_SCOPE} if synthetic else {}),
+            **({"visibilityScope": READER_NOTICES[mode]} if mode else {}),
             **({
                 "measurementMode": "pilot",
                 "plannedTrials": len(installed) * plan["attempts"] * (1 + len(plan["arms"])),
@@ -788,6 +887,8 @@ def seal(args, client):
     )
     if pause:
         return pause
+    if mode == "restrictedSandbox" and not same(_readers(client, study), readers):
+        raise CliError("The restricted reader profile changed. Review the registered pair before sealing.")
     result = client.post(
         root + "/lock-study",
         {
@@ -801,6 +902,11 @@ def seal(args, client):
         client, result, args.study_id, study["revision_num"] + 1, "study_locked"
     )
     sealed = result["study"].get("claims_matrix") or {}
+    if mode == "restrictedSandbox" and (
+        not same(result["study"].get("arms_plan"), plan)
+        or not same(sealed.get("rows"), study["claims_matrix"]["rows"])
+    ):
+        raise CliError("Could not confirm the restricted reader pair and questions in the sealed study.")
     if sealed.get("sealed_suite_digest") != digest or sealed.get("measurement_mode") != ("pilot" if pilot else None):
         raise CliError(
             "Could not confirm the locked benchmark version. Check the saved study before continuing."

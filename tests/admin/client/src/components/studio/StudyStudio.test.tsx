@@ -1451,7 +1451,7 @@ describe('StudyStudio interactive editing and navigation', () => {
     return study;
   }
 
-  it.each(['checking', 'cancelled'])('monitors a paired manual dispatch through %s', async (outcome) => {
+  it.each(['checking', 'cancelled', 'metastore'])('handles a paired manual review through %s', async (outcome) => {
     const study = savedDataComparison();
     const pair = 'd'.repeat(64);
     const plan = readerPlan(study, pair, 'openai/demo_kit.cap_gateway.coding_astra');
@@ -1505,6 +1505,15 @@ describe('StudyStudio interactive editing and navigation', () => {
       if (init?.method === 'POST') writes.push(path);
       if (path.endsWith('/reader-access')) {
         reads++;
+        if (outcome === 'metastore')
+          return Promise.resolve(
+            Response.json({
+              studyId: study.study_id,
+              revision: study.revision_num,
+              state: 'blocked',
+              issue: 'metastore',
+            })
+          );
         return Promise.resolve(Response.json(review));
       }
       if (path.endsWith('/launch-history')) {
@@ -1582,6 +1591,17 @@ describe('StudyStudio interactive editing and navigation', () => {
     const status = () => node('reader-access')?.textContent;
     try {
       await act(async () => {});
+      if (outcome === 'metastore') {
+        expect(status()).toContain('account users');
+        expect(node('prepare-step9-launch-btn')).toBeUndefined();
+        await clickBtn(node('studio-step-btn-8'));
+        expect(node('launch-known-answer-btn')).toBeUndefined();
+        expect(node('launch-calibration-btn')).toBeUndefined();
+        await clickBtn(node('studio-step-btn-10'));
+        expect(node('study-readout-confirmed-empty')).toBeDefined();
+        expect(writes).toEqual([]);
+        return;
+      }
       await clickBtn(node('studio-step-btn-10'));
       expect(status()).toContain('Launch requires separate confirmation');
       const before = reads;

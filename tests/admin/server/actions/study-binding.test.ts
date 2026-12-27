@@ -7,6 +7,7 @@ import type { ApiCall, AsUser, SqlRunner } from '@app/server/install-record';
 import type { AppActionsEnv, KitEnv } from '@app/server/kit';
 import { VolumeReadError } from '@app/server/volume-stream';
 import { readerApproval } from '@app/server/studio-readers';
+import { RESTRICTED_SANDBOX_NOTICE } from '@app/shared/studio-readers';
 import { protectedMatrix } from '../protected-reader-fixture';
 import { pilotJobParameter } from '@app/shared/study-calibration';
 import type { StudioLaunchHistory } from '@app/shared/studio-launch-history';
@@ -225,8 +226,10 @@ function createStudyHarness(
     readSuiteBytes?: ActionRoutesDeps['readSuiteBytes'];
     studyEvidence?: ActionRoutesDeps['studyEvidence'];
     readerAudit?: (digest: string) => string[][];
+    metastore?: () => Promise<unknown>;
     launches?: StudioLaunchHistory['launches'];
     knownAnswerSyntheticNames?: true;
+    knownAnswerRestrictedSandbox?: true;
     installed?: ReturnType<typeof installedSuite>;
     onStart?: () => void;
     dailySpend?: number[];
@@ -355,6 +358,8 @@ function createStudyHarness(
 
   const spApiCall: ApiCall = vi.fn(
     (method: string, apiPath: string, query?: Record<string, string>, body?: unknown) => {
+      if (method === 'GET' && apiPath === '/api/2.1/unity-catalog/metastore_summary')
+        return opts.metastore?.() ?? Promise.resolve({});
       if (method === 'GET' && opts.registry && apiPath.includes('/software-artifacts/'))
         return opts.registry(method, apiPath, query, body);
       if (method === 'GET' && apiPath.startsWith('/api/2.1/unity-catalog/model-services/')) {
@@ -407,6 +412,7 @@ function createStudyHarness(
           valueCardDigest: sealed.value_card_digest,
           studyLockDigest: sealed.study_lock_digest,
           knownAnswerSyntheticNames: opts.knownAnswerSyntheticNames,
+          knownAnswerRestrictedSandbox: opts.knownAnswerRestrictedSandbox,
           launches: opts.launches ?? [
             {
               kind: 'known_answer',
@@ -431,6 +437,7 @@ function createStudyHarness(
     readSuiteBytes: opts.readSuiteBytes,
     spApiCall,
     oboApiCall: (method, path, query, body) => {
+      if (path.includes('metastore_summary')) throw new Error('No user-scoped metastore access');
       if (path.includes('/software-artifacts/')) throw new Error('Registry metadata is unavailable OBO');
       if (
         method === 'GET' &&
@@ -1376,7 +1383,8 @@ describe('Once-only Studio launches', () => {
       }
       sealed.study_lock_digest = computeStudyLockDigest(sealed);
       const allowSyntheticNames = profileChanges.allow_synthetic_names === true ? (true as const) : undefined;
-      const approval = readerApproval(TEST_ENV, sealed, pair, allowSyntheticNames);
+      const restrictedSandbox = profileChanges.restricted_sandbox === true ? (true as const) : undefined;
+      const approval = readerApproval(TEST_ENV, sealed, pair, allowSyntheticNames, restrictedSandbox);
       const profilePath = root + '/profiles/' + sealed.study_id + '.json';
       const statusPath = root + '/status/' + sealed.study_lock_digest + '-' + pair + '.json';
       const files = new Map([
@@ -1394,13 +1402,19 @@ describe('Once-only Studio launches', () => {
       const installed = installedSuite(sealed.claims_matrix.rows.map((r) => 'tasks/custom/' + r.task_slug));
       const launches: StudioLaunchHistory['launches'] = [];
       const approved = [[APPROVER]];
-      const broker = (knownAnswerSyntheticNames = allowSyntheticNames) =>
+      const metastore = vi.fn<() => Promise<unknown>>().mockResolvedValue({});
+      const broker = (
+        knownAnswerSyntheticNames = allowSyntheticNames,
+        knownAnswerRestrictedSandbox = restrictedSandbox
+      ) =>
         createStudyHarness({
           getStudy: () => sealed,
+          metastore,
           installed,
           ...(grading && {
             launches,
             knownAnswerSyntheticNames,
+            knownAnswerRestrictedSandbox,
             readerAudit: (digest: string) =>
               digest === createHash('sha256').update(approval.body).digest('hex') ? approved : [],
           }),
@@ -1446,6 +1460,7 @@ describe('Once-only Studio launches', () => {
       return {
         ...store,
         launches,
+        metastore,
         approved,
         broker,
         requests,
@@ -1464,11 +1479,11 @@ describe('Once-only Studio launches', () => {
     type ReaderFixture = ReturnType<typeof readerStudy>;
     type ReaderHarness = ReturnType<typeof createStudyHarness>;
 
-    function protectedStudy(synthetic = false, harness: 'codex' | 'claude-code' = 'codex') {
+    function protectedStudy(synthetic: boolean | 'restricted' = false, harness: 'codex' | 'claude-code' = 'codex') {
       const f = readerStudy(harness, {
         grading: { table_id: applicationId },
         ...(synthetic && {
-          allow_synthetic_names: true,
+          ...(synthetic === 'restricted' ? { restricted_sandbox: true } : { allow_synthetic_names: true }),
           readers: [
             { label: 'Current', application_id: applicationId, tables: ['original.sales.orders'], domain: 'tools' },
             {
@@ -1493,13 +1508,102 @@ describe('Once-only Studio launches', () => {
               run: '532',
               state: 'released',
               seconds: 12,
-              ...(synthetic && { allowSyntheticNames: true, visibility: 'names_only' }),
+              ...(synthetic === 'restricted'
+                ? { restrictedSandbox: true, visibility: 'hidden' }
+                : synthetic && { allowSyntheticNames: true, visibility: 'names_only' }),
               ...change,
             })
           )
         );
       return { ...f, path, status };
     }
+
+    it.each(['codex', 'claude-code'] as const)(
+      'signs the restricted Sandbox disclosure for both %s launches and verifies scope at confirmation',
+      async (harness) => {
+        const f = protectedStudy('restricted', harness);
+        f.metastore.mockResolvedValue({ owner: harness === 'codex' ? 'account users' : 'narrow group' });
+        const h = f.broker();
+        const sign = vi.spyOn(h.confirmStore, 'sign');
+        const submit = (confirm_token: unknown) =>
+          h.callRoute(confirm, { confirm_token, acknowledge_unknown_cost: true });
+        for (const phase of ['check', 'measurement'] as const) {
+          const request = f.requests[phase];
+          const prepareReview = () => h.callRoute(prepare, request);
+          if (phase === 'measurement') {
+            f.launches.push({
+              kind: 'known_answer',
+              runId: '532',
+              status: 'succeeded',
+              grader: {
+                state: 'eligible',
+                tested: 14,
+                references: 7,
+                falsePasses: 0,
+                upper: 0.232,
+                suiteDigest: CAL_SUITE_DIGEST,
+              },
+            });
+            for (const change of [
+              { restrictedSandbox: undefined, visibility: undefined },
+              { restrictedSandbox: false },
+              { allowSyntheticNames: true },
+              { visibility: undefined },
+              { visibility: 'names_only' },
+              { state: 'blocked', issue: 'sandbox_scope' },
+              { issue: 'definition' },
+              { run: '533' },
+            ]) {
+              f.status(change);
+              expect((await prepareReview()).status).toBe(409);
+            }
+            f.status();
+            expect((await f.broker(true).callRoute(prepare, request)).status).toBe(409);
+          }
+          for (const key of ['restrictedSandbox', 'restricted_sandbox', 'broadMetastoreOwner']) {
+            expect(
+              (await h.callRoute(prepare, { ...request, params: { ...request.params, [key]: true } })).status
+            ).toBe(400);
+          }
+          const prepared = await prepareReview();
+          expect(prepared.status).toBe(200);
+          const card = prepared.body.card as { trial_only_model_notes: string[] };
+          expect(card.trial_only_model_notes.slice(-1)).toEqual([RESTRICTED_SANDBOX_NOTICE]);
+          expect(JSON.stringify(card).split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(2);
+          const [payload] = sign.mock.calls[sign.mock.calls.length - 1];
+          const marker = ' restricted_sandbox=true';
+          expect(payload.params_summary.split(marker)).toHaveLength(2);
+          expect(payload.params_summary).not.toContain('synthetic_names=');
+          for (const replacement of ['', marker + marker, ' synthetic_names=true', marker + ' synthetic_names=true']) {
+            const altered = h.confirmStore.sign({
+              ...payload,
+              params_summary: payload.params_summary.replace(marker, replacement),
+            });
+            expect((await submit(altered.confirmToken)).status).toBe(409);
+          }
+          if (phase === 'measurement') {
+            f.status({ visibility: 'names_only' });
+            expect((await submit(prepared.body.confirm_token)).status).toBe(409);
+            f.status();
+          } else {
+            const old = readerApproval(TEST_ENV, f.sealed, f.pair);
+            f.files.set(old.path, old.body);
+            f.files.delete(f.approval.path);
+            expect((await prepareReview()).status).toBe(409);
+            expect((await submit(prepared.body.confirm_token)).status).toBe(409);
+            f.files.set(f.approval.path, f.approval.body);
+          }
+          const token = (await prepareReview()).body.confirm_token;
+          expect((await submit(token)).status).toBe(200);
+          expect((await submit(token)).status).toBe(409);
+        }
+        expect(h.runNowCalls).toHaveLength(2);
+        expect(f.saved.size).toBe(2);
+        expect(JSON.stringify(h.runNowCalls)).not.toMatch(/restricted|visibility|synthetic|metastore/i);
+        expect(h.auditInserts.map((i) => i.status)).toEqual(['started', 'succeeded', 'started', 'succeeded']);
+        for (const row of h.auditInserts) expect(row.params_summary).toContain('restricted_sandbox=true');
+      }
+    );
 
     it.each(['codex', 'claude-code'] as const)(
       'binds both %s launches to the explicit synthetic names decision',
@@ -1593,6 +1697,22 @@ describe('Once-only Studio launches', () => {
       f.launches.push({ kind: 'known_answer', runId: '532', status: 'failed' });
       f.status({ state: 'blocked', issue: 'definition' });
       expect((await h.callRoute(prepare, f.requests.check)).status).toBe(409);
+      expect(h.runNowCalls).toHaveLength(0);
+    });
+
+    it('requires a diagnosed, cleaned failure or release before a restricted retry', async () => {
+      const f = protectedStudy('restricted');
+      const h = f.broker();
+      f.launches.push({ kind: 'known_answer', runId: '532', status: 'failed' });
+      const retry = () => h.callRoute(prepare, f.requests.check);
+      f.status({ state: 'blocked', visibility: undefined });
+      expect((await retry()).status).toBe(409);
+      f.status({ state: 'blocked', issue: 'sandbox_scope', visibility: undefined });
+      const review = await retry();
+      expect(review.status).toBe(200);
+      expect(review.body.card.params_summary).toContain('restricted_sandbox=true');
+      f.status({ state: 'cleaning', visibility: undefined });
+      expect((await h.callRoute(confirm, { confirm_token: review.body.confirm_token })).status).toBe(409);
       expect(h.runNowCalls).toHaveLength(0);
     });
 
@@ -1715,9 +1835,39 @@ describe('Once-only Studio launches', () => {
       expect(h.oboRunSql).not.toHaveBeenCalledWith(expect.stringMatching(/COALESCE\(SUM\(/i), expect.anything());
       expect(h.auditInserts).toHaveLength(0);
       expect(f.putStudioClaim).not.toHaveBeenCalled();
-      expect(h.spApiCall).not.toHaveBeenCalled();
+      for (const call of vi.mocked(h.spApiCall).mock.calls)
+        expect(call).toEqual(['GET', '/api/2.1/unity-catalog/metastore_summary']);
       expect(h.runNowCalls).toHaveLength(0);
     }
+
+    it.each(['check', 'calibration', 'measurement', 'synthetic'] as const)(
+      'blocks a sealed %s on a confirmed metastore finding at prepare and confirm',
+      async (phase) => {
+        const f = phase === 'synthetic' ? protectedStudy(true) : readerStudy();
+        const h = f.broker();
+        const request = f.requests[phase === 'synthetic' ? 'check' : phase];
+        f.metastore.mockRejectedValueOnce(new Error('private failure'));
+        const ready = await h.callRoute(prepare, request);
+        expect(ready.status).toBe(200);
+        expect(JSON.stringify(ready.body)).not.toContain('private failure');
+        vi.mocked(h.oboRunSql).mockClear();
+        vi.mocked(h.spApiCall).mockClear();
+        f.metastore.mockResolvedValue({ owner: ' account USERS ', id: 'private identifier' });
+        const blocked = await h.callRoute(prepare, request);
+        const drift = await h.callRoute(confirm, {
+          confirm_token: ready.body.confirm_token,
+          acknowledge_unknown_cost: true,
+        });
+        for (const result of [blocked, drift]) {
+          expect(result.status).toBe(409);
+          expect(result.body.error).toMatch(/metastore.*new reader.*restricted execution path/i);
+          expect(JSON.stringify(result.body)).not.toContain('private identifier');
+        }
+        expect(drift.body.code).toBe('STUDY_PLAN_DRIFT');
+        expect(f.metastore).toHaveBeenCalledTimes(3);
+        expectNoLaunch(f, h);
+      }
+    );
 
     function changeApproval(f: ReaderFixture, patch: Record<string, unknown>) {
       const record = JSON.parse(f.approval.body.toString()) as Record<string, unknown>;

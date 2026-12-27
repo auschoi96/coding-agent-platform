@@ -28,9 +28,19 @@ _INVENTORY = "Could not verify the catalog inventory. Ask the data owner to chec
 _ISOLATION = "Reader permissions or ownership exceed the isolated read-only scope. Ask the data owner to review access."
 _ACCESS = "Could not verify permission metadata. Have an authorized operator check access before continuing."
 _MODEL = "Check the selected model's dedicated group and use readers without existing model execution rights."
-_ROOT_WARNING = (
-    "The metastore lists the built-in account users group as owner. This proposal is inactive. "
-    "Review metastore ownership separately and require a runtime check of reader isolation."
+METASTORE_BLOCK = (
+    "Full reader access cannot isolate metadata while the built-in account users group owns the metastore. "
+    "Adding service principals cannot fix this because they inherit the same authority. Ask an administrator "
+    "to confirm narrower metastore ownership that excludes both readers, "
+    "here or in an isolated metastore. Then recheck reader access."
+)
+RESTRICTED_SANDBOX_NOTICE = (
+    "Each trial Sandbox gets restricted SQL and AI Gateway access only. Studio checks the registered data "
+    "boundaries and denies direct catalog API access. The reader accounts can have wider permissions outside the Sandbox."
+)
+PREPARE_RESTRICTED = (
+    "Use eval access STUDY_ID --prepare-readers without --allow-synthetic-names to prepare a restricted Sandbox request "
+    "for the protected questions. Registration, access verification and measurement still require separate review."
 )
 _LIMITED_WARNING = (
     "Catalog inventory completeness is unverified. This proposal covers only visible, verified objects. "
@@ -312,19 +322,14 @@ def _check_owner(owner, readers):
         _require(owner.lower() not in {reader.app, reader.identifier, reader.label.lower(), *reader.groups}, _ISOLATION)
 
 
-def _metastore_warnings(ws, store, readers):
+def _metastore_rights(ws, store, readers, *, broad):
     # Ownership and delegated privileges are independent. A named owner
     # doesn't rule out broad permissions inherited by a reader.
     for reader in readers:
         rights = _privileges(ws, "metastore", store.metastore_id, reader.app, reader.groups)
         _require(rights <= {"USE_MARKETPLACE_ASSETS"}, _ISOLATION)
-    # This default owner cannot establish either reader's authority, or the
-    # operator's visibility. Keep the exception confined to the metastore.
-    if store.owner is not None and store.owner.lower() == "account users":
-        return [_ROOT_WARNING]
-    if store.owner is not None:
+    if store.owner is not None and not broad:
         _check_owner(store.owner, readers)
-    return []
 
 
 def _object(info, name, metastore, readers, *, limited=False):
@@ -454,7 +459,7 @@ def _side(ws, reader, readers, operator, store, identities, scope):
     return spec, limited
 
 
-def _protected(ws, protected, metastore, readers, identities):
+def _protected(ws, protected, metastore, readers, identities, *, grading):
     # Check only the operator-specified protected objects and their parents.
     for name in sorted({s.split(".")[0] for s in protected}):
         _object(ws.catalogs.get(name=name), name, metastore, readers)
@@ -468,6 +473,15 @@ def _protected(ws, protected, metastore, readers, identities):
         _require(info.table_id not in identities, _INVENTORY)
         identities.add(info.table_id)
         _require(not _data_rights(ws, readers, "table", name), _ISOLATION)
+        if grading:
+            # Validate and pin the same table whose rights we just reviewed.
+            columns = {c.name: c.type_text.lower() for c in info.columns or () if c.type_text}
+            _require(info.table_type == catalog.TableType.MANAGED
+                     and info.data_source_format == catalog.DataSourceFormat.DELTA
+                     and info.table_id.strip("0-") and len(info.columns or ()) == 4
+                     and columns == {"question_id": "string", "answer": "string", "unit": "string", "prec": "int"},
+                     "Use a managed Delta reference with question_id, answer, unit (strings) and prec (integer).")
+            return {"table_id": info.table_id}
 
 
 def _confirm_missing_group(ws, name):
@@ -545,6 +559,8 @@ def build_reader_plan(
     minutes: int,
     expires_at: int,
     now: int | float,
+    protected_grading: bool = False,
+    restricted_sandbox: bool | None = None,
 ) -> tuple[dict, dict]:
     """Return a private v1 review profile and a separate aggregate readiness report.
 
@@ -554,6 +570,9 @@ def build_reader_plan(
     try:
         sides = current, modeled
         kit, target, service = _inputs(registration, study_id, sides, protected, minutes, expires_at, now)
+        _require(type(protected_grading) is bool and (not protected_grading or len(protected) == 1),
+                 "Select one managed reference table for protected scoring.")
+        _require(restricted_sandbox is None or (restricted_sandbox is True and protected_grading), _INPUT)
         workspace, warehouse = registration["workspace"], registration["warehouse"]
         _require(str(ws.get_workspace_id()) == workspace, _TARGET)
         operator = ws.current_user.me()
@@ -566,17 +585,35 @@ def build_reader_plan(
             and assignment.metastore_id == store.metastore_id,
             _TARGET,
         )
+        # Only the explicit restricted profile can proceed to a live Sandbox
+        # check under broad ownership. Never infer isolation from this flag.
+        broad = False
+        if store.owner is not None:
+            _require(isinstance(store.owner, str) and store.owner.strip(), _INVENTORY)
+            broad = store.owner.strip().lower() == "account users"
+            if broad:
+                _require(restricted_sandbox is True, PREPARE_RESTRICTED if protected_grading else METASTORE_BLOCK)
+            else:
+                _require(store.owner == store.owner.strip() and store.owner.isprintable(), _INVENTORY)
         reserved = _controller(ws, kit, target, warehouse)
         readers = [_reader(ws, label, name, reserved) for label, name in sides]
         _require(len({r.app for r in readers}) == len({r.identifier for r in readers}) == 2, _IDENTITY)
-        warnings = _metastore_warnings(ws, store, readers)
+        _metastore_rights(ws, store, readers, broad=broad)
         report = _execution(ws, registration, kit, target, service, store.metastore_id, readers)
         identities = set()
-        _protected(ws, protected, store.metastore_id, readers, identities)
+        grading = _protected(ws, protected, store.metastore_id, readers, identities, grading=protected_grading)
+        if grading:
+            report["graderAccess"] = (
+                "After approval the controller adds only missing parent usage and SELECT on this one table to cap-eval. "
+                "Neither reader receives it. Cleanup removes the added access."
+            )
+        if broad:
+            report["broadMetastoreOwner"] = True
         scope = {"select": 0, "execute": 0, "objectsInSelectSchemas": 0}
         results = [_side(ws, reader, readers, operator, store, identities, scope) for reader in readers]
         specs = [spec for spec, _ in results]
         limited = any(partial for _, partial in results)
+        warnings = []
         if limited:
             warnings.append(_LIMITED_WARNING)
         if scope["select"] or scope["execute"]:
@@ -600,6 +637,8 @@ def build_reader_plan(
             "minutes": minutes,
             "readers": specs,
             "protected": sorted(protected),
+            **({"grading": grading} if grading else {}),
+            **({"restricted_sandbox": True} if restricted_sandbox else {}),
         }
         return profile, {
             **report,

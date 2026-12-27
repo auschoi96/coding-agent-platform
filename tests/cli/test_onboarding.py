@@ -274,6 +274,73 @@ def test_an_unregistered_reader_pair_cannot_pass_setup(workspace, capsys):
     assert any("eval access" in row.get("next", "") for row in result["checks"])
 
 
+@pytest.mark.parametrize("preflight", [True, False])
+def test_setup_reports_metastore_once_before_model_group_setup(workspace, capsys, monkeypatch, preflight):
+    service = Service()
+    original = service.get
+    calls = []
+
+    def get(path):
+        calls.append(path)
+        if path.endswith("/reader-access"):
+            block = {"state": "blocked", "issue": "metastore"}
+            if preflight:
+                block = {"state": "approved", "preflight": {**block, "run": "111", "seconds": 2}}
+            return {"studyId": "pilot", "revision": 1, "detail": "private-error", **block}
+        if path.endswith("/launch-history"):
+            return {"studyId": "pilot", "revision": 1, "studyLockDigest": "a"*64, "valueCardDigest": "b"*64,
+                    "launches": [{"kind": "known_answer", "runId": "111", "status": "failed"}]}
+        result = original(path)
+        if preflight and "study" in result:
+            result["study"].update(study_lock_digest="a"*64, value_card_digest="b"*64)
+        return result
+
+    service.get = get
+    monkeypatch.setattr(setup, "Client", lambda **kwargs: service)
+    result = get_report(capsys, "setup", "--study", "pilot")
+    assert result["state"] == "needs_setup"
+    assert calls.count("/api/cc/studies/pilot/reader-access") == 1
+    assert calls.count("/api/cc/studies/pilot/launch-history") == int(preflight)
+    assert any("cannot isolate metadata" in r.get("next", "") and r["status"] == "missing" for r in result["checks"])
+    assert "private-error" not in json.dumps(result) and "--connect-group" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("profile", ["missing", "restricted", "legacy"])
+def test_setup_under_broad_ownership_distinguishes_pending_scope_from_registered_policy(profile):
+    client = Service()
+    original = client.get
+    calls = []
+
+    def read(path):
+        calls.append(path)
+        if path.endswith("/reader-access"):
+            access = {"state": "missing", "studyId": "pilot", "revision": 1, "protectedGrading": True,
+                      "broadMetastoreOwner": True}
+            if profile != "missing":
+                access.update(state="available", pair="a"*64, plan={"arms": [{"reader_pair": "a"*64}]},
+                              readers=[{"mode": "existing"}]*2)
+            if profile == "restricted":
+                access["restrictedSandbox"] = True
+            return access
+        result = original(path)
+        if "study" in result:
+            result["study"].update(status="draft", claims_matrix={"rows": [{"protected_answer": {"question_id": "q"}}]})
+            result["study"]["purpose_brief"]["execution"].update(verification="live_workspace", harness="codex")
+        return result
+
+    client.get = read
+    report = setup.Report()
+    setup._delegated(report, client, "pilot", "test_kit")
+    assert calls.count("/api/cc/studies/pilot/reader-access") == 1
+    summary = report.summary()
+    if profile == "restricted":
+        assert setup.RESTRICTED_SANDBOX_NOTICE in summary["scope"]
+        assert summary["state"] == "checked" and "verified Sandbox" not in json.dumps(summary)
+    else:
+        assert summary["state"] == "needs_setup" and "--prepare-readers" in json.dumps(summary)
+        assert ("eval reuse" in json.dumps(summary)) == (profile == "legacy")
+
+
 def test_managed_mcp_checks_share_parents_and_never_guess_group_access(workspace):
     report = setup.Report()
     workspace.api_client.permissions["trial", "kit.tools.search"] = []

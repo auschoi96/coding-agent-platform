@@ -92,9 +92,15 @@ class _Assignment(_WorkspaceAdapter):
 
 
 def _inspect(ws, client, study, access):
-    from .reader_plan import _privileges
+    from .design import _review_mode, metastore_blocked, metastore_message, require_protected_study
+    from .reader_plan import RESTRICTED_SANDBOX_NOTICE, _privileges
     from .reader_request import _require_operator
 
+    if metastore_blocked(access):
+        raise CliError(metastore_message(study))
+    mode = _review_mode(access, study)
+    if access.get("broadMetastoreOwner") and access.get("state") == "missing":
+        require_protected_study(study)
     ctx = client.get("/api/cc/context")
     target, catalog = ctx["target"], ctx["catalog"]
     sid = study_id(study["study_id"])
@@ -139,6 +145,9 @@ def _inspect(ws, client, study, access):
         "workspace": client.workspace_id, "studyId": sid, "revision": study["revision_num"],
         "groupName": name, "groupId": group_id, "permission": "USER",
         "assigned": assigned(ws, group_id, name),
+        **({"visibilityScope": RESTRICTED_SANDBOX_NOTICE} if mode == "restrictedSandbox" else {}),
+        **({"defaultForProtectedQuestions": RESTRICTED_SANDBOX_NOTICE}
+           if access["state"] == "missing" and access.get("protectedGrading") is True else {}),
     }
 
 

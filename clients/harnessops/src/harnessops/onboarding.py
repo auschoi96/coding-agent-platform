@@ -5,6 +5,8 @@ from contextlib import closing
 
 from databricks.sdk.errors import NotFound, PermissionDenied
 
+from .design import current_reader_status, metastore_blocked, metastore_message, paired_study, reader_message
+from .reader_plan import PREPARE_RESTRICTED, RESTRICTED_SANDBOX_NOTICE
 from .errors import CliError, safe_text
 from .review import study_id
 from .transport import (
@@ -50,6 +52,7 @@ def register(commands):
 class Report:
     def __init__(self):
         self.rows = []
+        self.reader_notice = ""
 
     def add(self, role, requirement, passed, fix=_HELP):
         status = (
@@ -73,7 +76,8 @@ class Report:
             if "unverified" in states
             else "checked",
             "checks": self.rows,
-            "scope": "Read-only metadata and delegated access. Actual Sandbox, source access and spending checks still run separately.",
+            "scope": ("Read-only metadata and delegated access. Actual Sandbox, source access and spending checks "
+                      "still run separately." + self.reader_notice),
         }
 
 
@@ -424,12 +428,37 @@ def _delegated(report, client, study, catalog, ws=None, trial=None):
                         None,
                         "Check the locked model against published services.",
                     )
-        if ((saved.get("purpose_brief") or {}).get("execution") or {}).get(
-            "kind"
-        ) == "data":
+        if paired_study(saved):
             access = _try(lambda: client.get(path + "/reader-access"))
-            state = (access or {}).get("state")
-            if ws and access and state in {"available", "missing", "approved", "blocked", "attention", "released"}:
+            matches = (isinstance(access, dict) and access.get("studyId") == study
+                       and type(access.get("revision")) is int and access["revision"] == saved.get("revision_num"))
+            state = access.get("state") if matches else None
+            checked = _try(lambda: current_reader_status(client, access, saved)) if matches else None
+            if checked and metastore_blocked(checked):
+                report.add("study", "Reader isolation under metastore ownership", False, metastore_message(saved))
+                return services
+            if checked and checked.get("restrictedSandbox"):
+                report.reader_notice = " " + RESTRICTED_SANDBOX_NOTICE
+            if state in {"preparing", "checking", "running"}:
+                report.add("study", "Reader access already in use", None,
+                           f"Follow the active comparison and cleanup with eval watch {study}.")
+                return services
+            if state in {"attention", "blocked", "released", "cleaning"}:
+                report.add(
+                    "study", "Reader access ready for another measurement", False,
+                    f"Check eval access {study}. Resolve any remaining cleanup before using a fresh study for another measurement.",
+                )
+                return services
+            if state == "approved" and access.get("preflight"):
+                check = (checked or {}).get("preflight", {})
+                if check.get("state") != "released" or check.get("issue") or check.get("side"):
+                    report.add(
+                        "study", "Reader verification and cleanup",
+                        False if check.get("state") in {"attention", "blocked"} else None,
+                        (reader_message(checked) + " " if checked else "") + f"Review eval status {study} before continuing.",
+                    )
+                    return services
+            if ws and state in {"available", "missing", "approved"}:
                 from .reader_group import _inspect as group_setup, warehouse_ready
 
                 assignment = _try(lambda: group_setup(ws, client, saved, access))
@@ -445,33 +474,13 @@ def _delegated(report, client, study, catalog, ws=None, trial=None):
                         _try(lambda: warehouse_ready(ws, assignment["groupName"])),
                         "Review the kit's warehouse permissions before registration. Keep user grants separate.",
                     )
-            if state in {"attention", "blocked", "released", "cleaning"} and access.get("studyId") == study and access.get("revision") == saved["revision_num"]:
-                report.add(
-                    "study", "Reader access ready for another measurement", False,
-                    f"Check eval access {study}. Resolve any remaining cleanup before using a fresh study for another measurement.",
-                )
-                return services
             report.add(
                 "study",
                 "Registered pair for this revision",
-                state in {"available", "approved"}
-                and access.get("studyId") == study
-                and access.get("revision") == saved["revision_num"]
-                if access
-                else None,
+                state in {"available", "approved"} and checked is not None if access else None,
+                PREPARE_RESTRICTED if state == "missing" and access.get("protectedGrading") is True else
                 "Review eval access and confirm the two isolated readers, grading key and expiry with the data owner.",
             )
-            if access and access.get("preflight") and state == "approved":
-                from .design import current_reader_status, reader_message
-
-                checked = _try(lambda: current_reader_status(client, access, saved))
-                check = (checked or {}).get("preflight", {})
-                if check.get("state") != "released" or check.get("issue") or check.get("side"):
-                    report.add(
-                        "study", "Reader verification and cleanup",
-                        False if check.get("state") in {"attention", "blocked"} else None,
-                        (reader_message(checked) + " " if checked else "") + f"Review eval status {study} before continuing.",
-                    )
     return services
 
 

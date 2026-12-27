@@ -1,6 +1,7 @@
 """Studio can connect only the empty, already approved group in the selected workspace."""
 
 import json
+import time
 from types import SimpleNamespace as NS
 from unittest.mock import Mock
 
@@ -82,6 +83,41 @@ def test_link_once_after_confirmation_and_reread(link):
     assert link.run()["state"] == "assigned"
     assert link.run()["state"] == "assigned"
     assert link.calls == [{"body": {"permissions": ["USER"]}, "headers": {"X-Databricks-Workspace-Id": "101"}}]
+
+
+def test_metastore_discovery_during_review_stops_group_assignment(link, monkeypatch):
+    def confirm():
+        link.access.update(state="blocked", issue="metastore")
+        return "connect group 12"
+
+    monkeypatch.setattr("builtins.input", confirm)
+    with pytest.raises(CliError, match="cannot isolate metadata"):
+        link.run()
+    assert not link.calls
+
+
+@pytest.mark.parametrize("registered", [True, False])
+def test_account_owner_allows_only_missing_protected_or_restricted_role_setup(link, registered):
+    link.study.update(status="draft", claims_matrix={"rows": [{"protected_answer": {"question_id": "q"}}]})
+    plan = link.study.pop("arms_plan")
+    link.access.update(state="missing", protectedGrading=True, broadMetastoreOwner=True,
+                       registration={"model": plan["current_model"]}, modelPolicy="enabled")
+    if registered:
+        link.access.update(state="available", restrictedSandbox=True, plan=plan, pair=plan["arms"][0]["reader_pair"],
+                           readers=[{"mode": "existing"}] * 2, minutes=30, expiresAt=int(time.time()) + 7200)
+    link.args.format = "json"
+    review = link.run()["review"]
+    assert reader_plan.RESTRICTED_SANDBOX_NOTICE in review.values() and not link.calls
+    link.args.format = "text"
+    assert link.run()["state"] == "assigned" and len(link.calls) == 1
+
+
+def test_broad_owner_blocks_legacy_role_setup_even_with_name_attestation(link):
+    link.access.update(state="approved", broadMetastoreOwner=True, allowSyntheticNames=True)
+    link.study.update(claims_matrix={"rows": [{"protected_answer": {"question_id": "q"}}]})
+    with pytest.raises(CliError, match="--prepare-readers"):
+        link.run()
+    assert not link.calls
 
 
 def test_no_retry_or_replacement_of_a_lost_write(link):

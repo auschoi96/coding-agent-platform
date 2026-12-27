@@ -165,7 +165,8 @@ function launch(
   run = '99',
   overrides?: Partial<LaunchEvalRunInput>,
   estimate: number | null = 1,
-  allowSyntheticNames?: true
+  allowSyntheticNames?: true,
+  restrictedSandbox?: true
 ) {
   const known = kind === 'known_answer';
   const key: keyof typeof EXPECTED_BROKER_JOB_NAMES = known ? 'cap_known_answer' : (overrides?.job_key ?? plan.job_key);
@@ -182,13 +183,15 @@ function launch(
   };
   const summary = known
     ? buildKnownAnswerParamsSummary(check).summary
-    : buildParamsSummary(evaluation, estimate, allowSyntheticNames).summary;
+    : buildParamsSummary(evaluation, estimate, allowSyntheticNames, restrictedSandbox).summary;
   const prefix = [
     'a' + run,
     '123',
     known ? 'launch_known_answer' : 'launch_eval_run',
     key + ':42',
-    known ? computeKnownAnswerParamsSha256(check) : computeParamsSha256(evaluation, estimate, allowSyntheticNames),
+    known
+      ? computeKnownAnswerParamsSha256(check)
+      : computeParamsSha256(evaluation, estimate, allowSyntheticNames, restrictedSandbox),
     summary,
   ];
   const rows = [[...prefix, 'started', '', '']];
@@ -1094,14 +1097,19 @@ describe('Paired data readers in verified Studio launch history', () => {
     function known(
       run: string,
       start: string,
-      readerCheck?: { pair: string; retryAfter?: string; allowSyntheticNames?: true }
+      readerCheck?: { pair: string; retryAfter?: string; allowSyntheticNames?: true; restrictedSandbox?: true }
     ) {
       const item = launch('known_answer', 'succeeded', run);
       item.params.study_pilot = pilotJobParameter(id, 2, common.value_card_digest, digest, matrix.sealed_suite_digest!);
       for (const audit of item.rows) {
         audit[1] = start;
         audit[4] = computeKnownAnswerParamsSha256(check, readerCheck);
-        audit[5] = buildKnownAnswerParamsSummary(check, readerCheck?.pair, readerCheck?.allowSyntheticNames).summary;
+        audit[5] = buildKnownAnswerParamsSummary(
+          check,
+          readerCheck?.pair,
+          readerCheck?.allowSyntheticNames,
+          readerCheck?.restrictedSandbox
+        ).summary;
       }
       return item;
     }
@@ -1142,6 +1150,52 @@ describe('Paired data readers in verified Studio launch history', () => {
     for (const audit of paid.rows) audit[3] = paid.key + ':43';
     expect((await read(first, paid)).status).toBe(503);
     expect((await read(opted, paid)).status).toBe(200);
+    const scoped = known('98', '120', { pair, restrictedSandbox: true });
+    const scopedPaid = launch(
+      'measurement',
+      'succeeded',
+      '100',
+      {
+        ...common,
+        study_lock_digest: digest,
+        attempts: 2,
+        n_concurrent: 2,
+        arms: [arm],
+        study_suite_digest: matrix.sealed_suite_digest,
+      },
+      1,
+      undefined,
+      true
+    );
+    for (const audit of scopedPaid.rows) audit[3] = scopedPaid.key + ':43';
+    const result = await read(scoped, scopedPaid);
+    expect(result.status).toBe(200);
+    expect(JSON.stringify(result.body)).not.toMatch(/knownAnswerRestrictedSandbox|restricted_sandbox/);
+    expect((await read(scoped, paid)).status).toBe(503);
+    expect((await read(opted, scopedPaid)).status).toBe(503);
+    expect((await read(scoped, retry)).status).toBe(503);
+    expect((await read(scoped, known('99', '121', { pair, retryAfter: '98', restrictedSandbox: true }))).status).toBe(
+      200
+    );
+    for (const item of [scoped, scopedPaid]) {
+      for (const override of [
+        'restrictedSandbox',
+        'restricted_sandbox',
+        'allow_synthetic_names',
+        'broadMetastoreOwner',
+      ]) {
+        item.params[override] = 'true';
+        expect((await read(scoped, scopedPaid)).status).toBe(503);
+        delete item.params[override];
+      }
+      const summary = item.rows[0][5];
+      const marker = ' restricted_sandbox=true';
+      for (const replacement of ['', marker + marker, ' restricted_sandbox=false', marker + ' synthetic_names=true']) {
+        for (const audit of item.rows) audit[5] = summary.replace(marker, replacement);
+        expect((await read(scoped, scopedPaid)).status).toBe(503);
+      }
+      for (const audit of item.rows) audit[5] = summary;
+    }
     for (const item of [paid, opted]) {
       const original = item.rows[0][5];
       for (const replacement of ['', ' synthetic_names=false', ' synthetic_names=true synthetic_names=true']) {

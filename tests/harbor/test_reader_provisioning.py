@@ -3,6 +3,7 @@
 import io
 import json
 import logging
+from dataclasses import replace
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -10,14 +11,16 @@ import pytest
 from databricks.sdk.errors import NotFound, PermissionDenied
 from databricks.sdk.service import catalog, iam, oauth2, sql
 
-from cap_harbor import reader_grants as grants
+from cap_harbor import reader_controller as controller, reader_grants as grants
 from cap_harbor.reader_policy import ReaderError, Request
+from cap_harbor.sandbox_identity import DRIVER_SCOPES
 
 LEFT, RIGHT, TEMP, EVAL, TRIAL, CI = (str(UUID(int=i)) for i in range(1, 7))
 REQ = Request("kit", "prod", "7", "demo", 1, "a" * 64, "b" * 64)
 WAREHOUSE = "a" * 16
 SCIM = "/api/2.0/preview/scim/v2/ServicePrincipals"
 UC = "/api/2.1/unity-catalog/"
+STORE = str(UUID(int=998))
 CAT, SCHEMA, MODEL = "catalog/kit", "schema/kit.cap_gateway", "model_service/kit.cap_gateway.coding_astra"
 SCOPE = {CAT: "USE_CATALOG", SCHEMA: "USE_SCHEMA", MODEL: "EXECUTE"}
 PRIVATE = "synthetic-never-persist"
@@ -32,6 +35,12 @@ class Workspace:
         self.warehouses = sql.WarehousesAPI(self)
         self.ai_gateway = catalog.AiGatewayAPI(self)
         self.model_owner = CI
+        self.metastores = catalog.MetastoresAPI(self)
+        self.store = {"metastore_id": STORE, "owner": "independent"}
+        self.binding = {"workspace_id": 42, "metastore_id": STORE}
+        self.model_store = STORE
+        self.metastore_reads = []
+        self.issued_scopes = []
         self.groups = iam.GroupsAPI(self)
         self.now = 100
         self.group_acl = [{"group_name": MODEL_ROLE["name"], "all_permissions": [{"permission_level": "CAN_USE"}]}]
@@ -56,7 +65,8 @@ class Workspace:
         self.events, self.journal = [], []
         self.lose_reply = None
         model = "openai/kit.cap_gateway.coding_astra"
-        self.profile = dict(warehouse_id=WAREHOUSE, model=model, expires_at=1200, readers=self.readers, model_group=MODEL_ROLE)
+        self.profile = dict(warehouse_id=WAREHOUSE, model=model, expires_at=1200, readers=self.readers, model_group=MODEL_ROLE,
+                            workspace_id="42", verified_store=(STORE, self.store["owner"]))
         self.lease = dict(workspace="42", model=model, expires=1000, items=[])
 
     def access(self):
@@ -118,8 +128,13 @@ class Workspace:
             return {}
         if path == f"/api/2.0/sql/warehouses/{WAREHOUSE}" and method == "GET":
             return {"name": "cap-evals", "id": WAREHOUSE}
+        if path == UC + "current-metastore-assignment" and method == "GET":
+            return self.binding
+        if path == UC + "metastore_summary" and method == "GET":
+            return self.store
         if path == UC + "model-services/kit.cap_gateway.coding_astra" and method == "GET":
-            return {"name": "model-services/kit.cap_gateway.coding_astra", "effective_owner": self.model_owner}
+            return {"name": "model-services/kit.cap_gateway.coding_astra", "effective_owner": self.model_owner,
+                    "metastore_id": self.model_store}
         if path == f"/api/2.0/permissions/warehouses/{WAREHOUSE}":
             if method == "PATCH":
                 change, = body["access_control_list"]
@@ -140,7 +155,9 @@ class Workspace:
             if method == "POST":
                 assert body["lifetime"] == f"{self.lease['expires'] - int(self.now) - 10}s"
                 self.credentials.add((sid, "issued"))
-                assert set(body["scopes"]) == {"sandbox", "sql:restricted-query", "unity-catalog:read"}
+                self.issued_scopes.append((sid, body["scopes"]))
+                expected = DRIVER_SCOPES if self.profile.get("restricted_sandbox") else grants.policy.READER_SCOPES
+                assert body["scopes"] == list(expected)
                 return dict(id="issued", secret=PRIVATE + sid, scopes=body["scopes"], expire_time="1970-01-01T00:16:30Z")
             assert method == "DELETE" and suffix == "/issued"
             self.credentials.remove((sid, "issued"))
@@ -175,6 +192,9 @@ class Workspace:
                         for who, key, p in rows | {(MODEL_ROLE["name"], MODEL, "EXECUTE"), (EVAL, MODEL, "EXECUTE")}
                         if key == MODEL]}
                 app = query["principal"]
+                if target.startswith("metastore/"):
+                    assert target == "metastore/" + STORE and app in {LEFT, RIGHT, TEMP}
+                    self.metastore_reads.append((app, effective))
                 values = [{"privilege": p} if effective else p for who, key, p in rows if (who, key) == (app, target)]
                 if not self.killed and target == MODEL:
                     if app in (MODEL_ROLE["name"], EVAL):
@@ -211,6 +231,133 @@ def w(monkeypatch, capsys, caplog):
     assert capsys.readouterr() == ("", "")
     assert all(workspace.sp[sid]["active"] for sid in ("101", "102"))
     assert ("101", "preexisting") in workspace.credentials
+
+
+@pytest.fixture
+def restricted(w):
+    w.store["owner"] = "account users"
+    w.profile.update(restricted_sandbox=True, protected=["private.sales.reference"],
+                     grading={"table_id": str(UUID(int=997))}, verified_store=(STORE, "account users"))
+    w.lease.update(restricted_sandbox=True, protected_grading=True)
+    return w
+
+
+def test_v4_issues_only_driver_scopes_to_the_pair_and_cleanup_needs_no_metastore(restricted):
+    w = restricted
+    w.access().provision(w.profile)
+    assert set(DRIVER_SCOPES) == {"sandbox", "sql:restricted-query", "ai-gateway"}
+    assert w.issued_scopes == [(sid, list(DRIVER_SCOPES)) for sid in ("101", "102")]
+    assert w.metastore_reads == [(app, effective) for app in (LEFT, RIGHT) for effective in (True, False)] * 2
+    assert len(w.secrets) == 2
+    w.metastores = None
+    w.access().release()
+    writes = w.events.copy()
+    w.access().release()
+    assert w.events == writes and not w.direct and not w.model_members and not w.secrets
+    assert w.credentials == {("101", "preexisting")}
+
+
+@pytest.mark.parametrize("change", [
+    lambda w: w.lease.pop("restricted_sandbox"),
+    lambda w: w.profile.pop("restricted_sandbox"),
+    lambda w: w.profile.update(restricted_sandbox=1),
+    lambda w: w.lease.update(restricted_sandbox=1),
+    lambda w: w.lease.update(synthetic=True),
+    lambda w: w.profile.update(allow_synthetic_names=False),
+    lambda w: w.lease.pop("protected_grading"),
+    lambda w: w.profile.pop("grading"),
+    lambda w: w.profile.pop("verified_store"),
+    lambda w: w.profile.update(workspace_id="43"),
+    lambda w: w.readers.pop(),
+    lambda w: w.readers.__setitem__(1, {"label": "Temporary", "temporary_group_id": "500"}),
+    lambda w: setattr(w, "model_store", LEFT),
+    lambda w: w.profile.update(verified_store=(STORE, RIGHT)),
+    lambda w: w.profile.update(verified_store=(STORE, MODEL_ROLE["name"])),
+    lambda w: w.effective.add((RIGHT, "metastore/" + STORE, "MANAGE")),
+    lambda w: w.direct.add((LEFT, "metastore/" + STORE, "CREATE_CATALOG")),
+])
+def test_v4_mismatches_block_both_readers_before_mutations(restricted, change):
+    w = restricted
+    change(w)
+    with pytest.raises(ReaderError):
+        w.access().provision(w.profile)
+    assert not w.events and not w.issued_scopes
+
+
+@pytest.mark.parametrize("returned", [[], [*DRIVER_SCOPES, "unity-catalog:read"], [*DRIVER_SCOPES, "sandbox"],
+                                      list(grants.policy.READER_SCOPES)])
+def test_rejected_v4_scope_receipt_revokes_both_issued_ids(restricted, monkeypatch, returned):
+    w = restricted
+    create = w.service_principal_secrets_proxy.create
+
+    def mismatched(**kwargs):
+        issued = create(**kwargs)
+        if kwargs["service_principal_id"] == "102":
+            issued.scopes = returned
+        return issued
+
+    monkeypatch.setattr(w.service_principal_secrets_proxy, "create", mismatched)
+    with pytest.raises(ReaderError, match="credential") as error:
+        w.access().provision(w.profile)
+    assert error.value.side == "modeled-data" and set(w.secrets) == {REQ.secret(0)}
+    assert [i["credential"] for i in json.loads(w.journal[-1])["items"]] == ["issued", "issued"]
+    w.access().release()
+    assert w.credentials == {("101", "preexisting")} and not w.secrets and not w.model_members and not w.direct
+
+
+@pytest.mark.parametrize("change,issue", [
+    (lambda w: w.binding.update(workspace_id=43), "isolation"),
+    (lambda w: w.binding.update(metastore_id=LEFT), "isolation"),
+    (lambda w: (w.binding.update(metastore_id=LEFT), w.store.update(metastore_id=LEFT)), "metastore"),
+    (lambda w: w.store.update(owner="different"), "metastore"),
+    (lambda w: w.store.update(owner=None), "metastore"),
+    (lambda w: setattr(w, "metastores", None), "access"),
+    (lambda w: setattr(w, "model_store", LEFT), "model"),
+    (lambda w: w.effective.add((RIGHT, "metastore/" + STORE, "MANAGE")), "isolation"),
+    (lambda w: w.direct.add((LEFT, "metastore/" + STORE, "CREATE_CATALOG")), "isolation"),
+    (lambda w: w.sp["102"].update(applicationId=LEFT), "identity"),
+])
+def test_drift_after_issuance_withdraws_the_pair_and_grader_without_activation(restricted, monkeypatch, change, issue):
+    from test_reader_access import Files
+
+    w = restricted
+    req = replace(REQ, preflight=True)
+    profile = dict(w.profile, minutes=15)
+    del profile["model_group"], profile["verified_store"]
+    pending = f"{req.root}/pending/{req.run}.json"
+    grader = []
+
+    class Journal(Files):
+        def upload(self, path, stream, *, overwrite):
+            assert path != req.activation
+            super().upload(path, stream, overwrite=overwrite)
+            if path == pending:
+                w.lease = json.loads(self[path])
+
+    def acquire(*args):
+        assert len(w.secrets) == 2
+        grader.append("acquire")
+        change(w)
+
+    w.files = Journal()
+    w.tables = SimpleNamespace(exists=lambda full_name: SimpleNamespace(table_exists=True))
+    args = SimpleNamespace(catalog="kit", env="prod", ci_id=CI, trial_id=TRIAL, eval_id=EVAL, warehouse=WAREHOUSE,
+                           kit_folder="/Workspace/Users/controller/kit")
+    monkeypatch.setattr(controller, "time", grants.time)
+    monkeypatch.setattr(controller, "_authorize", lambda *_: (req, profile.copy()))
+    monkeypatch.setattr(controller, "_terminal", lambda *_: False)
+    monkeypatch.setattr(controller, "model_group", lambda *_: MODEL_ROLE)
+    monkeypatch.setattr(controller.grader_access, "acquire", acquire)
+    monkeypatch.setattr(controller.grader_access, "release", lambda *_: grader.append("release"))
+    active = set()
+    with pytest.raises(ReaderError, match=issue):
+        controller.Controller(w, args).start(req.run, active)
+    assert grader == ["acquire", "release"] and not active and pending not in w.files
+    assert not w.secrets and not w.model_members and w.credentials == {("101", "preexisting")}
+    assert w.direct <= {(LEFT, "metastore/" + STORE, "CREATE_CATALOG")}
+    status = json.loads(w.files[req.status])
+    assert status == dict(req.status_record("blocked", issue=issue, restricted=True),
+                          **({"side": "modeled-data"} if issue == "identity" else {}))
 
 
 def test_existing_and_incremental_access_survive_restart_and_replay(w):

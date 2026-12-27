@@ -22,7 +22,7 @@ from databricks.sdk.service import jobs
 from cap_harbor.study_receipts import _valid_reader_plan
 
 ISSUES = ("reader", "warehouse", "model", "tools", "isolation", "access", "approval", "cleanup", "timeout", "handoff", "grader",
-          "membership", "execution", "credential", "identity", "metadata", "definition")
+          "membership", "execution", "credential", "identity", "metadata", "definition", "metastore", "sandbox_scope")
 VISIBILITY = ("hidden", "names_only")
 ID = re.compile(r"[1-9][0-9]{0,18}")
 PIN = re.compile(r"[a-f0-9]{64}")
@@ -95,6 +95,33 @@ def is_uuid(s):
         return False
 
 
+def reader_metastore(w, workspace, *, restricted=False):
+    """Reject administrative metadata access before creating a reader lease.
+
+    Ownership is not a grant. It need not appear in effective permissions
+    and SQL can deny SELECT even to an administrator. Databricks includes
+    all service principals in the built-in account users group. Only the
+    explicitly restricted Sandbox path can establish isolation in that case.
+    """
+    try:
+        binding = w.metastores.current()
+        store = w.metastores.summary()
+        valid = (str(binding.workspace_id) == workspace and is_uuid(store.metastore_id) and store.metastore_id.strip("0-")
+                 and store.metastore_id == binding.metastore_id)
+        owner = store.owner
+    except Exception:
+        pass
+    else:
+        require(valid and type(restricted) is bool, "isolation")
+        if owner is not None:  # A metastore can have no assigned administrator.
+            require(isinstance(owner, str) and owner.strip() and owner.isprintable(), "isolation")
+            require(owner.strip().lower() != "account users" or restricted is True, "metastore")
+            require(owner == owner.strip(), "isolation")
+        return store
+    # No SDK response, owner identifier or chained error in the Job output.
+    raise ReaderError("access")
+
+
 def live(w):
     require(os.getenv("DATABRICKS_RUNTIME_VERSION") and w.config.auth_type == "runtime"
             and re.fullmatch(r"https://[A-Za-z0-9.-]+/?", w.config.host))
@@ -130,21 +157,33 @@ def run_params(run):
     return params
 
 
+def reader_flags(profile):
+    """Bind consent, dispatch and issuance to one explicit policy. Older profiles omit the V4 flag."""
+    restricted = "restricted_sandbox" in profile
+    synthetic = "allow_synthetic_names" in profile
+    if restricted:
+        require(profile["restricted_sandbox"] is True and "grading" in profile and not synthetic, "sandbox_scope")
+    if synthetic:
+        # The operator attests the inputs are synthetic in the private
+        # registration. A second, versioned decision is required after seal.
+        require(profile["allow_synthetic_names"] is True and "grading" in profile, "metadata")
+    if "grading" in profile:
+        grading, readers = profile["grading"], profile.get("readers")
+        require(isinstance(grading, dict) and set(grading) == {"table_id"} and is_uuid(grading["table_id"])
+                and grading["table_id"].strip("0-") and isinstance(profile.get("protected"), list)
+                and len(profile["protected"]) == 1 and isinstance(readers, list) and len(readers) == 2
+                and all(isinstance(r, dict) and is_uuid(r.get("application_id")) and "temporary_group_id" not in r
+                        for r in readers) and readers[0]["application_id"] != readers[1]["application_id"], "grader")
+    return {"synthetic": synthetic, "restricted": restricted}
+
+
 def validate_profile(raw, workspace, catalog, env, study_id, *, now=None):
     """Keep in sync with server/studio-readers.ts. Reject unknown fields and partial permissions."""
     policy = decode(raw.decode("utf-8"))
-    require(set(policy) - {"grading", "allow_synthetic_names"} == {"version", "workspace_id", "study_id", "suite", "model", "warehouse_id", "expires_at",
-                                          "minutes", "readers", "protected"})
-    if "allow_synthetic_names" in policy:
-        # The operator attests the inputs are synthetic in the private
-        # registration. A second, versioned decision is required after seal.
-        require(policy["allow_synthetic_names"] is True and "grading" in policy, "metadata")
-    if "grading" in policy:
-        grading = policy["grading"]
-        require(isinstance(grading, dict) and set(grading) == {"table_id"} and is_uuid(grading["table_id"])
-                and grading["table_id"].strip("0-") and isinstance(policy["protected"], list)
-                and len(policy["protected"]) == 1 and isinstance(policy["readers"], list)
-                and all(isinstance(r, dict) and "application_id" in r for r in policy["readers"]), "grader")
+    require(set(policy) - {"grading", "allow_synthetic_names", "restricted_sandbox"} == {
+        "version", "workspace_id", "study_id", "suite", "model", "warehouse_id", "expires_at",
+        "minutes", "readers", "protected"})
+    reader_flags(policy)
     require(ID.fullmatch(workspace) and policy["workspace_id"] == workspace and KIT_CATALOG.fullmatch(catalog)
             and ENV.fullmatch(env) and STUDY.fullmatch(study_id) and policy["study_id"] == study_id
             and type(policy["version"]) is int and policy["version"] == 1)
@@ -236,6 +275,10 @@ class Request:
     def synthetic_approval(self):
         return f"/Volumes/{self.catalog}/cap_evals/study_config/reader-approval-v3-{self.lock}-{self.pair}.json"
 
+    @property
+    def restricted_approval(self):
+        return f"/Volumes/{self.catalog}/cap_evals/study_config/reader-approval-v4-{self.lock}-{self.pair}.json"
+
     def secret(self, index):
         require(index in (0, 1))
         return f"{self.catalog}.cap_evals.cap_studio_reader_{self.run}_{index}"
@@ -254,37 +297,46 @@ class Request:
             marker["side"] = side
         write(w, f"{inbox(self.catalog)}/{event}-{self.run}.json", marker)
 
-    def consent(self, owner, *, protected=False, synthetic=False):
-        require(type(synthetic) is bool and (not synthetic or protected is True))
-        return {"version": 3 if synthetic else 2 if protected else 1,
+    def consent(self, owner, *, protected=False, synthetic=False, restricted=False):
+        require(type(protected) is bool and type(synthetic) is bool and type(restricted) is bool and not (synthetic and restricted)
+                and (not (synthetic or restricted) or protected is True))
+        return {"version": 4 if restricted else 3 if synthetic else 2 if protected else 1,
                 **({"verifyBeforeLaunch": True} if protected else {}),
                 **({"allowSyntheticNames": True} if synthetic else {}),
+                **({"restrictedSandbox": True} if restricted else {}),
                 "study_id": self.study, "revision": self.revision, "lock": self.lock, "pair": self.pair,
                 "owner": sha(owner.encode())}
 
     def require_consent(self, w, owner, profile):
-        protected = "grading" in profile
-        synthetic = profile.get("allow_synthetic_names", False)
-        path = self.synthetic_approval if synthetic else self.protected_approval if protected else self.approval
-        require(read(w, path, limit=2048) == encode(self.consent(owner, protected=protected, synthetic=synthetic)))
+        consent = self.consent(owner, protected="grading" in profile, **reader_flags(profile))
+        path = {1: self.approval, 2: self.protected_approval, 3: self.synthetic_approval,
+                4: self.restricted_approval}[consent["version"]]
+        require(read(w, path, limit=2048) == encode(consent))
 
     def profile(self, w):
         raw = read(w, f"{self.root}/profiles/{self.study}.json")
         require(sha(raw) == self.pair)
         return validate_profile(raw, str(w.get_workspace_id()), self.catalog, self.env, self.study)
 
-    def status_record(self, state, seconds=0, issue=None, *, synthetic=False, visibility=None):
-        require(type(synthetic) is bool and (visibility is None or synthetic and visibility in VISIBILITY))
-        require(not synthetic or state != "released" or visibility in VISIBILITY, "metadata")
+    def status_record(self, state, seconds=0, issue=None, *, synthetic=False, visibility=None, restricted=False):
+        require(type(synthetic) is bool and type(restricted) is bool and not (synthetic and restricted))
+        if restricted:
+            require(visibility == "hidden" or (visibility is None and state != "released"), "sandbox_scope")
+        else:
+            require(visibility is None or (synthetic and visibility in VISIBILITY), "metadata")
+            require(not synthetic or state != "released" or visibility is not None, "metadata")
         return {"version": 1, **({"run": self.run} if self.preflight else {}),
                 **({"allowSyntheticNames": True} if synthetic else {}),
+                **({"restrictedSandbox": True} if restricted else {}),
                 **({"visibility": visibility} if visibility is not None else {}),
                 "lock": self.lock, "pair": self.pair, "revision": self.revision, "state": state,
                 "seconds": max(0, int(seconds)), **({"issue": issue} if issue in ISSUES else {})}
 
-    def checked(self, w, run_id, *, synthetic=False):
+    def checked(self, w, run_id, *, synthetic=False, restricted=False):
         record = decode(read(w, self.check_status, limit=2048))
         visibility = record.get("visibility")
+        require(type(restricted) is bool and (not restricted or (
+            not synthetic and record.get("restrictedSandbox") is True and visibility == "hidden")), "sandbox_scope")
         require(type(synthetic) is bool and (not synthetic or (
             record.get("allowSyntheticNames") is True and visibility in VISIBILITY)), "metadata")
         require(type(run_id) is int and ID.fullmatch(str(run_id))
@@ -292,6 +344,7 @@ class Request:
                 and type(record.get("revision")) is int and type(record.get("version")) is int
                 and record == {"version": 1, "run": str(run_id), "state": "released", "lock": self.lock,
                                **({"allowSyntheticNames": True, "visibility": visibility} if synthetic else {}),
+                               **({"restrictedSandbox": True, "visibility": "hidden"} if restricted else {}),
                                "pair": self.pair, "revision": self.revision, "seconds": record["seconds"]}, "cleanup")
         return visibility
 
@@ -429,7 +482,7 @@ def verify_study(w, req, params, spark):
                 and 0 <= receipt["known_answer_fp_upper_bound"] <= 0.25
                 and all(receipt[k] is None for k in ("gate_cal_run_id", "aa_verdict", "known_good_verdict", "known_bad_verdict")),
                 "grader")
-        observed = req.checked(w, receipt["known_answer_job_run_id"], synthetic=profile.get("allow_synthetic_names", False))
+        observed = req.checked(w, receipt["known_answer_job_run_id"], **reader_flags(profile))
         if observed:
             # Internal only. The registered profile is immutable.
             profile["verified_visibility"] = observed

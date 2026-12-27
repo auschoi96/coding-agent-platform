@@ -1,10 +1,11 @@
 from copy import deepcopy
 import json
+import time
 from types import SimpleNamespace
 
 import pytest
 
-from harnessops.design import SYNTHETIC_ATTESTATION, SYNTHETIC_NAMES_NOTICE
+from harnessops.design import RESTRICTED_SANDBOX_NOTICE, SYNTHETIC_ATTESTATION, SYNTHETIC_NAMES_NOTICE
 from harnessops.launch import launch
 from harnessops.errors import CliError
 
@@ -195,6 +196,163 @@ def synthetic_broker(kind):
     broker.card["params_summary"] += " synthetic_names=true"
     broker.card["trial_only_model_notes"] = ["Other scope.", SYNTHETIC_NAMES_NOTICE]
     return broker
+
+
+def scoped_broker(kind):
+    broker = synthetic_broker(kind)
+    broker.access.pop("allowSyntheticNames")
+    broker.access.update(restrictedSandbox=True, broadMetastoreOwner=True, minutes=30, expiresAt=int(time.time()) + 7200)
+    if kind == "measurement":
+        broker.access["preflight"]["visibility"] = "hidden"
+    broker.preview["caution"] = "Check the controls. " + RESTRICTED_SANDBOX_NOTICE
+    broker.card["params_summary"] = broker.card["params_summary"].replace("synthetic_names=true", "restricted_sandbox=true")
+    broker.card["trial_only_model_notes"][-1] = RESTRICTED_SANDBOX_NOTICE
+    return broker
+
+
+@pytest.mark.parametrize("kind", ["known_answer", "measurement"])
+@pytest.mark.parametrize("broad", [False, True])
+def test_restricted_launch_discloses_scope_but_never_sends_it_as_a_job_parameter(kind, broad, monkeypatch):
+    broker = scoped_broker(kind)
+    if not broad:
+        broker.access.pop("broadMetastoreOwner")
+    request = deepcopy(broker.preview["request"])
+    details = launch(args(kind, unattended=True), broker)["review"]
+    assert details["restrictedSandbox"] is True and "allowSyntheticNames" not in details
+    assert details["modelNotes"][-1] == RESTRICTED_SANDBOX_NOTICE
+    assert details["caution"].endswith(RESTRICTED_SANDBOX_NOTICE)
+    assert details["configuration"].split().count("restricted_sandbox=true") == 1
+    assert "synthetic_names" not in details["configuration"]
+    if kind == "measurement":
+        assert "stayed hidden" in details["readerVisibility"] and "answer quality" in details["readerVisibility"]
+    else:
+        assert "readerVisibility" not in details
+    choices = iter(["launch " + kind.replace("_", " "), "accept unknown cost"])
+    monkeypatch.setattr("builtins.input", lambda: next(choices))
+    assert launch(args(kind), broker)["state"] == "submitted"
+    assert [path.rsplit("/", 1)[1] for path, _ in broker.posts] == ["prepare", "prepare", "confirm"]
+    assert broker.posts[1][1] == request and "restricted" not in json.dumps(broker.posts)
+
+
+@pytest.mark.parametrize("kind", ["known_answer", "measurement"])
+@pytest.mark.parametrize("fault", [
+    "no-marker", "twice", "synthetic", "alias", "false", "no-note", "extra-note", "followed", "no-caution",
+    "repeated-caution", "trailing-caution", "wrong-params", "conflict", "drift", "strict-marker", "strict-notice",
+])
+def test_scoped_launch_fails_closed_on_conflicting_card_preview_or_access(kind, fault, monkeypatch):
+    broker = protected_broker(kind) if fault.startswith("strict") else scoped_broker(kind)
+    card = broker.card
+    if fault in ("no-marker", "alias", "false"):
+        replacement = {"no-marker": "", "alias": "restrictedSandbox=true", "false": "restricted_sandbox=false"}[fault]
+        card["params_summary"] = card["params_summary"].replace("restricted_sandbox=true", replacement).strip()
+    elif fault in ("twice", "strict-marker"):
+        card["params_summary"] += " restricted_sandbox=true"
+    elif fault == "synthetic":
+        card["params_summary"] += " synthetic_names=true"
+    elif fault == "no-note":
+        card.pop("trial_only_model_notes")
+    elif fault in ("extra-note", "strict-notice"):
+        card.setdefault("trial_only_model_notes", []).append(RESTRICTED_SANDBOX_NOTICE)
+    elif fault == "followed":
+        card["trial_only_model_notes"].append("Other note")
+    elif fault == "no-caution":
+        broker.preview.pop("caution")
+    elif fault == "repeated-caution":
+        broker.preview["caution"] += RESTRICTED_SANDBOX_NOTICE
+    elif fault == "trailing-caution":
+        broker.preview["caution"] += " something else"
+    elif fault == "wrong-params":
+        broker.preview["request"]["params"]["restricted_sandbox"] = True
+    elif fault == "conflict":
+        broker.access["allowSyntheticNames"] = True
+    choices = iter(["launch " + kind.replace("_", " "), "accept unknown cost"])
+
+    def decide():
+        if fault == "drift":
+            broker.access.pop("restrictedSandbox", None)
+        return next(choices)
+
+    monkeypatch.setattr("builtins.input", decide)
+    with pytest.raises(CliError):
+        launch(args(kind), broker)
+    assert not any(path.endswith("/confirm") for path, _ in broker.posts)
+
+
+@pytest.mark.parametrize("fault", ["names_only", "missing", "unknown", "run", "cleanup", "scope", "side"])
+def test_restricted_measurement_needs_hidden_matching_release(fault):
+    broker = scoped_broker("measurement")
+    check = broker.access["preflight"]
+    if fault == "missing":
+        check.pop("visibility")
+    elif fault in ("names_only", "unknown"):
+        check["visibility"] = fault
+    elif fault == "run":
+        check["run"] = "790"
+    elif fault == "side":
+        check["side"] = "current"
+    else:
+        check.update(state="blocked", issue="cleanup" if fault == "cleanup" else "sandbox_scope")
+    with pytest.raises(CliError):
+        launch(args(unattended=True), broker)
+    assert not broker.posts
+
+
+@pytest.mark.parametrize("kind", ["known_answer", "measurement"])
+def test_restricted_launch_cannot_confirm_when_the_access_window_closes(kind, monkeypatch):
+    broker = scoped_broker(kind)
+    deadline = broker.access["expiresAt"] - broker.access["minutes"] * 60
+    monkeypatch.setattr(time, "time", lambda: deadline - 1)
+    choices = iter(["launch " + kind.replace("_", " "), "accept unknown cost"])
+
+    def confirm():
+        monkeypatch.setattr(time, "time", lambda: deadline)
+        return next(choices)
+
+    monkeypatch.setattr("builtins.input", confirm)
+    with pytest.raises(CliError, match="eval reuse sample"):
+        launch(args(kind), broker)
+    assert [path.rsplit("/", 1)[1] for path, _ in broker.posts] == ["prepare"]
+
+
+def test_restricted_retry_needs_a_diagnosed_failure():
+    broker = scoped_broker("known_answer")
+    broker.history = [{"kind": "known_answer", "status": "failed", "runId": "97"}]
+    broker.access["preflight"] = {"state": "blocked", "run": "97", "seconds": 0}
+    with pytest.raises(CliError):
+        launch(args("known_answer", unattended=True), broker)
+    assert not broker.posts
+
+
+@pytest.mark.parametrize("issue", ["sandbox_scope", "definition"])
+def test_restricted_failure_requires_fresh_known_answer_confirmation(issue, monkeypatch):
+    broker = scoped_broker("known_answer")
+    broker.history = [{"kind": "known_answer", "status": "failed", "runId": "97"}]
+    broker.access["preflight"] = {"state": "blocked", "issue": issue, "run": "97", "seconds": 33}
+    assert launch(args("known_answer", unattended=True), broker)["state"] == "review"
+    assert len(broker.posts) == 1
+    monkeypatch.setattr("builtins.input", lambda: "launch known answer")
+    assert launch(args("known_answer"), broker)["state"] == "submitted"
+    assert len(broker.posts) == 3
+
+
+@pytest.mark.parametrize("kind", ["known_answer", "measurement"])
+@pytest.mark.parametrize("mode", ["ordinary-pair", "protected", "synthetic", "preflight"])
+def test_metastore_authority_stops_launch_before_prepare_or_retry(mode, kind):
+    broker = synthetic_broker(kind) if mode == "synthetic" else protected_broker(kind)
+    if mode == "ordinary-pair":
+        for row in broker.study["claims_matrix"]["rows"]:
+            row.pop("protected_answer")
+        broker.study["claims_matrix"].pop("measurement_mode")
+        broker.preview.pop("pilot")
+    if mode == "preflight":
+        broker.history[0]["status"] = "failed"
+        broker.access["preflight"].update(state="blocked", issue="metastore")
+    else:
+        broker.access = {"studyId": "sample", "revision": 4, "state": "blocked", "issue": "metastore"}
+    with pytest.raises(CliError, match="cannot isolate metadata") as exc:
+        launch(args(kind, unattended=True), broker)
+    assert ("--prepare-readers" in str(exc.value)) == (mode != "ordinary-pair")
+    assert not broker.posts
 
 
 @pytest.mark.parametrize("kind", ["measurement", "known_answer"])

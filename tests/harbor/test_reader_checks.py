@@ -200,6 +200,94 @@ def test_both_readers_exact_targets_no_rows_and_disposable_tools(pair, capsys):
         sandbox.delete_sandbox.assert_called_once_with("sandboxes/" + sandbox.create_sandbox.call_args.kwargs["sandbox_id"])
 
 
+def _restricted(pair):
+    for client in pair:
+        client.config.get_scopes = lambda: list(reversed(checks.DRIVER_SCOPES))
+        api = client.api_client
+        def request(method, path, *, original=api.do, client=client, **kwargs):
+            if method == "GET" and path.startswith("/api/2.0/sandboxes/"):
+                obj = client.sandbox.get_sandbox(path.removeprefix("/api/2.0/")).as_dict()
+                obj["spec"] = {"identity": {"databricks_access_token_included": True,
+                                            "api_scopes": ["ai-gateway", "sql:restricted-query"]}}
+                return obj
+            return original(method, path, **kwargs)
+        api.do = request
+    return dict(restricted_sandbox=True, witnessed_keys=True, protected=ANSWERS[:1])
+
+
+def test_restricted_readers_require_sql_and_an_attested_sandbox_for_each_side(pair, capsys):
+    options = _restricted(pair)
+    pair[0].api_client.responses["model.information_schema.columns"] = _statement(SUCCESS, result={"row_count": 0})
+    assert _check(pair, **options) == "hidden"
+    assert capsys.readouterr() == ("", "")
+    for i, client in enumerate(pair):
+        forbidden = TABLES[1 - i] + options["protected"]
+        schema_queries = []
+        described = []
+        for statement in client.api_client.statements:
+            sql = statement["statement"]
+            target = statement["parameters"][0]["value"].replace("`", "")
+            if sql.startswith("DESCRIBE"):
+                described.append(target)
+            if target.endswith(".information_schema.columns"):
+                assert all(f"'{t.partition('.')[2]}'" in sql for t in forbidden if t.split(".")[0] == target.split(".")[0])
+                schema_queries.append(target)
+        assert described == list(forbidden)
+        assert len(schema_queries) == 2
+        assert not client.api_client.catalogs and not client.api_client.lookups
+        client.sandbox.create_sandbox.assert_called_once()
+        created = client.sandbox.create_sandbox.call_args.kwargs["sandbox"]
+        assert created.spec.as_dict()["identity"] == {
+            "api_scopes": ["sql:restricted-query", "ai-gateway"],
+        }
+        script = client.sandbox.execute_command_sync.call_args.kwargs["args"][1]
+        args = shlex.split(script.split(ontology_access.SANDBOX_TOKEN_COMMAND + " | ", 1)[1])
+        assert args[-8] == "reader" and args[-3:] == [TABLES[i][0], TABLES[1 - i][0], ANSWERS[0]]
+        client.sandbox.delete_sandbox.assert_called_once()
+
+
+def test_restricted_preflight_never_upgrades_unverified_credentials_or_approvals(pair):
+    options = _restricted(pair)
+    for change in (dict(witnessed_keys=False), dict(protected=ANSWERS), dict(restricted_sandbox=1),
+                   dict(allow_synthetic_names=True)):
+        _fails(pair, "sandbox_scope", **(options | change))
+    pair[1].config.get_scopes = lambda: [*checks.DRIVER_SCOPES, "unity-catalog:read"]
+    _fails(pair, "sandbox_scope", **options)
+    assert not any(c.api_client.statements for c in pair)
+
+
+def test_restricted_preflight_detects_definitions_independently_of_data_and_gateway(pair):
+    options = _restricted(pair)
+    pair[0].api_client.responses["model.information_schema.columns"] = _statement(SUCCESS, result={"data_array": [["1"]]})
+    assert _fails(pair, "definition", **options).side == "current"
+    # Denial of rows is insufficient if DESCRIBE works.
+    pair = _reader(0), _reader(1)
+    options = _restricted(pair)
+    original = pair[1].api_client.do
+    def request(method, path, **kwargs):
+        if (path == SQL and kwargs["body"]["statement"].startswith("DESCRIBE")
+                and "sealed" in kwargs["body"]["parameters"][0]["value"]):
+            return _statement(SUCCESS, result={"row_count": 1, "data_array": [[PRIVATE]]})
+        return original(method, path, **kwargs)
+    pair[1].api_client.do = request
+    assert _fails(pair, "definition", **options).side == "modeled-data"
+
+
+def test_restricted_preflight_rejects_a_scope_mismatch_before_exec_and_joins_both_cleanups(pair):
+    options = _restricted(pair)
+    original = pair[0].api_client.do
+    def request(method, path, **kwargs):
+        result = original(method, path, **kwargs)
+        if path.startswith("/api/2.0/sandboxes/"):
+            result["spec"]["identity"]["api_scopes"].append("unity-catalog:read")
+        return result
+    pair[0].api_client.do = request
+    assert _fails(pair, "sandbox_scope", probed=True, **options).side == "current"
+    pair[0].sandbox.execute_command_sync.assert_not_called()
+    for client in pair:
+        client.sandbox.delete_sandbox.assert_called_once()
+
+
 def test_pinned_sdk_short_clients_and_streamed_catalog_status_only(pair, monkeypatch):
     # Exercise the real Config copy, HTTP serialization and 403 mapping with
     # no credential source, host discovery, DNS or external transport.

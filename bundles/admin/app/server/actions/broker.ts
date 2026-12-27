@@ -93,7 +93,8 @@ import {
   type ReaderSource,
   type ReaderEnv,
 } from '../studio-readers';
-import type { ReaderReview } from '../../shared/studio-readers';
+import { RESTRICTED_SANDBOX_NOTICE, type ReaderReview } from '../../shared/studio-readers';
+import { metastoreBlocked, readerDiagnosis } from '../../shared/studio-readiness';
 import {
   STUDY_CALIBRATION_TABLE,
   STUDY_ID_RE,
@@ -1960,10 +1961,13 @@ export interface StudyEvidence {
     metrics: StudyMetricTemplateSpec[],
     executables?: readonly string[]
   ) => Promise<{ inputs: string; release: string; suiteDigest: string } | undefined>;
-  history: (id: string) => Promise<StudioLaunchHistory & { knownAnswerSyntheticNames?: true }>;
+  history: (
+    id: string
+  ) => Promise<StudioLaunchHistory & { knownAnswerSyntheticNames?: true; knownAnswerRestrictedSandbox?: true }>;
 }
 
-export type ReaderCheck = { pair: string; retryAfter?: string; allowSyntheticNames?: true };
+type ReaderPolicy = Pick<ReaderReview, 'allowSyntheticNames' | 'restrictedSandbox'>;
+export type ReaderCheck = ReaderPolicy & { pair: string; retryAfter?: string };
 
 export async function resolveAndVerifyStudyBindingObo(opts: {
   installation?: StudioInstallation;
@@ -1996,7 +2000,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
     | 'pre_registered_claim'
   >;
   expectedBinding?: StudyLaunchBinding;
-}): Promise<{ binding: StudyLaunchBinding; readerCheck?: ReaderCheck; allowSyntheticNames?: true }> {
+}): Promise<ReaderPolicy & { binding: StudyLaunchBinding; readerCheck?: ReaderCheck }> {
   if (!PLAIN_CATALOG_RE.test(opts.catalog)) {
     throw new ActionRefused('Invalid catalog name for study binding lookup', 500, 'Check CAP_CATALOG configuration.');
   }
@@ -2179,6 +2183,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
   const protectedStudy = protectedQuestions(claimsMatrix);
   let readerCheck: ReaderCheck | undefined;
   let allowSyntheticNames: true | undefined;
+  let restrictedSandbox: true | undefined;
   let preflight: ReaderReview['preflight'];
   if (protectedStudy || purpose?.execution?.kind === 'data' || armsPlan?.arms?.[0]?.reader_pair !== undefined) {
     const access = opts.readers;
@@ -2211,16 +2216,33 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
       arms_plan: armsPlan,
     };
     const review = await reviewReaders(access.env, study, access.read);
+    if (metastoreBlocked(review))
+      throw new ActionRefused(
+        readerDiagnosis.metastore,
+        409,
+        protectedStudy
+          ? 'Reuse the question design in a new study and request fresh registration with --prepare-readers.'
+          : 'Keep this launch on hold until isolation is verified.',
+        driftCode
+      );
     if (review.state !== 'approved') throw refused();
     if (protectedStudy) {
       allowSyntheticNames = review.allowSyntheticNames;
+      restrictedSandbox = review.restrictedSandbox;
       if (
         !review.protectedGrading ||
-        !(await hasReaderApproval(access.env, study, pair, opts.oboRunSql, allowSyntheticNames).catch(() => false))
+        !(await hasReaderApproval(
+          access.env,
+          study,
+          pair,
+          opts.oboRunSql,
+          allowSyntheticNames,
+          restrictedSandbox
+        ).catch(() => false))
       )
         throw refused();
       preflight = review.preflight;
-      if (opts.mode === 'known_answer') readerCheck = { pair, allowSyntheticNames };
+      if (opts.mode === 'known_answer') readerCheck = { pair, allowSyntheticNames, restrictedSandbox };
     }
   }
   if (claimsMatrix.measurement_mode !== undefined && !pilot) throw studyInstallationRefusal();
@@ -2488,9 +2510,13 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
       )
         throw studyInstallationRefusal();
       const known = history.launches.find((r) => r.kind === 'known_answer');
-      if (known && history.knownAnswerSyntheticNames !== allowSyntheticNames)
+      if (
+        known &&
+        (history.knownAnswerSyntheticNames !== allowSyntheticNames ||
+          history.knownAnswerRestrictedSandbox !== restrictedSandbox)
+      )
         throw new ActionRefused(
-          'The previous check used a different name visibility policy.',
+          'The previous check used a different reader policy.',
           409,
           'Review the approved readers and the check for this study.',
           driftCode
@@ -2521,6 +2547,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
         protectedStudy &&
         (preflight?.state !== 'released' ||
           preflight.issue ||
+          (restrictedSandbox && preflight.visibility !== 'hidden') ||
           preflight.run !== known?.runId ||
           preflight.run !== pilotRun)
       ) {
@@ -2581,7 +2608,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
     }
   }
 
-  return { binding: resolved, readerCheck, allowSyntheticNames };
+  return { binding: resolved, readerCheck, allowSyntheticNames, restrictedSandbox };
 }
 
 /**
@@ -2818,6 +2845,7 @@ export function computeKnownAnswerParamsSha256(params: LaunchKnownAnswerInput, r
       isolated_readers: readerCheck.pair,
       verify_before_launch: true,
       synthetic_names: readerCheck.allowSyntheticNames,
+      restricted_sandbox: readerCheck.restrictedSandbox,
       retry_after: readerCheck.retryAfter,
     }),
     estimated_cost_usd: 0,
@@ -2828,7 +2856,8 @@ export function computeKnownAnswerParamsSha256(params: LaunchKnownAnswerInput, r
 export function buildKnownAnswerParamsSummary(
   params: LaunchKnownAnswerInput,
   readerPair?: string,
-  allowSyntheticNames?: true
+  allowSyntheticNames?: true,
+  restrictedSandbox?: true
 ): {
   summary: string;
   hasInvisibleUnicode: boolean;
@@ -2843,6 +2872,7 @@ export function buildKnownAnswerParamsSummary(
     ...(params.study_lock_digest ? [`study_lock=${params.study_lock_digest.slice(0, 12)}`] : []),
     ...(readerPair ? ['isolated_readers=' + readerPair, 'verify_before_launch=true'] : []),
     ...(allowSyntheticNames ? ['synthetic_names=true'] : []),
+    ...(restrictedSandbox ? ['restricted_sandbox=true'] : []),
     `dry_run=${params.dry_run ? 'true' : 'false'}`,
     'est_cost=$0.00',
   ];
@@ -2945,7 +2975,8 @@ export function buildGroupChildJobParameters(
 export function computeParamsSha256(
   params: LaunchEvalRunInput,
   estimatedCostUsd: number | null,
-  allowSyntheticNames?: true
+  allowSyntheticNames?: true,
+  restrictedSandbox?: true
 ): string {
   const canonical = JSON.stringify({
     job_key: params.job_key,
@@ -2971,6 +3002,7 @@ export function computeParamsSha256(
     ...(params.study_suite_digest !== undefined ? { study_suite_digest: params.study_suite_digest } : {}),
     ...(params.study_run_kind !== undefined ? { study_run_kind: params.study_run_kind } : {}),
     synthetic_names: allowSyntheticNames,
+    restricted_sandbox: restrictedSandbox,
     estimated_cost_usd: estimatedCostUsd,
   });
   return createHash('sha256').update(canonical, 'utf8').digest('hex');
@@ -2981,7 +3013,8 @@ export function computeParamsSha256(
 export function buildParamsSummary(
   params: LaunchEvalRunInput,
   estimatedCostUsd: number | null,
-  allowSyntheticNames?: true
+  allowSyntheticNames?: true,
+  restrictedSandbox?: true
 ): {
   summary: string;
   hasInvisibleUnicode: boolean;
@@ -3024,6 +3057,7 @@ export function buildParamsSummary(
     if (a.mcp_tools) parts.push(`arm_mcp_tools=${a.mcp_tools}`);
     if (a.reader_pair) parts.push('isolated_readers=' + a.reader_pair);
     if (allowSyntheticNames) parts.push('synthetic_names=true');
+    if (restrictedSandbox) parts.push('restricted_sandbox=true');
     if (a.subagents_dir) parts.push(`arm_subagents_dir=${a.subagents_dir}`);
     if (a.instructions_file) parts.push(`arm_instructions_file=${a.instructions_file}`);
     if (a.claude_dropins_dir) parts.push(`arm_claude_dropins_dir=${a.claude_dropins_dir}`);
@@ -5050,10 +5084,13 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const { summary, hasInvisibleUnicode: hasInvisible } = buildKnownAnswerParamsSummary(
       params,
       readerCheck?.pair,
-      readerCheck?.allowSyntheticNames
+      readerCheck?.allowSyntheticNames,
+      readerCheck?.restrictedSandbox
     );
     const notes = readerCheck ? [READER_CHECK_NOTICE] : [];
     if (readerCheck?.allowSyntheticNames) notes.push(SYNTHETIC_NAMES_NOTICE);
+    const costNote = notes.join(' ') + ' No model calls. $0.00 model spend.';
+    if (readerCheck?.restrictedSandbox) notes.push(RESTRICTED_SANDBOX_NOTICE);
 
     if (obo && installation) await readStudyInstallation(env, obo, installation);
     const { confirmToken, confirmTokenId, expiresAt } = confirmStore.sign({
@@ -5080,9 +5117,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       ...(installation ? { studio_once: true, ...installation } : {}),
       n_concurrent: 1,
       estimated_cost_usd: estimatedCostUsd,
-      cost_basis_note: readerCheck
-        ? notes.join(' ') + ' No model calls. $0.00 model spend.'
-        : 'Deterministic known-answer check (zero LLM calls; $0.00 model spend)',
+      cost_basis_note: readerCheck ? costNote : 'Deterministic known-answer check (zero LLM calls; $0.00 model spend)',
       ...(readerCheck && { trial_only_model_notes: notes }),
       spend_counting_note: SPEND_COUNTING_NOTE,
       requires_unknown_cost_ack: false,
@@ -5170,6 +5205,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const gateway = checks ? await verifyGatewayLaunch(checks) : undefined;
     let studyBinding: StudyLaunchBinding | undefined;
     let allowSyntheticNames: true | undefined;
+    let restrictedSandbox: true | undefined;
     // Keep the browser contract closed. Only the verified guided runner can
     // supply these fields, before pricing, kill checks, reservation and signing.
     let params: LaunchEvalRunInput = gateway?.runnerOverride ? { ...rawParams, ...gateway.runnerOverride } : rawParams;
@@ -5178,7 +5214,11 @@ export function createActionBroker(deps: ActionBrokerDeps) {
         ? await reviewStudyInstallation(effectiveOboApiCall, oboRunSql, params.suite)
         : undefined;
     if (rawParams.study_id) {
-      ({ binding: studyBinding, allowSyntheticNames } = await resolveAndVerifyStudyBindingObo({
+      ({
+        binding: studyBinding,
+        allowSyntheticNames,
+        restrictedSandbox,
+      } = await resolveAndVerifyStudyBindingObo({
         evidence,
         installation: review?.binding,
         readers: { env, user: clickedBy, read: readReaders },
@@ -5236,6 +5276,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     });
     const trialOnlyModelNotes = offerCheck.trialOnlyModelNotes;
     if (allowSyntheticNames) trialOnlyModelNotes.push(SYNTHETIC_NAMES_NOTICE);
+    if (restrictedSandbox) trialOnlyModelNotes.push(RESTRICTED_SANDBOX_NOTICE);
 
     await verifyDatasetArmsLimitObo({
       params,
@@ -5321,7 +5362,7 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     await ensureActiveRunCapacitySp(spApiCall, jobId, params.job_key, groupSuites ? groupSuites.length : null);
 
     const targetResource = `${params.job_key}:${jobId}`;
-    const paramsSha256 = computeParamsSha256(params, estimatedCostUsd, allowSyntheticNames);
+    const paramsSha256 = computeParamsSha256(params, estimatedCostUsd, allowSyntheticNames, restrictedSandbox);
     if (studioSuite && !gateway) {
       throw new ActionRefused('Missing guided suite settings.', 400, 'Review the current installed suite.');
     }
@@ -5333,7 +5374,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
     const { summary: baseSummary, hasInvisibleUnicode: hasInvisible } = buildParamsSummary(
       params,
       estimatedCostUsd,
-      allowSyntheticNames
+      allowSyntheticNames,
+      restrictedSandbox
     );
     const summary = reservation ? baseSummary + ' ' + reservation.marker : baseSummary;
 
@@ -5534,17 +5576,26 @@ export function createActionBroker(deps: ActionBrokerDeps) {
       }
       // Rebuild the signed disclosure, then independently compare it to the
       // current profile and consent below. The marker alone cannot opt in.
-      const reviewedNames =
-        payload.study_binding?.measurement_mode === 'pilot' &&
-        evalParams?.arms[0]?.reader_pair &&
-        payload.params_summary.split(' ').includes('synthetic_names=true')
-          ? true
-          : undefined;
+      const fields =
+        payload.study_binding?.measurement_mode === 'pilot' && evalParams?.arms[0]?.reader_pair
+          ? payload.params_summary.split(' ')
+          : [];
+      const reviewedNames = fields.includes('synthetic_names=true') ? true : undefined;
+      const reviewedSandbox = fields.includes('restricted_sandbox=true') ? true : undefined;
+      if (reviewedNames && reviewedSandbox)
+        throw new ActionRefused(
+          'Conflicting reader policies.',
+          409,
+          'Review the sealed study again.',
+          'STUDY_PLAN_DRIFT'
+        );
       if (
         payload.study_binding &&
         evalParams?.reasoning_effort &&
-        (computeParamsSha256(evalParams, payload.estimated_cost_usd, reviewedNames) !== payload.params_sha256 ||
-          buildParamsSummary(evalParams, payload.estimated_cost_usd, reviewedNames).summary !== payload.params_summary)
+        (computeParamsSha256(evalParams, payload.estimated_cost_usd, reviewedNames, reviewedSandbox) !==
+          payload.params_sha256 ||
+          buildParamsSummary(evalParams, payload.estimated_cost_usd, reviewedNames, reviewedSandbox).summary !==
+            payload.params_summary)
       )
         throw new ActionRefused(
           'Invalid study effort confirmation.',
@@ -5558,7 +5609,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           !payload.study_binding ||
           evalParams.shipped_components !== 'none' ||
           evalParams.variant !== EXPLICIT_COMPONENTS.variant ||
-          computeParamsSha256(evalParams, payload.estimated_cost_usd, reviewedNames) !== payload.params_sha256
+          computeParamsSha256(evalParams, payload.estimated_cost_usd, reviewedNames, reviewedSandbox) !==
+            payload.params_sha256
         ) {
           throw new ActionRefused(
             'Invalid explicit-components study confirmation',
@@ -5577,7 +5629,8 @@ export function createActionBroker(deps: ActionBrokerDeps) {
           !payload.study_binding ||
           payload.study_binding.study_run_kind !== 'measurement' ||
           evalParams.job_key !== payload.job_key ||
-          buildParamsSummary(evalParams, payload.estimated_cost_usd, reviewedNames).summary !== payload.params_summary
+          buildParamsSummary(evalParams, payload.estimated_cost_usd, reviewedNames, reviewedSandbox).summary !==
+            payload.params_summary
         )
           throw new ActionRefused('Invalid isolated study confirmation.', 409, 'Review the sealed study again.');
         validatePrepareRequest({ action_name: payload.action_name, params: submitted }, env.catalog, env.target);
@@ -5609,7 +5662,12 @@ export function createActionBroker(deps: ActionBrokerDeps) {
             readerCheck &&
             (!payload.studio_once ||
               payload.params_summary !==
-                buildKnownAnswerParamsSummary(kaParams, readerCheck.pair, readerCheck.allowSyntheticNames).summary ||
+                buildKnownAnswerParamsSummary(
+                  kaParams,
+                  readerCheck.pair,
+                  readerCheck.allowSyntheticNames,
+                  readerCheck.restrictedSandbox
+                ).summary ||
               payload.params_sha256 !== computeKnownAnswerParamsSha256(kaParams, readerCheck))
           )
             throw new ActionRefused(
@@ -5636,9 +5694,12 @@ export function createActionBroker(deps: ActionBrokerDeps) {
             evalParams,
             expectedBinding: payload.study_binding,
           });
-          if (reviewedNames !== verifiedStudy.allowSyntheticNames)
+          if (
+            reviewedNames !== verifiedStudy.allowSyntheticNames ||
+            reviewedSandbox !== verifiedStudy.restrictedSandbox
+          )
             throw new ActionRefused(
-              'The reviewed name visibility policy has changed.',
+              'The reviewed reader policy has changed.',
               409,
               'Review reader access and prepare the measurement again.',
               'STUDY_PLAN_DRIFT'

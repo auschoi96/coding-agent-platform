@@ -14,6 +14,7 @@ if str(SRC) not in sys.path:
 
 from harnessops import cli, read  # noqa: E402
 from harnessops.errors import CliError  # noqa: E402
+from harnessops.design import LEGACY_METASTORE_BLOCK, METASTORE_BLOCK, RESTRICTED_SANDBOX_NOTICE  # noqa: E402
 from harnessops.transport import HttpError  # noqa: E402
 
 LIST = "/api/cc/studies"
@@ -432,6 +433,67 @@ def protected(studies):
     return access
 
 
+@pytest.mark.parametrize("version", ["fresh", "reused", "locked", "pinned"])
+def test_metastore_diagnosis_applies_before_and_after_sealing(studies, capsys, version):
+    row = studies.row
+    if version != "pinned":
+        row["purpose_brief"] = {"execution": {"kind": "data", "verification": "live_workspace"}}
+    if version in ("fresh", "reused"):
+        row.update(status="draft", study_lock_digest=None, revision_num=1)
+        if version == "reused":
+            row.update(arms_plan=None, claims_matrix={"rows": [{"protected_answer": {"question_id": "q"}}]})
+    else:
+        row["arms_plan"] = {"arms": [{"reader_pair": "1"*64}]}
+    path = STUDY + "/reader-access"
+    studies.routes[path] = {"studyId": "pilot", "revision": row["revision_num"], "state": "blocked",
+                            "issue": "metastore", "detail": "private-error"}
+    snapshot = json.loads(run("status pilot --format json", capsys).out)
+    assert studies.calls.count(path) == 1
+    assert snapshot["readers"]["state"] == "blocked" and snapshot["readers"]["issue"] == "metastore"
+    message = LEGACY_METASTORE_BLOCK if version == "reused" else METASTORE_BLOCK
+    assert snapshot["nextAction"] == message and "private-error" not in json.dumps(snapshot)
+    assert snapshot["waitingFor"] is None
+    text = run("status pilot", capsys).out
+    assert text.count(message) == 1
+    assert "eval known-answer" not in text and "eval run" not in text
+    assert ("eval reuse" in text) == (version == "reused")
+
+
+def test_metastore_finding_preserves_published_readout(studies, protected, capsys):
+    studies.publish()
+    studies.routes[STUDY + "/reader-access"] = {
+        "studyId": "pilot", "revision": 3, "state": "blocked", "issue": "metastore",
+    }
+    text = run("status pilot", capsys).out
+    assert "eval results pilot" in text and "Original reference published" in text and LEGACY_METASTORE_BLOCK in text
+
+
+def test_metastore_preflight_no_retry_and_no_stale_diagnosis(studies, protected, capsys):
+    from harnessops.studio import _Interview
+
+    studies.launches[0]["status"] = "failed"
+    protected["preflight"].update(state="blocked", issue="metastore")
+    _Interview(SimpleNamespace(), studies, [], study=studies.row).reader_status(prepare=True)
+    text = capsys.readouterr().err
+    assert text.count(LEGACY_METASTORE_BLOCK) == 1 and "eval known-answer" not in text
+    assert studies.calls.count(STUDY + "/reader-access") == 1
+    studies.launches[0].update(status="running", runId="42")
+    text = run("status pilot", capsys).out
+    assert "metastore" not in text and "42" in text
+
+
+@pytest.mark.parametrize("state,waiting", [("running", "activity"), ("cleaning", "cleanup"), ("attention", None)])
+def test_current_progress_and_cleanup_outrank_old_metastore_evidence(protected, capsys, state, waiting):
+    protected["state"] = state
+    if state == "attention":
+        protected["issue"] = "cleanup"
+    protected["preflight"].update(state="blocked", issue="metastore")
+    result = json.loads(run("status pilot --format json", capsys).out)
+    assert result["readers"]["state"] == state and result["waitingFor"] == waiting
+    assert "metastore" not in json.dumps(result)
+    assert "eval run" not in result["nextAction"] and "eval known-answer" not in result["nextAction"]
+
+
 def test_status_and_studio_show_only_safe_diagnosis_and_exact_retry(studies, protected, capsys):
     from harnessops.studio import _Interview
 
@@ -457,6 +519,93 @@ def synthetic(studies, protected):
     protected.update(allowSyntheticNames=True, readers=[{"mode": "existing", "label": "private"}] * 2)
     protected["preflight"]["visibility"] = "names_only"
     return protected
+
+
+@pytest.fixture
+def restricted(synthetic):
+    synthetic.pop("allowSyntheticNames")
+    synthetic.update(restrictedSandbox=True, broadMetastoreOwner=True, minutes=30, expiresAt=int(read.time.time()) + 7200)
+    synthetic["preflight"]["visibility"] = "hidden"
+    return synthetic
+
+
+@pytest.mark.parametrize("measurement", [True, False])
+def test_only_verified_hidden_visibility_for_restricted_sandboxes(studies, restricted, measurement, capsys):
+    if measurement:
+        studies.launches.append({"kind": "measurement", "runId": "51", "status": "succeeded"})
+        studies.publish()
+        studies.result["results"] = {**EXPORT, "runs": [*EXPORT["runs"], {"runId": "job-51-modeled-data"}]}
+        studies.routes[STUDY + "/reader-access"] = {
+            "studyId": "pilot", "revision": 3, "state": "released", "restrictedSandbox": True,
+            "visibility": "hidden", "seconds": 23,
+        }
+    snapshot = json.loads(run("status pilot --format json", capsys).out)
+    current = snapshot["readers"]
+    assert current["restrictedSandbox"] is True and current.get("preflight", current)["visibility"] == "hidden"
+    assert ("eval results" if measurement else "eval run") in snapshot["nextAction"]
+    text = run("status pilot", capsys).out
+    assert "stayed hidden" in text and "do not measure answer quality" in text
+    assert RESTRICTED_SANDBOX_NOTICE in text and "private" not in text
+    record = studies.routes[STUDY + "/reader-access"]
+    record.get("preflight", record)["visibility"] = "names_only"
+    text = run("status pilot", capsys).out
+    assert "eval run" not in text and "stayed hidden" not in text
+    assert not measurement or "eval results" in text
+
+
+@pytest.mark.parametrize("issue", ["sandbox_scope", "definition"])
+def test_restricted_diagnostics_only_offer_a_matching_clean_retry(studies, restricted, capsys, issue):
+    studies.launches[0]["status"] = "failed"
+    check = restricted["preflight"]
+    check.pop("visibility")
+    check.update(state="blocked", issue=issue, side="modeled-data")
+    text = run("status pilot", capsys).out
+    assert "Modeled data" in text and "eval known-answer pilot" in text and "eval run" not in text
+    assert ("could not verify the restricted Sandbox scope" if issue == "sandbox_scope" else "beyond a known name") in text
+    check.update(state="attention", issue="cleanup")
+    text = run("status pilot", capsys).out
+    assert "Cleanup is unverified" in text and "eval known-answer" not in text and "eval reuse" not in text
+    check.update(state="blocked", issue=issue, run="42")
+    text = run("status pilot", capsys).out
+    assert "eval known-answer" not in text and "Modeled data" not in text
+
+
+@pytest.mark.parametrize("broad", [True, False])
+def test_missing_protected_registration_is_not_a_pass(studies, restricted, capsys, broad):
+    studies.row.update(status="draft", arms_plan=None, study_lock_digest=None)
+    studies.row["claims_matrix"].pop("measurement_mode")
+    studies.routes[STUDY + "/reader-access"] = {
+        "studyId": "pilot", "revision": 3, "state": "missing", "protectedGrading": True, "modelPolicy": "not_enabled",
+        **({"broadMetastoreOwner": True} if broad else {}),
+    }
+    result = json.loads(run("status pilot --format json", capsys).out)
+    assert result["readers"]["state"] == "missing" and "restrictedSandbox" not in result["readers"]
+    text = run("status pilot", capsys).out
+    assert "eval access pilot --prepare-readers" in text and "eval run" not in text and "verified that" not in text
+    assert "model opt-in" in text and RESTRICTED_SANDBOX_NOTICE in text
+
+
+def test_broad_owner_does_not_replace_the_server_model_diagnosis(studies, restricted, capsys):
+    studies.launches.clear()
+    studies.routes[STUDY + "/reader-access"] = {
+        "studyId": "pilot", "revision": 3, "state": "unavailable", "broadMetastoreOwner": True, "issue": "model",
+    }
+    text = run("status pilot", capsys).out
+    assert "model opt-in" in text and "eval reuse" not in text and "eval known-answer" not in text
+    assert "setup --study pilot" in text and "metastore" not in text
+
+
+def test_expired_reader_access_cannot_suggest_retry_or_hide_cleanup(studies, restricted, capsys):
+    restricted["state"] = "expired"
+    studies.launches[0]["status"] = "failed"
+    check = restricted["preflight"]
+    check.update(state="blocked", issue="sandbox_scope")
+    text = run("status pilot", capsys).out
+    assert "eval reuse pilot --as NEW_ID" in text and "eval access NEW_ID --prepare-readers" in text
+    assert "eval known-answer" not in text and "eval run" not in text
+    check.update(state="attention", issue="cleanup")
+    text = run("status pilot", capsys).out
+    assert "Cleanup is unverified" in text and "eval reuse" not in text
 
 
 @pytest.mark.parametrize("stage", ["preflight", "measurement"])

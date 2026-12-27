@@ -439,7 +439,8 @@ class _Interview:
         return None
 
     def reader_status(self, *, prepare=False) -> None:
-        from .design import _readers, protected_study, reader_message, reader_status
+        from .design import _readers, metastore_blocked, metastore_message, protected_study, reader_message, reader_status
+        from .reader_plan import METASTORE_BLOCK, PREPARE_RESTRICTED, RESTRICTED_SANDBOX_NOTICE
         from .reader_request import prepare_readers
 
         study = self.study
@@ -457,11 +458,14 @@ class _Interview:
                     return
                 readers = current["readers"]
                 _say(f"Reader access · {readers['state']}")
-                if message := reader_message(readers):
+                if (message := reader_message(readers)) and message != current["nextAction"]:
                     _say(message)
                 _say(current["nextAction"])
                 return
             access = _readers(self.client, study)
+            if metastore_blocked(access):
+                _say(metastore_message(study))
+                return
             if (
                 access.get("state") == "missing"
                 and not study.get("study_lock_digest")
@@ -472,6 +476,8 @@ class _Interview:
                     _say(render_decision(result))
                 else:
                     _say("No pair is registered. Use /readers for a private request. Keep account details out of chat.")
+                    if access.get("protectedGrading"):
+                        _say(RESTRICTED_SANDBOX_NOTICE)
                 return
             summary = {
                 "missing": "Ask the administrator to check the original registration for this sealed plan.",
@@ -486,8 +492,10 @@ class _Interview:
             if message := reader_message(reader_status(access, study)):
                 _say(message)
             _say(f"{summary} Use eval access {sid} for details.")
-        except CliError:
-            _say(f"Studio couldn’t verify reader access. Check eval access {sid} privately.")
+        except CliError as exc:
+            # The local planner can independently detect the same condition.
+            _say(str(exc) if str(exc) in (METASTORE_BLOCK, PREPARE_RESTRICTED) else
+                 f"Studio couldn’t verify reader access. Check eval access {sid} privately.")
 
     def command(self, message: str) -> dict | None:
         if message == "/save":
