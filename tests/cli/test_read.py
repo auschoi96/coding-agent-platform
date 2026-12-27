@@ -554,6 +554,26 @@ def test_terminal_check_without_controller_receipt_keeps_measurement_blocked(stu
     assert "eval reuse" not in run("status pilot", capsys).out
 
 
+@pytest.mark.parametrize("retry", ["failed", "succeeded", "running", "missing"])
+def test_previous_visibility_never_describes_a_retry_without_a_record(studies, synthetic, capsys, retry):
+    from harnessops.studio import _Interview
+
+    if retry == "missing":
+        studies.launches.clear()
+    else:
+        studies.launches[0].update(status=retry, runId="42")
+    snapshot = json.loads(run("status pilot --format json", capsys).out)
+    assert "preflight" not in snapshot["readers"]
+    assert "eval run" not in snapshot["nextAction"] and "eval known-answer" not in snapshot["nextAction"]
+    _Interview(SimpleNamespace(), studies, [], study=studies.row).reader_status()
+    text = capsys.readouterr().err
+    assert "verified that" not in text and "Access preparation took" not in text
+    if retry == "failed":
+        assert "no temporary access remains" in text
+    synthetic["preflight"].update(state="attention", issue="cleanup")
+    assert "Cleanup is unverified" in run("status pilot", capsys).out
+
+
 def test_failed_known_answer_watch_waits_for_the_matching_reader_cleanup(studies, protected, capsys):
     studies.launches[0]["status"] = "failed"
     protected["preflight"].update(state="checking")

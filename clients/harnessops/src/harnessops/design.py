@@ -514,6 +514,14 @@ def reader_status(data, study):
     return result
 
 
+def matching_reader_launch(check, launches):
+    """A previous check can still be visible when a retry never reaches the controller."""
+    known = [row for row in launches or () if row.get("kind") == "known_answer"]
+    return (len(known) == 1 and known[0].get("runId") == check["run"]
+            and (known[0].get("status") == "failed"
+                 or (known[0].get("status") == "succeeded" and check["state"] == "released")))
+
+
 def current_reader_status(client, data, study):
     """Verify terminal evidence only where the client has no launch history yet."""
     checked = reader_status(data, study)
@@ -524,9 +532,7 @@ def current_reader_status(client, data, study):
 
     try:
         launches = _history(client, path_for(study["study_id"]), study)
-        known, = (row for row in launches if row.get("kind") == "known_answer")
-        if (known.get("runId") == check["run"] and
-                (known.get("status") == "failed" or (known.get("status") == "succeeded" and check["state"] == "released"))):
+        if matching_reader_launch(check, launches):
             return checked
     except (CliError, KeyError, TypeError, ValueError, AttributeError):
         pass

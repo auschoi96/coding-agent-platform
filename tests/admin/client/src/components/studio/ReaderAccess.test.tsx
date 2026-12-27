@@ -665,7 +665,8 @@ it.each([
   ['attention', 'cleanup', 'administrator attention', '811', false],
   ['cleaning', undefined, 'Wait for confirmed cleanup', '811', false],
   ['released', undefined, 'was released', '811', true],
-  ['blocked', 'membership', 'SQL engine', '812', false],
+  ['blocked', 'membership', 'without a matching access record', '812', false],
+  ['released', undefined, 'without a matching access record', '812', false],
 ] as const)(
   'diagnoses %s/%s and offers a retry only for a matched failed run after cleanup (%s, %s)',
   async (state, issue, hint, run, retry) => {
@@ -689,7 +690,9 @@ it.each([
     );
     await mount(protectedStudy);
     expect(content()).toContain(hint);
-    if (issue) expect(content()).toContain('Modeled data.');
+    if (run === '812')
+      expect(content()).not.toMatch(/was released|Model group membership|Access preparation took|Modeled data\./);
+    else if (issue) expect(content()).toContain('Modeled data.');
     expect(content().includes('eval known-answer delivery-study')).toBe(retry);
     expect(content().includes('eval reuse delivery-study')).toBe(run === '812');
     expect(content()).not.toMatch(/private details|811|812|eval run/);

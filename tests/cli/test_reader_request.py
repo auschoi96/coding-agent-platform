@@ -509,6 +509,15 @@ def test_replayed_or_stale_run_cannot_receive_a_registration_packet(enrollment, 
     assert p.fire.call_count == 1 and not p.client.post.called
 
 
+def test_closed_synthetic_registration_requires_a_fresh_explicit_synthetic_review(enrollment):
+    enrollment.file.write_bytes(request._canonical(synthetic_pair(enrollment)))
+    enrollment.run.update(end_time=100)
+    with pytest.raises(CliError, match="eval access portfolio --prepare-readers --allow-synthetic-names") as exc:
+        design.access(enrollment.args, enrollment.client)
+    assert "/readers" not in str(exc.value)
+    assert enrollment.fire.call_count == 1 and not enrollment.client.post.called
+
+
 def test_pending_start_may_lack_task_list(enrollment, monkeypatch):
     enrollment.run.update(state={"life_cycle_state": "PENDING"}, status={"state": "PENDING"}, tasks=[])
     def started(*_):

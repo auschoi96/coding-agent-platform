@@ -612,9 +612,10 @@ def register_readers(args, client, study, access):
         except Exception:
             raise CliError(notice) from None
         if not accepting:
+            prepare = f"eval access {sid} --prepare-readers --allow-synthetic-names" if synthetic else "/readers"
             raise CliError(
                 f"Registration run {run} is not accepting a request. Check eval access {sid} and the Job. "
-                "If the run ended without registration, use /readers to prepare and review a fresh request."
+                f"If the run ended without registration, use {prepare} to prepare and review a fresh request."
             )
     payload = {"run": str(run), "revision": revision, "profile": profile, "profileDigest": digest}
     try:

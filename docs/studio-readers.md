@@ -131,7 +131,9 @@ protected receipt twice during submission. The operator Job removes that receipt
 the request or the window closes. The terminal reports **registered** only after the Job succeeds
 and Studio returns **available** for the same revision and profile digest.
 If a response is lost, check the Job and reader state before
-trying again. If the run ended without registration, use `/readers` to review a fresh request.
+trying again. If the run ended without registration, use `/readers` to review a fresh strict request.
+For the synthetic option, repeat `eval access orders --prepare-readers --allow-synthetic-names`
+and review the full scope again.
 An expired request, changed policy or uncertain run needs fresh review. Keep the private
 file until the registration is verified, then remove the local copy according to your organization's policy.
 Only a separately confirmed launch covered by the owner's approval can activate temporary access.

@@ -147,6 +147,8 @@ For a protected first readout using only synthetic data and two dedicated existi
 request [equivalent visibility of known names](studio-readers.md#optional-name-visibility-for-synthetic-studies)
 with `eval access STUDY_ID --prepare-readers --allow-synthetic-names`. The flag applies only during
 preparation. Type the full attestation shown at each prompt. Chat and `/readers` cannot enable this option.
+If the registration Job ended without registering the pair, repeat the same preparation command
+with the flag to review a fresh request.
 
 For protected questions, use `eval access STUDY_ID --approve` after sealing, then review
 `eval known-answer STUDY_ID`. The same model-free Job checks the two readers and the private grader

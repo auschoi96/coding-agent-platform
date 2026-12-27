@@ -608,6 +608,13 @@ function ReaderPanel(props: Props) {
       ? launches[0]
       : undefined;
   const matchingCheck = !!known?.runId && known.runId === check?.run;
+  // A retry can end before activation. Keep safety warnings, but never
+  // present the previous check's diagnosis or release as the new outcome.
+  const showCheck =
+    check &&
+    (check.issue === 'cleanup' ||
+      !['blocked', 'released'].includes(check.state) ||
+      (matchingCheck && (known?.status === 'failed' || (known?.status === 'succeeded' && check.state === 'released'))));
   const startingCheck =
     !matchingCheck &&
     (known?.status === 'running' || known?.status === 'pending') &&
@@ -795,7 +802,7 @@ function ReaderPanel(props: Props) {
                   />
                 )}
               {startingCheck && <p>Waiting for reader status from the new check.</p>}
-              {check && !startingCheck && (
+              {showCheck && (
                 <div
                   role={check.issue || check.state === 'blocked' || check.state === 'attention' ? 'alert' : 'status'}
                 >

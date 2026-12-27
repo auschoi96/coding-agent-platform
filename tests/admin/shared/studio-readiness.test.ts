@@ -124,7 +124,8 @@ describe('Studio prepares isolated configurations', () => {
       preflight: { state: 'released', seconds: 20, visibility: 'names_only', run: '987654' },
     } as const;
     inventory.readers = review;
-    expect(isolation()).toMatchObject({ status: 'Check released', detail: expect.stringContaining('known names') });
+    expect(isolation()?.status).toBe('Check released');
+    expect(isolation()?.detail).toContain('known names');
     expect(JSON.stringify(assess())).not.toContain('987654');
     inventory.readers = { ...review, preflight: { state: 'released', seconds: 20 } };
     expect(isolation()?.status).toBe('Review needed');
