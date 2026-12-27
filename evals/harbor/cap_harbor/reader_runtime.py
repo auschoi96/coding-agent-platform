@@ -173,8 +173,11 @@ def _wait_released(w, req):
         raw = policy.read(w, req.check_status, optional=True, limit=2048)
         if raw:
             status = policy.decode(raw)
-            require(status.get("run") == req.run and status.get("pair") == req.pair
+            require(status.get("pair") == req.pair
                     and status.get("lock") == req.lock and status.get("revision") == req.revision, "cleanup")
+            if status.get("run") != req.run:
+                time.sleep(5)
+                continue
             if status["state"] == "released":
                 req.checked(w, int(req.run))
                 require(policy.read(w, req.activation, optional=True) is None, "cleanup")
@@ -194,8 +197,15 @@ def preflight(pilot, a):
         def recheck():
             require(preflight_binding(pilot, a) == (req, profile))
 
-        with _access(pilot.workspace, a, req, a.eval_application_id, profile, pilot.questions, started, recheck):
-            pass  # Never dispatch a model or publish trial rows during a reader check.
+        try:
+            with _access(pilot.workspace, a, req, a.eval_application_id, profile, pilot.questions, started, recheck):
+                pass  # Never dispatch a model or publish trial rows during a reader check.
+        except ReaderError as error:
+            # Keep the signed parent live for a delayed controller to verify
+            # the timeout and record whether temporary access was issued.
+            if error.issue == "timeout":
+                _wait_released(pilot.workspace, req)
+            raise
         _wait_released(pilot.workspace, req)
         print("CAP_READER_ACCESS_V1 preflight_released", flush=True)
         return

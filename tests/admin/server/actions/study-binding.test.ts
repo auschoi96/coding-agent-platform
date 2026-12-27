@@ -1574,6 +1574,8 @@ describe('Once-only Studio launches', () => {
         { state: 'blocked' },
         { state: 'checking' },
         { issue: 'credential' },
+        { side: 'current' },
+        { seconds: 14401 },
         { lock: ALT_SUITE_DIGEST },
         { revision: 1 },
         { pair: ALT_SUITE_DIGEST },

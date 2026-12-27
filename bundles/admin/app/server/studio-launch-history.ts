@@ -459,6 +459,7 @@ type Audit = {
   terminal?: string;
   runId?: string;
   readerCheck?: ReaderCheck;
+  replacesChecks?: string[];
 };
 
 async function receipts(sql: SqlRunner, env: Env, id: string) {
@@ -594,9 +595,17 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
     if (prior && (prior.start === action.start || prior.terminal !== 'succeeded'))
       throw new Error('Conflicting launches');
     if (prior && action.readerCheck) {
-      if (!prior.runId || !numericId.safeParse(prior.runId).success || prior.runId === action.runId)
+      if (
+        !prior.readerCheck ||
+        prior.target !== action.target ||
+        !prior.runId ||
+        !numericId.safeParse(prior.runId).success ||
+        prior.runId === action.runId ||
+        (action.runId && prior.replacesChecks?.includes(action.runId))
+      )
         throw new Error('Unverified retry');
       action.readerCheck.retryAfter = prior.runId;
+      action.replacesChecks = [...(prior.replacesChecks ?? []), prior.runId];
     }
     latest.set(action.kind, action);
   }
@@ -822,6 +831,7 @@ async function statusOf(
     kind,
     status,
     runId,
+    ...(action.replacesChecks && status !== 'unknown' && { replacesChecks: action.replacesChecks }),
     ...(progress && { progress }),
     ...(grader && { grader }),
     ...(calibration && { calibration }),

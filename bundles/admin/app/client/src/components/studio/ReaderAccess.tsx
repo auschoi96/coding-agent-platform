@@ -698,6 +698,13 @@ function ReaderPanel(props: Props) {
                   <code> eval known-answer {study.study_id}</code> again on this locked study. Measurement remains on
                   hold.
                 </p>
+              ) : known && !check && (known.status === 'failed' || known.status === 'succeeded') ? (
+                <p role="alert">
+                  The check ended without a verified access record. Refresh access first. If the record stays missing,
+                  have an admin confirm that no temporary access remains. Then use{' '}
+                  <code>eval reuse {study.study_id} --as NEW_ID</code> and review the readers again. The installed
+                  benchmark stays available.
+                </p>
               ) : known &&
                 (!matchingCheck || check?.state !== 'released' || check.issue || known.status === 'failed') ? (
                 <p>Measurement is on hold until this known-answer run succeeds and its access cleanup is verified.</p>

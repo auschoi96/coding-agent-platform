@@ -925,8 +925,11 @@ describe('Isolated candidate study plans', () => {
     ];
     const root = '/Volumes/test_cat/cap_ops/inputs/_studio_readers/prod';
     const policyPath = root + '/profiles/data-study.json';
-    const consentPath = '/Volumes/test_cat/cap_evals/study_config/reader-approval-' + lock + '-' + pair + '.json';
+    const prefix = '/Volumes/test_cat/cap_evals/study_config/reader-approval-';
+    const legacyPath = prefix + lock + '-' + pair + '.json';
+    const consentPath = grading ? prefix + 'v2-' + lock + '-' + pair + '.json' : legacyPath;
     const files = new Map<string, Uint8Array>();
+    if (grading) files.set(legacyPath, Buffer.from('previous measurement-only decision'));
     let actor = owner;
     let enabled = true;
     let audited = false;
@@ -1000,6 +1003,7 @@ describe('Isolated candidate study plans', () => {
     files.set(policyPath, raw);
     expect(put).not.toHaveBeenCalled();
     expect((await approve()).body).toMatchObject({ state: 'approved' });
+    if (grading) expect(files.get(legacyPath)?.toString()).toBe('previous measurement-only decision');
     expect(put).toHaveBeenCalledTimes(1);
     expect((await approve()).status).toBe(409);
     expect(put).toHaveBeenCalledTimes(1);

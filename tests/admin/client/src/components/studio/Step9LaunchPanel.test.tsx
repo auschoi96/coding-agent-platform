@@ -1,4 +1,9 @@
-import { clearStudySubmissions, syncStudySubmissions } from '@/lib/study-submission';
+import {
+  clearStudySubmissions,
+  syncStudySubmissions,
+  useStudyActivity,
+  useStudySubmission,
+} from '@/lib/study-submission';
 import { KitContext } from '@/lib/kit';
 import { MeasurementStopped } from '@/components/studio/MeasurementProgress';
 import { StudyLaunchPlan, TrustCheckLaunchCard } from '@/components/studio/TrustCheckLaunchCard';
@@ -357,6 +362,59 @@ describe('Step9LaunchPanel', () => {
       trustLoadState={{ kind: 'ready', calibrations: [pilotReceipt] }}
     />
   );
+
+  it.each([true, false])('follows only a verified CLI retry of this browser submission (linked=%s)', async (linked) => {
+    const read = vi.fn(() =>
+      Promise.resolve(
+        activity([
+          {
+            kind: 'known_answer',
+            status: 'succeeded',
+            runId: '9001',
+            replacesChecks: [linked ? '8998' : '8777', '9000'],
+          },
+        ])
+      )
+    );
+    vi.stubGlobal('fetch', read);
+    function Monitor() {
+      const { begin } = useStudySubmission(protectedStudy, 'trust');
+      const status = useStudyActivity(protectedStudy, true, 'trust');
+      React.useEffect(() => {
+        const receive = begin('known_answer', true);
+        receive?.({
+          action_name: 'launch_known_answer',
+          job_key: 'cap_known_answer',
+          job_id: '43',
+          run_id: '8998',
+          action_id: 'test',
+          result_ref: null,
+          estimated_cost_usd: 0,
+        });
+      }, [begin]);
+      return <span>{status.known?.runId ?? status.problem}</span>;
+    }
+    const mounted = mountReact(
+      <KitContext.Provider
+        value={{
+          user: 'tester',
+          workspaceUrl: 'https://example.invalid',
+          catalog: 'test_cat',
+          target: 'prod',
+          kitFolder: 'kit',
+          probeAppId: 'test',
+          studioConversation: true,
+        }}
+      >
+        <Monitor />
+      </KitContext.Provider>,
+      dom.container
+    );
+    await settled();
+    if (linked) expect(dom.container.textContent).toContain('9001');
+    else expect(dom.container.textContent).toContain('verify recent activity');
+    mounted.unmount();
+  });
 
   it.each([true, false])('reviews actual access on the signed model-free check (guided=%s)', async (guided) => {
     const { card } = (await prepareResponse().json()) as PrepareActionResponse;

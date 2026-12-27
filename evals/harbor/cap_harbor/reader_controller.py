@@ -251,7 +251,7 @@ class Controller:
         self._status(req, lease, state, lease.get("issue"))
         self.w.files.delete(f"{self.root}/pending/{req.run}.json")
 
-    def start(self, run_id, active):
+    def start(self, run_id, active, *, timed_out=False):
         req, profile = _authorize(self.w, self.args, run_id)
         previous = policy.read(self.w, req.status, optional=True, limit=2048)
         if previous:
@@ -264,6 +264,14 @@ class Controller:
             require(policy.ID.fullmatch(prior) and record["lock"] == req.lock and record["pair"] == req.pair
                     and record["revision"] == req.revision and record["state"] in ("blocked","released")
                     and policy.read(self.w, f"{self.root}/pending/{prior}.json", optional=True) is None, "cleanup")
+        if timed_out:
+            # The first wake-up was delayed past the runner's wait. No
+            # journal, activation or prior grant may be inferred from events.
+            require(req.preflight and policy.read(self.w, req.activation, optional=True) is None
+                    and all(policy.read(self.w, f"{self.root}/{folder}/{req.run}.json", optional=True) is None
+                            for folder in ("pending", "history")), "cleanup")
+            policy.write(self.w, req.status, req.status_record("blocked", issue="timeout"), replace=bool(previous))
+            return
         if any(spec.get("application_id") in active for spec in profile["readers"]):
             policy.write(self.w, req.status, req.status_record("blocked", issue="reader"), replace=bool(previous))
             return
@@ -371,11 +379,11 @@ class Controller:
             if run in failed:
                 continue  # Retain a close request through transient recovery failure.
             try:
-                if "open" in signals and run not in seen and not (signals - {"open", "sweep"}):
+                if "open" in signals and run not in seen and not (signals - {"open", "sweep", "timeout"}):
                     if stopped:
                         continue
                     try:
-                        self.start(run, active)
+                        self.start(run, active, timed_out="timeout" in signals)
                     except (ReaderError, NotFound, KeyError, TypeError, ValueError):
                         # A stale or unauthorized wake-up never overrides
                         # another approved run or replays its own approval.

@@ -156,6 +156,7 @@ const record = z
     kind: z.enum(['known_answer', 'calibration', 'measurement']),
     status: z.enum(['pending', 'running', 'succeeded', 'failed', 'partial', 'unknown']),
     runId: jobId.nullable(),
+    replacesChecks: z.array(jobId).min(1).max(49).optional(),
     reservation: digest.optional(),
     progress: knownAnswerProgress.optional(),
     grader: observedGrader.optional(),
@@ -166,6 +167,15 @@ const record = z
       .object({ jobId, reason: z.enum(['cancelled', 'timeout', 'skipped', 'failed', 'lookup_unverified']) })
       .optional(),
   })
+  .refine(
+    (r) =>
+      !r.replacesChecks ||
+      (r.kind === 'known_answer' &&
+        !!r.runId &&
+        ['running', 'succeeded', 'failed'].includes(r.status) &&
+        !r.replacesChecks.includes(r.runId) &&
+        new Set(r.replacesChecks).size === r.replacesChecks.length)
+  )
   .refine((r) => !r.calibration || (r.kind === 'calibration' && r.status === 'running'))
   .refine((r) => !r.measurement || (r.kind === 'measurement' && r.status === 'running'))
   .refine((r) => !r.stopped || (r.kind === 'measurement' && r.status === 'failed'))

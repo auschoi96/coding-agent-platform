@@ -1091,7 +1091,10 @@ describe('Paired data readers in verified Studio launch history', () => {
     const retry = known('99', '121', { pair, retryAfter: '98' });
     expect((await read(first)).status).toBe(200);
     const history = await read(first, retry);
-    expect(history.body).toHaveProperty('launches', [{ kind: 'known_answer', status: 'succeeded', runId: '99' }]);
+    expect(history.body).toHaveProperty('launches', [
+      { kind: 'known_answer', status: 'succeeded', runId: '99', replacesChecks: ['98'] },
+    ]);
+    expect((await read(known('98', '120'), retry)).status).toBe(503);
     expect(JSON.stringify(history.body)).not.toContain(pair);
     expect((await read(retry)).status).toBe(503);
     for (const remove of ['verify_before_launch=true', pin, pin + ' verify_before_launch=true']) {

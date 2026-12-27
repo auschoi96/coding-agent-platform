@@ -137,7 +137,7 @@ studio_answer_source_digest = "{question["source_digest"]}"
     w.files = readers.Files()
     w.get_workspace_id = lambda: 123
     w.files[req.root + "/profiles/sample.json"] = policy.encode(profile)
-    w.files[req.approval] = policy.encode(req.consent(readers.OWNER, protected=True))
+    w.files[req.protected_approval] = policy.encode(req.consent(readers.OWNER, protected=True))
     args = NS(catalog="kit", env="prod", ci_id=readers.CI, trial_id=grader.TRIAL, eval_id=grader.EVAL,
               warehouse=profile["warehouse_id"])
     case.control = controller.Controller(w, args)
@@ -251,13 +251,39 @@ def test_cleanup_attention_never_attributes_a_prior_error_to_the_wrong_reader(in
     assert not installed.results and not installed.spark.records
 
 
+def test_delayed_controller_records_the_authenticated_timeout_without_opening_access(installed, monkeypatch):
+    req, files = installed.request, installed.workspace.files
+    def late(*args):
+        assert not installed.events
+        raise policy.ReaderError("timeout")
+
+    monkeypatch.setattr(runtime, "_ready", late)
+    with pytest.raises(policy.ReaderError, match="timeout"):
+        ka.main(installed.argv)
+    assert installed.events == ["verified launch"]
+    assert policy.decode(files[req.status]) == req.status_record("blocked", issue="timeout")
+    assert not installed.results and not installed.spark.records and req.activation not in files
+    assert req.measurement_status not in files
+
+
+def test_timeout_never_certifies_cleanup_over_an_existing_activation(installed):
+    req, w = installed.request, installed.workspace
+    w.files[req.activation] = b"{}"
+    req.notice(w, "open")
+    req.notice(w, "timeout")
+    with pytest.raises(policy.ReaderError, match="cleanup"):
+        installed.control.process()
+    assert req.status not in w.files and req.activation in w.files and installed.events == ["verified launch"]
+
+
 @pytest.mark.parametrize("change", ["old_approval", "stale_approval", "spent", "latest", "owner"])
 def test_unapproved_check_never_opens_a_lease(installed, change):
     req, files = installed.request, installed.workspace.files
     if change == "old_approval":
+        del files[req.protected_approval]
         files[req.approval] = policy.encode(req.consent(readers.OWNER))
     elif change == "stale_approval":
-        files[req.approval] = policy.encode(req.consent("another", protected=True))
+        files[req.protected_approval] = policy.encode(req.consent("another", protected=True))
     elif change == "spent":
         files[req.measurement_status] = b"{}"
     elif change == "latest":

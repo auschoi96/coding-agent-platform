@@ -389,9 +389,13 @@ class WorkspaceAccess:
         """Make a short-lived M2M credential only in the workspace. Never log SDK bodies."""
         w = self.w
         secret = self.req.secret(index)
-        lifetime = self.lease["expires"] - int(time.time()) - 10
-        require(lifetime > 0, "timeout")
         with self._mutation(item, "credential"):
+            # Journal writes can take time. Compute the lifetime at issuance.
+            lifetime = self.lease["expires"] - int(time.time()) - 10
+            if lifetime <= 0:
+                item["pending"] = None
+                self.persist()
+                raise ReaderError("timeout")
             created = w.service_principal_secrets_proxy.create(service_principal_id=item["id"], lifetime=f"{lifetime}s",
                                                               scopes=list(policy.READER_SCOPES))
         require(created.id and created.secret, "credential")
@@ -400,7 +404,8 @@ class WorkspaceAccess:
         require(set(created.scopes or []) == set(policy.READER_SCOPES), "credential")
         expiry = Timestamp()
         expiry.FromJsonString(created.expire_time)
-        require(time.time() < expiry.seconds <= self.lease["expires"], "timeout")
+        require(time.time() < expiry.seconds and expiry.seconds + bool(expiry.nanos) <= self.lease["expires"], "timeout")
+        item["credential_expires"] = expiry.seconds + bool(expiry.nanos)
         marker = "Studio access " + self.req.run + " " + str(index) + " " + uuid4().hex
         item["marker"] = marker
         self.persist()
@@ -541,10 +546,20 @@ class WorkspaceAccess:
         raise ReaderError("cleanup")
 
     def _revoke(self, item):
-        proxy = self.w.service_principal_secrets_proxy
-        if item["credential"] in {s.id for s in proxy.list(item["id"])}:
-            proxy.delete(service_principal_id=item["id"], secret_id=item["credential"])
-        require(item["credential"] not in {s.id for s in proxy.list(item["id"])}, "cleanup")
+        if item.get("credential_revoked") is True:
+            return
+        # An immediately stale list can omit a newly issued credential.
+        # Delete the exact ID the issuer returned, never an inferred replacement.
+        try:
+            self.w.service_principal_secrets_proxy.delete(service_principal_id=item["id"], secret_id=item["credential"])
+        except NotFound:
+            # A missing resource before the issuer's expiry can be propagation
+            # lag. Retain the journal for recovery. UC secret expiry alone is
+            # informational and cannot establish revocation.
+            expiry = item.get("credential_expires")
+            require(type(expiry) is int and expiry <= time.time(), "cleanup")
+        item["credential_revoked"] = True
+        self.persist()
 
     def _remove_group(self, item):
         args = (item["group_id"], item["group_name"], item["id"])
@@ -608,8 +623,8 @@ class WorkspaceAccess:
                 issued()
                 _change(self.w, kind, name, app, privilege, add=False, acknowledged=acknowledged)
 
-    def _confirm_withdrawal(self, items):
-        role = items[0]["model_group"]
+    def _confirm_withdrawal(self, items, credentials):
+        role = items[0]["model_group"] if items else None
         require(all(item["model_group"] == role for item in items), "cleanup")
         model = _scope(self.req, self.lease["model"])["model"][1]
         # An early cancellation may race the initial propagation. Require a
@@ -619,7 +634,10 @@ class WorkspaceAccess:
         def withdrawn():
             nonlocal clean
             previous, clean = clean, False
-            views = _group_members(self.w, role)
+            for item in credentials:
+                if item["credential"] in {s.id for s in self.w.service_principal_secrets_proxy.list(item["id"])}:
+                    return None
+            views = _group_members(self.w, role) if items else ()
             if views is None or any(item["id"] in view for item in items for view in views):
                 return None
             for item in items:
@@ -634,6 +652,10 @@ class WorkspaceAccess:
             return True if previous else None
 
         _wait_for_model(withdrawn, _PROPAGATION_SECONDS)
+        for item in credentials:
+            del item["credential"]
+            item.pop("credential_revoked", None)
+            item.pop("credential_expires", None)
         for item in items:
             item["added"].remove("model")
             item.pop("model_unconfirmed", None)
@@ -644,6 +666,7 @@ class WorkspaceAccess:
         policy.live(self.w)
         incomplete = False
         withdrawing = []
+        credentials = []
         for index, item in enumerate(self.lease["items"]):
             if item.get("pending"):
                 incomplete = True
@@ -651,8 +674,13 @@ class WorkspaceAccess:
                 continue
             app = item["app"]
             require(policy.is_uuid(app) and app not in self.reserved and policy.ID.fullmatch(item["id"]), "cleanup")
+            if item.get("credential"):
+                try:
+                    self._revoke(item)
+                    credentials.append(item)
+                except Exception:
+                    incomplete = True
             actions = [
-                ("credential", lambda: self._revoke(item)),
                 ("marker", lambda: self._remove_secret(index, item)),
                 ("group_id", lambda: self._remove_group(item)),
                 ("temporary", lambda: self._disable(item)),
@@ -679,9 +707,9 @@ class WorkspaceAccess:
                     self.persist()
                 except Exception:
                     incomplete = True
-        if withdrawing:
+        if withdrawing or credentials:
             try:
-                self._confirm_withdrawal(withdrawing)
+                self._confirm_withdrawal(withdrawing, credentials)
             except Exception:
                 incomplete = True
         require(not incomplete, "cleanup")

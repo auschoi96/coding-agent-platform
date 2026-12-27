@@ -223,6 +223,10 @@ class Request:
     def approval(self):
         return f"/Volumes/{self.catalog}/cap_evals/study_config/reader-approval-{self.lock}-{self.pair}.json"
 
+    @property
+    def protected_approval(self):
+        return f"/Volumes/{self.catalog}/cap_evals/study_config/reader-approval-v2-{self.lock}-{self.pair}.json"
+
     def secret(self, index):
         require(index in (0, 1))
         return f"{self.catalog}.cap_evals.cap_studio_reader_{self.run}_{index}"
@@ -363,7 +367,7 @@ def preflight_study(w, spark, catalog, environment, run_id, raw, suite):
     profile = req.profile(w)
     require(profile["suite"] == suite and profile["model"] == plan["current_model"] and "grading" in profile)
     owner = row["owner_user"]
-    require(read(w, req.approval, limit=2048) == encode(req.consent(owner, protected=True)))
+    require(read(w, req.protected_approval, limit=2048) == encode(req.consent(owner, protected=True)))
     require(read(w, req.measurement_status, optional=True, limit=2048) is None)
     return req, profile, owner, spec["protected_questions"]
 
@@ -396,5 +400,7 @@ def verify_study(w, req, params, spark):
                 and all(receipt[k] is None for k in ("gate_cal_run_id", "aa_verdict", "known_good_verdict", "known_bad_verdict")),
                 "grader")
         req.checked(w, receipt["known_answer_job_run_id"])
-    require(read(w, req.approval, limit=2048) == encode(req.consent(owner, protected="grading" in profile)))
+    protected = "grading" in profile
+    require(read(w, req.protected_approval if protected else req.approval, limit=2048)
+            == encode(req.consent(owner, protected=protected)))
     return profile, owner

@@ -54,6 +54,8 @@ Preparation compiles the public contracts without model calls. The initial proof
 
 The protected first readout defaults to a single attempt per original question per setup. Ask for two attempts to observe repeatability. It omits the paid consistency test and cannot promote a baseline. A correct value alone cannot establish correct reasoning, data parity, production savings or successful handling of missing facts.
 
+An earlier measurement-only approval stays in the audit trail. Review the expanded scope before a new verification. If a check ended without an access record, refresh the study. If the record remains missing, have an operator confirm that no temporary permissions or credentials remain. Use `eval reuse STUDY_ID --as NEW_ID` to reuse the installed cases and register the readers again. A missing record never establishes cleanup.
+
 If file screening stopped an older generated package because Studio mislabeled the public source checksum, choose **Update question files** or run `eval prepare STUDY_ID`. Studio checks the exact rejection and reproduces the original package before offering a copy. Only the checksum label changes. Review the copies and confirm `eval prove STUDY_ID` to verify them. Screening stays enabled. A different or uncertain failure requires review of the saved run.
 
 ## Prepare an existing pair from terminal Studio

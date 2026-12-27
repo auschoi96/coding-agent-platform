@@ -2502,7 +2502,7 @@ export async function resolveAndVerifyStudyBindingObo(opts: {
             throw new ActionRefused(
               'A new reader check requires a failed known-answer run and confirmed cleanup.',
               409,
-              'Review the latest run and temporary access before preparing another check.',
+              'Refresh the run and access review. If a finished check has no access record, have an admin verify cleanup, then reuse the setup under a new study ID.',
               driftCode
             );
           readerCheck.retryAfter = known.runId;

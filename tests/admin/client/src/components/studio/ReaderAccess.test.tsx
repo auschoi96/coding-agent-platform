@@ -579,6 +579,20 @@ it.each([
   }
 );
 
+it('does not assume cleanup when a queued check ends before activation', async () => {
+  const history = { ...launchHistory('failed'), launches: [{ kind: 'known_answer', runId: '811', status: 'failed' }] };
+  fetchMock.mockImplementation((path) =>
+    Promise.resolve(
+      Response.json(path === historyUrl ? history : { ...profile, state: 'approved', protectedGrading: true })
+    )
+  );
+  await mount(protectedStudy);
+  expect(content()).toContain('confirm that no temporary access remains');
+  expect(content()).toContain('eval reuse delivery-study --as NEW_ID');
+  expect(content()).not.toMatch(/eval known-answer|eval run/);
+  expect(posts()).toEqual([]);
+});
+
 it('clears consent on refresh and when the open revision changes', async () => {
   await mount();
   check();

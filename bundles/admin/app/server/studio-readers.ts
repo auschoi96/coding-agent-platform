@@ -83,10 +83,13 @@ const statusRecord = z.strictObject({
     .optional(),
   seconds: z.int().nonnegative(),
 });
-const preflight = statusRecord.extend({
-  run: id,
-  side: z.enum(['current', 'modeled-data']).optional(),
-});
+const preflight = statusRecord
+  .extend({
+    run: id,
+    seconds: statusRecord.shape.seconds.max(14400),
+    side: z.enum(['current', 'modeled-data']).optional(),
+  })
+  .refine((entry) => !entry.side || !!entry.issue);
 const progress = statusRecord.extend({
   seconds: statusRecord.shape.seconds.optional(),
   needed: z.tuple([grants, grants]).optional(),
@@ -161,7 +164,16 @@ export function readerApproval(env: ReaderEnv, study: ApprovalStudy, pair: strin
     owner: sha(study.owner_user),
   };
   return {
-    path: '/Volumes/' + env.catalog + '/cap_evals/study_config/reader-approval-' + lock + '-' + pair + '.json',
+    // Decisions are create-only. Leave earlier measurement-only approvals intact.
+    path:
+      '/Volumes/' +
+      env.catalog +
+      '/cap_evals/study_config/reader-approval-' +
+      (record.version === 2 ? 'v2-' : '') +
+      lock +
+      '-' +
+      pair +
+      '.json',
     body: Buffer.from(canonicalJsonStringify(record), 'utf8'),
   };
 }

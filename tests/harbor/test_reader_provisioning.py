@@ -249,6 +249,67 @@ def test_temporary_principal_loses_membership_then_is_deactivated(w):
     assert not w.levels and not w.direct and not w.secrets
 
 
+def test_an_empty_credential_list_does_not_skip_revocation(w, monkeypatch):
+    w.access().provision(w.profile)
+    sightings = []
+
+    def empty(sid):
+        sightings.append((sid, w.now))
+        return []
+
+    monkeypatch.setattr(w.service_principal_secrets_proxy, "list", empty)
+    w.access().release()
+    assert {c for c in w.credentials} == {("101", "preexisting")}
+    for sid in ("101", "102"):
+        assert len({timestamp for owner, timestamp in sightings if owner == sid}) >= 2
+
+
+def test_stale_revocation_keeps_journal_and_retry_never_deletes_another_credential(w, monkeypatch):
+    w.access().provision(w.profile)
+    with monkeypatch.context() as local:
+        local.setattr(w.service_principal_secrets_proxy, "list", lambda _: [SimpleNamespace(id="issued")])
+        with pytest.raises(ReaderError, match="cleanup"):
+            w.access().release()
+    assert not w.secrets and not w.model_members
+    assert all(item["credential"] == "issued" and item["credential_revoked"]
+               for item in json.loads(w.journal[-1])["items"])
+    writes = w.events.copy()
+    w.access().release()
+    assert writes == w.events and all("credential" not in i for i in w.lease["items"])
+
+
+def test_missing_delete_before_expiry_is_not_a_withdrawal_receipt(w, monkeypatch):
+    w.access().provision(w.profile)
+    with monkeypatch.context() as local:
+        def missing(**kwargs):
+            raise NotFound("delayed visibility")
+
+        local.setattr(w.service_principal_secrets_proxy, "delete", missing)
+        local.setattr(w.service_principal_secrets_proxy, "list", lambda _: [])
+        with pytest.raises(ReaderError, match="cleanup"):
+            w.access().release()
+    assert all(item["credential"] == "issued" for item in json.loads(w.journal[-1])["items"])
+    w.access().release()
+    assert w.credentials == {("101", "preexisting")}
+
+
+def test_persisting_the_credential_intent_can_consume_the_remaining_time(w):
+    access = w.access()
+    save = access.persist
+
+    def delayed():
+        save()
+        if any(i.get("pending") == "credential" for i in w.lease["items"]):
+            w.now = w.lease["expires"]
+
+    access.persist = delayed
+    with pytest.raises(ReaderError, match="timeout"):
+        access.provision(w.profile)
+    assert not any("/credentials/" in path for _, path in w.events)
+    w.access().release()
+    assert not w.direct and not w.model_members
+
+
 def test_retry_cannot_disable_a_renamed_principal_or_repeat_completed_removals(w):
     w.readers[1] = {"label": "Temporary", "temporary_group_id": "500"}
     w.access().provision(w.profile)

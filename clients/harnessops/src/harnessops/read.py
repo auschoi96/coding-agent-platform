@@ -663,11 +663,19 @@ def _reader_next(snapshot, launches):
         return None
     if snapshot["launches"] is None or any(row["status"] in {"pending", "running", "partial", "unknown"} for row in launches):
         return None
+    known = next((row for row in launches if row["kind"] == "known_answer"), None)
+    if (not check and known and known["status"] in {"failed", "succeeded"}
+            and state in {"available", "approved"} and not access.get("issue")):
+        return None, (
+            f"The check ended without a verified access record. Refresh eval access {sid}. "
+            "If it stays missing, have an admin confirm that no temporary access remains. "
+            f"Then review eval reuse {sid} --as NEW_ID and register the readers again. "
+            "The installed benchmark stays available. Measurement is on hold."
+        )
     if state == "available":
         return None, f"Review temporary reader and grader access with eval access {sid} --approve."
     if state != "approved" or access.get("issue"):
         return None, f"Check the locked study’s reader approval with eval access {sid}. Measurement is on hold."
-    known = next((row for row in launches if row["kind"] == "known_answer"), None)
     if not launches and not check:
         return None, f"Review the model-free access and grader check with eval known-answer {sid} --preview."
     if len(launches) == 1 and known:
