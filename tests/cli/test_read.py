@@ -473,12 +473,18 @@ def test_pilot_failure_before_scores_does_not_suggest_another_paid_launch(studie
     assert "eval run" not in text and "eval known-answer" not in text
 
 
-def test_terminal_check_without_controller_receipt_keeps_measurement_blocked(studies, protected, capsys):
-    del protected["preflight"]
+@pytest.mark.parametrize("previous", [False, True])
+def test_terminal_check_without_controller_receipt_keeps_measurement_blocked(studies, protected, capsys, previous):
+    if previous:
+        protected["preflight"].update(run="40", state="blocked", issue="membership")
+    else:
+        del protected["preflight"]
     studies.launches[0]["status"] = "failed"
     text = run("status pilot", capsys).out
     assert "no temporary access remains" in text and "eval reuse pilot --as NEW_ID" in text
     assert "eval known-answer" not in text and "eval run" not in text
+    protected["preflight"] = {"run":"40", "state":"attention", "issue":"cleanup", "seconds":0}
+    assert "eval reuse" not in run("status pilot", capsys).out
 
 
 def test_known_answer_checks_executed_and_round_reports_are_not_scores(studies, capsys):

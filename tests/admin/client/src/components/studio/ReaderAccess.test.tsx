@@ -573,6 +573,7 @@ it.each([
     expect(content()).toContain(hint);
     if (issue) expect(content()).toContain('Modeled data.');
     expect(content().includes('eval known-answer delivery-study')).toBe(retry);
+    expect(content().includes('eval reuse delivery-study')).toBe(run === '812');
     expect(content()).not.toMatch(/private details|811|812|eval run/);
     expect(control(approve)).toBeUndefined();
     expect(posts()).toEqual([]);

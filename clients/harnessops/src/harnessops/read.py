@@ -664,10 +664,11 @@ def _reader_next(snapshot, launches):
     if snapshot["launches"] is None or any(row["status"] in {"pending", "running", "partial", "unknown"} for row in launches):
         return None
     known = next((row for row in launches if row["kind"] == "known_answer"), None)
-    if (not check and known and known["status"] in {"failed", "succeeded"}
+    if (known and known["status"] in {"failed", "succeeded"}
+            and (not check or (check.get("run") != known.get("runId") and check.get("state") in {"released", "blocked"}))
             and state in {"available", "approved"} and not access.get("issue")):
         return None, (
-            f"The check ended without a verified access record. Refresh eval access {sid}. "
+            f"The latest check ended without a matching access record. Refresh eval access {sid}. "
             "If it stays missing, have an admin confirm that no temporary access remains. "
             f"Then review eval reuse {sid} --as NEW_ID and register the readers again. "
             "The installed benchmark stays available. Measurement is on hold."
