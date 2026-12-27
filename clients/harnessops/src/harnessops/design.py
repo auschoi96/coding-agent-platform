@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 
 from .errors import CliError, safe_text
-from .review import checked_study, render_decision, review, study_id
+from .review import checked_study, render_decision, review, study_id, text_field
 from .studio_design import checked_outcome, outcome_lines, same
 
 
@@ -144,7 +144,19 @@ def design(args, client):
             blockers=info.get("blockers"),
             suggestedSetup=info.get("suggestedPlan"),
         )
+        if "environmentChecks" in info:
+            result["environmentChecks"] = environment_checks(info["environmentChecks"])
     return result
+
+
+def environment_checks(rows):
+    fields = ("role", "resource", "status", "detail")
+    if (not isinstance(rows, list) or len(rows) > 8
+            or any(not isinstance(row, dict) or set(row) != set(fields)
+                   or not all(isinstance(row[field], str) and 0 < len(row[field]) <= 256 for field in fields)
+                   for row in rows)):
+        raise CliError("Could not verify the study environment. Refresh the saved design.")
+    return [{field: text_field(row[field]) for field in fields} for row in rows]
 
 
 def readiness(client, study):
@@ -172,6 +184,20 @@ def _receipt(client, result, sid, revision, state):
             "Could not confirm the saved change. Check eval status before continuing."
         )
     return {"studyId": sid, "revision": revision, "state": state}
+
+
+def _copied_plan(plan, attempts):
+    # The service trims each name and removes empty CSV entries on a
+    # new draft. Only that normalization is allowed on the existing arms.
+    arms = []
+    for arm in plan["arms"]:
+        saved = dict(arm)
+        if "mcp_servers" in saved:
+            values = [s.strip() for s in saved.pop("mcp_servers").split(",") if s.strip()]
+            if values:
+                saved["mcp_servers"] = ",".join(values)
+        arms.append(saved)
+    return {**plan, "arms":arms,"attempts": attempts}
 
 
 def reuse(args, client):
@@ -220,7 +246,7 @@ def reuse(args, client):
         raise CliError("Could not confirm the copied business outcome. Inspect the new draft before continuing.")
     if count:
         if (
-            copy.get("arms_plan") != {**src["arms_plan"], "attempts": count}
+            copy.get("arms_plan") != _copied_plan(src["arms_plan"], count)
             or copy.get("value_card") != {**src["value_card"], "planned_attempts": count}
             or copy.get("metrics") != src.get("metrics")
             or (copy.get("claims_matrix") or {}).get("measurement_mode") is not None

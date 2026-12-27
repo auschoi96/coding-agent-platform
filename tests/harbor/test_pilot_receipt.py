@@ -494,6 +494,59 @@ def test_a_sealed_ontology_pilot_requires_its_own_access_check(case, domain):
     assert case.access.call_count == 2 and len(case.spark.records) == 1
 
 
+def test_explicit_services_are_verified_once_as_the_trial_identity_before_any_control(case, monkeypatch, capsys):
+    import harbor_job
+    from cap_harbor import study_environment as environment
+
+    del case.plan["baseline_only"]
+    case.plan.update(shipped_components="none", arms=[
+        {"name": "first", "mcp_servers": "demo.tools.lookup,demo.tools.cost"},
+        {"name": "second", "mcp_servers": "demo.tools.lookup"}])
+    case.seal()
+    trial = NS(config=NS(host="https://example.invalid",client_id=TRIAL))
+    case.workspace.get_workspace_id = lambda: 22
+    from test_reader_access import Files
+    case.workspace.files = Files()
+
+    def client(w, args, *, environment_check):
+        assert w == case.workspace and args.trial_client_id == TRIAL and environment_check
+        return trial, "synthetic"
+
+    checked = []
+    def run(selected, dependencies, before, journal):
+        assert selected is trial and not case.results
+        assert dependencies.services == ("demo.tools.lookup","demo.tools.cost")
+        before()
+        checked.append(True)
+        raise RuntimeError(PRIVATE)
+
+    monkeypatch.setattr(harbor_job, "verified_trial_client", client)
+    monkeypatch.setattr(environment, "_check", run)
+    with pytest.raises(RuntimeError, match="environment check stopped") as caught:
+        ka.main(case.argv)
+    assert checked == [True] and not case.results and not case.spark.records
+    assert caught.value.__context__ is None and PRIVATE not in str(caught.value)
+    assert capsys.readouterr() == (f"CAP_STUDY_ENVIRONMENT_V1 {RUN} mcp\n","")
+    monkeypatch.setattr(environment, "_check", lambda *_: "verified")
+    ka.main(case.argv)
+    assert case.results and len(case.spark.records) == 1
+
+
+def test_untrusted_service_or_runtime_is_never_forwarded(case):
+    from cap_harbor import study_environment
+
+    image = "kit.cap_images.orders@sha256:" + "a" * 64
+    sdk = {"name":"sdk","runtime_image":image,"sdk_package":"orders==1.2.0"}
+    for arm in (dict(sdk,runtime_image=image.replace("kit.", "other.")), dict(sdk,sdk_package="other"),
+                dict(sdk,mcp_servers="a.b.c"), {"mcp_servers":"a.b.c/other"}, {"mcp_servers":"a.b.c","mcp_tools":"any"}):
+        with pytest.raises(ValueError):
+            study_environment.requirements({"shipped_components":"none","arms":[arm]},"kit.cap_images")
+    deps = study_environment.requirements({"shipped_components":"none","arms":[sdk]}, "kit.cap_images")
+    assert deps.image == image and deps.package == "orders==1.2.0" and not deps.services
+    assert study_environment.requirements({"arms":[{"mcp_servers":"demo.tools.lookup, "}]}, "kit.cap_images").services == (
+        "demo.tools.lookup",)
+
+
 def test_empty_default_is_a_regular_check_and_does_not_contact_the_pilot_services(case, monkeypatch):
     monkeypatch.setattr(pilot, "prepare", lambda *_: pytest.fail("pilot preflight"))
     monkeypatch.setattr(pilot, "record", lambda *_: pytest.fail("pilot write"))

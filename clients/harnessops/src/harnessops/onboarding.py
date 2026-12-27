@@ -317,7 +317,45 @@ def _warehouse_access(ws, principal):
     return None if any(e.group_name for e in acl) else False
 
 
-def _delegated(report, client, study, catalog, ws=None):
+def _trial_resources(report, ws, plan, principal):
+    """Use the selected study only. The operator's own access cannot prove Sandbox access."""
+    services = set()
+    for arm in plan.get("arms", []):
+        if arm.get("reader_pair"):
+            # The access Job checks those identities after approval.
+            continue
+        raw = arm.get("mcp_servers")
+        if not raw:
+            continue
+        names = [name.strip() for name in raw.split(",") if name.strip()] if isinstance(raw, str) else []
+        if not names or any(not re.fullmatch(r"[A-Za-z0-9_]{1,255}(?:\.[A-Za-z0-9_]{1,255}){2}", name)
+                            for name in names):
+            report.add("study", "MCP service selection", None, "Review the exact managed service names in the saved plan.")
+            return
+        services.update(names)
+    if len(services) > 32:
+        report.add("study", "MCP service selection", None, "Review the complete service inventory with the operator.")
+        return
+    seen = {}
+    for name in sorted(services):
+        for kind, resource, privilege in (
+            ("catalog", name.split(".")[0], "USE_CATALOG"),
+            ("schema", name.rsplit(".", 1)[0], "USE_SCHEMA"),
+            ("mcp_service", name, "EXECUTE"),
+        ):
+            if (kind, resource) in seen:
+                continue
+            grant = _try(lambda: _grant(ws, principal, kind, resource, privilege))
+            seen[kind, resource] = grant
+            # Filtered ACLs can omit group grants. No direct entry alone
+            # cannot establish that the Sandbox will be denied.
+            report.add(
+                "cap-trial", f"{privilege} on {resource}", True if grant is True else None,
+                "Review direct and inherited MCP service access. Verify tool discovery as the trial identity before measurement.",
+            )
+
+
+def _delegated(report, client, study, catalog, ws=None, trial=None):
     report.add("user", "App access and matching SQL identity", True)
     info = _try(lambda: client.get("/api/cc/studies"))
     report.add(
@@ -358,6 +396,8 @@ def _delegated(report, client, study, catalog, ws=None):
             )
             return services
         plan = saved.get("arms_plan") or {}
+        if ws:
+            _trial_resources(report, ws, plan, trial)
         if plan.get("current_model"):
             services.clear()
         elif plan.get("job_key") in ("cap_harbor_regression", "cap_harbor_codex"):
@@ -421,6 +461,17 @@ def _delegated(report, client, study, catalog, ws=None):
                 else None,
                 "Review eval access and confirm the two isolated readers, grading key and expiry with the data owner.",
             )
+            if access and access.get("preflight") and state == "approved":
+                from .design import reader_message, reader_status
+
+                checked = _try(lambda: reader_status(access, saved))
+                check = (checked or {}).get("preflight", {})
+                if check.get("state") != "released" or check.get("issue") or check.get("side"):
+                    report.add(
+                        "study", "Reader verification and cleanup",
+                        False if check.get("state") in {"attention", "blocked"} else None,
+                        (reader_message(checked) + " " if checked else "") + f"Review eval status {study} before continuing.",
+                    )
     return services
 
 
@@ -486,13 +537,13 @@ def _inspect(args, ws, report):
         raise CliError(
             "The app and profile no longer match. Check the workspace before continuing."
         )
-    services = _delegated(report, client, args.study, catalog, ws)
     group = _try(lambda: _runner_group(ws, app, target))
     principals = {
         key: _principal(ws, report, key) for key in ("cap-eval", "cap-trial", "cap-ci")
     }
     principals["user"] = actor
     principals["app"] = app.service_principal_client_id
+    services = _delegated(report, client, args.study, catalog, ws, principals["cap-trial"])
     runner = principals["cap-eval"]
     report.add(
         "cap-eval",

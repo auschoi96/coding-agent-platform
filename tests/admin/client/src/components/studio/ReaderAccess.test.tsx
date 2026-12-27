@@ -580,6 +580,32 @@ it.each([
   }
 );
 
+it.each(['membership', 'cleanup'])('displays the active retry separately from earlier %s', async (issue) => {
+  const history = {
+    ...launchHistory('running'),
+    launches: [{ kind: 'known_answer', runId: '812', status: 'running', replacesChecks: ['811'] }],
+  };
+  fetchMock.mockImplementation((path) =>
+    Promise.resolve(
+      Response.json(
+        path === historyUrl
+          ? history
+          : {
+              ...profile,
+              state: 'approved',
+              protectedGrading: true,
+              preflight: { run: '811', state: 'blocked', issue, seconds: 3 },
+            }
+      )
+    )
+  );
+  await mount(protectedStudy);
+  expect(content().includes('Waiting for reader status from the new check.')).toBe(issue === 'membership');
+  expect(content().includes('Removal of temporary access')).toBe(issue === 'cleanup');
+  expect(content()).not.toContain('Model group membership');
+  expect(posts()).toEqual([]);
+});
+
 it('does not assume cleanup when a queued check ends before activation', async () => {
   const history = { ...launchHistory('failed'), launches: [{ kind: 'known_answer', runId: '811', status: 'failed' }] };
   fetchMock.mockImplementation((path) =>

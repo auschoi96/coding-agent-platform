@@ -211,6 +211,20 @@ function makeValidMatrix(): StudyClaimsMatrix {
   };
 }
 
+it('validates and normalizes managed service names before locking the environment', () => {
+  const review = (servers: string) =>
+    validateArmsPlan({
+      job_key: 'cap_harbor_codex',
+      attempts: 1,
+      shipped_components: 'none',
+      arms: [{ name: 'tools', mcp_servers: servers }],
+    });
+  expect(review('kit.tools.search, ').arms[0].mcp_servers).toBe('kit.tools.search');
+  expect(() => review('kit.tools.search,kit.tools.search')).toThrow(/only once/);
+  expect(() => review('kit.tools.search,https://wrong')).toThrow(/MCP/);
+  expect(() => review(Array.from({ length: 33 }, (_, i) => 'kit.tools.t' + i).join(','))).toThrow(/32/);
+});
+
 function makeValidEnv(): StudyEnvironmentSpec {
   return { mode: 'default_ubuntu', base_image: 'ubuntu:24.04', allowed_cli_executables: [] };
 }

@@ -10,6 +10,7 @@ from typing import Callable, NoReturn
 
 from databricks.sdk import WorkspaceClient
 from databricks.sdk.core import Config
+from databricks.sdk.errors import BadRequest, PermissionDenied, Unauthenticated
 from databricks.sdk.service import jobs, sandbox as sb
 from google.protobuf.duration_pb2 import Duration
 
@@ -143,11 +144,27 @@ def _probe(trial: WorkspaceClient, scope: str, *, confirm_removed: Callable[[Tri
     # can open the pipe, even if the first exec-sync response is lost.
     script = ("set -o pipefail\ncd / || exit 1\nmkdir /tmp/cap-ontology-access || exit 1\n"
               f"{SANDBOX_TOKEN_COMMAND} | {command}")
+    return _run_check(trial, script, ontology=True, confirm_removed=confirm_removed, before_exec=before_exec)
+
+
+def _run_check(trial, script, *, ontology=False, image=None, sdk=False, confirm_removed=None, before_exec=None,
+               journal=None):
+    """Run a kit-built check in a fresh, identity-bound Sandbox, then release it."""
+    if not os.environ.get("DATABRICKS_RUNTIME_VERSION") or trial.config.auth_type != "oauth-m2m":
+        return "unavailable"
     api = trial.sandbox
-    lease = TrialSandbox(api, ontology=True)
-    spec = sb.SandboxSpec(compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=600)))
+    lease = journal.reserve() if journal else TrialSandbox(api, ontology=ontology)
+    spec = sb.SandboxSpec(compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=600)),
+                          environment=sb.EnvironmentSpec(image_uri=image) if image else None)
+    rejected = False
     try:
-        name = lease.create(spec)
+        try:
+            name = lease.create(spec)
+        except (BadRequest, PermissionDenied, Unauthenticated):
+            # A single rejected creation under SandboxTransport did not
+            # allocate a resource. Do not classify it as an uncertain delete.
+            rejected = journal is not None
+            raise
         deadline = time.monotonic() + 180
         while True:
             current = lease.get()
@@ -159,7 +176,8 @@ def _probe(trial: WorkspaceClient, scope: str, *, confirm_removed: Callable[[Tri
             if state != sb.SandboxState.SANDBOX_STATE_PENDING:
                 return "unavailable"
             time.sleep(3)
-        if current.spec and current.spec.environment and current.spec.environment.image_uri:
+        actual = current.spec and current.spec.environment and current.spec.environment.image_uri
+        if (actual or None) != image:
             return "unavailable"
         if before_exec is not None:
             before_exec()
@@ -167,7 +185,7 @@ def _probe(trial: WorkspaceClient, scope: str, *, confirm_removed: Callable[[Tri
         if (result.status != sb.ExecuteCommandStatus.EXECUTE_COMMAND_STATUS_COMPLETED
                 or result.truncated or result.stderr not in (None, "") or type(result.exit_code) is not int):
             return "unavailable"
-        if result.exit_code == 0 and result.stdout == "verified\n":
+        if result.exit_code == 0 and (result.stdout == "verified\n" or (sdk and result.stdout == "verified\nverified\n")):
             return "verified"
         if result.exit_code == 1:
             return _FAILURES.get(result.stdout, "unavailable")
@@ -175,13 +193,20 @@ def _probe(trial: WorkspaceClient, scope: str, *, confirm_removed: Callable[[Tri
     finally:
         # A failed deletion invalidates even a successful probe.
         try:
-            released = lease.release() == "released"
+            released = rejected or lease.release() == "released"
         except Exception:
             released = False
         if not released:
             raise UnconfirmedSandboxCleanup("Unconfirmed Ontology Sandbox deletion") from None
-        if confirm_removed is not None:
-            confirm_removed(lease)
+        try:
+            if journal and not rejected:
+                journal.acknowledge(lease)
+            if confirm_removed is not None and not rejected:
+                confirm_removed(lease)
+            if journal:
+                journal.clear(lease, rejected=rejected)
+        except Exception:
+            raise UnconfirmedSandboxCleanup("Unconfirmed Sandbox deletion") from None
 
 
 def require_access(scope: str, trial: WorkspaceClient) -> None:

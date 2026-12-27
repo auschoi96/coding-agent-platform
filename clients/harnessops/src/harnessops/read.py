@@ -409,6 +409,16 @@ def _setup(row: dict, attempts: int) -> dict:
     }
 
 
+_ENVIRONMENT_ISSUES = {
+    "binding": "Check the installed Job and the locked study revision.",
+    "identity": "Use setup --study to check the trial identity and its workspace access.",
+    "mcp": "Verify the trial identity can discover tools on the selected MCP services.",
+    "control_package": "Verify the control Sandbox starts without the package under test.",
+    "image_package": "Check the pinned image, registry access and exact package version.",
+    "cleanup": "Have an admin confirm Sandbox cleanup before continuing.",
+}
+
+
 def _launch(row: dict) -> dict:
     if not isinstance(row, dict):
         raise CliError(_INVALID)
@@ -424,6 +434,10 @@ def _launch(row: dict) -> dict:
     elif not isinstance(run, str) or not re.fullmatch(r"[1-9][0-9]{0,17}", run):
         raise CliError(_INVALID)
     result = {"kind": kind, "status": state, "runId": run}
+    if "environmentIssue" in row:
+        if kind != "known_answer" or state != "failed":
+            raise CliError(_INVALID)
+        result["environmentIssue"] = _choice(row["environmentIssue"], set(_ENVIRONMENT_ISSUES))
     if "access" in row:
         access = _record(row["access"])
         result["access"] = {
@@ -611,7 +625,16 @@ def status(args, client: Client, *, verified: set | None = None) -> dict:
         snapshot["readers"] = {"state": "unavailable"}
         if isinstance(owner, str) and owner.lower() == client.user:
             try:
-                snapshot["readers"] = reader_status(_readers(client, raw), raw)
+                access = reader_status(_readers(client, raw), raw)
+                check = access.get("preflight") or {}
+                active = next((r for r in snapshot["launches"] or []
+                               if r["kind"] == "known_answer" and r["status"] in {"pending","running"}), None)
+                if (active and check and active.get("runId") != check["run"]
+                        and check["state"] in {"blocked", "released"} and check.get("issue") != "cleanup"):
+                    # A terminal record can belong to the preceding attempt
+                    # until the controller opens the newly confirmed check.
+                    del access["preflight"]
+                snapshot["readers"] = access
             except CliError:
                 pass
     snapshot["waitingFor"], snapshot["nextAction"] = _next(snapshot)
@@ -712,6 +735,11 @@ def _next(snapshot: dict) -> tuple[str | None, str]:
         return None, (
             "The first readout failed before scores were published. Review the stopped measurement and any "
             f"temporary access cleanup. After resolving the cause, use eval reuse {sid} --as NEW_ID for a fresh study."
+        )
+    if len(launches) == 1 and launches[0].get("environmentIssue"):
+        return None, (
+            _ENVIRONMENT_ISSUES[launches[0]["environmentIssue"]]
+            + f" After resolving the issue, review eval reuse {sid} --as NEW_ID. Measurement is on hold."
         )
     if any(row["status"] in {"partial", "unknown", "failed"} for row in launches):
         return (

@@ -1,6 +1,7 @@
 // Keep a submitted broker action across route changes in this app visit. Never
 // retain a confirmation token, replay a POST or attach results to a new lock.
 import {
+  environmentGuidance,
   graderBlocker,
   studioLaunchHistory,
   unsettledLaunch,
@@ -324,23 +325,26 @@ export function useStudyActivity(study: StudySpecRevision, enabled: boolean, pha
         ? 'Checking recent activity…'
         : (submission?.result && incompleteLaunch(submission.result)) || pending?.status === 'partial'
           ? 'Only part of the work started. The result is incomplete. Starting again could duplicate paid work.'
-          : pending?.status === 'failed'
-            ? 'A previous check or measurement failed. Review the failure before starting again.'
-            : pending?.status === 'unknown' || (awaiting && submission?.state === 'unknown')
-              ? 'The request may have started. I’m checking its status before offering another run.'
-              : awaiting || pending
-                ? (pending?.kind ?? requested) === 'known_answer'
-                  ? 'Checking known answers…'
-                  : (pending?.kind ?? requested) === 'measurement'
-                    ? 'Measurement submitted. Checking progress…'
-                    : 'Checking consistency across repeated attempts…'
-                : calibration || measurement || !known
-                  ? null
-                  : (graderBlocker(
-                      known.grader,
-                      new Set(study.claims_matrix?.rows.map((r) => r.task_slug)).size,
-                      study.claims_matrix?.sealed_suite_digest
-                    ) ?? null);
+          : pending?.environmentIssue
+            ? environmentGuidance(pending.environmentIssue) +
+              ' Keep measurement on hold. Reuse the setup after resolving the issue.'
+            : pending?.status === 'failed'
+              ? 'A previous check or measurement failed. Review the failure before starting again.'
+              : pending?.status === 'unknown' || (awaiting && submission?.state === 'unknown')
+                ? 'The request may have started. I’m checking its status before offering another run.'
+                : awaiting || pending
+                  ? (pending?.kind ?? requested) === 'known_answer'
+                    ? 'Checking known answers…'
+                    : (pending?.kind ?? requested) === 'measurement'
+                      ? 'Measurement submitted. Checking progress…'
+                      : 'Checking consistency across repeated attempts…'
+                  : calibration || measurement || !known
+                    ? null
+                    : (graderBlocker(
+                        known.grader,
+                        new Set(study.claims_matrix?.rows.map((r) => r.task_slug)).size,
+                        study.claims_matrix?.sealed_suite_digest
+                      ) ?? null);
 
   async function verify() {
     const signal = active.current?.signal;

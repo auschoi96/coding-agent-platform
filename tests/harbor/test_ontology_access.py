@@ -153,6 +153,132 @@ def test_probe_rejects_laptop_or_parent_client_even_if_called_directly(env, monk
     env.api.create_sandbox.assert_not_called()
 
 
+def _journal(env, run=42):
+    from cap_harbor.study_environment import CheckJournal
+    from test_reader_access import Files
+
+    if not isinstance(env.w.files, Files):
+        env.w.files = Files()
+    env.w.get_workspace_id.return_value = 9
+    return CheckJournal(SimpleNamespace(workspace=env.w, catalog="kit", run=(21,run,50),
+                                        binding={"study_suite_digest": DIGEST}), env.trial)
+
+
+def test_pilot_environment_uses_one_owned_sandbox_for_managed_discovery_and_confirms_deletion(env):
+    from cap_harbor import study_environment
+
+    def observe(name):
+        if env.api.delete_sandbox.called:
+            raise NotFound()
+        return _observed(env.api, name)
+
+    env.api.get_sandbox.side_effect = observe
+    deps = study_environment.Dependencies(services=("demo.tools.lookup","demo.tools.cost"))
+    recheck = Mock()
+    journal = _journal(env)
+    assert study_environment._check(env.trial, deps, recheck, journal) == "verified"
+    assert not env.w.files
+    recheck.assert_called_once()
+    env.api.create_sandbox.assert_called_once()
+    env.api.delete_sandbox.assert_called_once()
+    env.api.execute_command_sync.assert_called_once()
+    script = env.api.execute_command_sync.call_args.kwargs["args"][1]
+    assert PRIVATE not in script and script.count(SANDBOX_TOKEN_COMMAND) == 1
+    assert shlex.split(script.split(SANDBOX_TOKEN_COMMAND + " | ", 1)[1])[-4:] == [
+        "services","workspace.example.invalid","demo.tools.lookup","demo.tools.cost"]
+
+
+def test_pilot_runtime_checks_default_and_exact_candidate_without_a_gateway_request(env):
+    from cap_harbor import study_environment
+
+    deleted = set()
+    def observe(name):
+        if name in deleted:
+            raise NotFound()
+        return _observed(env.api, name)
+
+    env.api.get_sandbox.side_effect = observe
+    env.api.delete_sandbox.side_effect = deleted.add
+    image = "kit.cap_images.trial@sha256:" + "a" * 64
+    deps = study_environment.Dependencies(image=image, package="orders==1.2.3")
+    assert study_environment._check(env.trial, deps, lambda: None, _journal(env)) == "verified"
+    assert not env.w.files
+    assert len(deleted) == 2
+    control, candidate = env.api.create_sandbox.call_args_list
+    assert control.kwargs["sandbox"].spec.environment is None
+    assert candidate.kwargs["sandbox"].spec.environment.image_uri == image
+    for command, mode in zip(env.api.execute_command_sync.call_args_list, ("absent", "present"), strict=True):
+        script = command.kwargs["args"][1]
+        assert SANDBOX_TOKEN_COMMAND not in script and f"{mode} orders==1.2.3" in script
+        assert (databricks_sandbox._IMAGE_ENV_FILE in script) == (mode == "present")
+        assert script.startswith(databricks_sandbox._ROOT_RUNNER)
+
+
+@pytest.mark.parametrize("mutate", ["none", "label", "live", "job", "workspace", "reader"])
+def test_only_a_matching_ended_job_and_owned_check_can_be_recovered(env, mutate):
+    first = _journal(env)
+    lease = first.reserve()
+    first_ids = dict(json.loads(env.w.files[first.path]))
+    assert first_ids["id"].startswith("hcheck-42-") and PRIVATE not in str(first_ids)
+    old = jobs.Run.from_dict({"job_id":21 if mutate!="job" else 88, "run_id":42, "end_time":990, "run_type":"JOB_RUN",
+                              "state":{"life_cycle_state":"RUNNING" if mutate=="live" else "TERMINATED"},
+                              "tasks":[{"task_key":"known_answer_check"}]})
+    env.w.jobs.get_run.return_value = old
+    if mutate in ("workspace","reader"):
+        first_ids["trial" if mutate=="reader" else "workspace"] = "other"
+        env.w.files[first.path] = json.dumps(first_ids,sort_keys=True,separators=(",",":")).encode()
+    def observe(name):
+        if env.api.delete_sandbox.called:
+            raise NotFound()
+        return sb.Sandbox(name=name,display_name=lease.label if mutate!="label" else "other")
+
+    env.api.get_sandbox.side_effect=observe
+    second = _journal(env,43)
+    if mutate=="none":
+        second.reconcile()
+        env.api.delete_sandbox.assert_called_once_with(lease.name)
+        assert not env.w.files
+    else:
+        with pytest.raises(RuntimeError):
+            second.reconcile()
+        env.api.delete_sandbox.assert_not_called()
+        assert first.path in env.w.files
+
+
+def test_definitive_creation_denial_retains_cause_without_a_cleanup_alarm(env):
+    from cap_harbor import study_environment
+    from databricks.sdk.errors import PermissionDenied
+    env.api.create_sandbox.side_effect=PermissionDenied(PRIVATE)
+    with pytest.raises(PermissionDenied):
+        study_environment._check(env.trial, study_environment.Dependencies(services=("kit.tools.lookup",)),
+                                 lambda:None, _journal(env))
+    assert not env.w.files
+    env.api.get_sandbox.assert_not_called()
+    env.api.delete_sandbox.assert_not_called()
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_recovery_after_delete_needs_acknowledgment_and_fresh_absence(env, recorded):
+    first = _journal(env)
+    lease = first.reserve()
+    env.w.jobs.get_run.return_value = jobs.Run.from_dict(
+        {"job_id":21, "run_id":42, "end_time":99, "run_type":"JOB_RUN", "state":{"life_cycle_state":"TERMINATED"},
+         "tasks":[{"task_key":"known_answer_check"}]})
+    if recorded:
+        lease.delete_accepted = True
+        first.acknowledge(lease)
+    env.api.get_sandbox.side_effect = NotFound()
+    second = _journal(env, 44)
+    if recorded:
+        second.reconcile()
+        assert not env.w.files
+    else:
+        with pytest.raises(ValueError):
+            second.reconcile()
+        assert first.path in env.w.files
+    env.api.delete_sandbox.assert_not_called()
+
+
 @pytest.mark.parametrize("scope", ["tool", "TOOLS", " tools", "tools\n", "domain name", "a" * 63, "F" * 64,
                                    "0" * 65, "a" * 64 + "\n", "a" * 63 + "g", "--help", "tools\nverified"])
 def test_invalid_scope_never_forwarded_or_echoed(env, capsys, scope):

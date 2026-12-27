@@ -461,6 +461,29 @@ def _replay_plan(environment_dir: Path):
         return plan_from_dockerfile(dockerfile)
 
 
+_ROOT_RUNNER = "sudo -n -H env -u SUDO_USER -u SUDO_UID -u SUDO_GID -u SUDO_COMMAND bash"
+
+
+def image_environment(from_image):
+    return f"[ -r {_IMAGE_ENV_FILE} ] && . {_IMAGE_ENV_FILE}\n" if from_image else ""
+
+
+def sdk_check_command(package: str, mode: str) -> str:
+    """Use exactly the same PATH and distribution metadata test before and during measurement."""
+    from cap_harbor import native_probe
+
+    arms.validate_package(package)
+    if mode not in ("present", "absent"):
+        raise ValueError("Invalid package check")
+    probe = shlex.quote(Path(native_probe.__file__).read_text())
+    return (
+        'found=0\nfor py in python3 python; do\n'
+        '  command -v "$py" >/dev/null || continue\n'
+        f'  "$py" -E -c {probe} {mode} {shlex.quote(package)} || exit 1\n'
+        '  found=1\ndone\ntest "$found" = 1'
+    )
+
+
 def native_replay_plan(environment_dir: Path, config):
     """The sealed task supplies the starter setup. Neither arm may substitute its own task."""
     if (config.docker_image or config.mcp_servers or config.env or config.skills_dir or config.healthcheck
@@ -796,24 +819,19 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         """Record only validated observations on the driver outside agent-writable artifacts."""
         from cap_harbor import native_probe
 
-        probe = shlex.quote(Path(native_probe.__file__).read_text())
         evidence = {"arm": self._trial_arm, "trial": self._trial_name()}
         if package := native.sdk_package or native.absent_sdk_package:
             # exec uses _wrap, including the image's own PATH (often a venv). Avoid
             # login shells, hard-coded system Python, and imports from the starter repo.
             mode = "present" if native.sdk_package else "absent"
-            script = (
-                'found=0\nfor py in python3 python; do\n'
-                '  command -v "$py" >/dev/null || continue\n'
-                f'  "$py" -E -c {probe} {mode} {shlex.quote(package)} || exit 1\n'
-                '  found=1\ndone\ntest "$found" = 1'
-            )
+            script = sdk_check_command(package, mode)
             result = await self.exec(script, cwd="/", timeout_sec=30)
             if (result.return_code != 0 or result.stderr
                     or result.stdout not in ("verified\n", "verified\nverified\n")):
                 raise SandboxBuildFailedError(f"SDK metadata could not be verified ({mode})")
             evidence.update(runtime_image=native.runtime_image or "default", sdk_package=package, sdk_status=mode)
         elif native.mcp_tools:
+            probe = shlex.quote(Path(native_probe.__file__).read_text())
             host = self._client.config.host.rstrip("/")
             path = f"/ai-gateway/mcp-services/{arms.ONTOLOGY_SERVER}"
             if (not re.fullmatch(r"https://[A-Za-z0-9.-]+", host)
@@ -1200,13 +1218,13 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         return code, r.stdout or "", r.stderr or ""
 
     def _wrap(self, command: str, cwd: str | None, env: dict[str, str] | None, user) -> tuple[str, str]:
-        image_env = f"[ -r {_IMAGE_ENV_FILE} ] && . {_IMAGE_ENV_FILE}\n" if self._from_image else ""
+        image_env = image_environment(self._from_image)
         exports = image_env + "".join(f"export {k}={shlex.quote(str(v))}\n" for k, v in {**self._image_env, **(env or {})}.items())
         workdir = cwd or self.task_env_config.workdir or self._workdir
         body = f"{exports}{'cd ' + shlex.quote(workdir) + ' || exit 1' + chr(10) if workdir else ''}{command}\n"
         if user is None or str(user) in ("root", "0"):
             # Look like a container's root: installers such as Claude Code's refuse to run when SUDO_USER is set.
-            runner = "sudo -n -H env -u SUDO_USER -u SUDO_UID -u SUDO_GID -u SUDO_COMMAND bash"
+            runner = _ROOT_RUNNER
         else:
             runner = f"sudo -n -H -u {shlex.quote(str(user))} bash"
         return body, runner

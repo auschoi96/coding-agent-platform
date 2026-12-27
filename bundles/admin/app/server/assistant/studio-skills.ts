@@ -453,6 +453,7 @@ export function inventoryContext(inventory: StudioInventory, assessment?: Studio
       ? {
           canPrepare: assessment.canPrepare,
           blockers: assessment.blockers,
+          environmentChecks: assessment.environmentChecks,
           nextAction: assessment.nextAction,
           suggestedPlan: assessment.suggestedPlan,
         }

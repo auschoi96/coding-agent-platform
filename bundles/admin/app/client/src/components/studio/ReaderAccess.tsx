@@ -515,6 +515,10 @@ function ReaderPanel(props: Props) {
       ? launches[0]
       : undefined;
   const matchingCheck = !!known?.runId && known.runId === check?.run;
+  const startingCheck =
+    !matchingCheck &&
+    (known?.status === 'running' || known?.status === 'pending') &&
+    (!check || (['blocked', 'released'].includes(check.state) && check.issue !== 'cleanup'));
   const retry =
     matchingCheck &&
     known?.status === 'failed' &&
@@ -676,7 +680,8 @@ function ReaderPanel(props: Props) {
                         : status[state]}
               </p>
               {review?.issue && <p>{readerDiagnosis[review.issue]}</p>}
-              {check && (
+              {startingCheck && <p>Waiting for reader status from the new check.</p>}
+              {check && !startingCheck && (
                 <div
                   role={check.issue || check.state === 'blocked' || check.state === 'attention' ? 'alert' : 'status'}
                 >

@@ -307,6 +307,13 @@ export function StudyLaunchPlan({
     </p>
   );
   const access = card.study_binding?.ontology_access;
+  const pilotSetup =
+    card.action_name === 'launch_known_answer' &&
+    card.study_binding?.measurement_mode === 'pilot' &&
+    !protectedStudy &&
+    !access
+      ? study?.arms_plan?.arms
+      : undefined;
   const guidedLookup = measurement && access && study?.claims_matrix?.rows.some((r) => r.lookup);
   const ontologyCheck = access && (
     <p className="rounded-md border border-info-line bg-info-subtle p-2 text-sm" data-testid="trial-access-review">
@@ -352,6 +359,16 @@ export function StudyLaunchPlan({
     </p>
   ) : dataPlan && card.action_name === 'launch_eval_run' ? (
     <p className="text-sm">{READER_CALIBRATION_NOTICE}</p>
+  ) : pilotSetup?.some((a) => a.runtime_image) ? (
+    <p>
+      The runner checks the pinned image and package and confirms the control lacks the package. Two temporary Sandboxes
+      use compute. No model calls.
+    </p>
+  ) : pilotSetup?.some((a) => a.mcp_servers) ? (
+    <p>
+      The runner uses a temporary Sandbox to discover tools on the selected MCP services. It invokes no tools or models.
+      Compute charges may apply.
+    </p>
   ) : (
     ontologyCheck
   );

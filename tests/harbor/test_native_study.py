@@ -506,6 +506,76 @@ def _discovery(tools=TOOLS):
     ]
 
 
+def test_managed_services_use_separate_discovery_only_sessions(monkeypatch, capsys):
+    search, other = ["/ai-gateway/mcp-services/kit.tools." + name for name in ("search","other")]
+    replies = {search: iter(_discovery("check")),
+               other: iter([_rpc(1, {"protocolVersion":"2025-06-18"}), Response(None,status=204),
+                            _rpc(2, {"tools": [], "nextCursor":"next"}),_rpc(3, {"tools":[]})])}
+    calls = {search: [], other: []}
+
+    class Connection:
+        def __init__(self, host, timeout):
+            assert host == ACCESS_HOST
+
+        def request(self, method, path, data, headers):
+            assert method == "POST"
+            self.path = path
+            call = json.loads(data)["method"]
+            calls[path].append(call)
+            if call == "initialize":
+                assert "Mcp-Session-Id" not in headers
+
+        def getresponse(self):
+            return next(replies[self.path])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(native_probe.http.client, "HTTPSConnection", Connection)
+    monkeypatch.setattr(sys, "argv", ["-c","services",ACCESS_HOST,"kit.tools.search","kit.tools.other"])
+    monkeypatch.setattr(sys, "stdin", io.StringIO("synthetic-input"))
+    with pytest.raises(SystemExit) as stopped:
+        runpy.run_path(native_probe.__file__, run_name="__main__")
+    assert stopped.value.code == 1 and capsys.readouterr() == ("tools_unavailable\n", "")
+    assert calls[search] == ["initialize", "notifications/initialized", "tools/list"]
+    assert calls[other] == calls[search] + ["tools/list"]
+
+
+def test_discovery_bounds_batches_and_stops_at_deadline(monkeypatch):
+    from threading import Barrier
+
+    batch = Barrier(4, timeout=4)
+    requests = []
+    tick = [0]
+    def discover(_, path, *args, **kwargs):
+        requests.append(path)
+        batch.wait()
+        return True
+
+    monkeypatch.setattr(native_probe, "_tool_session", discover)
+    names = ["kit.tools.s" + str(n) for n in range(32)]
+    assert native_probe.check_services(ACCESS_HOST, names, auth="synthetic") == "verified"
+    assert sorted(requests) == sorted("/ai-gateway/mcp-services/" + n for n in names)
+
+    def delayed(*args, **kwargs):
+        tick[0] += 36
+        return True
+
+    monkeypatch.setattr(native_probe, "time", SimpleNamespace(monotonic=lambda: tick[0]))
+    monkeypatch.setattr(native_probe, "_tool_session", delayed)
+    assert native_probe.check_services(ACCESS_HOST, names, auth="synthetic") == "tools_unavailable"
+    assert 0 < tick[0] <= 36 * 4
+
+
+def test_service_names_are_validated_before_connecting(monkeypatch):
+    connect = Mock()
+    monkeypatch.setattr(native_probe.http.client,"HTTPSConnection",connect)
+    for target in ("a.b", "a.b.c/other", "host.invalid?q", "a.b.c\n", "a.b.é"):
+        with pytest.raises(ValueError):
+            native_probe.check_services(ACCESS_HOST,["kit.tools.good",target],auth="synthetic")
+    connect.assert_not_called()
+
+
 def _page(request_id, domains, **extra):
     return _rpc(request_id, {"isError": False, "structuredContent": {"domains": domains, **extra},
                              "content": [{"type": "text", "text": "ignored synthetic text café ß"}]})

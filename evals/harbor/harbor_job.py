@@ -2324,9 +2324,9 @@ def build_study_labels(a) -> dict[str, str]:
     return out
 
 
-def verified_trial_client(w: WorkspaceClient, a) -> tuple[WorkspaceClient, str]:
+def verified_trial_client(w: WorkspaceClient, a, *, environment_check=False) -> tuple[WorkspaceClient, str]:
     """Use the Job's configured cap-trial identity. Only Harbor needs the secret for its private file."""
-    scoped = a.ontology_access or getattr(a, "sandbox_check", "")
+    scoped = environment_check or a.ontology_access or getattr(a, "sandbox_check", "")
     try:
         if scoped and (not os.environ.get("DATABRICKS_RUNTIME_VERSION") or w.config.auth_type != "runtime"):
             raise ValueError
@@ -2340,7 +2340,9 @@ def verified_trial_client(w: WorkspaceClient, a) -> tuple[WorkspaceClient, str]:
             from cap_harbor.sandbox_lifecycle import SandboxTransport
 
             options = {"retry_timeout_seconds": 1, "http_adapter": SandboxTransport()}
-            if getattr(a, "sandbox_check", ""):
+            if environment_check:
+                options["http_timeout_seconds"] = 50
+            elif getattr(a, "sandbox_check", ""):
                 options["http_timeout_seconds"] = 10
         trial = WorkspaceClient(config=Config(host=host, client_id=a.trial_client_id, client_secret=trial_secret,
                                               auth_type="oauth-m2m", **options))

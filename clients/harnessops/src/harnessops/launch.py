@@ -331,6 +331,18 @@ def _review_details(study, preview, card):
         details["compute"] = "Deterministic checks use compute. No model calls."
         if protected_study(study):
             details["readerCheck"] = READER_CHECK_NOTICE
+        elif preview.get("pilot") and not card["study_binding"].get("ontology_access"):
+            arms = study["arms_plan"].get("arms", [])
+            if any(a.get("runtime_image") for a in arms):
+                details["environment"] = (
+                    "Check the pinned image and package and confirm absence in the control. "
+                    "Two temporary Sandboxes use compute."
+                )
+            elif any(a.get("mcp_servers") for a in arms):
+                details["environment"] = (
+                    "Use a temporary Sandbox to discover tools on explicitly selected MCP services. "
+                    "No tool invocation. Compute charges may apply."
+                )
     elif details["cases"]:
         details["plannedTrials"] = (
             details["cases"] * card["attempts"] * len(details["setups"])

@@ -15,6 +15,7 @@ import {
   type CalibrationStatus,
   type MeasurementStatus,
   type StudioLaunchRecord,
+  environmentIssue,
 } from '../shared/studio-launch-history';
 import {
   protectedQuestions,
@@ -783,7 +784,15 @@ async function statusOf(
     kind === 'measurement' &&
     state.life_cycle_state === 'TERMINATED' &&
     state.result_state === 'FAILED';
-  if (latest === action && (readerFailure || (expected && params.ontology_access === expected))) {
+  const environmentFailure =
+    kind === 'known_answer' &&
+    history.pilot &&
+    !history.paired &&
+    !expected &&
+    history.plan.arms.some((arm) => arm.runtime_image || arm.mcp_servers) &&
+    state.life_cycle_state === 'TERMINATED' &&
+    state.result_state === 'FAILED';
+  if (latest === action && (environmentFailure || readerFailure || (expected && params.ontology_access === expected))) {
     let taskEnded = false;
     if (status !== 'unknown' && logs === undefined) {
       const tasks = runTasks.safeParse(run.tasks).data;
@@ -793,7 +802,8 @@ async function statusOf(
         tasks &&
         task &&
         task.state.life_cycle_state === 'TERMINATED' &&
-        (!readerFailure || task.state.result_state === 'FAILED') &&
+        (!(readerFailure || environmentFailure) || task.state.result_state === 'FAILED') &&
+        (!environmentFailure || tasks.length === 1) &&
         new Set(tasks.map((t) => t.run_id)).size === tasks.length &&
         new Set(tasks.map((t) => t.task_key)).size === tasks.length &&
         !tasks.some((t) => t.run_id === run.run_id) &&
@@ -811,6 +821,7 @@ async function statusOf(
     (readerFailure
       ? pairedLookupStopped(logs, runId)
       : expected && logs?.split(/\r?\n/).includes(`CAP_ONTOLOGY_LOOKUP_V1 job-${runId} unverified`));
+  const issue = environmentFailure ? readEnvironmentIssue(logs, runId) : undefined;
   const stopped: StudioLaunchRecord['stopped'] =
     kind === 'measurement' && status === 'failed'
       ? {
@@ -832,6 +843,7 @@ async function statusOf(
     status,
     runId,
     ...(action.replacesChecks && status !== 'unknown' && { replacesChecks: action.replacesChecks }),
+    ...(issue && { environmentIssue: issue }),
     ...(progress && { progress }),
     ...(grader && { grader }),
     ...(calibration && { calibration }),
@@ -839,6 +851,16 @@ async function statusOf(
     ...(access && { access }),
     ...(stopped && { stopped }),
   };
+}
+
+// Display-only. A log cannot supply positive evidence or authorize a retry.
+export function readEnvironmentIssue(logs: string | undefined, runId: string) {
+  const prefix = 'CAP_STUDY_ENVIRONMENT_V1 ';
+  const lines = logs?.split(/\r?\n/);
+  if (!lines || lines.pop()?.startsWith(prefix)) return;
+  const markers = lines.filter((line) => line.startsWith(prefix));
+  if (markers.length !== 1 || !markers[0].startsWith(prefix + runId + ' ')) return;
+  return environmentIssue.safeParse(markers[0].slice(prefix.length + runId.length + 1)).data;
 }
 
 type LaunchDeps = { oboRunSql?: SqlRunner; spApiCall?: ApiCall };

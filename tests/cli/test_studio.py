@@ -1244,6 +1244,26 @@ def test_verified_ontology_plan_reviewed_with_domain_without_grant(run, capsys, 
     assert "Order Operations" in output and "access unverified" in output and TOOLS in output
 
 
+def test_explicit_non_ontology_service_matches_the_requested_published_target(run):
+    target = "synthetic.services.orders"
+    plan = {**ontology_plan(), "arms":[{"name":"with-tool","mcp_servers":target}]}
+    study = comparison()
+    study["purpose_brief"]["execution"]["target"] = target
+    study["claims_matrix"]["rows"][0]["lookup"] = {
+        "metric":"unique_rows", "source":"Orders manual", "rule":"Only fulfilled orders", "alternative":"All orders"
+    }
+    client = Service(section(7, 8, plan), study=study)
+    client.inventory["published"]["tools"] = [target]
+    run(client, "resume", ID, lines=["Compare the orders service.", "send", "/save", f"save {ID} r8"])
+    assert client.posts[0][1]["arms_plan"] == plan
+    for advertised in ([], [target, target], [target + "X"]):
+        other = Service(section(7, 8, plan), study=study)
+        other.inventory["published"]["tools"] = advertised
+        with pytest.raises(CliError):
+            run(other, "resume", ID, lines=["Compare the orders service.", "send", "/save", f"save {ID} r8"])
+        assert not other.posts
+
+
 @pytest.mark.parametrize(
     "bad", ["broad", "command", "scope", "effort", "attempts", "model", "access", "domain", "reader"]
 )

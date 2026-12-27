@@ -288,7 +288,7 @@ export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; 
       : 'Eligible for test preparation'
     : blockers[0] || 'Preparation is blocked.';
   const action =
-    execution.kind === 'data' && 'status' in study
+    execution.kind === 'data' && 'status' in study && !study.study_lock_digest && !inventory.readers?.issue
       ? `Revision ${study.revision_num} is saved. Review the assigned readers and the benchmark before locking the comparison.`
       : heading === nextAction
         ? 'Ask the agent how to adapt these cases or edit the design.'
@@ -313,6 +313,24 @@ export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; 
         </p>
       )}
       <p>{escapeInvisibleChars(action)}</p>
+      {readiness.environmentChecks?.length ? (
+        <details>
+          <summary className="cursor-pointer text-link">What Harbor needs to run</summary>
+          <ul className="mt-2 space-y-2">
+            {readiness.environmentChecks.map((check) => (
+              <li key={check.resource}>
+                <strong>
+                  {check.resource} · {check.status}
+                </strong>
+                <p>
+                  {check.role} · {check.detail}
+                </p>
+              </li>
+            ))}
+          </ul>
+          <p className="mt-2">Review the matching run and cleanup before launch. Settings alone cannot prove access.</p>
+        </details>
+      ) : null}
       <details>
         <summary className="cursor-pointer text-link">Review evidence and planned work</summary>
         <div className="mt-2 space-y-2">

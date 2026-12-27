@@ -274,6 +274,23 @@ def test_an_unregistered_reader_pair_cannot_pass_setup(workspace, capsys):
     assert any("eval access" in row.get("next", "") for row in result["checks"])
 
 
+def test_managed_mcp_checks_share_parents_and_never_guess_group_access(workspace):
+    report = setup.Report()
+    workspace.api_client.permissions["trial", "kit.tools.search"] = []
+    plan = {"arms": [{"mcp_servers": "kit.tools.search,kit.tools.lookup"}, {"mcp_servers": "kit.tools.search"}]}
+    setup._trial_resources(report, workspace, plan, "trial")
+    assert len(workspace.api_client.calls) == 4
+    assert all(method == "GET" and query == {"principal": "trial"} for method, _, query in workspace.api_client.calls)
+    assert {row["requirement"]: row["status"] for row in report.rows} == {
+        "USE_CATALOG on kit": "verified", "USE_SCHEMA on kit.tools": "verified",
+        "EXECUTE on kit.tools.search": "unverified", "EXECUTE on kit.tools.lookup": "verified",
+    }
+    workspace.api_client.calls.clear()
+    setup._trial_resources(report, workspace, {"arms":[{"reader_pair":"opaque","mcp_servers":"kit.tools.lookup"}]}, "trial")
+    setup._trial_resources(report, workspace, {"arms":[{"mcp_servers":"kit.tools.lookup,../../private"}]}, "trial")
+    assert not workspace.api_client.calls and "private" not in json.dumps(report.rows)
+
+
 @pytest.mark.parametrize(
     ("job", "model"),
     [("cap_harbor_codex", "coding_codex"), ("cap_harbor_regression", "coding_default")],

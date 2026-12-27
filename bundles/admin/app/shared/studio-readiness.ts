@@ -111,6 +111,7 @@ export interface StudioExecution {
 }
 
 export interface StudioReadiness {
+  environmentChecks?: EnvironmentCheck[];
   suggestedPlan?: StudyArmsPlan;
   execution: StudioExecution;
   inventory: StudioInventory;
@@ -122,6 +123,126 @@ export interface StudioReadiness {
   setups: number | null;
   trials: number | null;
   coverage: string;
+}
+
+type EnvironmentCheck = {
+  role: 'Trial' | 'Runner' | 'Grader' | 'Both readers';
+  resource: string;
+  status: 'Review needed' | 'Configured' | 'Check at runtime' | 'Check released';
+  detail: string;
+};
+
+// Derive dependencies from the proposed or saved setup. Only fixed labels
+// enter chat. Never copy command arguments, object names or credentials.
+function environmentChecks(
+  study: StudyScope,
+  execution: StudioExecution,
+  inventory: StudioInventory,
+  plan?: StudyArmsPlan | null
+): EnvironmentCheck[] {
+  const checks: EnvironmentCheck[] = [];
+  const arms = plan?.arms ?? [];
+  const paired = execution.kind === 'data' || arms.some((arm) => arm.reader_pair);
+  const role = paired ? 'Both readers' : 'Trial';
+  const components = !!plan && plan.shipped_components !== 'none';
+  const configured =
+    inventory.published.state === 'checked' && inventory.published.agents.some((a) => a.harness === execution.harness);
+  checks.push({
+    role,
+    resource: 'Sandbox and model',
+    status: configured ? 'Check at runtime' : 'Review needed',
+    detail: configured
+      ? 'Check the execution identity, Sandbox startup and selected model grants. Only an actual request proves inference.'
+      : 'Confirm the selected harness and model are published. Check grants for the identity that runs the work.',
+  });
+  if (paired) {
+    const readers = inventory.readers;
+    const released =
+      readers?.state === 'approved' &&
+      !readers.issue &&
+      readers.preflight?.state === 'released' &&
+      !readers.preflight.issue &&
+      !readers.preflight.side;
+    checks.push({
+      role,
+      resource: 'Warehouse and data isolation',
+      status: released
+        ? 'Check released'
+        : readers?.state === 'approved' && !readers.issue && !readers.preflight?.issue
+          ? 'Check at runtime'
+          : 'Review needed',
+      detail:
+        'Confirm SQL identity and warehouse use. Each reader must see only its assigned data and have no access to the reference.',
+    });
+  }
+  if (
+    paired ||
+    execution.kind === 'tool' ||
+    arms.some((arm) => arm.mcp_servers) ||
+    (components && inventory.published.tools.length)
+  ) {
+    const named = arms.flatMap((arm) => arm.mcp_servers?.split(',').map((s) => s.trim()) ?? []);
+    const needsTools = ontologyRequested(study) || arms.some((arm) => arm.mcp_tools);
+    const declared = named.length > 0 && named.every((server) => inventory.published.tools.includes(server));
+    checks.push({
+      role,
+      resource: 'MCP services',
+      status:
+        needsTools && inventory.ontology?.state === 'checked' && !inventory.ontology.permitsReads
+          ? 'Review needed'
+          : declared || (!named.length && components && inventory.published.tools.length && execution.kind !== 'tool')
+            ? 'Configured'
+            : 'Review needed',
+      detail:
+        'Verify the selected services and tool list from the Sandbox. Discovery alone cannot confirm a successful call or access to the underlying data.',
+    });
+  }
+  if (execution.kind === 'sdk' || study.environment?.mode === 'custom_image' || arms.some((arm) => arm.runtime_image)) {
+    const selected = arms.find((arm) => arm.runtime_image);
+    const ready =
+      selected &&
+      inventory.registry?.matches.some((m) => m.accelerated && m.name + '@' + m.digest === selected.runtime_image);
+    checks.push({
+      role,
+      resource: 'Runtime image and packages',
+      status: ready ? 'Configured' : study.environment?.mode === 'custom_image' ? 'Check at runtime' : 'Review needed',
+      detail:
+        'Check the exact image digest, registry access and installed package versions. Check the control for an unintended copy.',
+    });
+  }
+  if (
+    execution.kind === 'skill' ||
+    execution.kind === 'factory' ||
+    arms.some((a) => a.skills || a.subagents_dir || a.command_argv_json) ||
+    study.environment?.byo_runtime_pin ||
+    (components && inventory.published.skills.length)
+  ) {
+    checks.push({
+      role: 'Runner',
+      resource: 'Workflow files and entry point',
+      status: 'Check at runtime',
+      detail:
+        'Match the reviewed files, versions, driver and dependencies. Check execution separately from the output score.',
+    });
+  }
+  if (!paired && (execution.verification !== 'offline' || execution.kind === 'workspace')) {
+    checks.push({
+      role: 'Trial',
+      resource: execution.verification === 'clean_install' ? 'Clean installation' : 'Workspace access',
+      status: 'Review needed',
+      detail:
+        'Identify the required resources and an approved live check. A local fixture cannot prove these operations.',
+    });
+  }
+  checks.push({
+    role: 'Grader',
+    resource: protectedQuestions(study.claims_matrix) ? 'Protected reference and controls' : 'Acceptance checks',
+    status: 'Check at runtime',
+    detail: protectedQuestions(study.claims_matrix)
+      ? 'Only the grader may read the reference. Verify the question IDs, version, controls and cleanup before measurement.'
+      : 'Run the approved tests against references and plausible mistakes. Keep hidden checks separate from trial inputs.',
+  });
+  return checks;
 }
 
 export function parseStudioExecution(raw: unknown): StudioExecution {
@@ -407,6 +528,7 @@ export function assessStudioReadiness(
     ' of work. Repeating a case measures consistency, not broader coverage.';
   return {
     ...(suggestedPlan && { suggestedPlan }),
+    environmentChecks: environmentChecks(study, execution, inventory, planned),
     execution,
     inventory,
     canPrepare,

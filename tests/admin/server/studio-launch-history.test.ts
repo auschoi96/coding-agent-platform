@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { Application, Request, Response } from 'express';
 import { describe, expect, it, vi } from 'vitest';
-import { readGraderCheck, registerStudioLaunchHistory } from '@app/server/studio-launch-history';
+import { readEnvironmentIssue, readGraderCheck, registerStudioLaunchHistory } from '@app/server/studio-launch-history';
 import {
   computeStudyLockDigest,
   computeValueCardDigest,
@@ -23,6 +23,20 @@ import { studioLaunchHistory, type StudioLaunchRecord } from '@app/shared/studio
 import type { StudyArmsPlan } from '@app/shared/study-types';
 import { pilotJobParameter } from '@app/shared/study-calibration';
 import { protectedMatrix } from './protected-reader-fixture';
+
+it('only reports one complete negative environment marker from the expected parent', () => {
+  const marker = 'CAP_STUDY_ENVIRONMENT_V1 42 mcp';
+  expect(readEnvironmentIssue('ignored\n' + marker + '\r\n', '42')).toBe('mcp');
+  for (const text of [
+    marker,
+    marker + '\n' + marker + '\n',
+    marker + ' private\n',
+    marker.replace('42', '43') + '\n',
+    marker.replace('mcp', 'verified') + '\n',
+  ]) {
+    expect(readEnvironmentIssue(text, '42')).toBeUndefined();
+  }
+});
 
 const env = {
   catalog: 'demo',
