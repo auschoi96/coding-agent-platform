@@ -430,7 +430,8 @@ def _readers(w, args, profile, reserved, excluded, role, store):
         groups = _groups(w, principal)
         memberships.append(groups)
         identities = {app, principal.id, label.lower(), *(g.lower() for g in groups)}
-        grants._metastore_reader(w, store, role, app, identities, restricted=profile.get("restricted_sandbox", False))
+        grants._metastore_reader(w, store, role, app, identities, groups=groups,
+                                 restricted=profile.get("restricted_sandbox", False))
         require(record.effective_owner.lower() not in identities, "model")
         require(grants._warehouse(w, args.warehouse, app, effective=True, groups=groups) <= {"CAN_USE"}, "warehouse")
         for key, (kind, resource, privilege) in scope.items():

@@ -246,6 +246,43 @@ def restricted(w):
     return w
 
 
+def test_metastore_checks_include_the_universal_row_even_on_a_principal_filter():
+    direct = {"principal": "account users", "principal_id": "9", "privileges": ["USE_MARKETPLACE_ASSETS"]}
+    effective = {"principal": "account users", "privileges": [{"privilege": "USE_MARKETPLACE_ASSETS"}]}
+    def get(method, path, *, query):
+        assert method == "GET" and query["principal"] in (LEFT, RIGHT, "account users", MODEL_ROLE["name"])
+        if path == UC + "permissions/metastore/" + STORE:
+            return {"privilege_assignments": [direct]}
+        assert path == UC + "effective-permissions/metastore/" + STORE
+        return {"privilege_assignments": [effective]}
+    workspace = SimpleNamespace(api_client=SimpleNamespace(do=get))
+    for principal in (LEFT, RIGHT, "account users", MODEL_ROLE["name"]):
+        grants._metastore_grants(workspace, STORE, principal)
+    effective["privileges"].append({"privilege": "MANAGE"})
+    with pytest.raises(ReaderError, match="isolation"):
+        grants._metastore_grants(workspace, STORE, RIGHT)
+    effective["privileges"].pop()
+    effective["principal"] = "Original Readers"
+    grants._metastore_grants(workspace, STORE, LEFT, {"Original Readers"})
+    with pytest.raises(ReaderError, match="isolation"):
+        grants._metastore_grants(workspace, STORE, LEFT)
+    effective["privileges"].append({"privilege": "MANAGE"})
+    with pytest.raises(ReaderError, match="isolation"):
+        grants._metastore_grants(workspace, STORE, LEFT, {"Original Readers"})
+    effective["privileges"].pop()
+    effective["principal"] = "account users"
+    direct["principal"] = "Original Readers"
+    with pytest.raises(ReaderError, match="isolation"):
+        grants._metastore_grants(workspace, STORE, LEFT, {"Original Readers"})
+    direct["principal"] = "account users"
+    direct["privileges"].append("CREATE_CATALOG")
+    with pytest.raises(ReaderError, match="isolation"):
+        grants._metastore_grants(workspace, STORE, LEFT)
+    direct.update(principal="other", privileges=["USE_MARKETPLACE_ASSETS"])
+    with pytest.raises(ReaderError, match="isolation"):
+        grants._metastore_grants(workspace, STORE, LEFT)
+
+
 def test_v4_issues_only_driver_scopes_to_the_pair_and_cleanup_needs_no_metastore(restricted):
     w = restricted
     w.sp["101"]["groups"] = [{"display": "users"}]

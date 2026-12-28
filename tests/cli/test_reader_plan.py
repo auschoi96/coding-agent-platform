@@ -382,6 +382,22 @@ def test_metastore_privileges_are_checked_regardless_of_ownership(metadata, owne
         metadata.build()
 
 
+def test_principal_filters_can_return_the_universal_metastore_assignment(metadata):
+    grading_table(metadata)
+    metadata.responses[UC + "metastore_summary"]["owner"] = "account users"
+    for principal in (LEFT, RIGHT, "account users", MODEL_GROUP):
+        metadata.direct[principal, STORE] = [
+            {"principal": "account users", "principal_id": "9", "privileges": ["USE_MARKETPLACE_ASSETS"]}]
+        metadata.effective[principal, STORE] = [grant("account users", "USE_MARKETPLACE_ASSETS")]
+    profile, _ = metadata.build(protected_grading=True, restricted_sandbox=True)
+    assert profile["restricted_sandbox"] is True
+    metadata.direct[MODEL_GROUP, STORE][0]["privileges"].append("MANAGE")
+    assert "isolated" in refuses(metadata, protected_grading=True, restricted_sandbox=True)
+    metadata.direct[MODEL_GROUP, STORE] = [{"principal": "unreviewed", "privileges": ["USE_MARKETPLACE_ASSETS"]}]
+    with pytest.raises(CliError, match="permission metadata"):
+        metadata.build(protected_grading=True, restricted_sandbox=True)
+
+
 def test_partial_object_access_produces_private_policy_and_aggregate_counts(metadata, monkeypatch):
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "evals" / "harbor"))
     from cap_harbor.reader_policy import validate_profile
@@ -451,6 +467,7 @@ def test_plan_requires_verified_non_nested_account_membership(metadata, change):
 def test_scoped_group_and_existing_execution_access_are_counted_once(metadata):
     m = metadata
     group = reader_group(m)
+    m.effective[LEFT, STORE] = [grant(group, "USE_MARKETPLACE_ASSETS")]
     m.direct["account users", STORE] = [{"principal": "account users", "privileges": ["USE_MARKETPLACE_ASSETS"]}]
     m.effective["account users", STORE] = [grant("account users", "USE_MARKETPLACE_ASSETS")]
     m.effective[LEFT, "original.sales.items"] = [grant(group, "SELECT")]
