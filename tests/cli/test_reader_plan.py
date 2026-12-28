@@ -467,6 +467,7 @@ def test_plan_requires_verified_non_nested_account_membership(metadata, change):
 def test_scoped_group_and_existing_execution_access_are_counted_once(metadata):
     m = metadata
     group = reader_group(m)
+    m.effective[LEFT, STORE] = [grant(group, "USE_MARKETPLACE_ASSETS")]
     m.direct["account users", STORE] = [{"principal": "account users", "privileges": ["USE_MARKETPLACE_ASSETS"]}]
     m.effective["account users", STORE] = [grant("account users", "USE_MARKETPLACE_ASSETS")]
     m.effective[LEFT, "original.sales.items"] = [grant(group, "SELECT")]

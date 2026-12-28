@@ -262,6 +262,19 @@ def test_metastore_checks_include_the_universal_row_even_on_a_principal_filter()
     with pytest.raises(ReaderError, match="isolation"):
         grants._metastore_grants(workspace, STORE, RIGHT)
     effective["privileges"].pop()
+    effective["principal"] = "Original Readers"
+    grants._metastore_grants(workspace, STORE, LEFT, {"Original Readers"})
+    with pytest.raises(ReaderError, match="isolation"):
+        grants._metastore_grants(workspace, STORE, LEFT)
+    effective["privileges"].append({"privilege": "MANAGE"})
+    with pytest.raises(ReaderError, match="isolation"):
+        grants._metastore_grants(workspace, STORE, LEFT, {"Original Readers"})
+    effective["privileges"].pop()
+    effective["principal"] = "account users"
+    direct["principal"] = "Original Readers"
+    with pytest.raises(ReaderError, match="isolation"):
+        grants._metastore_grants(workspace, STORE, LEFT, {"Original Readers"})
+    direct["principal"] = "account users"
     direct["privileges"].append("CREATE_CATALOG")
     with pytest.raises(ReaderError, match="isolation"):
         grants._metastore_grants(workspace, STORE, LEFT)

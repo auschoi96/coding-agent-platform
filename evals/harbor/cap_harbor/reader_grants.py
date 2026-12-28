@@ -40,8 +40,9 @@ def _assignments(w, kind, name, principal, effective):
         if kind == "metastore":
             # A filtered metastore response can still include the universal
             # account assignment. Keep it in the same least-privilege check.
-            require(len({r["principal"] for r in rows}) == len(rows)
-                    and all(r["principal"] == principal or (r["principal"] == "account users" and r["privileges"])
+            require(len({r["principal"].lower() for r in rows}) == len(rows), issue)
+            if not effective:
+                require(all(r["principal"] == principal or (r["principal"] == "account users" and r["privileges"])
                             for r in rows), issue)
         elif not effective:
             require(len(rows) <= 1 and all(row["principal"] == principal for row in rows), issue)
@@ -74,7 +75,7 @@ def _service(w, model, group, metastore_id):
     return record
 
 
-def _metastore_reader(w, store, role, app, identities, *, restricted):
+def _metastore_reader(w, store, role, app, identities, *, groups, restricted):
     """Ownership can apply through the planned model group even before the reader joins."""
     store_id, owner = store
     if owner is not None:
@@ -82,12 +83,19 @@ def _metastore_reader(w, store, role, app, identities, *, restricted):
             require(restricted is True, "metastore")
         else:
             require(owner.lower() not in identities | {role["name"].lower(), role["id"]}, "isolation")
-    _metastore_grants(w, store_id, app)
+    _metastore_grants(w, store_id, app, groups)
 
 
-def _metastore_grants(w, store_id, principal):
+def _metastore_grants(w, store_id, principal, groups=()):
     # A restricted Sandbox never excuses a delegated metastore privilege.
-    effective = _uc(w, "metastore", store_id, principal, effective=True)
+    # Only effective responses may attribute an inherited grant to one
+    # of this reader's confirmed memberships. A label alone cannot qualify.
+    memberships = {g.lower() for g in groups}
+    rows = _assignments(w, "metastore", store_id, principal, True)
+    require(all(r["principal"] == principal or (
+        (r["principal"] == "account users" or r["principal"].lower() in memberships) and r["privileges"]
+    ) for r in rows), "isolation")
+    effective = {item["privilege"] for r in rows for item in r["privileges"]}
     direct = _uc(w, "metastore", store_id, principal)
     require(direct <= effective <= {"USE_MARKETPLACE_ASSETS"}, "isolation")
 
@@ -452,7 +460,7 @@ class WorkspaceAccess:
         app = item["app"]
         require(profile["readers"][index].get("application_id", app) == app, "identity")
         identities = {app, item["id"], item["name"].lower(), *(g.lower() for g in groups)}
-        _metastore_reader(self.w, profile["verified_store"], profile["model_group"], app, identities,
+        _metastore_reader(self.w, profile["verified_store"], profile["model_group"], app, identities, groups=groups,
                           restricted=profile.get("restricted_sandbox", False))
         if model_owner in identities:
             raise ReaderError("execution", policy.SIDES[index])
