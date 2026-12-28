@@ -461,3 +461,27 @@ def test_running_command_is_served_and_a_broken_channel_is_never_an_answer(tmp_p
     else:
         result = asyncio.run(call)
         assert (result.return_code, result.stdout, served.polls) == (7, "done", 2)
+
+
+def test_endless_queries_cannot_outlive_the_command_timeout(tmp_path, controlled, monkeypatch):
+    env = _environment(tmp_path)
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(provider, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    served = SimpleNamespace(folder="/tmp/studio-query", polls=0)
+
+    async def poll(raw):
+        served.polls += 1
+        clock.now += 20
+    served.poll = poll
+    env._reader_tool = served
+    stopped = []
+
+    async def raw(script, **kwargs):
+        if script.startswith("kill"):
+            stopped.append(script)
+        return 0, "query\n" if ".rc 2>/dev/null" in script else base64.b64encode(b"").decode(), ""
+    env._raw = raw
+    env._write_text = AsyncMock()
+    env._read_bytes = AsyncMock(return_value=b"")
+    result = asyncio.run(provider.DatabricksSandboxEnvironment.exec(env, "loop", timeout_sec=60))
+    assert result.return_code == 124 and len(stopped) == 1 and served.polls == 4

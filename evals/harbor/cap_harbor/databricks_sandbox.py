@@ -1393,16 +1393,17 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         waiting = f"; test ! -e {tool.folder}/request || echo query" if tool is not None else ""
         while True:
             code, out, _ = await self._raw(f"cat {base}.rc 2>/dev/null{waiting}")
-            if tool is not None and out.strip() == "query":
-                await self._serve_query(tool)
-                continue
-            if out.strip():
+            query = tool is not None and out.strip() == "query"
+            if out.strip() and not query:
                 return_code = int(out.split()[0])
                 break
             if deadline is not None and time.monotonic() > deadline:
                 await self._raw(f"kill -- -$(cat {base}.pid) 2>/dev/null; sudo -n pkill -f {script}")
                 return_code = 124
                 break
+            if query:
+                await self._serve_query(tool)
+                continue
             await asyncio.sleep(_POLL_SEC)
         stdout = (await self._read_bytes(f"{base}.out")).decode(errors="replace")
         stderr = (await self._read_bytes(f"{base}.err")).decode(errors="replace")

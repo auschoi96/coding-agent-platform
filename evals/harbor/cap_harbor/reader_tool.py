@@ -27,6 +27,8 @@ MAX_REQUEST = 16384
 CONTROL_FILE = "controlled-query"
 DIRECTORY = "/tmp/studio-query"
 MAX_QUERIES = 128
+QUERY_SECONDS = 45  # The reviewed starter waits this long too.
+PROBE_SECONDS = 10
 # Asset details can describe the other setup's objects to a reader that inherits
 # metadata access. Each setup gets its own columns from this tool instead.
 MCP_TOOLS = ("ontology_list_domains", "ontology_search")
@@ -102,8 +104,11 @@ def check_transcripts(roots, profile):
     """Search ranks what a reader may see, so check what each setup was actually shown before anything is scored.
 
     The catalogs are disjoint. A name from the other setup or the reference in
-    an agent's own log means the comparison was not isolated.
+    an agent's own log means the comparison was not isolated. A completed call
+    to the removed tool means the narrower settings did not hold.
     """
+    from cap_harbor.ontology_lookup import lookup_tools
+
     sides = [{t.partition(".")[0] for t in reader["tables"]} for reader in profile["readers"]]
     reference = {t.partition(".")[0] for t in profile["protected"]}
     for root, hidden in zip(roots, (sides[1] | reference, sides[0] | reference), strict=True):
@@ -112,6 +117,9 @@ def check_transcripts(roots, profile):
         require(logs, "handoff")
         for path in logs:
             require(not pattern.search(path.read_bytes()), "isolation")
+        for trial in {p.parent for p in root.glob("*/*/agent")}:
+            used = {name.rsplit("__", 1)[-1] for name in lookup_tools(trial, "codex", completion_only=True)}
+            require(used <= set(MCP_TOOLS), "sandbox_scope")
 
 
 # These short commands run as the ordinary Sandbox user. No request text is
@@ -161,20 +169,28 @@ class ReaderTool:
         self.queries = 0
         self.closed = False
 
-    def _execute(self, statement, *, checking=False, columns=False):
-        cfg = self.client.config
-        require(not self.closed and time.time() + 35 < self.expires, "timeout")
-        require(cfg.auth_type == "oauth-m2m" and sorted(cfg.get_scopes()) == sorted(DRIVER_SCOPES), "sandbox_scope")
-        reply = private_sdk_call(
+    def _submit(self, statement, seconds):
+        # The restricted SQL scope can only submit statements, so wait inside this one request.
+        return private_sdk_call(
             self.client.statement_execution.execute_statement, warehouse_id=self.warehouse, catalog=self.catalog,
-            statement=statement, wait_timeout="25s", row_limit=100, byte_limit=MAX_REPLY,
+            statement=statement, wait_timeout=f"{seconds}s", row_limit=100, byte_limit=MAX_REPLY,
             on_wait_timeout=sql.ExecuteStatementRequestOnWaitTimeout.CANCEL,
         )
+
+    def _execute(self, statement, *, checking=False, columns=False):
+        cfg = self.client.config
+        require(not self.closed and time.time() + QUERY_SECONDS + PROBE_SECONDS + 10 < self.expires, "timeout")
+        require(cfg.auth_type == "oauth-m2m" and sorted(cfg.get_scopes()) == sorted(DRIVER_SCOPES), "sandbox_scope")
+        reply = self._submit(statement, QUERY_SECONDS)
         require(not self.closed and time.time() < self.expires, "timeout")
         status = reply.status
         # A mistake in the agent's query is the agent's to fix. A permission or
         # service failure is not, and must never be graded as a wrong answer.
         if not checking and status and status.state is sql.StatementState.CANCELED:
+            # A queued statement ends the same way as a slow one. Blame the
+            # query only if the warehouse answers something trivial right now.
+            probe = self._submit("SELECT 1", PROBE_SECONDS).status
+            require(probe and probe.state is sql.StatementState.SUCCEEDED, "warehouse")
             return {"error": "The query took too long. Filter or aggregate it further."}
         if (not checking and status and status.state is sql.StatementState.FAILED and
                 status.sql_state and status.sql_state.startswith(("42", "22", "21", "0A")) and status.sql_state != "42501"):

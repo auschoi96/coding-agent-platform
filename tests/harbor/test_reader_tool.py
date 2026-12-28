@@ -134,12 +134,32 @@ def test_mailbox_commands_refuse_links_and_never_overwrite(mailbox, tmp_path):
 
 @pytest.mark.parametrize("reply,expected", [
     (_reply(state=STATE.FAILED, sql_state="42703"), "Check column names"), (_reply(state=STATE.FAILED, sql_state="22012"), "Check column names"),
-    (_reply(state=STATE.FAILED, sql_state="21000"), "Check column names"), (_reply(state=STATE.CANCELED), "too long"),
+    (_reply(state=STATE.FAILED, sql_state="21000"), "Check column names"),
     (_reply([("x" * tool.MAX_REPLY,)]), "fewer columns"),
 ])
 def test_query_mistakes_return_guidance_to_the_agent(reply, expected):
     served, _ = _tool(reply)
     assert expected in _ask(served, "select", "SELECT id FROM orders")["error"]
+
+
+def test_only_a_responsive_warehouse_makes_a_timeout_the_agents_mistake():
+    served, warehouse = _tool(_reply(state=STATE.CANCELED), _reply([("1",)]))
+    assert "too long" in _ask(served, "select", "SELECT id FROM orders")["error"]
+    assert [(c["statement"], c["wait_timeout"]) for c in warehouse.calls][1] == ("SELECT 1", "10s")
+    for busy in (_reply(state=STATE.CANCELED), _reply(state=STATE.FAILED), RuntimeError("private-detail")):
+        served, _ = _tool(_reply(state=STATE.CANCELED), busy)
+        with pytest.raises(ReaderError) as error:
+            _ask(served, "select", "SELECT id FROM orders")
+        assert "private-detail" not in str(error.value)
+
+
+def test_the_client_outlasts_the_job_and_the_lease_covers_a_full_query():
+    waits = int(tool.CLIENT.read_text().split("for _ in range(")[1].split(")")[0]) * 0.2
+    assert waits > tool.QUERY_SECONDS + tool.PROBE_SECONDS + 20 and tool.QUERY_SECONDS <= 50
+    served, warehouse = _tool(_reply(), expires=tool.QUERY_SECONDS + tool.PROBE_SECONDS + 5)
+    with pytest.raises(ReaderError):
+        _ask(served, "select", "SELECT id FROM orders")
+    assert not warehouse.calls
 
 
 @pytest.mark.parametrize("reply", [
@@ -260,6 +280,26 @@ def test_transcripts_must_not_name_the_other_setup_or_the_reference(tmp_path):
         with pytest.raises(ReaderError, match="isolation"):
             tool.check_transcripts(roots, profile)
         extra.unlink()
+
+
+@pytest.mark.parametrize("used,accepted", [
+    (set(), True), ({"mcp__system-ai-genie_one_mcp__ontology_search"}, True),
+    ({"mcp__system-ai-genie_one_mcp__ontology_search", "mcp__system-ai-genie_one_mcp__ontology_get_asset_info"}, False),
+])
+def test_a_completed_asset_details_call_stops_scoring(tmp_path, monkeypatch, used, accepted):
+    profile = {"readers": [{"tables": ["shop.raw.a"]}, {"tables": ["shop_modeled.gold.a"]}], "protected": ["shop_key.x.y"]}
+    roots = [tmp_path / "current", tmp_path / "modeled"]
+    for root in roots:
+        (root / "round-01/trial/agent").mkdir(parents=True)
+        (root / "round-01/trial/agent/log.txt").write_text("ok")
+    seen = []
+    monkeypatch.setattr("cap_harbor.ontology_lookup.lookup_tools",
+                        lambda trial, harness, completion_only: seen.append((trial.name, harness, completion_only)) or used)
+    if accepted:
+        assert tool.check_transcripts(roots, profile) is None and seen == [("trial", "codex", True)] * 2
+    else:
+        with pytest.raises(ReaderError, match="sandbox_scope"):
+            tool.check_transcripts(roots, profile)
 
 
 NAMES = (TABLES[0], *OTHER)

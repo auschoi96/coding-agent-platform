@@ -4556,12 +4556,14 @@ describe('Studio checks the current workspace before making promises', () => {
           shipped_components: 'none',
           attempts: 2,
           n_concurrent: 2,
-          arms: [{
-            name: 'modeled-data',
-            reader_pair: 'e'.repeat(64),
-            mcp_servers: 'system.ai.genie_one_mcp',
-            mcp_tools: 'ontology_get_asset_info,ontology_list_domains,ontology_search',
-          }],
+          arms: [
+            {
+              name: 'modeled-data',
+              reader_pair: 'e'.repeat(64),
+              mcp_servers: 'system.ai.genie_one_mcp',
+              mcp_tools: 'ontology_get_asset_info,ontology_list_domains,ontology_search',
+            },
+          ],
         }),
       };
       const check = { run: '888876542', state: 'blocked', issue: 'definition', side: 'current', seconds: 30 } as const;

@@ -124,8 +124,11 @@ its agent can't call it, so report that with the results.
 The model-free check verifies that each reader can read its own objects and is denied every object on
 the other side and the reference. It confirms that the trial credential can't submit SQL and that sample
 Ontology searches don't return the other side's catalog or the reference. Search ranks results, so those
-samples can't prove every search is isolated. Before scoring, Studio also checks each agent's own logs
-for the other side's catalog and the reference, and stops without scores if it finds either one.
+samples can't prove every search is isolated. A side with no learned knowledge returns no results, which
+passes. Before scoring, Studio also checks each agent's own logs for the other side's catalog name, the
+reference catalog and any completed asset-details call, and stops without scores if it finds one. It can't
+recognize a table or column mentioned without its catalog. The saved plan still lists all three Ontology
+tools. The recorded results name the two that were enabled.
 
 Compare results only with other controlled query studies. A study that used the original helper gave its
 agents different tools.
