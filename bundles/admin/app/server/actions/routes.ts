@@ -133,7 +133,8 @@ export function registerActionRoutes(
       env,
       oboApiFor(req),
       (path, limit) => asUser(req, () => (deps.readReaderFile ?? readVolumeStreamBounded)(path, limit)),
-      deps.readerModelEnabled
+      deps.readerModelEnabled,
+      spApiCall
     );
   const checkSuiteFor = (req: Request) => (checks: Parameters<typeof assertStudioSuiteReady>[0], digest: string) =>
     (deps.assertSuiteReady ?? assertStudioSuiteReady)(checks, digest, (path, limit) =>

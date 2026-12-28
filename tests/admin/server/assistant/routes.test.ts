@@ -4528,6 +4528,87 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
 describe('Studio checks the current workspace before making promises', () => {
   const scope = { workspaceId: '123456' };
   const headers = { 'x-forwarded-email': 'reader@example.com' };
+  it('warns on a general saved data follow-up after owner verification, using only fixed service metadata', async () => {
+    const row: Record<string, string> = {
+      study_id: 'delivery',
+      revision_num: '3',
+      status: 'draft',
+      current_step: '3',
+      owner_user: studioOwner,
+      subject_json: JSON.stringify({ subject_kind: 'workflow', example_ids: [] }),
+      purpose_brief_json: JSON.stringify({
+        execution: { kind: 'data', verification: 'live_workspace', harness: 'codex' },
+      }),
+    };
+    const prompts: string[] = [];
+    const systems: string[] = [];
+    const contexts: boolean[] = [];
+    const service = vi.fn((_path: string) => {
+      contexts.push(app.isInAsUser());
+      return Promise.resolve({ owner: '  ACCOUNT USERS ', name: 'private-store', metastore_id: 'private-id' });
+    });
+    const asUser = vi.fn();
+    const app = makeTestApp(
+      {
+        getOboToken: () => Promise.resolve('synthetic'),
+        loadPrices: () => Promise.resolve({}),
+        readDenylistObo: () => Promise.resolve([]),
+        discoverAssets: () => Promise.resolve(unavailableStudioInventory()),
+        apiCall: asUser,
+        spGet: service,
+        destinationModel: null,
+        runSql: (sql, params) => {
+          if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
+          if (sql === 'SELECT current_user()') return Promise.resolve([[studioOwner]]);
+          if (params?.tbl === 'cap_cat.cap_evals.study_specs_v1')
+            return Promise.resolve([STUDY_SPECS_EXPLICIT_COLUMNS.map((k) => row[k] ?? '')]);
+          return Promise.resolve([]);
+        },
+        queryFn: ({ prompt, options }) => {
+          prompts.push(String(prompt));
+          systems.push(typeof options.systemPrompt === 'string' ? options.systemPrompt : '');
+          async function* stream(): AsyncGenerator<SDKMessage> {
+            yield await Promise.resolve(makeSuccessResult({}, 'Review isolation before continuing.'));
+          }
+          return stream();
+        },
+      },
+      scope
+    );
+    const readiness = () => app.invoke('GET', '/api/cc/studies/:id/readiness', { params: { id: 'delivery' }, headers });
+    row.owner_user = 'other';
+    expect((await readiness()).status).toBe(403);
+    expect(service).not.toHaveBeenCalled();
+    row.owner_user = studioOwner;
+    const result = await readiness();
+    expect(result.body).toMatchObject({
+      readiness: { canPrepare: false, inventory: { readers: { state: 'blocked', issue: 'metastore' } } },
+    });
+    expect(service).toHaveBeenCalledExactlyOnceWith('/api/2.1/unity-catalog/metastore_summary');
+    await app.invoke('POST', '/api/cc/assistant/chat', {
+      headers,
+      body: {
+        message: 'What should I do next?',
+        pageContext: { pathname: '/evals', studio: { studyId: 'delivery', revision: 3, step: 3 } },
+      },
+    });
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain('Confirmed reader blocker');
+    expect(prompts[0]).toMatch(/new reader.*restricted execution path.*recheck/i);
+    expect(contexts).toEqual([false, false]);
+    expect(JSON.stringify([result.body, prompts])).not.toMatch(/private-store|private-id|ACCOUNT USERS/);
+    expect(asUser).not.toHaveBeenCalled();
+    await app.invoke('POST', '/api/cc/assistant/chat', {
+      headers,
+      body: { message: 'How do I scope readers in a Sandbox?' },
+    });
+    expect(systems[1]).toContain('fresh registration with --prepare-readers');
+    expect(prompts[1]).not.toContain('Confirmed reader blocker');
+    row.purpose_brief_json = '{}';
+    await readiness();
+    expect(service).toHaveBeenCalledTimes(2);
+  });
+
   it('shows the reader policy and private handoff without exposing the operator review to the assistant', async () => {
     const row: Record<string, string> = {
       study_id: 'delivery',

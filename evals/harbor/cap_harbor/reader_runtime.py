@@ -77,7 +77,7 @@ def _ready(w, req, started):
         if raw:
             ticket = policy.decode(raw)
             require(set(ticket) == {"version", "run", "pair", "lock", "expires", "readers"}
-                    and ticket["version"] == 1 and ticket["run"] == req.run
+                    and type(ticket["version"]) is int and ticket["version"] == 1 and ticket["run"] == req.run
                     and ticket["lock"] == req.lock and ticket["pair"] == req.pair)
             return ticket
         state = policy.read(w, req.status, optional=True, limit=2048)
@@ -91,32 +91,48 @@ def _ready(w, req, started):
 
 def _check_ticket(ticket, profile, forbidden):
     ids = ticket["readers"]
-    require(type(ticket["expires"]) is int and time.time() < ticket["expires"] <= profile["expires_at"]
-            and ticket["expires"] <= time.time() + profile["minutes"] * 60, "timeout")
+    now = time.time()
+    require(type(ticket["expires"]) is int and now < ticket["expires"] < profile["expires_at"]
+            and ticket["expires"] <= now + profile["minutes"] * 60, "timeout")
     require(isinstance(ids, list) and len(ids) == 2 and all(policy.is_uuid(i) for i in ids)
             and len(set(ids)) == 2 and set(ids).isdisjoint(forbidden), "reader")
-    for client_id, role in zip(ids, profile["readers"]):
+    for client_id, role in zip(ids, profile["readers"], strict=True):
         require(role.get("application_id", client_id) == client_id, "reader")
 
 
-def _clients(w, req, ticket):
+def _clients(w, req, ticket, restricted=False):
     # Only the approved controller may create these two expiring UC secrets.
     # A recipe, Job parameter or file can never supply a secret name.
+    from cap_harbor.sandbox_identity import DRIVER_SCOPES, private_sdk_call
+
     policy.live(w)
+    require(type(restricted) is bool, "sandbox_scope")
     host = w.config.host.rstrip("/")
     clients, creds = [], {}
+    scopes = DRIVER_SCOPES if restricted else policy.READER_SCOPES
     for index, client_id in enumerate(ticket["readers"]):
         issue = "credential"
         try:
-            secret = w.secrets_uc.get_secret(req.secret(index), include_value=True).effective_value
-            require(isinstance(secret, str) and secret.strip(), issue)
-            client = WorkspaceClient(config=Config(host=host, client_id=client_id, client_secret=secret, auth_type="oauth-m2m",
-                                                  scopes=list(policy.READER_SCOPES),
-                                                  http_timeout_seconds=55, retry_timeout_seconds=1, http_adapter=SandboxTransport()))
+            secret = private_sdk_call(w.secrets_uc.get_secret, req.secret(index), include_value=True).effective_value
+            require(isinstance(secret, str) and secret and secret == secret.strip() and secret.isprintable(), issue)
+            if restricted:
+                require(all(secret != other for _, other in creds.values()), issue)
+            config = private_sdk_call(Config, host=host, client_id=client_id, client_secret=secret, auth_type="oauth-m2m",
+                                      scopes=list(scopes), http_timeout_seconds=55, retry_timeout_seconds=1,
+                                      http_adapter=SandboxTransport())
+            if restricted:
+                issue = "sandbox_scope"
+                require(sorted(config.get_scopes()) == sorted(scopes), issue)
+            client = private_sdk_call(WorkspaceClient, config=config)
             issue = "identity"
-            me = client.current_user.me()
             require(client.config.host.rstrip("/") == host and client.config.auth_type == "oauth-m2m"
-                    and client.config.client_id == me.user_name == client_id and not me.roles and not client.config.group_id
+                    and client.config.client_id == client_id and not client.config.group_id, issue)
+            if restricted:
+                issue = "sandbox_scope"
+                require(sorted(client.config.get_scopes()) == sorted(scopes), issue)
+            issue = "identity"
+            me = private_sdk_call(client.current_user.me)
+            require(me.user_name == client_id and not me.roles
                     and not any((g.display or "").lower() == "admins" for g in me.groups or []), issue)
         except Exception:
             pass
@@ -129,10 +145,10 @@ def _clients(w, req, ticket):
     return tuple(clients), creds
 
 
-def _verify(w, req, params):
+def _verify(w, req, params, admitted_at=None):
     from pyspark.sql import SparkSession
 
-    return policy.verify_study(w, req, params, SparkSession.builder.getOrCreate())[0]
+    return policy.verify_study(w, req, params, SparkSession.builder.getOrCreate(), admitted_at=admitted_at)[0]
 
 
 @contextlib.contextmanager
@@ -147,39 +163,56 @@ def acquire(w, a, study_labels, arms):
     except Exception:
         raise ReaderError() from None
 
-    def recheck():
-        require(_verify(w, req, params) == profile)
+    def recheck(admitted_at):
+        require(_verify(w, req, params, admitted_at) == profile)
         require(_binding(w, a, study_labels, arms) == (req, params, runner))
 
     with _access(w, a, req, runner, profile, getattr(a, "protected_questions", None), started, recheck) as readers:
         yield readers
+    if readers.restricted_sandbox:
+        # The controller has a separate, single-use status for measurement.
+        # A successful preflight alone cannot certify this lease's cleanup.
+        _wait_released(w, req, readers.visibility, restricted=True)
 
 
-def preflight_binding(pilot, a):
+def preflight_binding(pilot, a, *, admitted_at=None):
+    """New runs and receipt publication need a fresh window. Only an active ticket pins admission."""
     from cap_harbor import pilot_receipt
 
     require(pilot.questions and pilot_receipt._live(pilot.workspace, a, pilot.catalog, pilot.argv) == pilot.run)
     req, profile, _, questions = policy.preflight_study(
         pilot.workspace, pilot.spark, pilot.catalog, a.environment, a.job_run_id, a.study_pilot, a.suite,
+        admitted_at=admitted_at,
     )
     require(questions == pilot.questions and req.preflight)
     return req, profile
 
 
-def _wait_released(w, req, visibility=None):
+def _wait_released(w, req, visibility=None, restricted=False):
     # Publication is blocked until the controller has withdrawn the temporary rights.
     deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
-        raw = policy.read(w, req.check_status, optional=True, limit=2048)
+        raw = policy.read(w, req.status, optional=True, limit=2048)
         if raw:
             status = policy.decode(raw)
             require(status.get("pair") == req.pair
                     and status.get("lock") == req.lock and status.get("revision") == req.revision, "cleanup")
-            if status.get("run") != req.run:
+            if req.preflight and status.get("run") != req.run:
                 time.sleep(5)
                 continue
             if status["state"] == "released":
-                require(req.checked(w, int(req.run), synthetic=visibility is not None) == visibility, "metadata")
+                if req.preflight:
+                    observed = req.checked(w, int(req.run), synthetic=visibility is not None and not restricted,
+                                           restricted=restricted)
+                    require(observed == visibility, "sandbox_scope" if restricted else "metadata")
+                else:
+                    require(restricted is True and visibility == "hidden", "sandbox_scope")
+                    seconds = status.get("seconds")
+                    require(type(seconds) is int and 0 <= seconds <= 14400, "cleanup")
+                    expected = req.status_record("released", seconds, restricted=True, visibility="hidden")
+                    # The controller can include display-only grant diagnostics on measurements.
+                    status.pop("needed", None)
+                    require(policy.encode(status) == policy.encode(expected), "cleanup")
                 require(policy.read(w, req.activation, optional=True) is None, "cleanup")
                 return
             if status["state"] in ("attention", "blocked"):
@@ -193,9 +226,10 @@ def preflight(pilot, a):
     try:
         started = time.monotonic()
         req, profile = preflight_binding(pilot, a)
+        restricted = policy.reader_flags(profile)["restricted"]
 
-        def recheck():
-            require(preflight_binding(pilot, a) == (req, profile))
+        def recheck(admitted_at):
+            require(preflight_binding(pilot, a, admitted_at=admitted_at) == (req, profile))
 
         try:
             with _access(pilot.workspace, a, req, a.eval_application_id, profile, pilot.questions, started, recheck) as readers:
@@ -204,9 +238,9 @@ def preflight(pilot, a):
             # Keep the signed parent live for a delayed controller to verify
             # the timeout and record whether temporary access was issued.
             if error.issue == "timeout":
-                _wait_released(pilot.workspace, req)
+                _wait_released(pilot.workspace, req, restricted=restricted)
             raise
-        _wait_released(pilot.workspace, req, visibility)
+        _wait_released(pilot.workspace, req, visibility, restricted=restricted)
         print("CAP_READER_ACCESS_V1 preflight_released", flush=True)
         return
     except ReaderError as error:
@@ -223,29 +257,35 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
     event, side = "approval", None
     try:
         try:
+            flags = policy.reader_flags(profile)
+            restricted, synthetic = flags["restricted"], flags["synthetic"]
+            require(bool(questions) == ("grading" in profile), "grader")
+            if restricted and not req.preflight:
+                require(profile.get("verified_visibility") == "hidden", "sandbox_scope")
             req.notice(w, "open")
             ticket = _ready(w, req, started)
             event = "reader"
             _check_ticket(ticket, profile, {runner, a.trial_client_id})
+            # Controller.start fixes expiry at admission plus the sealed duration.
+            admitted_at = ticket["expires"] - profile["minutes"] * 60
             event = "identity"
-            clients, creds = _clients(w, req, ticket)
+            clients, creds = _clients(w, req, ticket, restricted)
             event = "access"
             role = f"cap-study-model-{profile['workspace_id']}-{req.env}-{profile['model'].split('.')[-1]}"
-            synthetic = profile.get("allow_synthetic_names", False)
-            require(not synthetic or (questions and "grading" in profile and all("application_id" in r for r in profile["readers"])))
             visibility = check_pair(
                 clients, warehouse_id=profile["warehouse_id"], witnessed_keys=True,
-                group=role, expires_at=ticket["expires"], allow_synthetic_names=synthetic,
+                group=role, expires_at=ticket["expires"], allow_synthetic_names=synthetic, restricted_sandbox=restricted,
                 tables=tuple(tuple(r["tables"]) for r in profile["readers"]),
                 protected=tuple(profile["protected"]), domains=tuple(r["domain"] for r in profile["readers"]),
             )
-            if synthetic:
+            if restricted:
+                require(visibility == "hidden", "sandbox_scope")
+            elif synthetic:
                 require(visibility in policy.VISIBILITY and
                         (req.preflight or profile.get("verified_visibility") == visibility), "metadata")
             else:
                 require(visibility is None, "metadata")
             grading = None
-            require(bool(questions) == ("grading" in profile), "grader")
             if questions:
                 from pyspark.sql import SparkSession
 
@@ -253,9 +293,10 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
 
                 event = "grader"
                 version = pin_reference(SparkSession.builder.getOrCreate(), profile, questions, w=w)
+                require(type(version) is int and version >= 0, "grader")
                 grading = profile, version
-            recheck()
-            require(policy.decode(policy.read(w, req.activation)) == ticket)
+            recheck(admitted_at)
+            require(policy.encode(policy.decode(policy.read(w, req.activation))) == policy.encode(ticket))
             require(time.time() < ticket["expires"], "timeout")
             req.notice(w, "running", seconds=time.monotonic() - started, visibility=visibility)
         except (ReaderError, ReaderCheckError) as exc:
@@ -269,6 +310,7 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
             identities = ReaderIdentities(creds, ticket["expires"], clients)
             identities.grading = grading
             identities.visibility = visibility
+            identities.restricted_sandbox = restricted
             yield identities
         except ReaderError as exc:
             event = exc.issue
@@ -282,7 +324,13 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
             event = "timeout"
             raise ReaderError(event)
         try:
-            require(policy.decode(policy.read(w, req.activation)) == ticket, "access")
+            if restricted:
+                recheck(admitted_at)
+            require(policy.encode(policy.decode(policy.read(w, req.activation))) == policy.encode(ticket), "access")
+            require(time.time() < ticket["expires"], "timeout")
+        except ReaderError as exc:
+            event = exc.issue
+            raise
         except Exception:
             event = "access"
             raise ReaderError(event) from None

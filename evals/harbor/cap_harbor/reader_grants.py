@@ -32,13 +32,14 @@ def _assignments(w, kind, name, principal, effective):
     result = w.api_client.do("GET", f"{_UC}{endpoint}/{kind}/{name}", query=query)
     require(isinstance(result, dict) and not result.get("next_page_token") and not result.get("has_more"), "access")
     rows = result.get("privilege_assignments", [])
-    if kind == "model_service":
+    if kind in ("model_service", "metastore"):
+        issue = "model" if kind == "model_service" else "isolation"
         require(result.keys() <= {"privilege_assignments", "next_page_token", "has_more"} and isinstance(rows, list)
                 and all(isinstance(row, dict) and isinstance(row.get("principal"), str) and row["principal"]
-                        and isinstance(row.get("privileges"), list) for row in rows), "model")
+                        and isinstance(row.get("privileges"), list) for row in rows), issue)
         if not effective:
             require(len(rows) <= 1 and all(row["principal"] == principal
-                    and len(set(row["privileges"])) == len(row["privileges"]) for row in rows), "model")
+                    and len(set(row["privileges"])) == len(row["privileges"]) for row in rows), issue)
     return rows
 
 
@@ -56,13 +57,40 @@ def _uc(w, kind, name, app_id, *, effective=False, group=None):
     return grants
 
 
-def _service(w, model, group):
+def _service(w, model, group, metastore_id):
     # Ownership need not appear as an explicit grant.
     service = "model-services/" + model
     record = w.ai_gateway.get_model_service(name=service)
-    require(record.name == service and record.effective_owner and record.effective_owner == record.effective_owner.strip()
+    require(record.name == service and record.metastore_id == metastore_id
+            and record.effective_owner and record.effective_owner == record.effective_owner.strip()
             and record.effective_owner.lower() != group.lower(), "model")
     return record
+
+
+def _metastore_reader(w, store, role, app, identities, *, restricted):
+    """Ownership can apply through the planned model group even before the reader joins."""
+    store_id, owner = store
+    if owner is not None:
+        if owner.lower() == "account users":
+            require(restricted is True, "metastore")
+        else:
+            require(owner.lower() not in identities | {role["name"].lower(), role["id"]}, "isolation")
+    _metastore_grants(w, store_id, app)
+
+
+def _metastore_grants(w, store_id, principal):
+    # A restricted Sandbox never excuses a delegated metastore privilege.
+    effective = _uc(w, "metastore", store_id, principal, effective=True)
+    direct = _uc(w, "metastore", store_id, principal)
+    require(direct <= effective <= {"USE_MARKETPLACE_ASSETS"}, "isolation")
+
+
+def _metastore_groups(w, store_id, role, memberships):
+    # A reader filter can omit group grants. Check each account principal once
+    # per pass, including the prospective membership. "users" is workspace-only.
+    groups = {"account users", role["name"]}.union(*memberships) - {"users"}
+    for name in sorted(groups):
+        _metastore_grants(w, store_id, name)
 
 
 def _model_groups(w, model, group, readers):
@@ -385,16 +413,72 @@ class WorkspaceAccess:
             actual = self.w.service_principals.get(id=item["id"])
             _verify_sp(actual, item["name"], self.reserved)
             require(actual.id == item["id"] and actual.application_id == item["app"], "identity")
-        groups = {g.display for g in actual.groups or []}
-        require(all(name and name == name.strip() for name in groups), "identity")
+        groups = {"users", "account users"}
+        role = item.get("model_group")
+        for membership in actual.groups or []:
+            name = membership.display
+            require(name and name == name.strip(), "identity")
+            if name.lower() in {"users", "account users"}:
+                continue
+            if role and name == role["name"]:
+                # Both authoritative views are checked separately during propagation.
+                require(membership.value == role["id"], "identity")
+            else:
+                require(_in_group(self.w, membership.value, name, actual.id), "identity")
+            groups.add(name)
         if item.get("temporary"):
+            require(_in_group(self.w, item["group_id"], item["group_name"], actual.id), "identity")
             groups.add(item["group_name"])
-        return groups | {"users", "account users"}
+        return groups
+
+    def _check_lease(self, profile):
+        flags = policy.reader_flags(profile)
+        for key, enabled in (("restricted_sandbox", flags["restricted"]), ("synthetic", flags["synthetic"]),
+                             ("protected_grading", "grading" in profile)):
+            require(self.lease.get(key) is True if enabled else key not in self.lease, "sandbox_scope")
+        require(profile["workspace_id"] == self.lease["workspace"] and profile["model"] == self.lease["model"]
+                and len(profile["readers"]) == 2, "isolation")
+        store = profile.get("verified_store")
+        require(isinstance(store, tuple) and len(store) == 2 and policy.is_uuid(store[0]), "isolation")
+
+    def _check_reader(self, profile, index, item, groups, model_owner):
+        app = item["app"]
+        require(profile["readers"][index].get("application_id", app) == app, "identity")
+        identities = {app, item["id"], item["name"].lower(), *(g.lower() for g in groups)}
+        _metastore_reader(self.w, profile["verified_store"], profile["model_group"], app, identities,
+                          restricted=profile.get("restricted_sandbox", False))
+        if model_owner in identities:
+            raise ReaderError("execution", policy.SIDES[index])
+
+    def revalidate(self, profile):
+        """Recheck both journaled identities after propagation and before activation."""
+        self._check_lease(profile)
+        role = profile["model_group"]
+        store = policy.reader_metastore(self.w, self.lease["workspace"], restricted=profile.get("restricted_sandbox", False))
+        # A changed binding invalidates this lease, even when broad ownership was removed.
+        require((store.metastore_id, store.owner) == profile["verified_store"], "isolation")
+        model = _scope(self.req, profile["model"])["model"][1]
+        owner = _service(self.w, model, role["name"], store.metastore_id).effective_owner.lower()
+        require(len(self.lease["items"]) == 2, "identity")
+        views = _group_members(self.w, role)
+        require(views is not None and all(item["id"] in view for item in self.lease["items"] for view in views), "membership")
+        memberships = []
+        for index, item in enumerate(self.lease["items"]):
+            require(item["model_group"] == role, "model")
+            groups = _reader_step(index, "identity", self._reader_groups, item)
+            self._check_reader(profile, index, item, groups, owner)
+            memberships.append(groups)
+        _metastore_groups(self.w, store.metastore_id, role, memberships)
 
     def _credential(self, index, item):
         """Make a short-lived M2M credential only in the workspace. Never log SDK bodies."""
         w = self.w
         secret = self.req.secret(index)
+        scopes = policy.READER_SCOPES
+        if self.lease.get("restricted_sandbox") is True:
+            from cap_harbor.sandbox_identity import DRIVER_SCOPES
+
+            scopes = DRIVER_SCOPES
         with self._mutation(item, "credential"):
             # Journal writes can take time. Compute the lifetime at issuance.
             lifetime = self.lease["expires"] - int(time.time()) - 10
@@ -403,11 +487,11 @@ class WorkspaceAccess:
                 self.persist()
                 raise ReaderError("timeout")
             created = w.service_principal_secrets_proxy.create(service_principal_id=item["id"], lifetime=f"{lifetime}s",
-                                                              scopes=list(policy.READER_SCOPES))
+                                                              scopes=list(scopes))
         require(created.id and created.secret, "credential")
         item.update(credential=created.id, pending=None)
         self.persist()
-        require(set(created.scopes or []) == set(policy.READER_SCOPES), "credential")
+        require(sorted(created.scopes or []) == sorted(scopes), "credential")
         expiry = Timestamp()
         expiry.FromJsonString(created.expire_time)
         require(time.time() < expiry.seconds and expiry.seconds + bool(expiry.nanos) <= self.lease["expires"], "timeout")
@@ -454,6 +538,7 @@ class WorkspaceAccess:
         w = self.w
         policy.live(w)
         require(profile["warehouse_id"] == self.warehouse_id, "warehouse")
+        self._check_lease(profile)
         warehouse = w.warehouses.get(id=self.warehouse_id)
         require(warehouse.id == self.warehouse_id and warehouse.name == "cap-evals", "warehouse")
         require(not self.lease["items"] and self.lease["expires"] <= profile["expires_at"])
@@ -465,7 +550,7 @@ class WorkspaceAccess:
         model = scope["model"][1]
         original = assigned_group(w, role, self.warehouse_id, expires)
         require(_uc(w, "model_service", model, role["name"]) == {"EXECUTE"}, "model")
-        owner = _service(w, model, role["name"]).effective_owner.lower()
+        owner = _service(w, model, role["name"], profile["verified_store"][0]).effective_owner.lower()
         memberships = []
         for index, spec in enumerate(profile["readers"]):
             require(time.time() < expires, "timeout")
@@ -476,8 +561,7 @@ class WorkspaceAccess:
                 raise ReaderError("model", policy.SIDES[index])
             memberships.append(groups)
             app_id = item["app"]
-            if owner in {app_id, item["id"], item["name"].lower(), *(g.lower() for g in groups)}:
-                raise ReaderError("execution", policy.SIDES[index])
+            self._check_reader(profile, index, item, groups, owner)
             levels = _warehouse(w, self.warehouse_id, app_id, effective=True, groups=groups)
             require(levels <= {"CAN_USE"}, "warehouse")
             missing = [] if levels else ["warehouse"]
@@ -494,6 +578,7 @@ class WorkspaceAccess:
             item["needed"] = missing
             self.persist()
 
+        _metastore_groups(w, profile["verified_store"][0], role, memberships)
         _model_groups(w, model, role["name"], memberships)
         for index, item in enumerate(self.lease["items"]):
             app_id = item["app"]
@@ -533,7 +618,9 @@ class WorkspaceAccess:
         for item in self.lease["items"]:
             del item["model_unconfirmed"]
         self.persist()
+        self.revalidate(profile)
         for index, item in enumerate(self.lease["items"]):
+            self._check_lease(profile)
             _reader_step(index, "credential", self._credential, index, item)
 
     def _remove_secret(self, index, item):

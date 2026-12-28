@@ -1,10 +1,13 @@
 """A terminal can start with a goal or copy an installed setup without altering the reference."""
 
 import json
+import time
 from types import SimpleNamespace
 import pytest
 
-from harnessops.design import SYNTHETIC_ATTESTATION, SYNTHETIC_SCOPE, access, lock, reuse, seal, design, design_file
+from harnessops.design import (
+    RESTRICTED_SANDBOX_NOTICE, SYNTHETIC_ATTESTATION, SYNTHETIC_SCOPE, access, lock, reuse, seal, design, design_file,
+)
 from harnessops.errors import CliError
 
 PLAN = {
@@ -302,6 +305,166 @@ def synthetic_access():
 
     client.post = post
     return client
+
+
+@pytest.fixture
+def scoped_access(synthetic_access):
+    client = synthetic_access
+    client.review.pop("allowSyntheticNames")
+    client.review.update(restrictedSandbox=True, broadMetastoreOwner=True, minutes=30, expiresAt=int(time.time()) + 7200)
+    client.study["claims_matrix"]["rows"] = client.study["claims_matrix"]["rows"][:7]
+    return client
+
+
+def test_restricted_access_rechecks_the_full_window_after_human_review(scoped_access, monkeypatch):
+    client = scoped_access
+    deadline = client.review["expiresAt"] - client.review["minutes"] * 60
+    monkeypatch.setattr(time, "time", lambda: deadline - 1)
+    status = access(settings(approve=False), client)
+    assert status["expiresAt"] == client.review["expiresAt"] and status["minutes"] == 30
+    assert "eval access original --approve" in status["next"]
+    assert "pair" not in status and "readers" not in status
+
+    def confirm():
+        monkeypatch.setattr(time, "time", lambda: deadline)
+        return "approve access"
+
+    monkeypatch.setattr("builtins.input", confirm)
+    with pytest.raises(CliError):
+        access(settings(approve=True), client)
+    expired = access(settings(approve=False), client)
+    assert expired["state"] == "expired" and "eval reuse original --as NEW_ID" in expired["next"]
+    assert not client.posts
+
+
+@pytest.mark.parametrize("broad", [False, True])
+def test_restricted_access_uses_same_human_decision_and_exact_scoped_body(scoped_access, broad, monkeypatch):
+    client = scoped_access
+    if not broad:
+        client.review.pop("broadMetastoreOwner")
+    preview = access(settings(approve=True, non_interactive=True), client)
+    assert preview["review"]["visibilityScope"] == RESTRICTED_SANDBOX_NOTICE
+    assert not client.posts
+    monkeypatch.setattr("builtins.input", lambda: "approve access")
+    result = access(settings(approve=True), client)
+    assert result["restrictedSandbox"] is True and "known-answer" in result["next"]
+    assert client.posts == [("/api/cc/studies/original/reader-access", {
+        "revision": 4, "pair": client.digest, "approve": True, "protectedGrading": True,
+        "verifyBeforeLaunch": True, "restrictedSandbox": True,
+    })]
+
+
+@pytest.mark.parametrize("fault", ["none", "pair", "omitted", "rebound"])
+def test_reuse_keeps_all_seven_questions_without_any_prior_reader_approval(scoped_access, monkeypatch, fault):
+    client = scoped_access
+    client.features = {"reader_registration"}
+    client.study["claims_matrix"]["rows"][0]["proof_status"] = {"good": True}
+    original = json.dumps(client.study)
+
+    def create(path, body):
+        assert path == "/api/cc/studies"
+        assert body == {"study_id": "pilot-copy", "reuse_from": {"study_id": "original", "revision_num": 4}}
+        copy = json.loads(original)
+        copy.update(study_id="pilot-copy", revision_num=1, status="draft", study_lock_digest=None,
+                    study_locked_by=None, arms_plan=copy["arms_plan"] if fault == "pair" else None)
+        matrix = copy["claims_matrix"]
+        matrix.pop("measurement_mode")
+        matrix["rows"][0].pop("proof_status")
+        if fault == "omitted":
+            matrix["rows"].pop()
+        if fault == "rebound":
+            matrix["rows"][1]["protected_answer"]["question_id"] = "other"
+        return {"study": copy}
+
+    client.post = create
+    monkeypatch.setattr("builtins.input", lambda: "create pilot-copy")
+    if fault == "none":
+        result = reuse(settings(), client)
+        assert result["state"] == "draft" and "eval access pilot-copy --prepare-readers" in result["next"]
+    else:
+        with pytest.raises(CliError):
+            reuse(settings(), client)
+    assert json.dumps(client.study) == original
+
+
+@pytest.mark.parametrize("change", [
+    {"restrictedSandbox": x} for x in [False, 1, None, "true"]
+] + [{"restricted_sandbox": True}, {"restricted-sandbox": True}, {"allowSyntheticNames": True},
+     {"minutes": 14}, {"minutes": True}, {"minutes": 241}, {"expiresAt": "2000000000"}, {"expiresAt": True},
+     {"protectedGrading": False}, {"broadMetastoreOwner": False}, {"pair": "4"*64},
+     {"readers": [{"mode": "temporary"}, {"mode": "existing"}]}])
+def test_noncanonical_or_ineligible_sandbox_review_never_approves(scoped_access, change):
+    scoped_access.review.update(change)
+    with pytest.raises(CliError):
+        access(settings(approve=True, non_interactive=True), scoped_access)
+    assert not scoped_access.posts
+
+
+@pytest.mark.parametrize("change", ["unscoped", "synthetic", "review", "response"])
+def test_broad_owner_never_upgrades_an_existing_profile_or_approves_drift(scoped_access, monkeypatch, change):
+    client = scoped_access
+    if change in ("unscoped", "synthetic"):
+        client.review.pop("restrictedSandbox")
+        if change == "synthetic":
+            client.review["allowSyntheticNames"] = True
+        result = access(settings(approve=False), client)
+        assert result["state"] == "blocked" and result["issue"] == "metastore"
+        assert "eval reuse" in result["diagnosis"] and "--prepare-readers" in result["diagnosis"]
+    if change == "response":
+        post = client.post
+        client.post = lambda *args: {k: v for k, v in post(*args).items() if k != "restrictedSandbox"}
+
+    def approve():
+        if change == "review":
+            client.review.pop("restrictedSandbox")
+        return "approve access"
+
+    monkeypatch.setattr("builtins.input", approve)
+    with pytest.raises(CliError):
+        access(settings(approve=True), client)
+    assert len(client.posts) == int(change == "response")
+
+
+@pytest.mark.parametrize("fault", ["none", "scope", "pair", "question"])
+def test_restricted_seal_preserves_questions_and_binds_only_the_digest(scoped_access, monkeypatch, fault):
+    client = scoped_access
+    client.features = {"study_pilot"}
+    client.study.update(status="card_locked", study_lock_digest=None, study_locked_by=None, arms_plan=None,
+                        value_card={"planned_attempts": 2, "claims": [{"estimand": "fixed_suite"}]})
+    client.study["claims_matrix"].pop("measurement_mode")
+    read = client.get
+    client.get = lambda path, params=None: read(path) if path.endswith("/reader-access") else Workspace.get(client, path, params)
+    original = json.dumps(client.study["claims_matrix"]["rows"])
+
+    def save(path, body):
+        assert path.endswith("/lock-study")
+        client.posts.append((path, body))
+        assert body["arms_plan"] == client.review["plan"] and "restricted" not in json.dumps(body)
+        saved = json.loads(json.dumps(client.study))
+        saved.update(status="study_locked", revision_num=5, arms_plan=body["arms_plan"], study_lock_digest="f"*64)
+        saved["claims_matrix"].update(measurement_mode="pilot", sealed_suite_digest=client.digest)
+        if fault == "pair":
+            saved["arms_plan"] = {"arms": [{"reader_pair": "0"*64}]}
+        if fault == "question":
+            saved["claims_matrix"]["rows"].pop()
+        return {"study": saved}
+
+    client.post = save
+    assert seal(settings(preview=True), client)["review"]["visibilityScope"] == RESTRICTED_SANDBOX_NOTICE
+
+    def confirm():
+        if fault == "scope":
+            client.review.pop("restrictedSandbox")
+        return "seal plan"
+
+    monkeypatch.setattr("builtins.input", confirm)
+    if fault == "none":
+        assert seal(settings(), client)["state"] == "study_locked"
+    else:
+        with pytest.raises(CliError):
+            seal(settings(), client)
+    assert len(client.posts) == int(fault != "scope")
+    assert json.dumps(client.study["claims_matrix"]["rows"]) == original
 
 
 def test_approval_requires_exact_synthetic_attestation_and_echo(synthetic_access, monkeypatch):

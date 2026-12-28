@@ -9,7 +9,8 @@ Otherwise the task's ``environment/Dockerfile`` is replayed on the sandbox's Ubu
 own Dockerfile replay.
 Run with ``-e cap_harbor.databricks_sandbox:DatabricksSandboxEnvironment``.
 
-A Sandbox runs with its creator's credential and mounts (gap 76). The eval Job uses cap-trial or the arm's verified reader for a sealed
+A Sandbox defaults to its creator's credential and mounts (gap 76). Restricted reader trials request only SQL and AI Gateway
+access for the agent and no credential for the verifier. The eval Job uses cap-trial or the arm's verified reader for a sealed
 data comparison. harbor_job.py passes CAP_TRIAL_CLIENT_ID and CAP_TRIAL_CLIENT_SECRET_FILE (a 0600 file in a private
 0700 temp folder, never a secret in Harbor's os.environ or --ek). Inside, Claude Code authenticates with the Sandbox's own refreshing token
 (SANDBOX_TOKEN_COMMAND), for the model through the eval drop-in's apiKeyHelper and for MCP through managed-mcp.json's headersHelper,
@@ -20,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import re
@@ -55,6 +57,7 @@ from harbor.environments.tar_transfer import (
 from harbor.models.environment_type import EnvironmentType
 
 from cap_harbor import arms
+from cap_harbor.sandbox_identity import DRIVER_SCOPES, private_sdk_call, require_identity, restricted_spec
 from cap_harbor.sandbox_lifecycle import IDLE_MINUTES, READER_LEASE_DIR, SandboxTransport, TrialSandbox
 
 # Linux caps one argv string at 128 KiB; exec-sync returns at most 512 KiB of stdout.
@@ -146,14 +149,23 @@ def _read_secret_file(raw_path: str) -> str:
     return secret
 
 
-def trial_client(profile: str | None = None, *, reader=False) -> WorkspaceClient:
+def trial_client(profile: str | None = None, *, reader=False, restricted=False) -> WorkspaceClient:
     """cap-trial's client when harbor_job.py passed its credential file, else the default (a local run with a profile)."""
+    if restricted and (not reader or profile or os.environ.get("CAP_STUDIO_RESTRICTED_SANDBOX") != "1"
+                       or not re.fullmatch(r"https://[A-Za-z0-9.-]+/?", os.environ.get("DATABRICKS_HOST", ""))
+                       or not os.environ.get("CAP_TRIAL_CLIENT_ID", "").strip()):
+        raise ValueError("Invalid restricted reader client")
     if client_id := os.environ.get("CAP_TRIAL_CLIENT_ID"):
         secret = _read_secret_file(os.environ.get("CAP_TRIAL_CLIENT_SECRET_FILE", ""))
+        scopes = list(DRIVER_SCOPES) if restricted else ["sandbox"]
         # An explicit auth type: another credential in the environment must not win (the SDK then skips its one-method check).
-        return WorkspaceClient(config=Config(host=os.environ["DATABRICKS_HOST"], client_id=client_id,
-                                             **({"scopes": ["sandbox"]} if reader else {}),
-                                             client_secret=secret, auth_type="oauth-m2m", http_adapter=SandboxTransport()))
+        config = Config(host=os.environ["DATABRICKS_HOST"], client_id=client_id, client_secret=secret,
+                        auth_type="oauth-m2m", http_adapter=SandboxTransport(), **({"scopes": scopes} if reader else {}))
+        if restricted and sorted(config.get_scopes()) != sorted(DRIVER_SCOPES):
+            raise ValueError("Invalid restricted reader scopes")
+        return WorkspaceClient(config=config)
+    if reader:
+        raise ValueError("Missing reader identity")
     return WorkspaceClient(profile=profile, http_adapter=SandboxTransport())
 
 
@@ -171,6 +183,36 @@ def _reader_lease_dir() -> Path:
         if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700 or info.st_uid != os.geteuid():
             raise ValueError("Invalid private reader lease directory")
     return directory
+
+
+def _reader_scope(directory: Path | None) -> tuple[bool, str | None]:
+    """Validate the Job's private inputs before selecting a client or creating either Sandbox."""
+    marker = os.environ.get("CAP_STUDIO_RESTRICTED_SANDBOX")
+    source = os.environ.get("CAP_STUDIO_SOURCE")
+    if directory is None:
+        if marker is not None or source is not None:
+            raise ValueError("Missing paired reader settings")
+        return False, None
+    if source is not None and not re.fullmatch(r'\{"catalog":"[a-z][a-z0-9_]{0,127}","warehouse":"[a-f0-9]{16}"\}', source):
+        raise ValueError("Invalid Studio reader scope")
+    # Older protected pairs have a source too. The Job's private sibling of
+    # leases/ ensures losing the V4 marker cannot select their legacy behavior.
+    try:
+        fd = os.open(directory.parent / "restricted-sandbox", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            info = os.fstat(fd)
+            if (marker == "1" and source and stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                    and info.st_uid == os.geteuid() and stat.S_IMODE(info.st_mode) == 0o600
+                    and info.st_size == len(source) and os.read(fd, len(source) + 1) == source.encode("ascii")):
+                return True, source
+        finally:
+            os.close(fd)
+    except FileNotFoundError:
+        if marker is None:
+            return False, source
+    except OSError:
+        pass
+    raise ValueError("Invalid restricted Sandbox binding")
 
 
 def pinned_reader_service(servers) -> bool:
@@ -582,6 +624,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
     _trial_arm: str | None = None
     _native: DatabricksSandboxOptions | None = None
     _reader_dir: Path | None = None
+    _restricted: bool = False
+    _studio_source: str | None = None
 
     def __init__(
         self,
@@ -638,7 +682,14 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             self._reader_dir = _reader_lease_dir()
         elif READER_LEASE_DIR in os.environ:
             raise ValueError("Missing paired reader settings")
-        self._client = trial_client(o.profile, reader=True) if o.reader_pair else trial_client(o.profile)
+        self._restricted, self._studio_source = _reader_scope(self._reader_dir)
+        if self._restricted:
+            try:
+                self._client = private_sdk_call(trial_client, o.profile, reader=True, restricted=True)
+            except Exception:
+                raise ValueError("Restricted reader client unavailable") from None
+        else:
+            self._client = trial_client(o.profile, reader=True) if o.reader_pair else trial_client(o.profile)
         self._mcp_servers = list(o.mcp_servers)
         self._mcp_cassettes_dir = Path(o.mcp_cassettes_dir) if o.mcp_cassettes_dir else None
         self._trial_run_id = o.trial_run_id
@@ -714,6 +765,11 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
 
     # ---- lifecycle -------------------------------------------------------------
 
+    async def _sdk_call(self, call, *args, **kwargs):
+        if self._restricted:
+            return await asyncio.to_thread(private_sdk_call, call, *args, **kwargs)
+        return await asyncio.to_thread(call, *args, **kwargs)
+
     @override
     async def start(self, force_build: bool) -> None:
         if getattr(self, "_lease", None) is not None:
@@ -721,6 +777,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         boot_uri = None
         try:
             native = self._native
+            if self._reader_dir is not None and _reader_scope(self._reader_dir) != (self._restricted, self._studio_source):
+                raise SandboxBuildFailedError("Studio reader scope changed")
             if native:
                 # Studio suites force a fresh build. Both modes replay the
                 # starter from scratch. The SDK image is only a base for that
@@ -744,11 +802,17 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=self._inactivity_timeout_min * 60)),
                 environment=sb.EnvironmentSpec(image_uri=boot_uri) if boot_uri else None,
             )
+            if self._restricted:
+                spec = restricted_spec(spec, verifier=not agent)
             # Both the verifier and agent create fresh Sandboxes here.
             self._lease = TrialSandbox(self._client.sandbox, reader_dir=self._reader_dir)
             lease = self._lease
-            await asyncio.to_thread(lease.create, spec)
+            await self._sdk_call(lease.create, spec)
             running = await self._wait_running(lease)
+            if self._restricted:
+                await asyncio.to_thread(require_identity, self._client, lease, verifier=not agent)
+                if self._lease is not lease:
+                    raise SandboxBuildFailedError("Reader Sandbox no longer active")
             if native:
                 environment = getattr(running.spec, "environment", None)
                 if (getattr(environment, "image_uri", None) or None) != boot_uri:
@@ -781,9 +845,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             await self._upload_environment_dir_after_start()
             if native and not agent:
                 return
-            if native and native.reader_pair and (source := os.environ.get("CAP_STUDIO_SOURCE")):
-                if not re.fullmatch(r'\{"catalog":"[a-z][a-z0-9_]{0,127}","warehouse":"[a-f0-9]{16}"\}', source):
-                    raise SandboxBuildFailedError("Invalid Studio reader scope")
+            if source := self._studio_source:
                 check, _, _ = await self._raw(
                     "python3 -c 'from databricks.sdk import WorkspaceClient' >/dev/null 2>&1"
                     f" && (umask 077; set -C; printf '%s\\n' {shlex.quote(source)} > /tmp/studio-source.json)"
@@ -1029,6 +1091,34 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             raise RuntimeError(f"Failed to install Claude Code's managed MCP config: {result.stderr or result.stdout}")
         self.logger.info(f"Installed managed MCP servers: {', '.join(s['name'] for s in self._mcp_servers)}")
 
+    @property
+    def scoped_codex(self) -> bool:
+        return self._restricted and self._codex_managed_config is not None
+
+    async def verify_codex_query(self, binary: str, env: dict[str, str]) -> None:
+        """Test the trial's shell after installation and before the first inference request."""
+        from cap_harbor import reader_sql
+
+        try:
+            if not self.scoped_codex or not self._studio_source or self.default_user != reader_sql.READER_USER:
+                raise ValueError
+            config = self._client.config
+            cmd = reader_sql.check_command(binary, config.host.rstrip("/"), config.client_id, self._studio_source)
+            result = await self.exec(cmd, env=env, timeout_sec=38)
+            if result.return_code == 0 and result.stdout == "verified\n" and not result.stderr:
+                receipt = self.trial_paths.trial_dir / "runtime-evidence.json"
+                if receipt.is_symlink():
+                    raise ValueError
+                evidence = json.loads(receipt.read_bytes())
+                if (evidence["trial"] == self._trial_name() and evidence["arm"] == self._trial_arm
+                        and evidence["tools_list_verified"] is True):
+                    evidence["codex_sql_verified"] = True
+                    receipt.write_text(json.dumps(evidence, sort_keys=True) + "\n")
+                    return
+        except Exception:
+            pass
+        raise SandboxBuildFailedError("Could not verify SQL in the restricted Codex shell")
+
     async def _install_codex_settings(self) -> None:
         """Install the kit's Codex managed config, model catalog and (when enabled) policy tier under /etc/codex/.
 
@@ -1044,6 +1134,11 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         installed = [(src, dst) for src, dst in files if src is not None]
         if not installed:
             return
+        remote_checks = []
+        if self.scoped_codex:
+            from cap_harbor.reader_sql import verify_policy
+
+            verify_policy(self._client.config.host.rstrip("/"), self._codex_managed_config, self._codex_requirements)
         with tempfile.TemporaryDirectory(prefix="harbor-codex-attr-") as tmp:
             for src, dst in installed:
                 if dst == _CODEX_MANAGED_CONFIG and getattr(self, "_trial_run_id", None):
@@ -1055,9 +1150,10 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                     )
                     tagged_src = Path(tmp) / "managed_config.toml"
                     tagged_src.write_text(rendered, encoding="utf-8")
-                    await self.upload_file(tagged_src, dst)
-                else:
-                    await self.upload_file(src, dst)
+                    src = tagged_src
+                if self.scoped_codex:
+                    remote_checks.append(f"{hashlib.sha256(src.read_bytes()).hexdigest()}  {dst}")
+                await self.upload_file(src, dst)
         d = shlex.quote(_CODEX_ETC_DIR)
         targets = " ".join(shlex.quote(dst) for _, dst in installed)
         stale: list[str] = []
@@ -1066,6 +1162,9 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         if self._codex_managed_config and not self._codex_config:
             stale.append(shlex.quote(_CODEX_CONFIG))
         cleanup = f" && rm -f {' '.join(stale)}" if stale else ""
+        if remote_checks:
+            expected = shlex.quote("\n".join(remote_checks))
+            cleanup += f" && printf '%s\\n' {expected} | sha256sum --check --status"
         result = await self.exec(
             f"chown root:root {d} {targets} && chmod 0755 {d} && chmod 0644 {targets}{cleanup} && ls -l {d}",
             user="root",
@@ -1080,7 +1179,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
     async def _wait_running(self, lease: TrialSandbox, timeout_s: int = 600) -> sb.Sandbox:
         deadline = time.monotonic() + timeout_s
         while True:
-            s = await asyncio.to_thread(lease.get)
+            s = await self._sdk_call(lease.get)
             if self._lease is not lease or not lease.matches(s):
                 raise SandboxBuildFailedError("Could not verify the running trial Sandbox")
             state = str(s.status.state if s.status else "")
@@ -1103,7 +1202,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         finally:
             self._sandbox_name = None
             if lease is not None and (self._reader_dir is not None or (delete and not self._keep_sandbox)):
-                status = await asyncio.shield(asyncio.to_thread(lease.release))
+                status = await asyncio.shield(self._sdk_call(lease.release))
                 if status != "released":
                     # Keep the handle for a later stop and the paired reader
                     # marker for the parent Job if Harbor exits first.
@@ -1201,7 +1300,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         if self._sandbox_name is None:
             raise HealthcheckError("Databricks Sandbox is not running (start failed or the trial already stopped)")
         try:
-            r = await asyncio.to_thread(
+            r = await self._sdk_call(
                 self._client.sandbox.execute_command_sync,
                 self._sandbox_name,
                 "/bin/bash",

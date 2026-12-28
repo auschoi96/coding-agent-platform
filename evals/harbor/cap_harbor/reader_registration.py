@@ -64,7 +64,7 @@ class _Approval:
     identities: tuple[set[str], set[str]]
     codex: bool
     role: dict[str, str]
-    metastore: str
+    metastore: tuple[str, str | None]
 
 
 def _job(w, job_id, name, runner):
@@ -392,8 +392,8 @@ def _groups(w, principal):
         require(name.lower() not in {"admins", "account admins", "account_admin"}
                 and not name.lower().startswith("cap-") and policy.ID.fullmatch(membership.value), "reader")
         group = w.groups.get(id=membership.value)
-        require(group.id == membership.value and group.display_name == name and not group.roles and not group.groups,
-                "reader")
+        require(group.id == membership.value and group.display_name == name and not group.roles and not group.groups
+                and grants._in_group(w, membership.value, name, principal.id), "reader")
         names.add(name)
         access.update(e.value for e in group.entitlements or [])
     require(access == {"workspace-access", "databricks-sql-access"}, "reader")
@@ -407,20 +407,13 @@ def _model_group(w, args, model, committed):
     return role
 
 
-def _readers(w, args, profile, reserved, excluded, role):
+def _readers(w, args, profile, reserved, excluded, role, store):
     """Check registration metadata only. Runtime independently tests both data boundaries."""
-    assignment = w.metastores.current()
-    store = w.metastores.summary()
-    require(str(assignment.workspace_id) == profile["workspace_id"] and policy.is_uuid(store.metastore_id)
-            and assignment.metastore_id == store.metastore_id, "isolation")
-    if store.owner is not None:
-        require(store.owner and store.owner == store.owner.strip(), "isolation")
     warehouse = w.warehouses.get(id=args.warehouse)
     require(warehouse.id == args.warehouse and warehouse.name == "cap-evals", "warehouse")
     model = profile["model"]
     scope = grants._scope(args, model)
-    record = grants._service(w, scope["model"][1], role["name"])
-    require(record.metastore_id == store.metastore_id, "model")
+    record = grants._service(w, scope["model"][1], role["name"], store[0])
     seen = set(excluded)
     memberships = []
     for side in profile["readers"]:
@@ -437,12 +430,7 @@ def _readers(w, args, profile, reserved, excluded, role):
         groups = _groups(w, principal)
         memberships.append(groups)
         identities = {app, principal.id, label.lower(), *(g.lower() for g in groups)}
-        # The account users default is a metadata warning only. Regardless of
-        # ownership, check each reader's direct and inherited metastore rights.
-        require(grants._uc(w, "metastore", store.metastore_id, app, effective=True) <= {"USE_MARKETPLACE_ASSETS"},
-                "isolation")
-        if store.owner is not None and store.owner.lower() != "account users":
-            require(store.owner.lower() not in identities, "isolation")
+        grants._metastore_reader(w, store, role, app, identities, restricted=profile.get("restricted_sandbox", False))
         require(record.effective_owner.lower() not in identities, "model")
         require(grants._warehouse(w, args.warehouse, app, effective=True, groups=groups) <= {"CAN_USE"}, "warehouse")
         for key, (kind, resource, privilege) in scope.items():
@@ -451,11 +439,11 @@ def _readers(w, args, profile, reserved, excluded, role):
             # Even a preexisting inherited EXECUTE can survive the model kill switch.
             allowed = {"READ_METADATA"} if key == "model" else {privilege}
             require(direct <= effective <= allowed, "model" if key == "model" else "isolation")
+    grants._metastore_groups(w, store[0], role, memberships)
     grants._model_groups(w, scope["model"][1], role["name"], memberships)
-    return store.metastore_id
 
 
-def _authorize(w, spark, args, binding, packet, delivery):
+def _authorize(w, spark, args, binding, packet, delivery, *, expected_store=None):
     profile = packet["profile"]
     workspace = profile["workspace_id"]
     owner, user_id, committed = _audit(spark, args.catalog, policy.sha(delivery.raw), packet["owner"])
@@ -465,25 +453,28 @@ def _authorize(w, spark, args, binding, packet, delivery):
     require(binding.creator in (args.ci_id, owner))
     require(profile["expires_at"] <= committed / 1000 + 86400, "timeout")
     identities = _operator(w, args, workspace, owner, user_id)
+    store = policy.reader_metastore(w, workspace, restricted=profile.get("restricted_sandbox", False))
+    metastore = (store.metastore_id, store.owner)
+    require(expected_store is None or metastore == expected_store, "isolation")
     if "grading" in profile:
         # No implicit access based on a supplied table name or a reader's rights.
         # Only an operator who can delegate this particular resource may enroll it.
         protected = profile["protected"][0]
         table = w.tables.get(full_name=protected)
         require(table.full_name == protected and table.table_id == profile["grading"]["table_id"]
+                and table.metastore_id == store.metastore_id and len(table.columns) == 4
                 and table.table_type.value == "MANAGED" and table.data_source_format.value == "DELTA"
                 and {c.name: c.type_text.lower() for c in table.columns} ==
                 {"question_id": "string", "answer": "string", "unit": "string", "prec": "int"}, "grader")
-        store_owner = w.metastores.summary().owner
-        # Workspace administration alone is not authority over another
-        # owner's table. Do not infer delegation from a built-in group name.
+        # Isolation of a trial never establishes authority to delegate the
+        # reference. Keep the independent operator and delegation checks.
         administrator = False
-        if store_owner == "account users":
+        if store.owner and store.owner.lower() == "account users":
             account = w.api_client.do("GET", "/api/2.0/account/scim/v2/Users/" + user_id)
             administrator = (account.get("id") == user_id and account.get("userName") == owner
                              and account.get("active") is True
                              and any(role.get("value") == "account_admin" for role in account.get("roles", [])))
-        if store_owner != owner and not administrator:
+        if store.owner != owner and not administrator:
             chain = [("catalog", protected.split(".")[0]), ("schema", protected.rsplit(".", 1)[0]), ("table", protected)]
             for kind, name in chain:
                 info = w.catalogs.get(name) if kind == "catalog" else w.schemas.get(name) if kind == "schema" else table
@@ -491,8 +482,8 @@ def _authorize(w, spark, args, binding, packet, delivery):
     codex = _study(spark, args, packet, owner)
     _runner(w, args, codex)
     role = _model_group(w, args, profile["model"], committed)
-    store = _readers(w, args, profile, *identities, role)
-    return _Approval(committed, owner, user_id, identities, codex, role, store)
+    _readers(w, args, profile, *identities, role, metastore)
+    return _Approval(committed, owner, user_id, identities, codex, role, metastore)
 
 
 class _LauncherError(ReaderError):
@@ -537,7 +528,7 @@ def _register(w, args, argv):
 
     # The lifecycle Job may be processing a separate lease. Registration
     # never inspects, signals, dispatches or reconciles lifecycle work.
-    require(_authorize(w, spark, args, binding, packet, delivery) == approval)
+    require(_authorize(w, spark, args, binding, packet, delivery, expected_store=approval.metastore) == approval)
     check_inputs()
     if existing is None:
         w.files.create_directory(directory)
@@ -546,6 +537,8 @@ def _register(w, args, argv):
         check_inputs()
         require(_operator(w, args, workspace, approval.owner, approval.user_id) == approval.identities)
         require(_study(spark, args, packet, approval.owner) == approval.codex)
+        store = policy.reader_metastore(w, workspace, restricted=profile.get("restricted_sandbox", False))
+        require((store.metastore_id, store.owner) == approval.metastore, "isolation")
         # Directory creation, identity lookup and SQL can outlast the attempt.
         # This is the last remote read before the create-only write.
         parent, task = _attempt(w, args)

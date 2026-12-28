@@ -4,16 +4,22 @@ import math
 import re
 
 from .design import (
-    NAME_POLICY_FIELDS,
+    READER_POLICY_FIELDS,
     READER_CHECK_NOTICE,
+    RESTRICTED_SANDBOX_NOTICE,
     SYNTHETIC_ATTESTATION,
     SYNTHETIC_NAMES_NOTICE,
     _readers,
     can_retry_reader_check,
+    expired_reader_message,
     matched_reader_evidence,
+    metastore_blocked,
+    metastore_message,
+    paired_study,
     protected_study,
     reader_check_released,
     reader_message,
+    reader_mode,
     reader_status,
 )
 from .errors import CliError
@@ -28,6 +34,8 @@ _INVALID = "Launch details do not match this study. Check status and review the 
 _UNCERTAIN = "Submission outcome is uncertain. Check eval status and launch history before continuing."
 _HEX = re.compile(r"[a-f0-9]{64}")
 _CHECKS = ("known_answer", "calibration", "measurement")
+_READER_MARKERS = {"allowSyntheticNames": "synthetic_names=true", "restrictedSandbox": "restricted_sandbox=true"}
+_READER_NOTICES = {"allowSyntheticNames": SYNTHETIC_NAMES_NOTICE, "restrictedSandbox": RESTRICTED_SANDBOX_NOTICE}
 
 
 def register(subparsers):
@@ -75,12 +83,21 @@ def _history(client, root, study):
 
 def _check_history(client, root, study, preview, suite_digest=None):
     kind = preview["kind"]
+    protected = protected_study(study)
+    access = reader_status(_readers(client, study), study) if protected or paired_study(study) else {}
+    if access.get("issue") == "metastore":
+        raise CliError(metastore_message(study))
     prior = _history(client, root, study)
     pilot = (study.get("claims_matrix") or {}).get("measurement_mode") == "pilot"
-    access = {}
-    if protected_study(study):
+    if metastore_blocked(matched_reader_evidence(access, prior)):
+        raise CliError(metastore_message(study))
+    if access.get("restrictedSandbox") and access.get("state") == "expired":
+        check = access.get("preflight") or {}
+        if check.get("state") not in (None, "released", "blocked") or "cleanup" in (access.get("issue"), check.get("issue")):
+            raise CliError(f"Check temporary access cleanup with eval status {study['study_id']} before continuing.")
+        raise CliError(expired_reader_message(study["study_id"]))
+    if protected:
         _require(pilot and kind in ("measurement", "known_answer"))
-        access = reader_status(_readers(client, study), study)
         known = prior[0] if len(prior) == 1 and prior[0].get("kind") == "known_answer" else {}
         if kind == "known_answer" and can_retry_reader_check(access, known):
             # Pin the failed run across the review. A different failure needs
@@ -235,7 +252,7 @@ def _money(value):
     return type(value) in (float, int) and math.isfinite(value) and value >= 0
 
 
-def _card(prepared, client, study, request, kind, synthetic):
+def _card(prepared, client, study, request, kind, mode):
     params = request["params"]
     card = prepared.get("card")
     _require(
@@ -281,13 +298,15 @@ def _card(prepared, client, study, request, kind, synthetic):
     summary = text_field(card.get("params_summary"))
     fields = summary.split()
     notes = card.get("trial_only_model_notes", [])
+    markers = [f for f in fields if f.partition("=")[0] in READER_POLICY_FIELDS]
     _require(
-        not NAME_POLICY_FIELDS.intersection(card) and not NAME_POLICY_FIELDS.intersection(binding)
+        not READER_POLICY_FIELDS.intersection(card) and not READER_POLICY_FIELDS.intersection(binding)
         and summary == card["params_summary"]
-        and [f for f in fields if f.partition("=")[0] in NAME_POLICY_FIELDS] == (["synthetic_names=true"] if synthetic else [])
+        and markers == ([_READER_MARKERS[mode]] if mode else [])
         and isinstance(notes, list) and all(isinstance(note, str) for note in notes)
-        and notes.count(SYNTHETIC_NAMES_NOTICE) == int(synthetic)
-        and sum(note.count(SYNTHETIC_NAMES_NOTICE) for note in notes) == int(synthetic)
+        and all(notes.count(notice) == sum(n.count(notice) for n in notes) == int(mode == key)
+                for key, notice in _READER_NOTICES.items())
+        and (mode != "restrictedSandbox" or notes[-1] == RESTRICTED_SANDBOX_NOTICE)
     )
     if protected_study(study):
         pair = study["arms_plan"]["arms"][0]["reader_pair"]
@@ -344,8 +363,8 @@ def _review_details(study, preview, card, access):
         details["configuration"] = " ".join(
             field for field in details["configuration"].split() if not field.startswith("isolated_readers=")
         )
-        if access.get("allowSyntheticNames"):
-            details["allowSyntheticNames"] = True
+        if mode := reader_mode(access):
+            details[mode] = True
             if not known:
                 details["readerVisibility"] = reader_message(access)
     if known:
@@ -423,7 +442,7 @@ def launch(args, client):
     known = kind == "known_answer"
     _require(
         request.get("studio_once") is True
-        and not any(NAME_POLICY_FIELDS.intersection(row) for row in (preview, request, params, *params.get("arms", [])))
+        and not any(READER_POLICY_FIELDS.intersection(row) for row in (preview, request, params, *params.get("arms", [])))
         and params.get("suite") == study["claims_matrix"]["suite_name"]
         and all(params.get(k) == v for k, v in _identity(study).items())
         and request.get("action_name")
@@ -456,11 +475,12 @@ def launch(args, client):
             and sorted(installed.get("installed", [])) == sorted(names)
         )
     history, access = _check_history(client, root, study, preview, suite_digest)
-    synthetic = access.get("allowSyntheticNames") is True
+    mode = reader_mode(access)
     caution = preview.get("caution") or ""
     _require(
-        isinstance(caution, str) and caution.count(SYNTHETIC_NAMES_NOTICE) == int(synthetic)
-        and (not synthetic or caution.endswith(SYNTHETIC_NAMES_NOTICE))
+        isinstance(caution, str)
+        and all(caution.count(notice) == int(mode == key) for key, notice in _READER_NOTICES.items())
+        and (not mode or caution.endswith(_READER_NOTICES[mode]))
     )
     if pilot:
         _require(suite_digest and (known or params.get("study_suite_digest") == suite_digest))
@@ -470,7 +490,7 @@ def launch(args, client):
         if pause:
             return pause
     prepared = client.post("/api/cc/actions/prepare", request)
-    card = _card(prepared, client, study, request, kind, synthetic)
+    card = _card(prepared, client, study, request, kind, mode)
     if params["suite"].startswith("envs/"):
         _require(
             installed.get("inputsDigest") == card.get("installed_inputs_digest")
@@ -488,7 +508,7 @@ def launch(args, client):
         "Review " + kind.replace("_", " "),
         _review_details(study, preview, card, access),
         "launch " + kind.replace("_", " "),
-        SYNTHETIC_ATTESTATION if synthetic else "",
+        SYNTHETIC_ATTESTATION if mode == "allowSyntheticNames" else "",
     )
     if decision:
         return decision

@@ -128,6 +128,23 @@ class CapCodexAgent(Codex):
     async def run(
         self, instruction: str, environment: BaseEnvironment, context: AgentContext
     ) -> None:
+        if getattr(environment, "scoped_codex", False) is True:
+            from cap_harbor.databricks_sandbox import DatabricksSandboxEnvironment
+            from cap_harbor.reader_sql import READER_USER
+
+            if (not isinstance(environment, DatabricksSandboxEnvironment)
+                    or environment.default_user not in (None, READER_USER)
+                    or self.options.bypass_sandbox or self.options.sandbox_mode != "workspace-write"
+                    or self.options.approval_policy != "never"):
+                raise ValueError("Unsupported scoped Codex execution policy")
+            # The platform user can use the Sandbox's managed SDK configuration
+            # inside the Codex filesystem sandbox. Root loses that access.
+            with environment.with_default_user(READER_USER):
+                await self._run_codex(instruction, environment, context, verify_sql=True)
+            return
+        await self._run_codex(instruction, environment, context, verify_sql=False)
+
+    async def _run_codex(self, instruction, environment, context, *, verify_sql: bool) -> None:
         if not self.model_name:
             raise ValueError("Model name is required")
 
@@ -185,6 +202,8 @@ class CapCodexAgent(Codex):
         # Place sandbox flags BEFORE `resume --last`: codex-cli 0.166.0 accepts --sandbox on `codex exec` before the
         # `resume` subcommand and rejects `--sandbox` after `resume --last`.
         try:
+            if verify_sql:
+                await environment.verify_codex_query(CAP_CODEX_BIN, env)
             await self.exec_as_agent(
                 environment,
                 command=(

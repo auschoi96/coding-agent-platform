@@ -133,22 +133,25 @@ class UnconfirmedSandboxCleanup(RuntimeError):
 
 
 def _probe(trial: WorkspaceClient, scope: str, *, confirm_removed: Callable[[TrialSandbox], None] | None = None,
-           before_exec: Callable[[], None] | None = None) -> str:
+           before_exec: Callable[[], None] | None = None, reader_controls: tuple[str, str, str] | None = None) -> str:
     if not os.environ.get("DATABRICKS_RUNTIME_VERSION") or trial.config.auth_type != "oauth-m2m":
         return "unavailable"
     command = shlex.join([
         "/usr/bin/python3", "-I", "-S", "-c", Path(native_probe.__file__).read_text(encoding="utf-8"),
-        "access", _host(trial), f"/ai-gateway/mcp-services/{arms.ONTOLOGY_SERVER}", arms.ONTOLOGY_TOOLS, scope,
+        "access" if reader_controls is None else "reader",
+        _host(trial), f"/ai-gateway/mcp-services/{arms.ONTOLOGY_SERVER}", arms.ONTOLOGY_TOOLS, scope,
+        *(reader_controls or ()),
     ])
     # Fence a transparent SDK transport retry. Only one process in this fresh Sandbox
     # can open the pipe, even if the first exec-sync response is lost.
     script = ("set -o pipefail\ncd / || exit 1\nmkdir /tmp/cap-ontology-access || exit 1\n"
               f"{SANDBOX_TOKEN_COMMAND} | {command}")
-    return _run_check(trial, script, ontology=True, confirm_removed=confirm_removed, before_exec=before_exec)
+    return _run_check(trial, script, ontology=True, confirm_removed=confirm_removed, before_exec=before_exec,
+                      restricted=reader_controls is not None)
 
 
 def _run_check(trial, script, *, ontology=False, image=None, sdk=False, confirm_removed=None, before_exec=None,
-               journal=None):
+               journal=None, restricted=False):
     """Run a kit-built check in a fresh, identity-bound Sandbox, then release it."""
     if not os.environ.get("DATABRICKS_RUNTIME_VERSION") or trial.config.auth_type != "oauth-m2m":
         return "unavailable"
@@ -156,6 +159,10 @@ def _run_check(trial, script, *, ontology=False, image=None, sdk=False, confirm_
     lease = journal.reserve() if journal else TrialSandbox(api, ontology=ontology)
     spec = sb.SandboxSpec(compute=sb.ComputeSpec(inactivity_timeout=Duration(seconds=600)),
                           environment=sb.EnvironmentSpec(image_uri=image) if image else None)
+    if restricted:
+        from cap_harbor.sandbox_identity import require_identity, restricted_spec
+
+        spec = restricted_spec(spec)
     rejected = False
     try:
         try:
@@ -179,6 +186,8 @@ def _run_check(trial, script, *, ontology=False, image=None, sdk=False, confirm_
         actual = current.spec and current.spec.environment and current.spec.environment.image_uri
         if (actual or None) != image:
             return "unavailable"
+        if restricted:
+            require_identity(trial, lease)
         if before_exec is not None:
             before_exec()
         result = api.execute_command_sync(name, "/bin/bash", args=["-c", script], execution_timeout=Duration(seconds=40))
@@ -188,6 +197,8 @@ def _run_check(trial, script, *, ontology=False, image=None, sdk=False, confirm_
         if result.exit_code == 0 and (result.stdout == "verified\n" or (sdk and result.stdout == "verified\nverified\n")):
             return "verified"
         if result.exit_code == 1:
+            if restricted and result.stdout in ("sandbox_scope\n", "definition\n"):
+                return result.stdout.strip()
             return _FAILURES.get(result.stdout, "unavailable")
         return "unavailable"
     finally:

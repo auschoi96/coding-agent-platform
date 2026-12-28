@@ -28,9 +28,20 @@ _INVENTORY = "Could not verify the catalog inventory. Ask the data owner to chec
 _ISOLATION = "Reader permissions or ownership exceed the isolated read-only scope. Ask the data owner to review access."
 _ACCESS = "Could not verify permission metadata. Have an authorized operator check access before continuing."
 _MODEL = "Check the selected model's dedicated group and use readers without existing model execution rights."
-_ROOT_WARNING = (
-    "The metastore lists the built-in account users group as owner. This proposal is inactive. "
-    "Review metastore ownership separately and require a runtime check of reader isolation."
+METASTORE_BLOCK = (
+    "Full reader access cannot isolate metadata while the built-in account users group owns the metastore. "
+    "Adding service principals cannot fix this because they inherit the same authority. Ask an administrator "
+    "to confirm narrower metastore ownership that excludes both readers, "
+    "here or in an isolated metastore. Then recheck reader access."
+)
+RESTRICTED_SANDBOX_NOTICE = (
+    "Each trial Sandbox gets restricted SQL and AI Gateway access only. Studio checks the registered data "
+    "boundaries and denies direct catalog API access. For Codex, the managed command proxy allows only this workspace "
+    "host, including its private address. The reader accounts can have wider permissions outside the Sandbox."
+)
+PREPARE_RESTRICTED = (
+    "Use eval access STUDY_ID --prepare-readers without --allow-synthetic-names to prepare a restricted Sandbox request "
+    "for the protected questions. Registration, access verification and measurement still require separate review."
 )
 _LIMITED_WARNING = (
     "Catalog inventory completeness is unverified. This proposal covers only visible, verified objects. "
@@ -168,7 +179,11 @@ class _Reader:
     catalog: str
     app: str
     identifier: str
-    groups: frozenset[str]
+    memberships: frozenset[tuple[str, str]]
+
+    @property
+    def groups(self):
+        return _DEFAULT_GROUPS | {name.lower() for _, name in self.memberships}
 
 
 def _reader(ws, label, name, reserved):
@@ -190,7 +205,7 @@ def _reader(ws, label, name, reserved):
         and not sp.roles,
         _IDENTITY,
     )
-    groups = set(_DEFAULT_GROUPS)
+    memberships = set()
     access = {item.value for item in sp.entitlements or []}
     for member in sp.groups or []:
         display = member.display
@@ -209,13 +224,21 @@ def _reader(ws, label, name, reserved):
             and group.display_name == display
             and not group.roles
             and not group.groups
-            and display.lower() not in groups,
+            and all(display.lower() != other.lower() for _, other in memberships),
+            _IDENTITY,
+        )
+        # Confirm the account membership and rule out unchecked parent groups.
+        account = ws.api_client.do("GET", "/api/2.0/account/scim/v2/Groups/" + member.value)
+        _require(
+            account["id"] == member.value and account["displayName"] == display
+            and not any(account.get(k) for k in ("roles", "groups", "entitlements", "has_more", "next_page_token"))
+            and any(m["value"] == sp.id for m in account["members"]),
             _IDENTITY,
         )
         access.update(entry.value for entry in group.entitlements or [])
-        groups.add(display.lower())
+        memberships.add((member.value, display))
     _require(access == _ENTITLEMENTS, _IDENTITY)
-    return _Reader(label, name, sp.application_id, sp.id, frozenset(groups))
+    return _Reader(label, name, sp.application_id, sp.id, frozenset(memberships))
 
 
 def _warehouse(ws, warehouse, readers):
@@ -312,19 +335,24 @@ def _check_owner(owner, readers):
         _require(owner.lower() not in {reader.app, reader.identifier, reader.label.lower(), *reader.groups}, _ISOLATION)
 
 
-def _metastore_warnings(ws, store, readers):
-    # Ownership and delegated privileges are independent. A named owner
-    # doesn't rule out broad permissions inherited by a reader.
-    for reader in readers:
-        rights = _privileges(ws, "metastore", store.metastore_id, reader.app, reader.groups)
-        _require(rights <= {"USE_MARKETPLACE_ASSETS"}, _ISOLATION)
-    # This default owner cannot establish either reader's authority, or the
-    # operator's visibility. Keep the exception confined to the metastore.
-    if store.owner is not None and store.owner.lower() == "account users":
-        return [_ROOT_WARNING]
-    if store.owner is not None:
+def _metastore_grants(ws, metastore, principal, groups=()):
+    effective = _privileges(ws, "metastore", metastore, principal, groups)
+    direct = _privileges(ws, "metastore", metastore, principal, direct=True)
+    _require(direct <= effective <= {"USE_MARKETPLACE_ASSETS"}, _ISOLATION)
+
+
+def _metastore_rights(ws, store, readers, model_group, *, broad):
+    if store.owner is not None and not broad:
         _check_owner(store.owner, readers)
-    return []
+        _require(store.owner.lower() != model_group.lower(), _ISOLATION)
+    # Filtered reader results can omit group grants. Use exact account names
+    # for UC, excluding the workspace-only "users" group.
+    groups = {"account users"}
+    for reader in readers:
+        _metastore_grants(ws, store.metastore_id, reader.app, reader.groups)
+        groups.update(name for _, name in reader.memberships)
+    for name in sorted(groups):
+        _metastore_grants(ws, store.metastore_id, name)
 
 
 def _object(info, name, metastore, readers, *, limited=False):
@@ -454,7 +482,7 @@ def _side(ws, reader, readers, operator, store, identities, scope):
     return spec, limited
 
 
-def _protected(ws, protected, metastore, readers, identities):
+def _protected(ws, protected, metastore, readers, identities, *, grading):
     # Check only the operator-specified protected objects and their parents.
     for name in sorted({s.split(".")[0] for s in protected}):
         _object(ws.catalogs.get(name=name), name, metastore, readers)
@@ -468,6 +496,15 @@ def _protected(ws, protected, metastore, readers, identities):
         _require(info.table_id not in identities, _INVENTORY)
         identities.add(info.table_id)
         _require(not _data_rights(ws, readers, "table", name), _ISOLATION)
+        if grading:
+            # Validate and pin the same table whose rights we just reviewed.
+            columns = {c.name: c.type_text.lower() for c in info.columns or () if c.type_text}
+            _require(info.table_type == catalog.TableType.MANAGED
+                     and info.data_source_format == catalog.DataSourceFormat.DELTA
+                     and info.table_id.strip("0-") and len(info.columns or ()) == 4
+                     and columns == {"question_id": "string", "answer": "string", "unit": "string", "prec": "int"},
+                     "Use a managed Delta reference with question_id, answer, unit (strings) and prec (integer).")
+            return {"table_id": info.table_id}
 
 
 def _confirm_missing_group(ws, name):
@@ -488,7 +525,7 @@ def _confirm_missing_group(ws, name):
     )
 
 
-def _execution(ws, registration, kit, target, service, metastore, readers):
+def _execution(ws, registration, kit, model_group, service, metastore, readers):
     warehouse = _warehouse(ws, registration["warehouse"], readers)
     gateway = f"{kit}.cap_gateway"
     model = f"{gateway}.{service}"
@@ -509,17 +546,18 @@ def _execution(ws, registration, kit, target, service, metastore, readers):
         effective = _privileges(ws, "model_service", model, reader.app, reader.groups)
         direct = _privileges(ws, "model_service", model, reader.app, direct=True)
         _require(direct <= effective <= {"READ_METADATA"}, _MODEL)
-    name = f"cap-study-model-{registration['workspace']}-{target}-{service}"
     missing = False
     try:
-        binding = _privileges(ws, "model_service", model, name, direct=True)
+        binding = _privileges(ws, "model_service", model, model_group, direct=True)
     except NotFound:
         # UC can report a missing principal or a missing service. Only the
         # dedicated group may be absent in a first-time operator proposal.
-        _confirm_missing_group(ws, name)
+        _confirm_missing_group(ws, model_group)
         _require(ws.ai_gateway.get_model_service(name=resource) == record, _TARGET)
         missing = True
         binding = set()
+    else:
+        _metastore_grants(ws, metastore, model_group)
     _require(binding <= {"EXECUTE"}, _MODEL)
     return {
         "state": "needs_setup",
@@ -545,6 +583,8 @@ def build_reader_plan(
     minutes: int,
     expires_at: int,
     now: int | float,
+    protected_grading: bool = False,
+    restricted_sandbox: bool | None = None,
 ) -> tuple[dict, dict]:
     """Return a private v1 review profile and a separate aggregate readiness report.
 
@@ -554,6 +594,9 @@ def build_reader_plan(
     try:
         sides = current, modeled
         kit, target, service = _inputs(registration, study_id, sides, protected, minutes, expires_at, now)
+        _require(type(protected_grading) is bool and (not protected_grading or len(protected) == 1),
+                 "Select one managed reference table for protected scoring.")
+        _require(restricted_sandbox is None or (restricted_sandbox is True and protected_grading), _INPUT)
         workspace, warehouse = registration["workspace"], registration["warehouse"]
         _require(str(ws.get_workspace_id()) == workspace, _TARGET)
         operator = ws.current_user.me()
@@ -566,17 +609,36 @@ def build_reader_plan(
             and assignment.metastore_id == store.metastore_id,
             _TARGET,
         )
+        # Only the explicit restricted profile can proceed to a live Sandbox
+        # check under broad ownership. Never infer isolation from this flag.
+        broad = False
+        if store.owner is not None:
+            _require(isinstance(store.owner, str) and store.owner.strip(), _INVENTORY)
+            broad = store.owner.strip().lower() == "account users"
+            if broad:
+                _require(restricted_sandbox is True, PREPARE_RESTRICTED if protected_grading else METASTORE_BLOCK)
+            else:
+                _require(store.owner == store.owner.strip() and store.owner.isprintable(), _INVENTORY)
         reserved = _controller(ws, kit, target, warehouse)
         readers = [_reader(ws, label, name, reserved) for label, name in sides]
         _require(len({r.app for r in readers}) == len({r.identifier for r in readers}) == 2, _IDENTITY)
-        warnings = _metastore_warnings(ws, store, readers)
-        report = _execution(ws, registration, kit, target, service, store.metastore_id, readers)
+        model_group = f"cap-study-model-{workspace}-{target}-{service}"
+        _metastore_rights(ws, store, readers, model_group, broad=broad)
+        report = _execution(ws, registration, kit, model_group, service, store.metastore_id, readers)
         identities = set()
-        _protected(ws, protected, store.metastore_id, readers, identities)
+        grading = _protected(ws, protected, store.metastore_id, readers, identities, grading=protected_grading)
+        if grading:
+            report["graderAccess"] = (
+                "After approval the controller adds only missing parent usage and SELECT on this one table to cap-eval. "
+                "Neither reader receives it. Cleanup removes the added access."
+            )
+        if broad:
+            report["broadMetastoreOwner"] = True
         scope = {"select": 0, "execute": 0, "objectsInSelectSchemas": 0}
         results = [_side(ws, reader, readers, operator, store, identities, scope) for reader in readers]
         specs = [spec for spec, _ in results]
         limited = any(partial for _, partial in results)
+        warnings = []
         if limited:
             warnings.append(_LIMITED_WARNING)
         if scope["select"] or scope["execute"]:
@@ -600,6 +662,8 @@ def build_reader_plan(
             "minutes": minutes,
             "readers": specs,
             "protected": sorted(protected),
+            **({"grading": grading} if grading else {}),
+            **({"restricted_sandbox": True} if restricted_sandbox else {}),
         }
         return profile, {
             **report,

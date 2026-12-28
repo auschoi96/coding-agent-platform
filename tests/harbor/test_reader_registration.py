@@ -40,6 +40,7 @@ ACCESS = "cap-studio-reader-access"
 CONTROLLER = "evals/harbor/cap_harbor/reader_controller.py"
 WHEEL = "/Volumes/kit/cap_evals/evals_code/.internal/cap_kit_evals-0.1.0+123456789abc-py3-none-any.whl"
 STORE = str(UUID(int=998))
+GRADING = {"table_id": "c77c6e7c-16ef-4e79-b45b-518eb50f90af"}
 PRIVATE = "private-synthetic-response"
 
 
@@ -95,10 +96,12 @@ class World:
         self.assignment = {"workspace_id": 123, "metastore_id": STORE}
         self.store = {"metastore_id": STORE, "owner": "independent"}
         self.metastore_reads = []
+        self.direct_metastore_reads = []
         self.current_user = iam.CurrentUserAPI(self)
         self.workspace = NS(download=self.install_record)
         self.files = self
         self.user = {"userName": OWNER, "id": "57", "active": True}
+        self.account_user = dict(self.user)
         self.admins = {"displayName": "admins", "id": "222", "members": [{"value": "57", "$ref": "Users/57"}]}
         self.data_group = {"displayName": "Original Readers", "id": "911", "entitlements": [{"value": "databricks-sql-access"}]}
         self.approvers = {"displayName": "cap-approvers-123-prod", "id": "333",
@@ -278,6 +281,8 @@ class World:
             return self.me
         if path == SCIM + "Users/57":
             return self.user
+        if path == "/api/2.0/account/scim/v2/Users/57":
+            return self.account_user
         if path == SCIM + "Groups":
             assert query["filter"] == 'displayName eq "admins"'
             return {"Resources": [self.admins] if query["startIndex"] == 1 else []}
@@ -296,6 +301,8 @@ class World:
             return {"Resources": results if query["startIndex"] == 1 else []}
         if path.startswith(SCIM + "ServicePrincipals/"):
             return self.principals[path.split("/")[-1]]
+        if path == GROUPS + "/911":
+            return {"id": "911", "displayName": "Original Readers", "members": [{"value": "41"}]}
         if path == GROUPS + "/333":
             return self.approvers
         if path == GROUPS:
@@ -316,8 +323,12 @@ class World:
         for endpoint in ("permissions/", "effective-permissions/"):
             if path.startswith(UC + endpoint):
                 resource = path.removeprefix(UC + endpoint)
-                if resource == "metastore/" + STORE and endpoint == "effective-permissions/":
-                    self.metastore_reads.append(query["principal"])
+                if resource == "metastore/" + STORE:
+                    assert query["principal"] in {LEFT, RIGHT, "account users", "Original Readers", self.model_group["displayName"]}
+                    reads = self.metastore_reads if endpoint == "effective-permissions/" else self.direct_metastore_reads
+                    reads.append(query["principal"])
+                elif resource == "table/hidden.answers.key" and query == {"principal": OWNER}:
+                    assert endpoint == "effective-permissions/"
                 elif resource not in {"catalog/kit", "schema/kit.cap_gateway", "model_service/" + self.model}:
                     pytest.fail("unexpected data object lookup")
                 if not query:
@@ -373,6 +384,24 @@ def refused(w):
         w.register()
     assert exc.value.__context__ is None
     assert not w.writes and MARKER not in w.blobs
+
+
+def protected_profile(world, **options):
+    from test_protected_receipts import mark
+
+    world.profile.update(grading=GRADING, **options)
+    world.study["claims_matrix_json"] = encode(mark({
+        "suite_name": world.profile["suite"], "rows": [{"task_slug": f"case-{i}"} for i in range(7)],
+    })).decode()
+    # Only the managed reference's metadata and owner are available to registration.
+    table = NS(full_name=world.profile["protected"][0], table_id=GRADING["table_id"], owner=OWNER, metastore_id=STORE,
+               table_type=NS(value="MANAGED"), data_source_format=NS(value="DELTA"),
+               columns=[NS(name=k, type_text=v) for k, v in
+                        (("question_id", "string"), ("answer", "string"), ("unit", "string"), ("prec", "int"))])
+    world.tables = NS(get=lambda full_name: {table.full_name: table}[full_name])
+    world.catalogs = world.schemas = NS(get=lambda name: NS(owner=OWNER))
+    world.approve()
+    return table
 
 
 @pytest.mark.parametrize("world", ["codex", "claude-code"], indirect=True)
@@ -536,9 +565,13 @@ def test_registration_checks_other_group_grants_even_if_the_reader_filter_is_emp
 @pytest.mark.parametrize("owner", [None, "account users", "Account Users", "independent"])
 def test_metastore_grants_are_checked_for_both_readers_regardless_of_owner(world, owner):
     world.store["owner"] = owner
+    if owner and owner.lower() == "account users":
+        protected_profile(world, restricted_sandbox=True)
+    world.direct[("metastore/" + STORE, RIGHT)] = ["USE_MARKETPLACE_ASSETS"]
     world.effective[("metastore/" + STORE, RIGHT)] = ["USE_MARKETPLACE_ASSETS"]
     world.register()
-    assert set(world.metastore_reads) == {LEFT, RIGHT}
+    principals = {LEFT, RIGHT, "account users", world.model_group["displayName"]}
+    assert set(world.metastore_reads) == set(world.direct_metastore_reads) == principals
     assert world.blobs[PROFILE] == encode(world.profile)
 
 
@@ -547,16 +580,86 @@ def test_metastore_grants_are_checked_for_both_readers_regardless_of_owner(world
 @pytest.mark.parametrize("privilege", ["CREATE_CATALOG", "MANAGE", "ALL_PRIVILEGES", "UNKNOWN_PRIVILEGE"])
 def test_metastore_rights_never_follow_from_an_owner_exception(world, app, owner, privilege):
     world.store["owner"] = owner
+    if owner == "account users":
+        protected_profile(world, restricted_sandbox=True)
     world.effective[("metastore/" + STORE, app)] = ["USE_MARKETPLACE_ASSETS", privilege]
     refused(world)
-    assert app in world.metastore_reads
+    assert app in world.metastore_reads and app in world.direct_metastore_reads
+
+
+@pytest.mark.parametrize("app", [LEFT, RIGHT])
+@pytest.mark.parametrize("privilege", ["CREATE_CATALOG", "MANAGE", "ALL_PRIVILEGES", "UNKNOWN_PRIVILEGE"])
+def test_restricted_registration_rejects_direct_rights_even_if_effective_view_omits_them(world, app, privilege):
+    world.store["owner"] = "account users"
+    protected_profile(world, restricted_sandbox=True)
+    world.direct[("metastore/" + STORE, app)] = [privilege]
+    world.effective[("metastore/" + STORE, app)] = ["USE_MARKETPLACE_ASSETS"]
+    with pytest.raises(policy.ReaderError, match="isolation"):
+        world.register()
+    assert app in world.metastore_reads and app in world.direct_metastore_reads and not world.writes
+
+
+@pytest.mark.parametrize("principal", ["Original Readers", "account users", "cap-study-model-123-prod-coding_astra"])
+@pytest.mark.parametrize("source", ["direct", "effective"])
+def test_registration_checks_group_metastore_grants_outside_reader_filters(world, principal, source):
+    world.store["owner"] = "account users"
+    protected_profile(world, restricted_sandbox=True)
+    world.principals["41"]["groups"] = [{"display": "Original Readers", "value": "911"}]
+    getattr(world, source)[("metastore/" + STORE, principal)] = ["MANAGE"]
+    with pytest.raises(policy.ReaderError, match="isolation"):
+        world.register()
+    assert principal in world.metastore_reads and principal in world.direct_metastore_reads and not world.writes
+
+
+@pytest.mark.parametrize("owner", ["account users", "Account Users"])
+@pytest.mark.parametrize("options", [None, {}, {"allow_synthetic_names": True}], ids=["v1", "v2", "v3"])
+def test_broad_metastore_owner_blocks_all_legacy_registrations(world, owner, options):
+    world.store["owner"] = owner
+    if options is not None:
+        protected_profile(world, **options)
+    with pytest.raises(policy.ReaderError, match="metastore"):
+        world.register()
+    assert not world.writes and not world.metastore_reads and not world.direct_metastore_reads
+
+
+@pytest.mark.parametrize("admin", [False, True])
+def test_restricted_sandbox_is_not_authority_to_delegate_a_managed_reference(world, admin):
+    world.store["owner"] = "Account Users"
+    protected_profile(world, restricted_sandbox=True).owner = "different"
+    if admin:
+        world.account_user["roles"] = [{"value": "account_admin"}]
+        world.register()
+        assert world.blobs[PROFILE] == encode(world.profile)
+    else:
+        with pytest.raises(policy.ReaderError, match="grader"):
+            world.register()
+        assert not world.writes
+
+
+@pytest.mark.parametrize("owner", [LEFT, "42", "Modeled", "Original Readers", "users", "cap-study-model-123-prod-coding_astra"])
+def test_restricted_sandbox_cannot_excuse_a_named_reader_or_group_owner(world, owner):
+    world.principals["41"]["groups"] = [{"display": "Original Readers", "value": "911"}]
+    world.store["owner"] = owner
+    protected_profile(world, restricted_sandbox=True)
+    with pytest.raises(policy.ReaderError, match="isolation"):
+        world.register()
+    assert not world.writes
+
+
+def test_managed_reference_must_belong_to_bound_metastore(world):
+    protected_profile(world, restricted_sandbox=True).metastore_id = LEFT
+    with pytest.raises(policy.ReaderError, match="grader"):
+        world.register()
+    assert not world.writes
 
 
 @pytest.mark.parametrize("owner", [LEFT, RIGHT, "41", "42", "Original", "modeled", "users", "Original Readers", " "])
 def test_a_reader_or_its_group_cannot_own_the_metastore(world, owner):
     world.principals["41"]["groups"] = [{"display": "Original Readers", "value": "911"}]
     world.store["owner"] = owner
-    refused(world)
+    with pytest.raises(policy.ReaderError, match="isolation"):
+        world.register()
+    assert not world.writes
 
 
 @pytest.mark.parametrize("change", [
@@ -732,6 +835,8 @@ def test_changed_authority_or_inputs_during_checks_cannot_commit(world, change):
     lambda w: w.run.update(creator_user_name="different@example.invalid"),
     lambda w: w.run.update(creator_user_name=OWNER),
     lambda w: w.effective.update({("metastore/" + STORE, LEFT): ["CREATE_CATALOG"]}),
+    lambda w: w.direct.update({("metastore/" + STORE, "account users"): ["MANAGE"]}),
+    lambda w: w.store.update(owner="changed-independent"),
 ])
 def test_registration_rechecks_both_launchers_and_metastore_rights_before_writing(world, change):
     original = world.download
@@ -757,12 +862,34 @@ def test_registration_rechecks_both_launchers_and_metastore_rights_before_writin
     lambda w: w.study.update(owner_user="other@example.invalid"),
     lambda w: w.user.update(active=False),
     lambda w: w.approvers.update(members=[]),
+    lambda w: w.store.update(owner="changed-independent"),
 ])
 def test_no_upload_after_cancellation_retry_or_expiry_while_creating_parent(world, change):
     mkdir = world.create_directory
     world.create_directory = lambda directory: mkdir(directory) if directory == OPEN_DIR else change(world)
     refused(world)
     assert world.marker_ops == ["directory", receipt(), "deleted"]
+    assert PROFILE not in world.blobs
+
+
+@pytest.mark.parametrize("read", [2, 3])
+@pytest.mark.parametrize("owner", [OWNER, None])
+def test_removing_broad_ownership_invalidates_registration_without_a_broad_owner_warning(world, read, owner):
+    world.store["owner"] = "account users"
+    protected_profile(world, restricted_sandbox=True)
+    summary = world.metastores.summary
+    calls = 0
+
+    def changed():
+        nonlocal calls
+        calls += 1
+        if calls == read:
+            world.store["owner"] = owner
+        return summary()
+
+    world.metastores.summary = changed
+    with pytest.raises(policy.ReaderError, match="isolation"):
+        world.register()
     assert PROFILE not in world.blobs
 
 

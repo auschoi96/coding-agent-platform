@@ -832,6 +832,7 @@ class ArmPlan:
     copy_workers: int = 32
     # Out-of-tree local wheelhouse snapshot (staged outside local_out so copy_out never exports private wheels to harbor_runs/).
     wheelhouse_snapshot: Path | None = None
+    verify_codex_sql: bool = False
 
 
 @dataclass
@@ -1606,6 +1607,8 @@ class _ReaderExecution:
         self.deadline = time.monotonic() + (expires_at - time.time())
         self.cancelled = Event()
         self.journals: dict[str, tuple[Any, int]] = {}
+        self.sources: dict[str, str] = {}
+        self.restricted_sandbox = False
         self.remaining()
 
     def _access_remaining(self) -> float:
@@ -1634,6 +1637,34 @@ class _ReaderExecution:
             return not self._entries(name)
         except OSError:
             return False
+
+    def check_handoff(self, name, env):
+        """Keep every launch and resume tied to the original arm, even if both scope markers disappear."""
+        from cap_harbor.reader_policy import ReaderError, require
+        from cap_harbor.sandbox_lifecycle import READER_LEASE_DIR
+
+        journal, _ = self.journals[name]
+        directory = journal.path.parent
+        source = self.sources.get(name)
+        require(env.get("DATABRICKS_HOST") == journal.host and env.get("CAP_TRIAL_CLIENT_ID") == journal.client_id
+                and env.get("CAP_TRIAL_CLIENT_SECRET_FILE") == str(directory / "secret")
+                and env.get(READER_LEASE_DIR) == str(journal.path), "reader")
+        require(env.get("CAP_STUDIO_SOURCE") == source
+                and env.get("CAP_STUDIO_RESTRICTED_SANDBOX") == ("1" if self.restricted_sandbox else None), "sandbox_scope")
+        if not self.restricted_sandbox:
+            return
+        require(source, "sandbox_scope")
+        try:
+            fd = os.open(directory / "restricted-sandbox", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as binding:
+                info = os.fstat(fd)
+                if (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_uid == os.geteuid()
+                        and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size == len(source)
+                        and binding.read(len(source) + 1) == source.encode("ascii")):
+                    return
+        except OSError:
+            pass
+        raise ReaderError("sandbox_scope")
 
     def reconcile(self, clients: dict[str, WorkspaceClient]) -> bool:
         """After workers join, reclaim every witnessed Sandbox through its own verified reader."""
@@ -1676,6 +1707,7 @@ class _ReaderExecution:
 
         if not self.journal_clear(name):
             raise ReaderError("handoff")
+        self.check_handoff(name, kwargs["env"])
         self.remaining()
         process = subprocess.Popen(cmd, **kwargs)
         try:
@@ -1697,6 +1729,7 @@ class _ReaderExecution:
             # No scores on a failed provider handoff, even if the parent can
             # remove the resource. Reconciliation has the final cleanup verdict.
             raise ReaderError("handoff")
+        self.check_handoff(name, kwargs["env"])
         self.remaining()
         return code
 
@@ -2010,7 +2043,7 @@ def finalize_arm(plan: ArmPlan, a, secrets: tuple[str, ...], model_mismatches, *
     if hasattr(plan.arm, "native_settings") and plan.arm.native_settings():
         from cap_harbor.native_study import check_evidence
 
-        check_evidence(plan.local_out, plan.arm)
+        check_evidence(plan.local_out, plan.arm, verify_codex_sql=plan.verify_codex_sql)
     if paired:
         # The pair owns scrubbing even on interruption. Keep all files local
         # until both arms pass and the access context exits successfully.
@@ -2358,22 +2391,58 @@ def verified_trial_client(w: WorkspaceClient, a, *, environment_check=False) -> 
         failed_setup(a.ontology_access)
 
 
+def _reader_sources(reader, identities, questions):
+    """Only the two approved public catalogs belong in the respective trial environments."""
+    from cap_harbor import reader_policy as policy
+    from cap_harbor.reader_policy import require
+
+    reader.grading = getattr(identities, "grading", None)
+    reader.visibility = getattr(identities, "visibility", None)
+    require(bool(questions) == (reader.grading is not None), "grader")
+    if reader.grading is None:
+        require(reader.visibility is None and getattr(identities, "restricted_sandbox", False) is False, "sandbox_scope")
+        return
+    require(isinstance(reader.grading, tuple) and len(reader.grading) == 2, "grader")
+    profile, version = reader.grading
+    require(isinstance(profile, dict) and "grading" in profile and type(version) is int and version >= 0, "grader")
+    flags = policy.reader_flags(profile)
+    reader.restricted_sandbox = flags["restricted"]
+    require(getattr(identities, "restricted_sandbox", False) is reader.restricted_sandbox, "sandbox_scope")
+    if reader.restricted_sandbox:
+        require(reader.visibility == profile.get("verified_visibility") == "hidden", "sandbox_scope")
+    elif flags["synthetic"]:
+        require(reader.visibility in policy.VISIBILITY and reader.visibility == profile.get("verified_visibility"), "metadata")
+    else:
+        require(reader.visibility is None and "verified_visibility" not in profile, "metadata")
+
+    warehouse = profile.get("warehouse_id")
+    require(isinstance(warehouse, str) and re.fullmatch(r"[a-f0-9]{16}", warehouse), "warehouse")
+    for name, side in zip(policy.SIDES, profile["readers"], strict=True):
+        require(side["application_id"] == identities[name][0], "reader")
+        tables = side.get("tables")
+        require(isinstance(tables, list) and tables and all(isinstance(t, str) and t.count(".") == 2
+                and all(policy.IDENT.fullmatch(part) for part in t.split(".")) for t in tables), "reader")
+        catalogs = {t.partition(".")[0] for t in tables}
+        require(len(catalogs) == 1, "isolation")
+        source = policy.encode({"catalog": catalogs.pop(), "warehouse": warehouse}).decode("ascii")
+        require(source not in reader.sources.values(), "isolation")
+        reader.sources[name] = source
+
+
 @contextmanager
 def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets):
     """Keep both readers out of argv and each reader out of the other subprocess."""
     from cap_harbor import reader_runtime
-    from cap_harbor.reader_policy import ReaderError
-    from cap_harbor.sandbox_lifecycle import READER_LEASE_DIR, ReaderJournal
+    from cap_harbor.reader_policy import SIDES, ReaderError, require
+    from cap_harbor.sandbox_lifecycle import READER_LEASE_DIR, ReaderJournal, _write_private
 
     with reader_runtime.acquire(w, a, study_labels, arms) as identities:
         reader = _ReaderExecution(getattr(identities, "expires_at", None))
-        reader.grading = getattr(identities, "grading", None)
-        reader.visibility = getattr(identities, "visibility", None)
-        if (not isinstance(identities, dict) or len(identities) != 2 or identities.keys() != {arm.name for arm in arms}
+        if (not isinstance(identities, dict) or tuple(arm.name for arm in arms) != SIDES or identities.keys() != set(SIDES)
                 or any(not isinstance(entry, tuple) or len(entry) != 2
-                       or any(not isinstance(v, str) or not v.strip() or v != v.strip() for v in entry)
+                       or any(not isinstance(v, str) or not v or v != v.strip() or not v.isprintable() for v in entry)
                        for entry in identities.values())):
-            raise RuntimeError("Invalid paired reader credentials")
+            raise ReaderError("credential")
         client_ids = {client_id.casefold() for client_id, _ in identities.values()}
         if len(client_ids) != 2 or a.trial_client_id.strip().casefold() in client_ids:
             raise RuntimeError("Paired readers must be distinct and separate from cap-trial")
@@ -2381,6 +2450,22 @@ def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
         if not isinstance(clients, dict) or clients.keys() != identities.keys():
             raise ReaderError("reader")
         clients = clients.copy()
+        _reader_sources(reader, identities, getattr(a, "protected_questions", None))
+        if reader.restricted_sandbox:
+            from cap_harbor.sandbox_identity import DRIVER_SCOPES
+
+            require(len({secret for _, secret in identities.values()}) == 2, "credential")
+            for name, (_, secret) in identities.items():
+                config = clients[name].config
+                require(config.client_secret == secret, "credential")
+                require(sorted(config.get_scopes()) == sorted(DRIVER_SCOPES), "sandbox_scope")
+            if getattr(a, "agent", None) == "codex":
+                from cap_harbor import native_study, reader_sql
+
+                require(len(plans) == 2 and tuple(p.arm.name for p in plans) == SIDES, "sandbox_scope")
+                for plan in plans:
+                    reader_sql.bind_policy(plan, w.config.host.rstrip("/"))
+                native_study.check_matching_settings(*plans)
         envs, reader_ids = {}, {}
         cleanup = ExitStack()
         try:
@@ -2403,18 +2488,18 @@ def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
                 reader.journals[name] = (journal, fd)
                 envs[name] = build_harbor_env(w.config.host.rstrip("/"), client_id, secret_file, a.code_dir)
                 envs[name][READER_LEASE_DIR] = str(journal.path)
-                if reader.grading:
-                    profile, _ = reader.grading
-                    side = profile["readers"][0 if name == "current" else 1]
-                    if side["application_id"] != client_id:
-                        raise ReaderError("reader")
-                    # Each subprocess receives only its own public catalog, never
-                    # the opposing catalog, the key, or the other side's scope.
-                    envs[name]["CAP_STUDIO_SOURCE"] = json.dumps({
-                        "catalog": side["tables"][0].split(".")[0], "warehouse": profile["warehouse_id"],
-                    }, separators=(",", ":"))
+                if source := reader.sources.get(name):
+                    envs[name]["CAP_STUDIO_SOURCE"] = source
+                    if reader.restricted_sandbox:
+                        # The provider requires this independent binding next to
+                        # leases/, never among the Sandbox recovery records.
+                        _write_private(secret_dir / "restricted-sandbox", source.encode("ascii"))
+                        envs[name]["CAP_STUDIO_RESTRICTED_SANDBOX"] = "1"
+                reader.check_handoff(name, envs[name])
                 reader_ids[name] = hashlib.sha256(client_id.encode()).hexdigest()
             yield envs, reader_ids, reader
+            for name, env in envs.items():
+                reader.check_handoff(name, env)
             reader.remaining()
         finally:
             # Workers have joined. Check both private journals before removing their
@@ -2852,7 +2937,8 @@ def main(argv: list[str] | None = None) -> int:
 
                     try:
                         required = plans if paired else [plans[1]]
-                        verified = [observed_lookup(p.local_out, p.arm, a.agent, lookup_targets) for p in required]
+                        verified = [observed_lookup(p.local_out, p.arm, a.agent, lookup_targets,
+                                                    verify_codex_sql=p.verify_codex_sql) for p in required]
                         lookup_verified = all(verified)
                     except Exception:
                         # Do not expose logs, model text or customer records.
@@ -2916,6 +3002,8 @@ def main(argv: list[str] | None = None) -> int:
                     provenance_labels["study_reader_id"] = reader_ids[plan.arm.name]
                     if reader.visibility:
                         provenance_labels["study_reader_visibility"] = reader.visibility
+                    if reader.restricted_sandbox:
+                        provenance_labels["study_reader_scope"] = "restricted_sandbox"
                 if provenance_labels.get("byo_artifact_pinning") == "unpinned":
                     print(
                         f"{plan.prefix}WARNING: BYO arm has no command_setup_requirements (--require-hashes) lockfile; "

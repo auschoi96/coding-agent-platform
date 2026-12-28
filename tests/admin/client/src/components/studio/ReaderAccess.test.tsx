@@ -6,7 +6,12 @@ import { AUTH_FAILURE_EVENT, KitContext } from '@/lib/kit';
 import type { ContextView } from '@/lib/types';
 import { plannedMetrics } from '@app/shared/studio-metrics';
 import { readerDiagnosis } from '@app/shared/studio-readiness';
-import { READER_PERMISSIONS, readerPlan, type ReaderReview } from '@app/shared/studio-readers';
+import {
+  READER_PERMISSIONS,
+  RESTRICTED_SANDBOX_NOTICE,
+  readerPlan,
+  type ReaderReview,
+} from '@app/shared/studio-readers';
 import type { StudySpecRevision } from '@app/shared/study-types';
 import { installTestDom, mountReact } from '../../lib/test-dom';
 import { protectedMatrix } from '../../../../server/protected-reader-fixture';
@@ -117,6 +122,12 @@ const synthetic = {
   protectedGrading: true,
   allowSyntheticNames: true,
   readers: profile.readers!.map((side) => ({ ...side, mode: 'existing' })),
+};
+const restricted = {
+  ...profile,
+  protectedGrading: true,
+  restrictedSandbox: true,
+  readers: synthetic.readers,
 };
 const task = {
   taskRelPath: 'tasks/logistics/arrival',
@@ -635,6 +646,134 @@ it('does not offer ordinary consent when the sealed questions require protected 
   await mount(protectedStudy);
   expect(control(approve)).toBeUndefined();
   expect(content()).toContain('no longer match');
+});
+
+it.each([true, undefined])(
+  'explains the default before protected registration (broad owner=%s)',
+  async (broadMetastoreOwner) => {
+    fetchMock.mockResolvedValueOnce(Response.json({ ...missing, protectedGrading: true, broadMetastoreOwner }));
+    await mount({ ...draft, claims_matrix: protectedStudy.claims_matrix });
+    expect(content().split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(2);
+    expect(content()).toContain('eval access delivery-study --prepare-readers');
+    expect(content()).not.toMatch(/eval reuse|allow-synthetic-names|Verified ·/);
+    expect(accessRequest()).toBeUndefined();
+    expect(posts()).toEqual([]);
+  }
+);
+
+it.each([true, false])(
+  'binds the ordinary approval click to the exact Sandbox policy (matches=%s)',
+  async (matches) => {
+    fetchMock
+      .mockResolvedValueOnce(Response.json({ ...restricted, broadMetastoreOwner: true }))
+      .mockResolvedValueOnce(
+        Response.json({ ...restricted, state: 'approved', restrictedSandbox: matches || undefined })
+      );
+    await mount(protectedStudy);
+    expect(content().split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(2);
+    expect(content()).not.toContain('Verified ·');
+    expect(control('synthetic-attestation')).toBeUndefined();
+    check();
+    expect(posts()).toEqual([]);
+    await click(approve, true);
+    expect(posts()).toHaveLength(1);
+    expect(JSON.parse(posts()[0][1]?.body as string)).toEqual({
+      revision: 3,
+      pair,
+      approve: true,
+      protectedGrading: true,
+      verifyBeforeLaunch: true,
+      restrictedSandbox: true,
+    });
+    expect(onApproved).toHaveBeenCalledTimes(matches ? 1 : 0);
+  }
+);
+
+it.each([
+  { restrictedSandbox: false },
+  { restrictedSandbox: 'true' },
+  { restrictedSandbox: undefined, restricted_sandbox: true },
+  { allowSyntheticNames: true },
+  { readers: profile.readers },
+  { protectedGrading: undefined },
+])('rejects malformed restricted scope before approval ($#)', async (change) => {
+  fetchMock.mockResolvedValueOnce(Response.json({ ...restricted, ...change }));
+  await mount(protectedStudy);
+  expect(control(approve)).toBeUndefined();
+  expect(posts()).toEqual([]);
+});
+
+it.each(['hidden', 'names_only', undefined])(
+  'reports restricted measurement release only with hidden names (%s)',
+  async (visibility) => {
+    fetchMock.mockResolvedValueOnce(
+      Response.json({
+        studyId: sealed.study_id,
+        revision: 3,
+        state: 'released',
+        restrictedSandbox: true,
+        visibility,
+      })
+    );
+    await mount(protectedStudy);
+    expect(content()).toContain('Temporary access released');
+    expect(content()).toContain(visibility === 'hidden' ? 'Verified inside the trial Sandboxes' : 'incomplete');
+    expect(content()).not.toMatch(/Synthetic study only|confirm known names only/);
+  }
+);
+
+it.each(['draft', 'sealed', 'preflight', 'protected'])(
+  'blocks metastore authority on open without registration or retry advice (%s)',
+  async (phase) => {
+    const hold = vi.fn();
+    const block = { state: 'blocked', issue: 'metastore', error: 'private cause' };
+    fetchMock.mockResolvedValueOnce(
+      Response.json(
+        phase === 'preflight'
+          ? { ...synthetic, state: 'approved', preflight: { ...block, run: '811', seconds: 2 } }
+          : { studyId: sealed.study_id, revision: 3, ...block, protectedGrading: phase === 'protected' || undefined }
+      )
+    );
+    const legacy = phase === 'preflight' || phase === 'protected';
+    await mount(legacy ? protectedStudy : phase === 'draft' ? draft : sealed, { onLaunchHold: hold });
+    if (legacy) {
+      expect(content()).toContain('eval reuse STUDY_ID --as NEW_ID');
+      expect(content()).toContain('eval access NEW_ID --prepare-readers');
+    } else {
+      expect(content()).toContain(readerDiagnosis.metastore);
+      expect(content()).not.toMatch(/eval reuse|--prepare-readers/);
+    }
+    expect(content()).not.toMatch(/private cause|811|eval known-answer|temporary access|retry|synthetic study only/i);
+    expect(control(approve)).toBeUndefined();
+    expect(control('synthetic-attestation')).toBeUndefined();
+    expect(accessRequest()).toBeUndefined();
+    expect(hold).toHaveBeenLastCalledWith(true);
+    expect(fetchMock).toHaveBeenCalledOnce();
+    if (phase === 'sealed') {
+      await click(refresh);
+      expect(hold).toHaveBeenLastCalledWith(false);
+      expect(control(approve)?.disabled).toBe(true);
+    }
+    expect(posts()).toEqual([]);
+  }
+);
+
+it('reports failed Sandbox scope without claiming isolation or showing private details', async () => {
+  fetchMock.mockResolvedValueOnce(
+    Response.json({
+      studyId: sealed.study_id,
+      revision: 3,
+      state: 'blocked',
+      restrictedSandbox: true,
+      visibility: 'hidden',
+      issue: 'sandbox_scope',
+      error: 'private cause',
+    })
+  );
+  await mount(protectedStudy);
+  expect(content()).toContain('could not verify the Sandbox restrictions');
+  expect(content()).not.toMatch(/Verified inside|private cause|Synthetic study only/);
+  expect(posts()).toEqual([]);
 });
 
 it.each(['definition', 'metadata'])('never treats a blocked %s probe as proof of isolation', async (issue) => {

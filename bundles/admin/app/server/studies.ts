@@ -33,7 +33,7 @@ import { lookupPlanError, lookupSpec } from './assistant/study-lookup';
 import { assertCurrentInstallation, verifyInstalledLookups } from './assistant/studio-discovery';
 import { questionDigest } from './assistant/question-contract';
 import { sameStudioTask } from '../shared/studio-operations';
-import { parseStudioExecution, studioSetupError } from '../shared/studio-readiness';
+import { metastoreBlocked, parseStudioExecution, readerDiagnosis, studioSetupError } from '../shared/studio-readiness';
 import { studyResultsResponseV1 } from '../shared/study-results';
 import { READOUT_UNAVAILABLE } from '../shared/study-results-readout';
 import {
@@ -193,7 +193,7 @@ export async function checkStudioDestination(
 export interface StudyRoutesDeps {
   installedSuites?: typeof listBenchmarkSuitesAndTasks;
   taskVolumeReader?: TaskVolumeReader;
-  /** App SP metadata reader. Never fall back to caller OBO for Artifact Registry. */
+  /** App SP metadata reader for Artifact Registry and metastore summary. No OBO fallback. */
   registryApiCall?: ApiCall;
   oboRunSql?: SqlRunner;
   readDenylistObo?: ReadDenylistObo;
@@ -1935,12 +1935,24 @@ export function registerStudyRoutes(
     }
   };
 
+  function checkReaderAuthority(review?: Awaited<ReturnType<typeof reviewReaders>>) {
+    if (metastoreBlocked(review))
+      throw new StudyRefused(
+        readerDiagnosis.metastore,
+        409,
+        review?.protectedGrading
+          ? 'Reuse the question design in a new study and request fresh registration with --prepare-readers.'
+          : 'Keep reader setup on hold until isolation is verified.'
+      );
+  }
+
   const readerFiles = (req: Request) =>
     readerSource(
       env,
       (method, path, query, body) => asUser(req, () => databricksRequest(method, path, query, body)),
       (path, limit) => asUser(req, () => (deps.readReaderFile ?? readVolumeStreamBounded)(path, limit)),
-      deps.readerModelEnabled
+      deps.readerModelEnabled,
+      deps.registryApiCall
     );
 
   const putReaderDecision = (req: Request, volumePath: string, body: Buffer) =>
@@ -1976,18 +1988,36 @@ export function registerStudyRoutes(
     if (!row || row[0] !== studyId || row[4] !== user)
       throw new StudyRefused('Only the study owner can submit a reader registration.', 403);
     const study = registrationStudy(row, revision, profile.suite, profile.model);
-    if (profile.allow_synthetic_names && !protectedQuestions(study.claims_matrix))
-      throw new StudyRefused('Synthetic name visibility requires a protected question study.', 409);
+    // Match the registration Job before recording an operator decision. Only sealing sets the pilot mode.
+    const matrix = study.claims_matrix;
+    if (
+      (profile.grading || matrix?.rows?.some((row) => row.protected_answer !== undefined)) &&
+      (!profile.grading || matrix?.measurement_mode !== undefined || !protectedQuestions(matrix))
+    )
+      throw new StudyRefused('Match the protected questions and grading table before registering readers.', 409);
     const api = installationReader(req).apiCall;
     // Reuse the exact kit.yaml bytes authenticated by the model policy's INPUTS
     // manifest. A failed or incomplete policy read cannot supply identity pins.
     let kitYaml: Uint8Array | undefined;
-    const files = readerSource(env, api, async (name, limit) => {
-      const bytes = await asUser(req, () => (deps.readReaderFile ?? readVolumeStreamBounded)(name, limit));
-      if (name.endsWith('/config/' + env.target + '/kit.yaml')) kitYaml = bytes;
-      return bytes;
-    });
+    const files = readerSource(
+      env,
+      api,
+      async (name, limit) => {
+        const bytes = await asUser(req, () => (deps.readReaderFile ?? readVolumeStreamBounded)(name, limit));
+        if (name.endsWith('/config/' + env.target + '/kit.yaml')) kitYaml = bytes;
+        return bytes;
+      },
+      undefined,
+      deps.registryApiCall
+    );
     const review = await reviewReaders(env, study, files, Date.parse(nowIso()));
+    checkReaderAuthority(review);
+    if (review.broadMetastoreOwner && !profile.restricted_sandbox)
+      throw new StudyRefused(
+        readerDiagnosis.metastore,
+        409,
+        'Use --prepare-readers for a new restricted Sandbox registration.'
+      );
     if (
       review.state !== 'missing' ||
       review.modelPolicy !== 'enabled' ||
@@ -2076,12 +2106,15 @@ export function registerStudyRoutes(
     const read = readerFiles(req);
     const review = await reviewReaders(env, study, read, Date.parse(nowIso()));
     if (!approving) return review;
+    checkReaderAuthority(review);
     if (
       !isPlainObject(req.body) ||
-      Object.keys(req.body).length !== (review.allowSyntheticNames ? 6 : review.protectedGrading ? 5 : 3) ||
+      Object.keys(req.body).length !==
+        (review.allowSyntheticNames || review.restrictedSandbox ? 6 : review.protectedGrading ? 5 : 3) ||
       req.body.protectedGrading !== review.protectedGrading ||
       req.body.verifyBeforeLaunch !== review.protectedGrading ||
       req.body.allowSyntheticNames !== review.allowSyntheticNames ||
+      req.body.restrictedSandbox !== review.restrictedSandbox ||
       req.body.approve !== true ||
       req.body.revision !== study.revision_num ||
       !review.pair ||
@@ -2105,7 +2138,7 @@ export function registerStudyRoutes(
       !matchingReaderPlan(review, study.arms_plan, study.claims_matrix.suite_name)
     )
       throw new StudyRefused('The reader plan changed or has already been reviewed. Refresh this study.', 409);
-    const approval = readerApproval(env, study, review.pair, review.allowSyntheticNames);
+    const approval = readerApproval(env, study, review.pair, review.allowSyntheticNames, review.restrictedSandbox);
     try {
       // The volume is shared by approvers. The immutable audit commit's
       // author, checked by the operator Job, is the authority for this click.
@@ -2282,10 +2315,11 @@ export function registerStudyRoutes(
         intent !== undefined &&
         latest.owner_user === user &&
         latest.study_lock_digest &&
-        latest.claims_matrix?.measurement_mode === 'pilot' &&
-        protectedQuestions(latest.claims_matrix)
+        latest.purpose_brief?.execution?.kind === 'data' &&
+        latest.arms_plan?.arms[0]?.reader_pair
           ? await reviewReaders(env, latest, readerFiles(req), Date.parse(nowIso()))
           : undefined;
+      checkReaderAuthority(readers);
       return {
         study: latest,
         calibrations,
@@ -2298,7 +2332,8 @@ export function registerStudyRoutes(
             env.catalog,
             intent,
             req.query.workers,
-            readers?.allowSyntheticNames
+            readers?.allowSyntheticNames,
+            readers?.restrictedSandbox
           ),
         }),
         canEdit: isApprover,
@@ -2719,8 +2754,10 @@ export function registerStudyRoutes(
         );
         if (unsupported) throw new StudyRefused(unsupported, 400);
         if (armsPlan.arms[0]?.reader_pair) {
+          if (latest.owner_user !== user) throw new StudyRefused('Only the study owner can review its readers.', 403);
           const reviewed = await reviewReaders(env, latest, readerFiles(req), Date.parse(nowIso()));
-          if (latest.owner_user !== user || !matchingReaderPlan(reviewed, armsPlan, claimsMatrix.suite_name))
+          checkReaderAuthority(reviewed);
+          if (!matchingReaderPlan(reviewed, armsPlan, claimsMatrix.suite_name))
             throw new StudyRefused(
               'The registered readers, benchmark or access window changed. Review access again.',
               409

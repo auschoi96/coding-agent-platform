@@ -16,6 +16,7 @@ import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, mountReact } from '../../lib/test-dom';
 import { protectedMatrix } from '../../../../server/protected-reader-fixture';
+import { RESTRICTED_SANDBOX_NOTICE } from '@app/shared/studio-readers';
 import type { StudyArmsPlan, StudyCalibrationReceipt, StudySpecRevision } from '@app/shared/study-types';
 
 vi.mock('@databricks/appkit-ui/react', () => {
@@ -418,22 +419,31 @@ describe('Step9LaunchPanel', () => {
 
   const syntheticNote = 'This synthetic pilot permits equivalent visibility of known names only.';
   it.each([
-    [true, false],
-    [false, false],
-    [true, true],
-    [false, true],
-  ])('reviews the signed model-free check (guided=%s, synthetic=%s)', async (guided, synthetic) => {
+    [true, 'standard'],
+    [false, 'standard'],
+    [true, 'synthetic'],
+    [false, 'synthetic'],
+    [true, 'restricted'],
+    [false, 'restricted'],
+  ] as const)('reviews the signed model-free check (guided=%s, policy=%s)', async (guided, policy) => {
+    const synthetic = policy === 'synthetic';
+    const restricted = policy === 'restricted';
     vi.stubGlobal('fetch', () =>
       Promise.resolve(
         Response.json({
           ...reader,
           preflight: undefined,
           allowSyntheticNames: synthetic || undefined,
+          restrictedSandbox: restricted || undefined,
+          broadMetastoreOwner: restricted || undefined,
         })
       )
     );
     const { card } = (await prepareResponse().json()) as PrepareActionResponse;
-    const render = (params_summary: string, notes = synthetic ? [syntheticNote] : []) => (
+    const render = (
+      params_summary: string,
+      notes = restricted ? [RESTRICTED_SANDBOX_NOTICE] : synthetic ? [syntheticNote] : []
+    ) => (
       <TrustCheckLaunchCard
         guided={guided}
         study={protectedStudy}
@@ -469,7 +479,7 @@ describe('Step9LaunchPanel', () => {
     );
     const pin = 'isolated_readers=' + reader.pair;
     const base = pin + ' verify_before_launch=true';
-    const summary = base + (synthetic ? ' synthetic_names=true' : '');
+    const summary = base + (restricted ? ' restricted_sandbox=true' : synthetic ? ' synthetic_names=true' : '');
     const mounted = mountReact(render(summary), dom.container);
     await settled();
     const confirm = () => findByTestId(dom.container, 'trust-check-confirm-btn');
@@ -478,20 +488,49 @@ describe('Step9LaunchPanel', () => {
     expect(dom.container.textContent).toContain('Compute charges may apply');
     expect(dom.container.textContent).not.toContain(pin);
     expect(dom.container.textContent.includes('Synthetic study only')).toBe(synthetic);
+    expect(dom.container.textContent.split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(restricted ? 2 : 1);
     for (const invalid of [
       pin,
       'isolated_readers=other verify_before_launch=true',
       summary + ' synthetic_names=true',
+      summary + ' restricted_sandbox=true',
+      base + ' restricted_sandbox=false',
       synthetic ? base : base + ' synthetic_names=false',
     ]) {
       mounted.rerender(render(invalid));
       expect(confirm()).toBeUndefined();
     }
-    if (synthetic) {
+    if (synthetic || restricted) {
       mounted.rerender(render(summary, []));
       expect(confirm()).toBeUndefined();
     }
+    if (restricted) {
+      for (const notes of [
+        [RESTRICTED_SANDBOX_NOTICE, 'extra'],
+        [RESTRICTED_SANDBOX_NOTICE, RESTRICTED_SANDBOX_NOTICE],
+      ]) {
+        mounted.rerender(render(summary, notes));
+        expect(confirm()).toBeUndefined();
+      }
+      mounted.rerender(render(base));
+      expect(confirm()).toBeUndefined();
+    }
     mounted.unmount();
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve(
+        Response.json({
+          ...reader,
+          allowSyntheticNames: synthetic || undefined,
+          preflight: { ...reader.preflight, state: 'blocked', issue: 'metastore' },
+        })
+      )
+    );
+    const blocked = mountReact(render(summary), dom.container);
+    await settled();
+    expect(confirm()).toBeUndefined();
+    expect(dom.container.textContent).toContain('eval access NEW_ID --prepare-readers');
+    expect(dom.container.textContent).not.toContain('prepare the known-answer check again');
+    blocked.unmount();
   });
 
   it.each([
@@ -504,6 +543,11 @@ describe('Step9LaunchPanel', () => {
     { state: 'changed' },
     { pair: 'f'.repeat(64) },
     { protectedGrading: undefined },
+    { restrictedSandbox: true },
+    { restrictedSandbox: false },
+    { restricted_sandbox: true },
+    { restrictedSandbox: true, preflight: { ...reader.preflight, visibility: 'names_only' } },
+    { restrictedSandbox: true, allowSyntheticNames: true, preflight: { ...reader.preflight, visibility: 'hidden' } },
     { allowSyntheticNames: true },
     { allowSyntheticNames: true, preflight: { ...reader.preflight, visibility: 'unknown' } },
     { preflight: { ...reader.preflight, visibility: 'names_only' } },
@@ -528,24 +572,47 @@ describe('Step9LaunchPanel', () => {
     'no marker',
     'extra marker',
     'no note',
+    'restricted',
+    'restricted drift',
+    'restricted no marker',
+    'restricted no note',
   ])('rechecks approved policy and exact release before paid confirmation (%s)', async (scenario) => {
-    const synthetic = !['strict', 'cleaning', 'extra marker'].includes(scenario);
+    const restricted = scenario.startsWith('restricted');
+    const synthetic = !restricted && !['strict', 'cleaning', 'extra marker'].includes(scenario);
     const marked = synthetic ? scenario !== 'no marker' : scenario === 'extra marker';
-    const access = synthetic
+    const access = restricted
       ? {
           ...reader,
-          allowSyntheticNames: true,
-          preflight: {
-            ...reader.preflight,
-            visibility: scenario === 'hidden' ? 'hidden' : 'names_only',
-          },
+          restrictedSandbox: true,
+          broadMetastoreOwner: true,
+          preflight: { ...reader.preflight, visibility: 'hidden' },
         }
-      : reader;
+      : synthetic
+        ? {
+            ...reader,
+            allowSyntheticNames: true,
+            preflight: {
+              ...reader.preflight,
+              visibility: scenario === 'hidden' ? 'hidden' : 'names_only',
+            },
+          }
+        : reader;
     const { card } = (await dataReview().json()) as PrepareActionResponse;
     const prepared = prepareResponse({
       ...card,
-      params_summary: card.params_summary + (marked ? ' synthetic_names=true' : ''),
-      trial_only_model_notes: marked && scenario !== 'no note' ? [syntheticNote] : [],
+      params_summary:
+        card.params_summary +
+        (restricted && scenario !== 'restricted no marker'
+          ? ' restricted_sandbox=true'
+          : marked
+            ? ' synthetic_names=true'
+            : ''),
+      trial_only_model_notes:
+        restricted && scenario !== 'restricted no note'
+          ? [RESTRICTED_SANDBOX_NOTICE]
+          : marked && scenario !== 'no note'
+            ? [syntheticNote]
+            : [],
       task_count: 7,
       attempts: 2,
       study_binding: { ...card.study_binding!, measurement_mode: 'pilot' },
@@ -566,6 +633,14 @@ describe('Step9LaunchPanel', () => {
         if (checks > 1 && scenario === 'cleaning')
           return Promise.resolve(Response.json({ ...reader, preflight: { ...reader.preflight, state: 'cleaning' } }));
         if (checks > 1 && scenario === 'policy changed') return Promise.resolve(Response.json(reader));
+        if (checks > 1 && scenario === 'restricted drift')
+          return Promise.resolve(
+            Response.json({
+              ...reader,
+              allowSyntheticNames: true,
+              preflight: access.preflight,
+            })
+          );
         if (checks > 1 && scenario === 'visibility changed')
           return Promise.resolve(
             Response.json({ ...access, preflight: { ...reader.preflight, visibility: 'hidden' } })
@@ -579,7 +654,7 @@ describe('Step9LaunchPanel', () => {
     expect(get('prepare-step9-launch-btn'), dom.container.textContent).toBeDefined();
     act(() => reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({}));
     await settled();
-    if (['extra marker', 'no marker', 'no note'].includes(scenario)) {
+    if (scenario.endsWith('marker') || scenario.endsWith('no note')) {
       expect(get('step9-confirm-btn')).toBeUndefined();
       expect(get('step9-launch-error')).toBeDefined();
       expect(broker).toHaveBeenCalledOnce();
@@ -587,6 +662,8 @@ describe('Step9LaunchPanel', () => {
       return;
     }
     expect(get('step9-confirm-card')?.textContent).toContain('Only the grader');
+    expect(dom.container.textContent.split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(restricted ? 2 : 1);
+    if (restricted) expect(dom.container.textContent).not.toContain('Synthetic study only');
     if (synthetic) {
       expect(get('step9-confirm-card')?.textContent).toContain('equivalent visibility');
       expect(get('step9-confirm-card')?.textContent).toContain(
@@ -599,7 +676,7 @@ describe('Step9LaunchPanel', () => {
     await settled();
     expect(checks).toBeGreaterThanOrEqual(2);
     expect(broker.mock.calls.map(([url]) => url)).toEqual(
-      ['cleaning', 'policy changed', 'visibility changed'].includes(scenario)
+      ['cleaning', 'policy changed', 'visibility changed', 'restricted drift'].includes(scenario)
         ? ['/api/cc/actions/prepare']
         : ['/api/cc/actions/prepare', '/api/cc/actions/confirm']
     );

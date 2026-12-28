@@ -1,6 +1,11 @@
 import { escapeInvisibleChars } from '@/lib/assistant';
-import type { StudioReadiness, StudyScope } from '../../../../shared/studio-readiness';
-import { isBaselineCard } from '../../../../shared/study-types';
+import {
+  metastoreBlocked,
+  readerHoldMessage,
+  type StudioReadiness,
+  type StudyScope,
+} from '../../../../shared/studio-readiness';
+import { isBaselineCard, protectedQuestions } from '../../../../shared/study-types';
 import { setupDescription } from '../../../../shared/studio-provision';
 import { reviewStudyQuality } from '../../../../shared/study-quality';
 import type { StudyClaimSpec, StudyDesign, StudyMetricTemplateSpec } from '../../../../shared/study-types';
@@ -280,6 +285,17 @@ export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; 
     readiness;
   const { suites, published, runtime } = inventory;
   const plan = study.arms_plan ?? readiness.suggestedPlan;
+  if ((execution.kind === 'data' || plan?.arms.some((arm) => arm.reader_pair)) && metastoreBlocked(inventory.readers))
+    return (
+      <section
+        role="alert"
+        data-testid="studio-readiness"
+        className="space-y-1 rounded-lg border border-border p-3 text-sm"
+      >
+        <p className="font-semibold">Reader isolation is blocked</p>
+        <p>{readerHoldMessage(inventory.readers, protectedQuestions(study.claims_matrix))}</p>
+      </section>
+    );
   const description = setupDescription(plan);
   const model = published.models?.find((m) => 'openai/' + m.service === plan?.current_model);
   const heading = canPrepare

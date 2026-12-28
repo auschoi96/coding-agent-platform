@@ -14,39 +14,90 @@ import {
   suggestInstalledSetup,
 } from './studio-provision';
 import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from './studio-arm-pins';
-import { readerModelPolicyNotice, readerRequestCommand, type ReaderReview } from './studio-readers';
+import {
+  RESTRICTED_SANDBOX_NOTICE,
+  readerModelPolicyNotice,
+  readerRequestCommand,
+  type ReaderReview,
+} from './studio-readers';
 import type { StudySpecRevision, StudyDesign, StudyArmsPlan, StudyArmDraft } from './study-types';
 
 export type DiscoveryState = 'checked' | 'unavailable' | 'partial';
 type ReaderCheck = Omit<NonNullable<ReaderReview['preflight']>, 'run'>;
 type ReaderInventory = Pick<
   ReaderReview,
-  'state' | 'issue' | 'minutes' | 'seconds' | 'modelPolicy' | 'allowSyntheticNames'
+  | 'state'
+  | 'issue'
+  | 'minutes'
+  | 'seconds'
+  | 'modelPolicy'
+  | 'allowSyntheticNames'
+  | 'protectedGrading'
+  | 'restrictedSandbox'
+  | 'broadMetastoreOwner'
+  | 'visibility'
 > & {
   preflight?: ReaderCheck;
   unverifiedCheck?: boolean;
 };
+
+export function validReaderPolicy(review: ReaderInventory) {
+  const { restrictedSandbox, allowSyntheticNames, broadMetastoreOwner } = review;
+  return (
+    [restrictedSandbox, allowSyntheticNames, broadMetastoreOwner].every((v) => v === undefined || v === true) &&
+    !(restrictedSandbox && allowSyntheticNames) &&
+    !(restrictedSandbox && ['approved', 'available'].includes(review.state) && review.protectedGrading !== true) &&
+    !(review.state === 'missing' && (restrictedSandbox || allowSyntheticNames)) &&
+    !Object.keys(review).some(
+      (key) =>
+        !['restrictedSandbox', 'allowSyntheticNames', 'broadMetastoreOwner'].includes(key) &&
+        /^(restricted_?sandbox|(?:allow_?)?synthetic_?names|broad_?metastore_?owner)$/i.test(key)
+    ) &&
+    !Object.keys(review.preflight ?? {}).some((key) =>
+      /^(restricted_?sandbox|(?:allow_?)?synthetic_?names)$/i.test(key)
+    )
+  );
+}
+
+export function validReaderVisibility(review: ReaderInventory, visibility: ReaderReview['visibility']) {
+  if (!validReaderPolicy(review)) return false;
+  if (review.restrictedSandbox) return visibility === 'hidden';
+  return review.allowSyntheticNames ? visibility === 'hidden' || visibility === 'names_only' : visibility === undefined;
+}
 
 // The Job ID is needed by the launch controls only. Never pass the profile,
 // identifiers, private probe details or free-form errors to the assistant.
 export function readerInventory(review: ReaderInventory): ReaderInventory {
   const { state, issue, minutes, seconds, modelPolicy, preflight } = review;
   const result: ReaderInventory = { state, issue, minutes, seconds, modelPolicy };
+  if (review.protectedGrading === true) result.protectedGrading = true;
+  if (review.broadMetastoreOwner === true) result.broadMetastoreOwner = true;
+  if (review.restrictedSandbox === true) result.restrictedSandbox = true;
   if (review.allowSyntheticNames === true) result.allowSyntheticNames = true;
-  if (review.unverifiedCheck) result.unverifiedCheck = true;
+  if (review.unverifiedCheck || !validReaderPolicy(review)) result.unverifiedCheck = true;
+  if (review.visibility !== undefined || state === 'released') {
+    if (validReaderVisibility(review, review.visibility)) result.visibility = review.visibility;
+    else result.unverifiedCheck = true;
+  }
   if (preflight) {
     const { state, seconds, issue, side, visibility } = preflight;
     result.preflight = { state, seconds, issue, side };
-    if (result.allowSyntheticNames && (visibility === 'hidden' || visibility === 'names_only')) {
-      result.preflight.visibility = visibility;
-    } else if (visibility !== undefined || (result.allowSyntheticNames && state === 'released')) {
-      result.unverifiedCheck = true;
+    if (visibility !== undefined || state === 'released') {
+      if (validReaderVisibility(review, visibility)) result.preflight.visibility = visibility;
+      else result.unverifiedCheck = true;
     }
   }
   return result;
 }
 
 export const readerDiagnosis = {
+  sandbox_scope:
+    'Studio could not verify the Sandbox restrictions. Ask an administrator to check restricted SQL, AI Gateway and denial of direct catalog API access. Confirm cleanup before proceeding.',
+  metastore:
+    'The built-in account users group owns this metastore. Every service principal inherits that authority, ' +
+    'including any new reader here. Full reader access cannot isolate object definitions, even when SQL denies ' +
+    'reads and only known names are allowed. Verify that a restricted execution path can enforce isolation, ' +
+    'or ask an administrator to confirm narrow metastore ownership that excludes both readers. Then recheck reader access.',
   reader: 'A reader identity could not be verified.',
   membership:
     'Model group membership was not verified. Allow time for account and workspace changes to reach the SQL engine. Check the controller’s group manager role.',
@@ -71,7 +122,38 @@ export const readerDiagnosis = {
   handoff: 'Studio could not confirm the access handoff. Check its status before retrying.',
 } satisfies Record<NonNullable<ReaderReview['issue']>, string>;
 
+// Only the service makes this finding. A metadata or definition failure by
+// itself says nothing about who administers the metastore.
+export function metastoreBlocked(review?: ReaderInventory | null) {
+  return (
+    [review, review?.preflight].some((r) => r?.state === 'blocked' && r.issue === 'metastore') ||
+    (review?.broadMetastoreOwner === true &&
+      !review.restrictedSandbox &&
+      (review.state === 'approved' ||
+        review.state === 'available' ||
+        (review.state === 'missing' && !review.protectedGrading)))
+  );
+}
+
+export function readerHoldMessage(review?: ReaderInventory | null, protectedStudy = false) {
+  const states = [review, review?.preflight];
+  if (states.some((r) => r?.state === 'attention' || r?.issue === 'cleanup'))
+    return 'Cleanup is unverified. Ask an administrator to check temporary access before any further launch.';
+  if (states.some((r) => r?.state === 'cleaning'))
+    return 'Wait for temporary reader access to be removed and cleanup to be verified.';
+  if (!metastoreBlocked(review)) return undefined;
+  if (states.some((r) => r && ['preparing', 'checking', 'running'].includes(r.state)))
+    return 'Reader activity is still in progress. Follow the current run through cleanup.';
+  if (protectedStudy && !review?.restrictedSandbox)
+    return (
+      'The account users group owns this metastore. New readers inherit the same authority. This older registration cannot isolate object definitions. ' +
+      'After confirming cleanup, keep the questions with eval reuse STUDY_ID --as NEW_ID. Prepare a fresh restricted Sandbox request with eval access NEW_ID --prepare-readers. Have an administrator register it, then review access and confirm each launch separately.'
+    );
+  return readerDiagnosis.metastore;
+}
+
 export function readerCheckMessage(check: ReaderCheck) {
+  if (check.state === 'blocked' && check.issue === 'metastore') return readerDiagnosis.metastore;
   const status = {
     preparing: 'Preparing temporary reader and grader access for the known-answer check.',
     checking:
@@ -172,29 +254,32 @@ function environmentChecks(
   });
   if (paired) {
     const readers = inventory.readers;
-    const released =
+    const blocked = metastoreBlocked(readers);
+    const ready =
+      !blocked &&
       readers?.state === 'approved' &&
       !readers.unverifiedCheck &&
       !readers.issue &&
-      readers.preflight?.state === 'released' &&
-      !readers.preflight.issue &&
-      !readers.preflight.side;
+      !readers.preflight?.issue;
+    const released = ready && readers.preflight?.state === 'released' && !readers.preflight.side;
     checks.push({
       role,
       resource: 'Warehouse and data isolation',
-      status: released
-        ? 'Check released'
-        : readers?.state === 'approved' && !readers.unverifiedCheck && !readers.issue && !readers.preflight?.issue
-          ? 'Check at runtime'
-          : 'Review needed',
-      detail: readers?.allowSyntheticNames
-        ? (released
-            ? readers.preflight?.visibility === 'names_only'
-              ? 'Both readers could confirm the same categories of known names.'
-              : 'Both readers were denied visibility of the checked names.'
-            : 'For synthetic inputs only, verify equivalent visibility of already-known names.') +
-          ' Keep opposite-side data, definitions and the answer key inaccessible.'
-        : 'Confirm SQL identity and warehouse use. Each reader must see only its assigned data and have no access to the reference.',
+      status: released ? 'Check released' : ready ? 'Check at runtime' : 'Review needed',
+      detail: blocked
+        ? 'Metastore administration includes both readers. SQL read denials and the synthetic name exception cannot establish isolation of object definitions.'
+        : readers?.restrictedSandbox
+          ? released
+            ? 'The restricted Sandbox check reported hidden names and released access. This is setup evidence only. Account permissions outside the Sandbox can be broader.'
+            : 'Verify restricted SQL and AI Gateway access inside each Sandbox, denial of direct catalog API access and hidden restricted names. The reader accounts can have wider permissions outside the Sandbox.'
+          : readers?.allowSyntheticNames
+            ? (released
+                ? readers.preflight?.visibility === 'names_only'
+                  ? 'Both readers could confirm the same categories of known names.'
+                  : 'Both readers were denied visibility of the checked names.'
+                : 'For synthetic inputs only, verify equivalent visibility of already-known names.') +
+              ' Keep opposite-side data, definitions and the answer key inaccessible.'
+            : 'Confirm SQL identity and warehouse use. Each reader must see only its assigned data and have no access to the reference.',
     });
   }
   if (
@@ -404,30 +489,37 @@ export function assessStudioReadiness(
   const total = attempts && setups && taskCount ? taskCount * attempts * setups : null;
   const blocker = offlineBlocker(study);
   const reasons: string[] = [];
-  const readers = execution.kind === 'data' ? inventory.readers : undefined;
+  const readers = execution.kind === 'data' || planned?.arms.some((a) => a.reader_pair) ? inventory.readers : undefined;
   const check = readers?.preflight;
-  const readerProblem =
-    readers?.state === 'attention' ||
-    check?.state === 'attention' ||
-    readers?.issue === 'cleanup' ||
-    check?.issue === 'cleanup'
-      ? 'Cleanup is unverified. Ask an administrator to check temporary access before any further launch.'
-      : readers?.unverifiedCheck
-        ? 'The latest reader check could not be matched to a completed run. Review eval status and wait for confirmed cleanup before continuing.'
-        : readers?.state === 'blocked' || readers?.issue
-          ? (readers.issue && readerDiagnosis[readers.issue]) ||
-            'Reader setup blocked the measurement. Review access before a new study.'
-          : readers?.state === 'cleaning'
-            ? 'Wait for temporary reader access to be removed.'
-            : check && (check.state !== 'released' || check.issue)
-              ? readerCheckMessage(check) +
-                (check.state === 'blocked'
-                  ? ' Resolve the issue. Only after eval status confirms a failed run and cleanup, review and confirm eval known-answer again on the locked study.'
-                  : ' Measurement is on hold.')
-              : undefined;
+  const blocked = metastoreBlocked(readers);
+  function readerBlocker() {
+    if (!readers) return;
+    const hold = readerHoldMessage(readers, protectedQuestions(study.claims_matrix));
+    if (hold) return hold;
+    if (readers.restrictedSandbox && !protectedQuestions(study.claims_matrix))
+      return 'Restricted Sandboxes require protected questions. Review the saved study and reader registration.';
+    if (readers.unverifiedCheck)
+      return 'The latest reader check could not be matched to a completed run. Review eval status and wait for confirmed cleanup before continuing.';
+    if (readers.issue) return readerDiagnosis[readers.issue];
+    if (readers.state === 'blocked') return 'Reader setup blocked the measurement. Review access before a new study.';
+    if (check && (check.state !== 'released' || check.issue))
+      return (
+        readerCheckMessage(check) +
+        (check.state === 'blocked'
+          ? ' Resolve the issue. Only after eval status confirms a failed run and cleanup, review and confirm eval known-answer again on the locked study.'
+          : ' Measurement is on hold.')
+      );
+    return undefined;
+  }
+  const readerProblem = readerBlocker();
   if (readerProblem) reasons.push(readerProblem);
-  if (blocker && !readersAssigned) reasons.push(blocker);
-  if (readersAssigned && inventory.readers?.state === 'available' && !protectedQuestions(study.claims_matrix))
+  if (blocker && !readersAssigned && !blocked) reasons.push(blocker);
+  if (
+    !blocked &&
+    readersAssigned &&
+    inventory.readers?.state === 'available' &&
+    !protectedQuestions(study.claims_matrix)
+  )
     reasons.push('Reader assignment found. Review the benchmark and access before measurement.');
   if (!taskCount) reasons.push('There are no cases to verify yet.');
   // Only the installed suite listing can identify the exact remaining batch.
@@ -488,8 +580,22 @@ export function assessStudioReadiness(
   else if (suite && suite.proofCount !== suite.taskCount)
     reasons.push('The installed benchmark still needs verification.');
   function describeNextAction() {
+    if (readerProblem) return readerProblem;
     if (execution.kind === 'data') {
-      if (readerProblem) return readerProblem;
+      if (readers?.restrictedSandbox) {
+        if (readers.state === 'available')
+          return (
+            'Review the registered Sandbox restrictions and approve temporary access separately. ' +
+            RESTRICTED_SANDBOX_NOTICE
+          );
+        if (readers.state === 'approved' && !check)
+          return (
+            'Confirm the model-free known-answer check to verify both Sandboxes and the grader. ' +
+            RESTRICTED_SANDBOX_NOTICE
+          );
+        if (readers.state === 'released')
+          return 'Measurement access was released. Review the published results separately. Access checks do not score answers.';
+      }
       if (readers?.state === 'approved' && (check || protectedQuestions(study.claims_matrix)))
         return check
           ? 'Reader access was released. Verify the matching known-answer result and grader receipt in eval status before reviewing measurement costs.'
@@ -503,6 +609,13 @@ export function assessStudioReadiness(
       if (inventory.readers?.state === 'missing') {
         if ('study_lock_digest' in study && study.study_lock_digest)
           return 'Ask an administrator to check the original reader registration for this sealed plan.';
+        if (readers?.protectedGrading && protectedQuestions(study.claims_matrix))
+          return (
+            'Prepare two existing readers with ' +
+            readerRequestCommand() +
+            '. New protected registrations default to restricted Sandboxes. Review the registration, access approval and launches separately. ' +
+            RESTRICTED_SANDBOX_NOTICE
+          );
         return (
           readerModelPolicyNotice(inventory.readers.modelPolicy) +
           ' Use /readers in terminal Studio or run ' +

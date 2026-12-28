@@ -30,6 +30,7 @@ import { formatTrustPct, selectLatestMatchingCalibrationReceipt } from '@/lib/tr
 import { useStudyLaunch } from '@/lib/use-study-launch';
 import { ReaderMeasurementPlan, StudyLaunchPlan, UnknownCost } from '@/components/studio/TrustCheckLaunchCard';
 import { PILOT_LIMIT } from '../../../../shared/study-calibration';
+import { RESTRICTED_SANDBOX_NOTICE } from '../../../../shared/studio-readers';
 import type { TrustCheckLoadState } from '@/components/studio/TrustCheckPanel';
 import { studioArmPinError } from '../../../../shared/studio-arm-pins';
 import { canonicalJsonStringify, type StudySpecRevision } from '../../../../shared/study-types';
@@ -38,6 +39,7 @@ export interface Step9LaunchPanelProps {
   study: StudySpecRevision;
   trustLoadState: TrustCheckLoadState;
   canEdit: boolean;
+  readerHold?: boolean;
   busy?: boolean;
   guided?: boolean;
   visible?: boolean;
@@ -56,7 +58,11 @@ export function Step9LaunchPanel(props: Step9LaunchPanelProps) {
     'measurement'
   );
   const run =
-    pilot && study.arms_plan?.arms[0]?.reader_pair && !activity.measurement && activity.known?.status === 'succeeded'
+    !props.readerHold &&
+    pilot &&
+    study.arms_plan?.arms[0]?.reader_pair &&
+    !activity.measurement &&
+    activity.known?.status === 'succeeded'
       ? (activity.known.runId ?? undefined)
       : undefined;
   return (
@@ -70,6 +76,7 @@ function MeasurementPanel({
   activity,
   studioOnce,
   reader,
+  readerHold,
   study,
   trustLoadState,
   canEdit,
@@ -107,7 +114,7 @@ function MeasurementPanel({
     guided,
     studioOnce,
     calibrations,
-    canEdit: canEdit && !staleCalibration && !reader.reason,
+    canEdit: canEdit && !readerHold && !staleCalibration && !reader.reason,
     catalog,
     beforeConfirm: async () => visible && (await activity.verify()) && (!protectedStudy || (await reader.verify())),
     onLaunchSucceeded: (runId) => {
@@ -163,6 +170,7 @@ function MeasurementPanel({
     }
     if (state.kind === 'submitted' || activity.pendingMeasurement)
       return <MeasurementSubmitted refresh={activity.refresh} />;
+    if (readerHold) return null;
     if (reader.reason) return <ActivityNotice message={reader.reason} refresh={activity.refresh} />;
     if (activity.problem) return <ActivityNotice message={activity.problem} refresh={activity.refresh} />;
     if (staleCalibration)
@@ -180,6 +188,7 @@ function MeasurementPanel({
         />
       );
   }
+  if (readerHold) return null;
   if (trustLoadState.kind === 'loading') {
     return (
       <Card data-testid="step9-launch-panel">
@@ -358,6 +367,12 @@ function MeasurementPanel({
         </p>
       )}
       {dataPlan && !isConfirmStep && <ReaderMeasurementPlan plan={dataPlan} protectedStudy={protectedStudy} />}
+      {reader.restrictedSandbox && !isConfirmStep && (
+        <p>
+          The known-answer check verified hidden names inside the Sandboxes and released access. Answer quality still
+          needs measurement. {RESTRICTED_SANDBOX_NOTICE}
+        </p>
+      )}
       {reader.visibility && !isConfirmStep && <SyntheticNamesNotice visibility={reader.visibility} />}
     </div>
   );

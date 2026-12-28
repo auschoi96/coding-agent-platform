@@ -13,15 +13,35 @@ import { protectedQuestions } from '../shared/study-types';
 // change them. A separate create-only OBO file records the human decision.
 // There is no customer-supplied path, secret, endpoint, grant, or Job ID.
 export type ReadReaderFile = (path: string, limit: number) => Promise<Uint8Array>;
-export type ReaderSource = { read: ReadReaderFile; enabled: (model: string) => Promise<boolean> };
+export type ReaderSource = {
+  read: ReadReaderFile;
+  enabled: (model: string) => Promise<boolean>;
+  metastore?: () => Promise<'metastore' | undefined>;
+};
+
+// Fixed app-service read only. Neither a different owner nor an unavailable
+// summary establishes isolation. The governed reader checks remain mandatory.
+async function metastoreFinding(service: ApiCall) {
+  try {
+    const result = await service('GET', '/api/2.1/unity-catalog/metastore_summary');
+    const summary = z.object({ owner: z.string() }).safeParse(result);
+    if (summary.success && summary.data.owner.trim().toLowerCase() === 'account users') return 'metastore' as const;
+  } catch {
+    // Never retry as the caller or expose the response.
+  }
+  return undefined;
+}
+
 export function readerSource(
   env: ReaderEnv & { kitFolder: string },
   apiCall: ApiCall,
   read: ReadReaderFile,
-  check?: ReaderSource['enabled']
+  check?: ReaderSource['enabled'],
+  service?: ApiCall
 ): ReaderSource {
   return {
     read,
+    ...(service && { metastore: () => metastoreFinding(service) }),
     enabled:
       check ??
       ((model) => readerModelEnabled({ ...env, apiCall, readVolumeFileBytesObo: read }, env.workspaceId ?? '', model)),
@@ -54,7 +74,12 @@ const enrollment = z.strictObject({
   readers: z.tuple([side, side]),
   protected: tables,
   allow_synthetic_names: z.literal(true).optional(),
-  grading: z.strictObject({ table_id: z.string().regex(/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/) }).optional(),
+  restricted_sandbox: z.literal(true).optional(),
+  grading: z
+    .strictObject({
+      table_id: z.string().regex(/^(?!0{8}(?:-0{4}){3}-0{12}$)[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/),
+    })
+    .optional(),
 });
 const grants = z.array(z.enum(['warehouse', 'catalog', 'schema', 'model'])).max(4);
 const statusRecord = z.strictObject({
@@ -63,6 +88,7 @@ const statusRecord = z.strictObject({
   lock: z.string().regex(READER_PIN),
   revision: z.int().positive(),
   allowSyntheticNames: z.literal(true).optional(),
+  restrictedSandbox: z.literal(true).optional(),
   visibility: z.enum(['hidden', 'names_only']).optional(),
   state: z.enum(['preparing', 'checking', 'running', 'cleaning', 'released', 'attention', 'blocked']),
   issue: z
@@ -76,6 +102,8 @@ const statusRecord = z.strictObject({
       'model',
       'tools',
       'isolation',
+      'metastore',
+      'sandbox_scope',
       'metadata',
       'definition',
       'access',
@@ -88,7 +116,14 @@ const statusRecord = z.strictObject({
     .optional(),
   seconds: z.int().nonnegative(),
 });
-function validVisibility(entry: Pick<z.infer<typeof statusRecord>, 'state' | 'visibility' | 'allowSyntheticNames'>) {
+function validVisibility(
+  entry: Pick<z.infer<typeof statusRecord>, 'state' | 'visibility' | 'allowSyntheticNames' | 'restrictedSandbox'>
+) {
+  if (entry.restrictedSandbox)
+    return (
+      !entry.allowSyntheticNames &&
+      (entry.visibility === 'hidden' || (entry.state !== 'released' && entry.visibility === undefined))
+    );
   return entry.allowSyntheticNames ? entry.state !== 'released' || !!entry.visibility : entry.visibility === undefined;
 }
 const preflight = statusRecord
@@ -98,6 +133,7 @@ const preflight = statusRecord
     side: z.enum(['current', 'modeled-data']).optional(),
   })
   .refine((entry) => !entry.side || !!entry.issue)
+  .refine((entry) => entry.state !== 'blocked' || !!entry.issue)
   .refine(validVisibility);
 const progress = statusRecord
   .extend({
@@ -136,7 +172,9 @@ export async function readerProfile(env: ReaderEnv, studyId: string, read: ReadR
     left.tables.length + right.tables.length + profile.protected.length > 64 ||
     new Set(profile.protected).size !== profile.protected.length ||
     (profile.grading && profile.protected.length !== 1) ||
-    (profile.allow_synthetic_names && (!profile.grading || !profile.readers.every((s) => 'application_id' in s))) ||
+    (profile.allow_synthetic_names && profile.restricted_sandbox) ||
+    ((profile.allow_synthetic_names || profile.restricted_sandbox) &&
+      (!profile.grading || !profile.readers.every((s) => 'application_id' in s))) ||
     !profile.suite.startsWith('envs/' + env.target + '/suites/') ||
     !/^[a-z0-9][a-z0-9_-]{0,63}\.yaml$/.test(profile.suite.slice(('envs/' + env.target + '/suites/').length)) ||
     catalogs.size !== 2 ||
@@ -166,17 +204,27 @@ export const READER_CHECK_NOTICE =
 export const SYNTHETIC_NAMES_NOTICE =
   'You confirmed this study uses synthetic data. Both readers must have equivalent visibility of known object names. Neither may see the other side’s data or definitions, or the answer key.';
 
-export function readerApproval(env: ReaderEnv, study: ApprovalStudy, pair: string, allowSyntheticNames?: true) {
+export function readerApproval(
+  env: ReaderEnv,
+  study: ApprovalStudy,
+  pair: string,
+  allowSyntheticNames?: true,
+  restrictedSandbox?: true
+) {
   const lock = study.study_lock_digest;
   if (!lock || !READER_PIN.test(lock) || !READER_PIN.test(pair) || !study.owner_user)
     throw new Error('Missing study seal.');
   const grading = protectedQuestions(study.claims_matrix);
-  if (allowSyntheticNames && (!grading || study.claims_matrix?.measurement_mode !== 'pilot'))
-    throw new Error('Synthetic name visibility requires a protected first readout.');
+  if (
+    (allowSyntheticNames && restrictedSandbox) ||
+    ((allowSyntheticNames || restrictedSandbox) && (!grading || study.claims_matrix?.measurement_mode !== 'pilot'))
+  )
+    throw new Error('Choose one reader policy for a protected first readout.');
   const record = {
-    version: allowSyntheticNames ? 3 : grading ? 2 : 1,
+    version: restrictedSandbox ? 4 : allowSyntheticNames ? 3 : grading ? 2 : 1,
     ...(grading && { verifyBeforeLaunch: true }),
     ...(allowSyntheticNames && { allowSyntheticNames }),
+    ...(restrictedSandbox && { restrictedSandbox }),
     study_id: study.study_id,
     revision: study.revision_num,
     lock,
@@ -205,9 +253,10 @@ export async function hasReaderApproval(
   study: ApprovalStudy,
   pair: string,
   sql: SqlRunner,
-  allowSyntheticNames?: true
+  allowSyntheticNames?: true,
+  restrictedSandbox?: true
 ) {
-  const digest = sha(readerApproval(env, study, pair, allowSyntheticNames).body);
+  const digest = sha(readerApproval(env, study, pair, allowSyntheticNames, restrictedSandbox).body);
   const rows = await sql(
     `SELECT clicked_by FROM IDENTIFIER(:table)
       WHERE action_name = 'approve_reader_access' AND action_id = :digest
@@ -230,10 +279,13 @@ async function optional(read: ReadReaderFile, path: string) {
 export async function reviewReaders(
   env: ReaderEnv,
   study: ReaderStudy,
-  { read, enabled }: ReaderSource,
+  { read, enabled, metastore }: ReaderSource,
   now = Date.now()
 ): Promise<ReaderReview> {
-  const ref: Pick<ReaderReview, 'studyId' | 'revision' | 'preflight' | 'allowSyntheticNames'> = {
+  const ref: Pick<
+    ReaderReview,
+    'studyId' | 'revision' | 'preflight' | 'allowSyntheticNames' | 'restrictedSandbox' | 'broadMetastoreOwner'
+  > = {
     studyId: study.study_id,
     revision: study.revision_num,
   };
@@ -267,13 +319,14 @@ export async function reviewReaders(
           live.pair !== pinned ||
           live.lock !== lock ||
           live.revision !== study.revision_num ||
-          (live.allowSyntheticNames && !protectedPilot)
+          ((live.allowSyntheticNames || live.restrictedSandbox) && !protectedPilot)
         )
           return { ...ref, state: 'changed' };
         return {
           ...ref,
           state: live.state,
           ...(live.allowSyntheticNames && { allowSyntheticNames: true }),
+          ...(live.restrictedSandbox && { restrictedSandbox: true }),
           ...(live.visibility && { visibility: live.visibility }),
           issue: live.issue,
           seconds: live.seconds,
@@ -290,11 +343,12 @@ export async function reviewReaders(
             check.pair !== pinned ||
             check.lock !== lock ||
             check.revision !== study.revision_num ||
-            (check.allowSyntheticNames && !protectedPilot)
+            ((check.allowSyntheticNames || check.restrictedSandbox) && !protectedPilot)
           )
             return { ...ref, state: 'changed' };
           const { run, state, seconds, issue, side, visibility } = check;
           if (check.allowSyntheticNames) ref.allowSyntheticNames = true;
+          if (check.restrictedSandbox) ref.restrictedSandbox = true;
           ref.preflight = {
             run,
             state,
@@ -306,13 +360,29 @@ export async function reviewReaders(
         }
       }
     }
+    // Keep in-flight access and cleanup visible. A completed check remains
+    // evidence of its own run even when the next launch is now blocked.
+    const prior = ref.preflight;
+    if (
+      (!prior || ((prior.state === 'blocked' || prior.state === 'released') && prior.issue !== 'cleanup')) &&
+      (await metastore?.()) === 'metastore'
+    ) {
+      if (!grading) return { ...ref, state: 'blocked', issue: 'metastore' };
+      // Missing protected registrations can still choose the strict Sandbox.
+      // A broad owner can never turn an older profile into a restricted one.
+      ref.broadMetastoreOwner = true;
+    }
     const { profile, pair } = await readerProfile(env, study.study_id, read);
     if (!!profile.grading !== grading) return { ...ref, state: 'changed', issue: 'grader' };
     if (
-      (lock && profile.allow_synthetic_names && !protectedPilot) ||
-      (ref.preflight && ref.allowSyntheticNames !== profile.allow_synthetic_names)
+      (lock && (profile.allow_synthetic_names || profile.restricted_sandbox) && !protectedPilot) ||
+      (ref.preflight &&
+        (ref.allowSyntheticNames !== profile.allow_synthetic_names ||
+          ref.restrictedSandbox !== profile.restricted_sandbox))
     )
       return { studyId: ref.studyId, revision: ref.revision, state: 'changed', issue: 'approval' };
+    if (ref.broadMetastoreOwner && !profile.restricted_sandbox)
+      return { ...ref, protectedGrading: true, state: 'blocked', issue: 'metastore' };
     const suite = study.claims_matrix?.suite_name ?? 'envs/' + env.target + '/suites/' + study.study_id + '.yaml';
     const model =
       study.purpose_brief.execution.harness === 'codex'
@@ -322,7 +392,8 @@ export async function reviewReaders(
     const plan = readerPlan(study, pair, profile.model);
     if (studioArmPinError(plan, env.catalog) || !plan.attempts || plan.attempts > 5)
       return { ...ref, state: 'changed' };
-    if (!(await enabled(profile.model).catch(() => false))) return { ...ref, state: 'unavailable', issue: 'model' };
+    if ((await enabled(profile.model).catch(() => false)) !== true)
+      return { ...ref, state: 'unavailable', issue: 'model' };
     const describe = (s: z.infer<typeof side>): ReaderSide => ({
       label: s.label,
       catalog: dataCatalog(s.tables[0]),
@@ -334,6 +405,7 @@ export async function reviewReaders(
       pair,
       ...(profile.grading && { protectedGrading: true as const }),
       ...(profile.allow_synthetic_names && { allowSyntheticNames: true as const }),
+      ...(profile.restricted_sandbox && { restrictedSandbox: true as const }),
       plan,
       suite: profile.suite,
       readers: profile.readers.map(describe) as [ReaderSide, ReaderSide],
@@ -341,6 +413,7 @@ export async function reviewReaders(
       minutes: profile.minutes,
       expiresAt: profile.expires_at,
     };
+    if (!Number.isFinite(now)) return { ...ref, state: 'unavailable' };
     if (study.study_lock_digest) {
       const lock = study.study_lock_digest;
       if (
@@ -350,7 +423,7 @@ export async function reviewReaders(
         canonicalJsonStringify(study.arms_plan) !== canonicalJsonStringify(plan)
       )
         return { ...ref, state: 'changed' };
-      const record = readerApproval(env, study, pair, profile.allow_synthetic_names);
+      const record = readerApproval(env, study, pair, profile.allow_synthetic_names, profile.restricted_sandbox);
       const approved = await optional(read, record.path);
       if (approved && !approved.equals(record.body)) return { ...ref, state: 'changed' };
       if (profile.expires_at * 1000 <= now + profile.minutes * 60000) return { ...details, state: 'expired' };
@@ -395,6 +468,8 @@ export async function reviewReaders(
 export function matchingReaderPlan(review: ReaderReview, plan: StudyArmsPlan, suite?: string | null) {
   return (
     review.state === 'available' &&
+    !review.issue &&
+    !review.preflight &&
     review.suite === suite &&
     !!review.plan &&
     canonicalJsonStringify(review.plan) === canonicalJsonStringify(plan)

@@ -58,6 +58,39 @@ An earlier measurement-only approval stays in the audit trail. Review the expand
 
 If file screening stopped an older generated package because Studio mislabeled the public source checksum, choose **Update question files** or run `eval prepare STUDY_ID`. Studio checks the exact rejection and reproduces the original package before offering a copy. Only the checksum label changes. Review the copies and confirm `eval prove STUDY_ID` to verify them. Screening stays enabled. A different or uncertain failure requires review of the saved run.
 
+### Restricted Sandboxes for protected questions
+
+Use `/readers` or `eval access STUDY_ID --prepare-readers` for a new protected first readout.
+Review the two existing readers, their assigned objects and the separate reference in the private
+prompt. Studio requests a restricted Sandbox for each reader. Review this choice again when
+approving temporary access. A previous registration cannot acquire this scope automatically.
+To change it, copy the design with `eval reuse STUDY_ID --as NEW_ID` and register the new pair.
+
+The trial gets restricted SQL and AI Gateway access. Its separate verifier gets no workspace
+credential. Studio checks the scopes Databricks actually issued before running commands. The
+model-free check verifies SQL access to the assigned objects and denial of both reads and table
+definitions on the other side and the reference. It also checks column visibility, tests direct
+catalog API restrictions and checks MCP asset information using one registered table from each
+side and the reference. Each reader must be able to resolve its own control. A tool error alone
+cannot establish permission denial. These checks cover the registered objects and selected
+controls. They cannot establish that every search result or knowledge page is isolated.
+
+For Codex, Studio starts the command shell as the existing Sandbox user. The managed command
+proxy permits only the verified workspace hostname. It supports private resolution of that
+hostname and disables upstream proxies. Both setups receive the same policy. The runtime
+checks the signed-in SQL identity and assigned catalog with the pinned Codex sandbox command
+before invoking the model. A failed connection or missing verification keeps the comparison
+from reporting an incorrect business answer for an infrastructure failure. The check uses the
+existing trial Sandbox and a short SQL statement. The approval screen discloses the scope.
+
+If `account users` owns the metastore, every service principal inherits that membership.
+Creating another principal or removing an individual grant cannot remove it. Studio stops
+ordinary registrations in this environment. The restricted option for protected questions
+can proceed to verification. It leaves account ownership and the readers' permissions outside
+the Sandbox unchanged. Use dedicated readers and review their other uses and credentials.
+If verification fails, check the reported boundary before retrying. An administrator may
+need to narrow inherited access or provide another environment.
+
 ### Optional name visibility for synthetic studies
 
 By default, Studio stops if either reader can confirm a restricted name. For a protected first
@@ -66,7 +99,8 @@ to confirm whether an already-known catalog, schema or table name exists. Visibi
 equivalent on both sides. Neither reader may access the other side’s data, restricted definitions,
 other descriptive metadata or the answer key.
 
-Before registration, prepare the private request with the option below. Follow the
+This option requires narrow metastore ownership and cannot be combined with a restricted
+Sandbox request. Before registration, prepare the private request with the option below. Follow the
 [registration steps](#prepare-an-existing-pair-from-terminal-studio) using that request.
 
 ```bash
@@ -244,7 +278,8 @@ The assistant cannot submit an identity, a secret reference or a grant through c
 
 The controller adds only missing `USE CATALOG` on the kit catalog, `USE SCHEMA` on `cap_gateway` and
 temporary group membership for `CAN_USE` on the warehouse and `EXECUTE` on the selected model service. Driver credentials
-are short-lived and scoped to Sandbox operations, restricted SQL and read-only catalog access.
+are short-lived. They allow Sandbox operations, restricted SQL and either AI Gateway for
+restricted Sandboxes or read-only catalog access for other registrations.
 Only the runner receives temporary secret access. The controller checks membership in the account and
 workspace, then the SQL engine independently confirms the group under each reader. A filtered list
 of grants on an individual identity can omit group privileges. SQL can also take several minutes to

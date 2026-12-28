@@ -15,7 +15,7 @@ import test_reader_registration as registration
 from test_gate import Col, Frame
 
 world = registration.world
-GRADING = {"table_id": "c77c6e7c-16ef-4e79-b45b-518eb50f90af"}
+GRADING = registration.GRADING
 
 LEFT = "00000000-0000-4000-8000-000000000001"
 RIGHT = "00000000-0000-4000-8000-000000000002"
@@ -437,65 +437,56 @@ def test_reader_client_failure_reports_only_the_affected_side(monkeypatch, probl
     assert exc.value.__context__ is None and private not in str(exc.value)
 
 
-@pytest.fixture
-def registration_case(world):
-    from test_protected_receipts import mark
-
-    world.profile.update(grading=GRADING, allow_synthetic_names=True)
-    world.study["claims_matrix_json"] = registration.encode(mark({
-        "suite_name": world.profile["suite"], "rows": [{"task_slug": f"case-{i}"} for i in range(7)],
-    })).decode()
-    # Only the managed reference's metadata and owner are available to registration.
-    owner = registration.OWNER
-    table = NS(full_name=world.profile["protected"][0], table_id=GRADING["table_id"], owner=owner,
-               table_type=NS(value="MANAGED"), data_source_format=NS(value="DELTA"),
-               columns=[NS(name=k, type_text=v) for k, v in
-                        (("question_id", "string"), ("answer", "string"), ("unit", "string"), ("prec", "int"))])
-    world.tables = NS(get=lambda full_name: {table.full_name: table}[full_name])
-    world.catalogs = world.schemas = NS(get=lambda name: NS(owner=owner))
-    world.approve()
-    return world
-
-
-def test_registration_binds_synthetic_profile_before_separate_v3_consent(registration_case):
-    w = registration_case
+@pytest.mark.parametrize("restricted", [False, True], ids=["v3", "v4"])
+def test_registration_binds_profile_before_separate_consent(world, restricted):
+    w = world
+    option = "restricted_sandbox" if restricted else "allow_synthetic_names"
+    marker = "restrictedSandbox" if restricted else "allowSyntheticNames"
+    other = "allowSyntheticNames" if restricted else "restrictedSandbox"
+    version = 4 if restricted else 3
+    registration.protected_profile(w, **{option: True})
     w.register()
     raw = registration.encode(w.profile)
     assert w.blobs[registration.PROFILE] == raw
     assert w.writes == [registration.PROFILE.rsplit("/", 1)[0], registration.PROFILE]
     req = p.Request("kit", "prod", "37", "example", 6, "a" * 64, registration.sha(raw))
     assert req.profile(w) == w.profile
-    assert req.synthetic_approval == (
-        f"/Volumes/kit/cap_evals/study_config/reader-approval-v3-{req.lock}-{req.pair}.json")
+    approval = req.restricted_approval if restricted else req.synthetic_approval
+    assert approval == f"/Volumes/kit/cap_evals/study_config/reader-approval-v{version}-{req.lock}-{req.pair}.json"
     owner = registration.OWNER
-    expected = {"version": 3, "study_id": "example", "revision": 6, "lock": req.lock, "pair": req.pair,
-                "owner": registration.sha(owner.encode()), "verifyBeforeLaunch": True, "allowSyntheticNames": True}
-    assert req.consent(owner, protected=True, synthetic=True) == expected
-    # Neither the registration nor an old decision for this pair authorizes names.
+    expected = {"version": version, "study_id": "example", "revision": 6, "lock": req.lock, "pair": req.pair,
+                "owner": registration.sha(owner.encode()), "verifyBeforeLaunch": True, marker: True}
+    assert req.consent(owner, protected=True, synthetic=not restricted, restricted=restricted) == expected
+    # Neither registration nor an approval for another policy can authorize this mode.
     w.files = Files(w.blobs)
+    w.files[req.approval] = p.encode(req.consent(owner))
     w.files[req.protected_approval] = p.encode(req.consent(owner, protected=True))
+    w.files[req.synthetic_approval if restricted else req.restricted_approval] = p.encode(
+        req.consent(owner, protected=True, synthetic=restricted, restricted=not restricted))
     with pytest.raises(p.ReaderError):
         req.require_consent(w, owner, w.profile)
-    for bad in ({"version": 2}, {"allowSyntheticNames": 1}, {"verifyBeforeLaunch": False},
+    for bad in ({"version": 2}, {"version": 3 if restricted else 4}, {marker: 1}, {other: True}, {"verifyBeforeLaunch": False},
                 {"lock": "f"*64}, {"pair": "e"*64}, {"revision": 5}, {"owner": "b"*64}, {"extra": True}):
-        w.files[req.synthetic_approval] = registration.encode(expected | bad)
+        w.files[approval] = registration.encode(expected | bad)
         with pytest.raises(p.ReaderError):
             req.require_consent(w, owner, w.profile)
-    w.files[req.synthetic_approval] = registration.encode(expected)
+    w.files[approval] = registration.encode(expected)
     req.require_consent(w, owner, w.profile)
-    w.files[registration.PROFILE] = registration.encode({k: v for k, v in w.profile.items() if k != "allow_synthetic_names"})
+    w.files[registration.PROFILE] = registration.encode({k: v for k, v in w.profile.items() if k != option})
     with pytest.raises(p.ReaderError):
         req.profile(w)
 
 
-@pytest.mark.parametrize("change", ["unsigned", "temporary", "unprotected", "ordinary", "wrong-table", "false", "number"])
-def test_registration_cannot_widen_synthetic_scope(registration_case, change):
-    w = registration_case
+@pytest.mark.parametrize("option", ["allow_synthetic_names", "restricted_sandbox"])
+@pytest.mark.parametrize("change", ["unsigned", "temporary", "unprotected", "ordinary", "wrong-table", "false", "number", "mixed"])
+def test_registration_cannot_widen_scope(world, option, change):
+    w = world
+    registration.protected_profile(w, **{option: True})
     if change == "unsigned":
         # The prior decision signs the strict profile, not these otherwise valid bytes.
-        w.profile.pop("allow_synthetic_names")
+        w.profile.pop(option)
         w.approve()
-        w.profile["allow_synthetic_names"] = True
+        w.profile[option] = True
         w.pending = registration.encode(w.packet)
     elif change == "temporary":
         reader = w.profile["readers"][0]
@@ -507,15 +498,18 @@ def test_registration_cannot_widen_synthetic_scope(registration_case, change):
         w.study["claims_matrix_json"] = registration.encode({"suite_name": w.profile["suite"], "rows": []}).decode()
     elif change == "wrong-table":
         w.profile["grading"] = {"table_id": LEFT}
+    elif change == "mixed":
+        w.profile.update(restricted_sandbox=True, allow_synthetic_names=True)
     else:
-        w.profile["allow_synthetic_names"] = False if change == "false" else 1
+        w.profile[option] = False if change == "false" else 1
     if change != "unsigned":
         w.approve()
     registration.refused(w)
 
 
 @pytest.mark.parametrize("preflight", [True, False])
-def test_both_dispatches_require_exact_v3_audit_and_one_marker(monkeypatch, preflight):
+@pytest.mark.parametrize(("mode", "field"), [("synthetic", "synthetic_names"), ("restricted", "restricted_sandbox")])
+def test_both_dispatches_require_exact_audit_and_one_marker(monkeypatch, preflight, mode, field):
     # Apply actual Spark predicates and verify the Delta authors, including ordering.
     monkeypatch.setitem(sys.modules, "pyspark.sql", NS(functions=NS(col=Col)))
     s = setup()
@@ -533,8 +527,9 @@ def test_both_dispatches_require_exact_v3_audit_and_one_marker(monkeypatch, pref
     history = [dict(version=n, userName=OWNER, userId="57", operation="WRITE", operationParameters={"mode": "Append"})
                for n in (5, 8, 9)]
 
-    def verify(marker, *, synthetic=True, signed=True, start_marker=None):
-        digest = p.sha(p.encode(req.consent(OWNER, protected=True, synthetic=signed)))
+    def verify(marker, *, requested=mode, signed=mode, start_marker=None):
+        consent = req.consent(OWNER, protected=True, **({signed: True} if signed else {}))
+        digest = p.sha(p.encode(consent))
         launch = dict(action_name=action, action_id="decision", clicked_by=OWNER,
                       target_resource=f"{job}:41", params_sha256="a" * 64)
         rows = [
@@ -545,32 +540,41 @@ def test_both_dispatches_require_exact_v3_audit_and_one_marker(monkeypatch, pref
         ]
         spark = NS(table=lambda name: {"kit.cap_obs.app_actions_v1": Frame(rows)}[name],
                    sql=lambda sql: {"DESCRIBE HISTORY `kit`.cap_obs.app_actions_v1": Frame(history)}[sql])
-        controller._confirm_dispatch(w, spark, req, 41, job, OWNER, s.params, protected=True, synthetic=synthetic)
+        controller._confirm_dispatch(w, spark, req, 41, job, OWNER, s.params, protected=True,
+                                     **({requested: True} if requested else {}))
 
-    marker = " synthetic_names=true"
+    marker = f" {field}=true"
+    other = " synthetic_names=true" if mode == "restricted" else " restricted_sandbox=true"
     verify(marker)
-    verify("", synthetic=False, signed=False)
-    for bad in ("", " synthetic_names=false", " synthetic_names=1", marker * 2, marker + " synthetic_names=false"):
+    verify("", requested=None, signed=None)
+    for bad in ("", f" {field}=false", f" {field}=1", marker * 2, marker + f" {field}=false", other, marker + other):
         with pytest.raises(p.ReaderError):
             verify(bad)
     with pytest.raises(p.ReaderError):
         verify(marker, start_marker="")
     with pytest.raises(p.ReaderError):
-        verify(marker, synthetic=False, signed=False)
+        verify(marker, requested=None, signed=None)
     with pytest.raises(ValueError):  # No matching consent row.
-        verify(marker, signed=False)
+        verify(marker, signed=None)
+    with pytest.raises(ValueError):
+        verify(marker, signed="synthetic" if mode == "restricted" else "restricted")
     history[0]["userName"] = "another@example.invalid"
     with pytest.raises(p.ReaderError):
         verify(marker)
 
 
-@pytest.fixture
-def synthetic_lease(pair, monkeypatch):
+@pytest.fixture(params=["synthetic", "restricted"], ids=["v3", "v4"])
+def protected_lease(pair, monkeypatch, request):
     s = pair
-    s.profile.update(grading=GRADING, allow_synthetic_names=True)
+    s.restricted = request.param == "restricted"
+    s.flags = {request.param: True}
+    s.marker = "restrictedSandbox" if s.restricted else "allowSyntheticNames"
+    s.profile.update(grading=GRADING)
+    s.profile["restricted_sandbox" if s.restricted else "allow_synthetic_names"] = True
     s.req = replace(s.req, pair=p.sha(p.encode(s.profile)), preflight=True)
     s.w.files[s.req.root + "/profiles/example.json"] = p.encode(s.profile)
-    s.w.files[s.req.synthetic_approval] = p.encode(s.req.consent(OWNER, protected=True, synthetic=True))
+    s.approval = s.req.restricted_approval if s.restricted else s.req.synthetic_approval
+    s.w.files[s.approval] = p.encode(s.req.consent(OWNER, protected=True, **s.flags))
 
     def authorize(w, args, run):
         req = replace(s.req, run=run)
@@ -591,8 +595,8 @@ def synthetic_lease(pair, monkeypatch):
     {"version": 1, "seconds": False, "visibility": "hidden"},
     {"version": 1, "seconds": 14401, "visibility": "names_only"},
 ], ids=["missing", "missing-visibility", "invalid-visibility", "extra-field", "boolean-version", "boolean-seconds", "over-limit"])
-def test_unverified_running_marker_releases_rights_but_cannot_certify_synthetic_check(synthetic_lease, marker):
-    s = synthetic_lease
+def test_unverified_running_marker_releases_rights_but_cannot_certify_check(protected_lease, marker):
+    s = protected_lease
     s.controller.start(s.req.run, set())
     if marker:
         s.w.files[f"{s.controller.queue}/running-{s.req.run}.json"] = p.encode(marker)
@@ -601,38 +605,40 @@ def test_unverified_running_marker_releases_rights_but_cannot_certify_synthetic_
     assert s.audit == ["open", "grade", "ungrade", "release"]
     assert s.req.activation not in s.w.files
     status = p.decode(s.w.files[s.req.status])
-    assert status["state"] == "blocked" and status["allowSyntheticNames"] is True
+    assert status["state"] == "blocked" and status[s.marker] is True
+    assert status["issue"] == ("sandbox_scope" if s.restricted else "handoff")
     assert "visibility" not in status
     with pytest.raises(p.ReaderError):
-        s.req.checked(s.w, int(s.req.run), synthetic=True)
+        s.req.checked(s.w, int(s.req.run), **s.flags)
 
 
-@pytest.mark.parametrize("issue,side", [("metadata", "current"), ("definition", "modeled-data")])
-def test_cleanup_retry_preserves_original_synthetic_failure_without_reopening(synthetic_lease, issue, side):
-    s = synthetic_lease
+@pytest.mark.parametrize("issue,side", [("metadata", "current"), ("definition", "modeled-data"), ("sandbox_scope", "current")])
+def test_cleanup_retry_preserves_original_failure_without_reopening(protected_lease, issue, side):
+    s = protected_lease
     s.controller.start(s.req.run, set())
     s.req.notice(s.w, issue, side=side)
     s.undo_blocked = True
     with pytest.raises(p.ReaderError, match="cleanup"):
         s.controller.process()
-    assert p.decode(s.w.files[s.req.status]) == s.req.status_record("attention", issue="cleanup", synthetic=True)
+    assert p.decode(s.w.files[s.req.status]) == s.req.status_record("attention", issue="cleanup", **s.flags)
     pending = f"{s.req.root}/pending/{s.req.run}.json"
     assert pending in s.w.files
     with pytest.raises(p.ReaderError, match="cleanup"):
         s.controller.start("18", set())
-    del s.w.files[s.req.synthetic_approval]
+    del s.w.files[s.approval]
+    del s.w.files[s.req.root + "/profiles/example.json"]
     s.undo_blocked = False
     s.controller.process()
     assert s.req.activation not in s.w.files and pending not in s.w.files
-    assert p.decode(s.w.files[s.req.status]) == dict(s.req.status_record("blocked", issue=issue, synthetic=True), side=side)
+    assert p.decode(s.w.files[s.req.status]) == dict(s.req.status_record("blocked", issue=issue, **s.flags), side=side)
     assert s.audit == ["open", "grade", "ungrade", "release", "ungrade", "release"]
 
 
 @pytest.mark.parametrize("active,timeout,issue", [({LEFT}, False, "reader"), ({EVAL}, False, "grader"), (set(), True, "timeout")])
-def test_busy_or_late_synthetic_check_never_issues_access(synthetic_lease, active, timeout, issue):
-    s = synthetic_lease
+def test_busy_or_late_check_never_issues_access(protected_lease, active, timeout, issue):
+    s = protected_lease
     s.controller.start(s.req.run, active, timed_out=timeout)
-    assert p.decode(s.w.files[s.req.status]) == s.req.status_record("blocked", issue=issue, synthetic=True)
+    assert p.decode(s.w.files[s.req.status]) == s.req.status_record("blocked", issue=issue, **s.flags)
     assert not s.audit and s.req.activation not in s.w.files
     s.controller.start(s.req.run, set())
     assert not s.audit
@@ -642,9 +648,9 @@ def test_busy_or_late_synthetic_check_never_issues_access(synthetic_lease, activ
     retry.notice(s.w, "running", seconds=2, visibility="hidden")
     retry.notice(s.w, "close")
     s.controller.process()
-    assert retry.checked(s.w, 18, synthetic=True) == "hidden"
+    assert retry.checked(s.w, 18, **s.flags) == "hidden"
     with pytest.raises(p.ReaderError, match="cleanup"):
-        retry.checked(s.w, 17, synthetic=True)
+        retry.checked(s.w, 17, **s.flags)
 
 
 @pytest.mark.parametrize("visibility", ["hidden", "names_only"])
@@ -696,9 +702,9 @@ def test_synthetic_release_is_an_exact_run_specific_receipt(pair, visibility):
     {"state": "attention", "issue": "cleanup"}, {"state": "cleaning"}, {"state": "checking"},
     {"allowSyntheticNames": False}, {"pair": "f"*64}, {"lock": "f"*64}, {"revision": 3},
 ])
-def test_synthetic_retry_requires_matching_policy_and_closed_prior_lease(synthetic_lease, change):
-    s = synthetic_lease
-    old = s.req.status_record("blocked", issue="metadata", synthetic=True) | change
+def test_retry_requires_matching_policy_and_closed_prior_lease(protected_lease, change):
+    s = protected_lease
+    old = s.req.status_record("blocked", issue="metadata", **s.flags) | change
     s.w.files[s.req.status] = p.encode(old)
     with pytest.raises(p.ReaderError, match="cleanup"):
         s.controller.start("18", set())
@@ -707,16 +713,17 @@ def test_synthetic_retry_requires_matching_policy_and_closed_prior_lease(synthet
 
 
 @pytest.mark.parametrize("defect", ["cleanup-issue", "missing-visibility", "pending", "activation"])
-def test_synthetic_retry_cannot_replace_inconsistent_cleanup_evidence(synthetic_lease, defect):
-    s = synthetic_lease
+def test_retry_cannot_replace_inconsistent_cleanup_evidence(protected_lease, defect):
+    s = protected_lease
+    visibility = "hidden" if s.restricted else "names_only"
     s.controller.start(s.req.run, set())
     ticket = s.w.files[s.req.activation]
-    s.req.notice(s.w, "running", seconds=1, visibility="names_only")
+    s.req.notice(s.w, "running", seconds=1, visibility=visibility)
     s.req.notice(s.w, "close")
     s.controller.process()
-    assert s.req.checked(s.w, int(s.req.run), synthetic=True) == "names_only"
+    assert s.req.checked(s.w, int(s.req.run), **s.flags) == visibility
     if defect == "cleanup-issue":
-        s.w.files[s.req.status] = p.encode(s.req.status_record("blocked", issue="cleanup", synthetic=True))
+        s.w.files[s.req.status] = p.encode(s.req.status_record("blocked", issue="cleanup", **s.flags))
     elif defect == "missing-visibility":
         record = p.decode(s.w.files[s.req.status])
         del record["visibility"]

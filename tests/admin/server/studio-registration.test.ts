@@ -219,7 +219,10 @@ function fixture(policy: Parameters<typeof installation>[1] = 'enabled') {
     return Promise.resolve();
   });
   const authenticate = vi.fn<(headers: Headers) => void>();
-  const sp = vi.fn<install.ApiCall>().mockRejectedValue(upstream);
+  const sp = vi.fn<install.ApiCall>(() => {
+    if (context.getStore()) effects.push('service call inside OBO');
+    return Promise.reject(upstream);
+  });
   let handler!: (req: Request, res: Response) => Promise<void>;
   const app: Partial<Application> = { get: vi.fn() };
   Object.defineProperty(app, 'post', {
@@ -259,7 +262,8 @@ function fixture(policy: Parameters<typeof installation>[1] = 'enabled') {
     await handler(req as Request, res as Response);
     expect(setHeader).toHaveBeenCalledWith('Cache-Control', 'private, no-store');
     expect(effects).not.toContain('outside OBO');
-    expect(sp).not.toHaveBeenCalled();
+    expect(effects).not.toContain('service call inside OBO');
+    for (const call of sp.mock.calls) expect(call).toEqual(['GET', '/api/2.1/unity-catalog/metastore_summary']);
     expect(api.mock.calls.every(([method, url]) => method === 'GET' && url === '/api/2.0/workspace/export')).toBe(true);
     const result = response.mock.calls[0][0];
     expect(JSON.stringify(result)).not.toMatch(
@@ -269,6 +273,7 @@ function fixture(policy: Parameters<typeof installation>[1] = 'enabled') {
   }
   return {
     row,
+    sp,
     state,
     post,
     read,
@@ -448,6 +453,23 @@ describe('existing reader registration', () => {
     expect(f.effects).toEqual([]);
   });
 
+  it('blocks registration before profile or operator activity and checks only after authorization', async () => {
+    const f = fixture();
+    const owner = f.row.owner_user;
+    f.row.owner_user = 'different';
+    expect((await f.post()).status).toBe(403);
+    expect(f.sp).not.toHaveBeenCalled();
+    f.row.owner_user = owner;
+    f.sp.mockResolvedValue({ owner: ' ACCOUNT USERS ', name: 'private' });
+    const blocked = await f.post();
+    expect(blocked.status).toBe(409);
+    expect(blocked.body).toHaveProperty('error', expect.stringMatching(/restricted execution path/));
+    expect(f.sp).toHaveBeenCalledTimes(1);
+    expect(f.read).not.toHaveBeenCalled();
+    expect(f.api).not.toHaveBeenCalled();
+    expect(f.effects).toEqual([]);
+  });
+
   it('binds the exact operator, run and reviewed bytes to one metadata-only append followed by a create-only upload', async () => {
     const f = fixture();
     const { profileDigest } = request();
@@ -521,6 +543,46 @@ describe('existing reader registration', () => {
       )
     );
   });
+
+  it.each(['account users', 'narrow group'])(
+    'binds a restricted registration to the exact protected profile under %s',
+    async (owner) => {
+      const f = fixture();
+      f.sp.mockResolvedValue({ owner });
+      const grading = { table_id: '12345678-1234-4321-8765-000000000003' };
+      const payload = request({ grading, restricted_sandbox: true });
+      expect((await f.post(payload)).status).toBe(409);
+      expect((await f.post(request({ grading }))).status).toBe(409);
+      const { rows } = protectedMatrix(profile.suite, 'orders');
+      f.row.claims_matrix_json = JSON.stringify({ suite_name: profile.suite, rows, measurement_mode: 'pilot' });
+      expect((await f.post(payload)).status).toBe(409);
+      f.row.claims_matrix_json = JSON.stringify({ suite_name: profile.suite, rows });
+      expect((await f.post(request())).status).toBe(409);
+      for (const invalid of [
+        request({ restricted_sandbox: true }),
+        request({ grading: { table_id: '00000000-0000-0000-0000-000000000000' }, restricted_sandbox: true }),
+        request({ grading, restrictedSandbox: true }),
+        request({ grading, restricted_sandbox: false }),
+        request({ grading, restricted_sandbox: 1 }),
+        request({ grading, restricted_sandbox: 'true' }),
+        request({ grading, restricted_sandbox: true, allow_synthetic_names: true }),
+        { ...payload, profileDigest: request({ grading }).profileDigest },
+      ])
+        expect((await f.post(invalid)).status).toBe(400);
+      if (owner === 'account users') {
+        for (const legacy of [request({ grading }), request({ grading, allow_synthetic_names: true })]) {
+          const result = await f.post(legacy);
+          expect(result.status).toBe(409);
+          expect(result.body).toHaveProperty('error', expect.stringMatching(/metastore/i));
+        }
+      }
+      expect(f.effects).toEqual([]);
+      expect((await f.post(payload)).status).toBe(200);
+      expect(f.files.get(path)).toEqual(
+        Buffer.from(canonicalJsonStringify({ version: 1, run, revision, owner: sha(user), profile: payload.profile }))
+      );
+    }
+  );
 
   it('accepts the matching Claude model on an unsealed locked card', async () => {
     const f = fixture();

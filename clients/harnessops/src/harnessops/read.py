@@ -7,10 +7,14 @@ import time
 from .design import (
     _readers,
     can_retry_reader_check,
+    expired_reader_message,
     matched_reader_evidence,
+    metastore_blocked,
+    paired_study,
     protected_study,
     reader_check_released,
     reader_message,
+    reader_setup_message,
     reader_status,
 )
 from .errors import CliError, safe_text
@@ -620,19 +624,20 @@ def status(args, client: Client, *, verified: set | None = None) -> dict:
         "launches": launches,
         "results": publication,
     }
-    if sealed and can_edit and protected_study(raw):
+    if can_edit and (paired_study(raw) or sealed and protected_study(raw)):
         # A denied or stale access review must not hide an earlier readout or
         # let a successful grader report alone authorize a paid first readout.
         snapshot["readers"] = {"state": "unavailable"}
         if isinstance(owner, str) and owner.lower() == client.user:
             try:
                 access = reader_status(_readers(client, raw), raw)
-                snapshot["readers"] = matched_reader_evidence(access, launches)
+                snapshot["readers"] = matched_reader_evidence(access, launches) if sealed else access
             except CliError:
                 pass
     snapshot["waitingFor"], snapshot["nextAction"] = _next(snapshot)
     if (
         experience and study["status"] == "card_locked" and operations
+        and not metastore_blocked(snapshot.get("readers", {}))
         and not snapshot["waitingFor"]
         and (experience.get("questionUpdates") or (
             operations[0]["status"] == "ready" and operations[0]["command"] == "prepare"
@@ -673,8 +678,27 @@ def _reader_next(snapshot, launches):
         return None, "Cleanup is unverified. Ask an administrator to check temporary access before any further launch."
     if state == "cleaning" or check.get("state") == "cleaning":
         return "cleanup", f"Wait for confirmed cleanup with eval watch {sid}. Keep measurement on hold."
+    if state in {"preparing", "checking", "running"}:
+        return "activity", f"Follow the active reader comparison with eval watch {sid}."
+    if (state == "unavailable" and access.get("issue") == "model"
+            and (snapshot.get("results") or {}).get("state") not in ("ready", "withheld")):
+        return None, reader_setup_message(sid)
+    if metastore_blocked(access):
+        # A current discovery cannot invalidate a published readout or
+        # replace the progress of work already in flight.
+        if ((snapshot.get("results") or {}).get("state") in ("ready", "withheld")
+                or any(r["status"] in ("pending", "running") for r in launches + (snapshot["operations"] or []))):
+            return None
+        return None, reader_message(access)
     if state == "blocked":
         return None, f"Reader setup blocked the measurement. Review eval access {sid} with an admin before a new study."
+    if not snapshot.get("results") and state == "missing" and not snapshot["operations"] and not snapshot["pendingRuns"]:
+        if access.get("protectedGrading"):
+            setup = "" if access.get("modelPolicy") == "enabled" else " " + reader_setup_message(sid)
+            return None, f"Review the private request with eval access {sid} --prepare-readers." + setup
+        return None, "No pair is registered. Use /readers in terminal Studio for a private request."
+    if not snapshot.get("results") or snapshot.get("measurementMode") != "pilot":
+        return None  # Ordinary comparisons keep their existing design and consistency steps.
     if any(row["kind"] == "measurement" for row in launches) or snapshot["results"]["state"] != "pending":
         return None
     if snapshot["launches"] is None or any(row["status"] in {"pending", "running", "partial", "unknown"} for row in launches):
@@ -683,6 +707,8 @@ def _reader_next(snapshot, launches):
     if (known and known["status"] == "failed" and known.get("runId") == check.get("run")
             and check.get("state") in {"preparing", "checking", "running"}):
         return "cleanup", f"The check stopped. Wait for temporary access cleanup with eval watch {sid}."
+    if state == "expired" and access.get("restrictedSandbox"):
+        return None, expired_reader_message(sid)
     if (known and known["status"] in {"failed", "succeeded"}
             and (not check or (check.get("run") != known.get("runId") and check.get("state") in {"released", "blocked"}))
             and state in {"available", "approved"} and not access.get("issue")):
@@ -928,7 +954,7 @@ def render_status(result: dict) -> str:
         lines.extend(_render_launch(row))
     if readers := result.get("readers"):
         lines.append(f"Reader access · {readers['state']}")
-        if message := reader_message(readers):
+        if (message := reader_message(readers)) and message != result["nextAction"]:
             lines.append(message)
     if result["results"]:
         lines.append(

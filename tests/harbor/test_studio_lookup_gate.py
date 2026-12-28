@@ -77,6 +77,13 @@ def test_codex_first_round_uses_the_paired_native_reply_and_preserves_the_score(
     before = (trial / "result.json").read_bytes()
     assert native_study.observed_lookup(tmp_path, candidate, "codex", {"work": "aa"}) is expected
     assert not native_study.observed_lookup(tmp_path, candidate, "codex", {"other": "aa"})
+    receipt = trial / "runtime-evidence.json"
+    proof = json.loads(receipt.read_text())
+    with pytest.raises(ValueError, match="evidence"):
+        native_study.observed_lookup(tmp_path, candidate, "codex", {"work": "aa"}, verify_codex_sql=True)
+    receipt.write_text(json.dumps({**proof, "codex_sql_verified": True}))
+    assert native_study.observed_lookup(tmp_path, candidate, "codex", {"work": "aa"}, verify_codex_sql=True) is expected
+    receipt.write_text(json.dumps(proof))
     source.unlink()
     assert not native_study.observed_lookup(tmp_path, candidate, "codex", {"work": "aa"})
     assert (trial / "result.json").read_bytes() == before

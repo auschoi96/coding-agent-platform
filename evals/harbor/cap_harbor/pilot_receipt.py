@@ -234,11 +234,6 @@ def _record(pilot, a, report):
     _require(all(saved[k] == v for k, v in summary.items()) and not summary["errors"] and not summary["fp"]
              and ka.calibration_precheck(saved)["state"] == "eligible")
     _require(_installed(a, saved, questions=pilot.questions) == pilot.checksums)
-    if pilot.questions:
-        from cap_harbor import reader_runtime
-
-        req, profile = reader_runtime.preflight_binding(pilot, a)
-        req.checked(pilot.workspace, run_id, synthetic=profile.get("allow_synthetic_names", False))
     receipt = receipts.build_calibration_receipt(
         calibration_id=f"pilot-{run_id}", study_id=binding["study_id"], study_lock_digest=binding["study_lock_digest"],
         value_card_digest=binding["value_card_digest"], suite_digest=digest, digest_status="match",
@@ -249,6 +244,14 @@ def _record(pilot, a, report):
              and receipt["known_answer_nop_pass"] == 0 and 0 <= receipt["known_answer_fp_upper_bound"] <= 0.25)
     _study(pilot.spark, a, pilot.catalog, binding, pilot.checksums)
     _require(verify(run_id)[0])
+    if pilot.questions:
+        from cap_harbor import reader_runtime
+
+        # The controls can take time. Recheck the exact approval and withdrawal
+        # at publication, including the absence of the run's activation.
+        req, profile = reader_runtime.preflight_binding(pilot, a)
+        req.checked(pilot.workspace, run_id, **policy.reader_flags(profile))
+        _require(policy.read(pilot.workspace, req.activation, optional=True) is None)
     _require(receipts.append_calibration_receipt(pilot.spark, F, pilot.catalog + ".cap_evals.study_calibration_v1", receipt))
 
 

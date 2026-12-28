@@ -153,6 +153,36 @@ def test_missing_reader_guidance_on_resume_does_not_open_a_form(pair, capsys):
     assert not pair.planner.called and not pair.client.post.called and not pair.client.stream.called
 
 
+@pytest.mark.parametrize("action", ["prepare_readers", "register_readers", "connect_group", "approve", None])
+def test_metastore_block_precedes_reader_wizard_and_all_access_actions(pair, action):
+    pair.access.update(state="blocked", issue="metastore", detail="private-error")
+    pair.args.prepare_readers = action == "prepare_readers"
+    if action:
+        setattr(pair.args, action, True)
+        with pytest.raises(CliError) as exc:
+            design.access(pair.args, pair.client)
+        assert str(exc.value) == design.METASTORE_BLOCK
+    else:
+        assert design.access(pair.args, pair.client) == {
+            "state": "blocked", "issue": "metastore", "studyId": "portfolio", "revision": 1,
+            "diagnosis": design.METASTORE_BLOCK,
+        }
+    assert pair.client.get.call_count == 2
+    assert not pair.planner.called and not request.review.called and not pair.client.post.called
+
+
+@pytest.mark.parametrize("local", [True, False])
+def test_studio_explains_metastore_isolation_without_a_model_turn(pair, local, capsys):
+    if local:
+        pair.planner.side_effect = CliError(design.METASTORE_BLOCK)
+    else:
+        pair.access.update(state="blocked", issue="metastore")
+    _Interview(pair.args, pair.client, [], study=pair.study).command("/readers")
+    assert capsys.readouterr().err.endswith(design.METASTORE_BLOCK + "\n")
+    assert pair.planner.call_count == int(local)
+    assert not pair.client.stream.called and not pair.client.post.called
+
+
 @pytest.mark.parametrize("change", ["grants", "revision", "registration"])
 def test_recheck_after_review_detects_drift(pair, change):
     def moved(*_args):
@@ -252,13 +282,37 @@ def test_synthetic_preview_never_saves_or_requests_reader_names(pair):
     assert not pair.planner.called and not request.review.called and not list(pair.home.iterdir())
 
 
-def test_protected_questions_alone_keep_strict_profile_and_save_choice(pair):
+@pytest.mark.parametrize("broad", [False, True])
+def test_protected_questions_default_to_restricted_sandbox_without_an_extra_choice(pair, broad):
     synthetic_pair(pair)
+    if broad:
+        pair.access["broadMetastoreOwner"] = True
+    pair.profile["restricted_sandbox"] = True
     saved = design.access(pair.args, pair.client)
     assert Path(saved["localRequest"]).read_bytes() == request._canonical(pair.profile)
     assert "allowSyntheticNames" not in saved and "allow_synthetic_names" not in pair.profile
-    assert "visibilityScope" not in request.review.call_args.args[2]
+    assert saved["restrictedSandbox"] is True and "broadMetastoreOwner" not in pair.profile
+    assert "model opt-in" in saved["next"] and "setup --study portfolio" in saved["next"]
+    assert all(call.kwargs == {"restricted_sandbox": True} for call in pair.planner.call_args_list)
+    assert request.review.call_args.args[2]["visibilityScope"] == design.RESTRICTED_SANDBOX_NOTICE
     assert not request.review.call_args.args[4]
+
+
+def test_legacy_synthetic_choice_rejected_on_broad_ownership_before_inventory(pair):
+    synthetic_pair(pair)
+    pair.args.allow_synthetic_names = True
+    pair.access["broadMetastoreOwner"] = True
+    with pytest.raises(CliError, match="without --allow-synthetic-names"):
+        design.access(pair.args, pair.client)
+    assert not pair.planner.called and not pair.client.post.called
+
+
+def test_restricted_preview_discloses_scope_without_collecting_names(pair):
+    synthetic_pair(pair)
+    pair.args.preview = True
+    result = design.access(pair.args, pair.client)
+    assert result["visibilityScope"] == design.RESTRICTED_SANDBOX_NOTICE
+    assert not pair.planner.called and not pair.client.post.called and not list(pair.home.iterdir())
 
 
 @pytest.fixture
@@ -357,6 +411,63 @@ def test_synthetic_request_allows_only_literal_true(enrollment, flag):
     with pytest.raises(CliError):
         design.access(enrollment.args, enrollment.client)
     assert not enrollment.fire.called and not enrollment.client.post.called
+
+
+@pytest.mark.parametrize("patch", [
+    {"restricted_sandbox": value} for value in [False, None, 1, "true", []]
+] + [{"restrictedSandbox": True}, {"restricted-sandbox": True},
+     {"restricted_sandbox": True, "allow_synthetic_names": True}, {"broadMetastoreOwner": True}])
+def test_restricted_profile_rejects_aliases_conflicts_and_nonliteral_flags(enrollment, patch):
+    p = enrollment
+    synthetic_pair(p)
+    p.file.write_bytes(request._canonical({**p.profile, **patch}))
+    with pytest.raises(CliError):
+        design.access(p.args, p.client)
+    assert not p.planner.called and not p.fire.called and not p.client.post.called
+
+
+@pytest.mark.parametrize("mode", ["restricted", "legacy", "legacy-broad", "mismatch", "temporary", "tamper"])
+def test_private_registration_uses_file_policy_and_verifies_digest_and_receipt(enrollment, monkeypatch, capsys, mode):
+    p = enrollment
+    synthetic_pair(p)
+    restricted = not mode.startswith("legacy")
+    if restricted:
+        p.profile["restricted_sandbox"] = True
+    if mode != "legacy":
+        p.access["broadMetastoreOwner"] = True
+    if mode == "temporary":
+        p.profile["readers"][1]["temporary_group_id"] = "900"
+    raw = request._canonical(p.profile)
+    digest = hashlib.sha256(raw).hexdigest()
+    p.file.write_bytes(raw)
+    original = p.client.post.side_effect
+
+    def post(path, body):
+        result = original(path, body)
+        if restricted and mode != "mismatch":
+            p.access.update(restrictedSandbox=True, readers=[{"mode": "existing"}] * 2,
+                            expiresAt=p.profile["expires_at"], minutes=p.profile["minutes"],
+                            plan={"arms": [{"reader_pair": digest}]})
+        return result
+
+    def answer():
+        if mode == "tamper":
+            p.file.write_bytes(request._canonical({k: v for k, v in p.profile.items() if k != "restricted_sandbox"}))
+        return "register readers " + digest[:12]
+
+    p.client.post.side_effect = post
+    monkeypatch.setattr(request, "review", review.review)
+    monkeypatch.setattr("builtins.input", answer)
+    if mode in ("restricted", "legacy"):
+        result = design.access(p.args, p.client)
+        assert result["state"] == "registered" and result["profileDigest"] == digest
+        assert ("restrictedSandbox" in result) == restricted
+        assert (design.RESTRICTED_SANDBOX_NOTICE in capsys.readouterr().err) == restricted
+        assert request._canonical(p.client.post.call_args.args[1]["profile"]) == raw
+    else:
+        with pytest.raises(CliError):
+            design.access(p.args, p.client)
+        assert p.fire.call_count == p.client.post.call_count == int(mode == "mismatch")
 
 
 @pytest.mark.parametrize("fault", ["none", "removed", "strict-receipt", "strict-study", "ordinary-choice"])

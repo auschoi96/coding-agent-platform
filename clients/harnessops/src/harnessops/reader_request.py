@@ -13,9 +13,13 @@ from contextlib import closing
 from databricks.sdk.errors import NotFound, PermissionDenied
 from databricks.sdk.service import jobs
 
-from .design import NAME_POLICY_FIELDS, SYNTHETIC_ATTESTATION, SYNTHETIC_SCOPE, _synthetic_review, require_synthetic_study
+from .design import (
+    READER_NOTICES, READER_POLICY_FIELDS, SYNTHETIC_ATTESTATION, _review_mode, metastore_blocked,
+    metastore_message, reader_mode, reader_setup_message, require_protected_study,
+)
 from .errors import CliError, safe_text
 from .intake import check_text
+from .reader_plan import PREPARE_RESTRICTED
 from .review import checked_study, interactive, review, study_id
 from .transport import _WorkspaceAdapter, _human, _object, _sdk_call, _workspace
 
@@ -64,7 +68,7 @@ def _inputs():
     return current, modeled, protected, int(duration)
 
 
-def _plan(args, client, registration, sid, fields, expiry):
+def _plan(args, client, registration, sid, fields, expiry, *, restricted_sandbox=None):
     from .reader_plan import build_reader_plan
 
     with _sdk_call(), closing(_WorkspaceAdapter()) as adapter:
@@ -76,9 +80,9 @@ def _plan(args, client, registration, sid, fields, expiry):
         ):
             raise CliError(_CHANGED)
         current, modeled, protected, minutes = fields
-        result = build_reader_plan(
+        return build_reader_plan(
             ws,
-            {key: value for key, value in registration.items() if key != "protectedGrading"},
+            {key: value for key, value in registration.items() if key not in ("protectedGrading", "broadMetastoreOwner")},
             sid,
             current,
             modeled,
@@ -86,26 +90,9 @@ def _plan(args, client, registration, sid, fields, expiry):
             minutes=minutes,
             expires_at=expiry,
             now=int(time.time()),
+            protected_grading=registration.get("protectedGrading") is True,
+            restricted_sandbox=restricted_sandbox,
         )
-        if registration.get("protectedGrading") is True:
-            profile, report = result
-            if len(protected) != 1:
-                raise CliError("Select one managed reference table for protected scoring.")
-            info = ws.tables.get(full_name=protected[0])
-            columns = {column.name: column.type_text.lower() for column in info.columns or () if column.type_text}
-            if (
-                info.full_name != protected[0] or not info.table_id or not info.table_type or not info.data_source_format
-                or info.table_type.value != "MANAGED" or info.data_source_format.value != "DELTA"
-                or len(info.columns or ()) != 4
-                or columns != {"question_id": "string", "answer": "string", "unit": "string", "prec": "int"}
-            ):
-                raise CliError("Use a managed Delta reference with question_id, answer, unit (strings) and prec (integer).")
-            profile["grading"] = {"table_id": info.table_id}
-            report["graderAccess"] = (
-                "After approval the controller adds only missing parent usage and SELECT on this one table to cap-eval. "
-                "Neither reader receives it. Cleanup removes the added access."
-            )
-        return result
 
 
 def _private_copy(sid, body):
@@ -139,7 +126,7 @@ def _scope(client, study, access):
     if (
         not isinstance(registration, dict)
         or "protectedGrading" in registration
-        or NAME_POLICY_FIELDS.intersection(registration) or NAME_POLICY_FIELDS.intersection(access)
+        or READER_POLICY_FIELDS.intersection(registration) or reader_mode(access)
         or registration.get("workspace") != client.workspace_id
         or registration.get("suite") != (study.get("claims_matrix") or {}).get("suite_name")
         or access.get("revision") != study.get("revision_num")
@@ -153,6 +140,10 @@ def _scope(client, study, access):
         registration = {**registration, "protectedGrading": True}
     elif access.get("protectedGrading") is not None:
         raise CliError(_CHANGED)
+    if metastore_blocked(access):
+        raise CliError(metastore_message(study))
+    if access.get("broadMetastoreOwner") is True:
+        registration = {**registration, "broadMetastoreOwner": True}
     return sid, path, registration
 
 
@@ -168,25 +159,30 @@ def _canonical(value):
     ).encode()
 
 
-def _review_plan(args, client, study, registration, fields, expiry, synthetic):
+def _review_plan(args, client, study, registration, fields, expiry, mode):
     """Rebuild every field from verified metadata except the explicit human choice."""
     from .reader_plan import _UUID
 
-    if synthetic:
-        require_synthetic_study(study)
+    restricted = mode == "restrictedSandbox"
+    if registration.get("broadMetastoreOwner") and not restricted:
+        raise CliError(PREPARE_RESTRICTED)
+    if mode:
+        require_protected_study(study)
         if registration.get("protectedGrading") is not True:
             raise CliError(_CHANGED)
-    profile, report = _plan(args, client, registration, study["study_id"], fields, expiry)
-    if NAME_POLICY_FIELDS.intersection(profile):
+    profile, report = _plan(args, client, registration, study["study_id"], fields, expiry,
+                            **({"restricted_sandbox": True} if restricted else {}))
+    if reader_mode(profile, private=True) != ("restrictedSandbox" if restricted else None):
         raise CliError(_CHANGED)
-    if synthetic:
+    if mode:
         readers = profile["readers"]
         if (len(readers) != 2 or len(profile["protected"]) != 1
                 or not re.fullmatch(_UUID, (profile.get("grading") or {}).get("table_id", ""))
                 or any("temporary_group_id" in reader or not re.fullmatch(_UUID, reader.get("application_id", ""))
                        for reader in readers)
                 or readers[0]["application_id"] == readers[1]["application_id"]):
-            raise CliError("Use two existing readers and one protected grading table for synthetic questions.")
+            raise CliError("Use two existing readers and one protected grading table for protected questions.")
+    if mode == "allowSyntheticNames":
         profile = {**profile, "allow_synthetic_names": True}
     return profile, report
 
@@ -197,20 +193,26 @@ def prepare_readers(args, client, study, access):
     if synthetic is not False:
         if synthetic is not True or not getattr(args, "prepare_readers", False) or registration.get("protectedGrading") is not True:
             raise CliError("Use --allow-synthetic-names only to prepare a protected synthetic question study.")
-        require_synthetic_study(study)
+        if registration.get("broadMetastoreOwner"):
+            raise CliError(PREPARE_RESTRICTED)
+    mode = None
+    if registration.get("protectedGrading"):
+        require_protected_study(study)
+        mode = "allowSyntheticNames" if synthetic else "restrictedSandbox"
     if not interactive(args):
         return {
             "state": "review",
             "studyId": sid,
             "revision": study["revision_num"],
-            "next": ("Review --prepare-readers --allow-synthetic-names in an interactive terminal. " + SYNTHETIC_SCOPE
+            **({"visibilityScope": READER_NOTICES[mode]} if mode else {}),
+            "next": ("Review --prepare-readers --allow-synthetic-names in an interactive terminal."
                      if synthetic else "Open /readers in terminal Studio to review two existing readers, their catalogs and the protected reference."),
         }
 
     fields = _inputs()
     _same(client, path, study, access)
     expiry = int(time.time()) + 86400
-    profile, report = _review_plan(args, client, study, registration, fields, expiry, synthetic)
+    profile, report = _review_plan(args, client, study, registration, fields, expiry, mode)
     body = _canonical(profile)
     digest = hashlib.sha256(body).hexdigest()
     decision = review(
@@ -222,7 +224,7 @@ def prepare_readers(args, client, study, access):
             "modelPolicy": access.get("modelPolicy", "unverified"),
             "limits": "The operator must confirm the intended objects and snapshot. Tool discovery cannot prove domain isolation.",
             "profileDigest": digest,
-            **({"visibilityScope": SYNTHETIC_SCOPE} if synthetic else {}),
+            **({"visibilityScope": READER_NOTICES[mode]} if mode else {}),
         },
         "save request " + digest[:12],
         SYNTHETIC_ATTESTATION if synthetic else "",
@@ -230,7 +232,7 @@ def prepare_readers(args, client, study, access):
     if decision:
         return decision
     # Re-read each permission in case it changed while the review was open.
-    current, checks = _review_plan(args, client, study, registration, fields, expiry, synthetic)
+    current, checks = _review_plan(args, client, study, registration, fields, expiry, mode)
     if _canonical(current) != body or _canonical(checks) != _canonical(report):
         raise CliError(_CHANGED)
     _same(client, path, study, access)
@@ -242,8 +244,9 @@ def prepare_readers(args, client, study, access):
         "localRequest": str(file),
         "profileDigest": digest,
         "accessChanged": False,
-        **({"allowSyntheticNames": True} if synthetic else {}),
-        "next": f"Review this file privately with the data owner. A workspace administrator can use eval access {sid} --register-readers REQUEST.json.",
+        **({mode: True} if mode else {}),
+        "next": (reader_setup_message(sid) if access.get("modelPolicy") != "enabled" else
+                 f"Review this file privately with the data owner. A workspace administrator can use eval access {sid} --register-readers REQUEST.json."),
     }
 
 
@@ -490,7 +493,7 @@ def _succeeded(item):
     return bool(details or (legacy and legacy.result_state == jobs.RunResultState.SUCCESS))
 
 
-def _registered(ws, job, run, actors, client, path, study, digest, synthetic):
+def _registered(ws, job, run, actors, client, path, study, digest, mode):
     deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
         current = ws.jobs.get_run(run_id=run, include_history=True)
@@ -505,7 +508,7 @@ def _registered(ws, job, run, actors, client, path, study, digest, synthetic):
                 and check.get("studyId") == path.rsplit("/", 1)[1]
                 and type(check.get("revision")) is int and check["revision"] == study["revision_num"]
                 and check.get("pair") == digest
-                and _synthetic_review(check, study) == synthetic
+                and _review_mode(check, study) == mode and not metastore_blocked(check)
             )
         if (
             current.end_time
@@ -522,9 +525,7 @@ def _review_file(location, study, registration, args, client):
 
     profile = design_file(location)
     try:
-        synthetic = "allow_synthetic_names" in profile
-        if synthetic and profile["allow_synthetic_names"] is not True:
-            raise ValueError()
+        mode = reader_mode(profile, private=True)
         left, right = profile["readers"]
         fields = (
             (left["label"], left["tables"][0].split(".")[0]),
@@ -535,7 +536,7 @@ def _review_file(location, study, registration, args, client):
         expiry = profile["expires_at"]
         if type(expiry) is not int or not time.time() + 600 + fields[-1] * 60 < expiry <= time.time() + 86400:
             raise ValueError()
-        live, report = _review_plan(args, client, study, registration, fields, expiry, synthetic)
+        live, report = _review_plan(args, client, study, registration, fields, expiry, mode)
         if len(_canonical(live)) > 60000 or _canonical(live) != _canonical(profile):
             raise ValueError()
     except (KeyError, AttributeError, ValueError, IndexError, TypeError):
@@ -564,7 +565,8 @@ def register_readers(args, client, study, access):
         }
     _same(client, path, study, access)
     profile, report = _review_file(args.register_readers, study, registration, args, client)
-    synthetic = profile.get("allow_synthetic_names") is True
+    mode = reader_mode(profile, private=True)
+    synthetic = mode == "allowSyntheticNames"
     digest = hashlib.sha256(_canonical(profile)).hexdigest()
     with _sdk_call(), closing(_WorkspaceAdapter()) as reader:
         job, ci = _administrative_job(_workspace(args.profile, reader), client, registration, profile)
@@ -579,7 +581,7 @@ def register_readers(args, client, study, access):
             "teamReviewedScope": profile,
             "profileDigest": digest,
             "checks": report,
-            **({"visibilityScope": SYNTHETIC_SCOPE} if synthetic else {}),
+            **({"visibilityScope": READER_NOTICES[mode]} if mode else {}),
             "limits": "Confirm the scope with the data owner. Registration grants no runtime access, launches no trials and cannot prove data equivalence or metadata isolation.",
         },
         "register readers " + digest[:12],
@@ -638,7 +640,7 @@ def register_readers(args, client, study, access):
                 ws.config.host != client.workspace_url
                 or str(ws.get_workspace_id()) != client.workspace_id
                 or _human(ws) != client.user
-                or not _registered(ws, job, run, (ci, client.user), client, path, study, digest, synthetic)
+                or not _registered(ws, job, run, (ci, client.user), client, path, study, digest, mode)
             ):
                 raise CliError(notice)
         except Exception:
@@ -646,6 +648,6 @@ def register_readers(args, client, study, access):
     return {
         **result,
         "state": "registered",
-        **({"allowSyntheticNames": True} if synthetic else {}),
+        **({mode: True} if mode else {}),
         "next": f"Review the benchmark and eval access {sid}. Temporary access still requires separate approval.",
     }

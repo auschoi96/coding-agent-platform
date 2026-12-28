@@ -83,14 +83,14 @@ def _verify_authors(w, req, owner, versions, history):
     ))
 
 
-def _confirm_dispatch(w, spark, req, job_id, job_key, owner, params, *, protected=False, synthetic=False):
+def _confirm_dispatch(w, spark, req, job_id, job_key, owner, params, *, protected=False, synthetic=False, restricted=False):
     from pyspark.sql import functions as F
 
     table = req.catalog + ".cap_obs.app_actions_v1"
     audit = spark.table(table).select("action_name", "action_id", "target_resource", "status", "params_summary",
                                       "params_sha256", "clicked_by", "result_run_id",
                                       F.col("_metadata.row_commit_version").alias("commit"))
-    digest = policy.sha(policy.encode(req.consent(owner, protected=protected, synthetic=synthetic)))
+    digest = policy.sha(policy.encode(req.consent(owner, protected=protected, synthetic=synthetic, restricted=restricted)))
     action = "launch_known_answer" if req.preflight else "launch_eval_run"
     approval, = (audit.where((F.col("action_id") == digest) & (F.col("params_sha256") == digest)
                              & (F.col("action_name") == "approve_reader_access")
@@ -109,6 +109,7 @@ def _confirm_dispatch(w, spark, req, job_id, job_key, owner, params, *, protecte
     _verify_authors(w, req, owner, versions, history)
     fields = launch.params_summary.split()
     require([f for f in fields if f.startswith("synthetic_names=")] == (["synthetic_names=true"] if synthetic else []))
+    require([f for f in fields if f.startswith("restricted_sandbox=")] == (["restricted_sandbox=true"] if restricted else []))
     operation = ({"verify_before_launch": "true", "dry_run": "false"} if req.preflight else
                  {"study_run_kind": "measurement", "study_suite": params["study_suite_digest"][:12],
                   "arms": "current,modeled-data", "model": params["model"]})
@@ -144,8 +145,8 @@ def _authorize_preflight(w, args, run, params, spark):
     req, profile, owner, _ = policy.preflight_study(w, spark, args.catalog, args.env, str(run.run_id),
                                                    params["study_pilot"], params["suite"])
     require(profile["warehouse_id"] == args.warehouse, "warehouse")
-    _confirm_dispatch(w, spark, req, job.job_id, "cap_known_answer", owner, params, protected=True,
-                      synthetic=profile.get("allow_synthetic_names", False))
+    _confirm_dispatch(w, spark, req, job.job_id, "cap_known_answer", owner, params,
+                      protected=True, **policy.reader_flags(profile))
     return req, profile
 
 
@@ -167,8 +168,8 @@ def _authorize(w, args, run_id):
             and params["model"].startswith("openai/" if codex else "anthropic/"))
     spark = SparkSession.builder.getOrCreate()
     profile, owner = policy.verify_study(w, req, params, spark)
-    _confirm_dispatch(w, spark, req, job.job_id, key, owner, params, protected="grading" in profile,
-                      synthetic=profile.get("allow_synthetic_names", False))
+    _confirm_dispatch(w, spark, req, job.job_id, key, owner, params,
+                      protected="grading" in profile, **policy.reader_flags(profile))
     require(profile["warehouse_id"] == args.warehouse, "warehouse")
     # Only existence, never a table definition, a reference value or a row.
     # The two readers independently witness one another's positive tables.
@@ -208,7 +209,8 @@ class Controller:
 
     def _status(self, req, lease, state, issue=None):
         status = req.status_record(state, lease.get("ready_seconds", 0), issue,
-                                   synthetic=lease.get("synthetic", False), visibility=lease.get("visibility"))
+                                   synthetic=lease.get("synthetic", False), visibility=lease.get("visibility"),
+                                   restricted=lease.get("restricted_sandbox", False))
         if req.preflight and issue and issue == lease.get("issue") and lease.get("side") in policy.SIDES:
             status["side"] = lease["side"]
         if not req.preflight and len(lease["items"]) == 2 and all("needed" in item for item in lease["items"]):
@@ -228,13 +230,16 @@ class Controller:
             lease["issue"] = issue
         if lease.get("synthetic") and lease.get("visibility") not in policy.VISIBILITY:
             lease.setdefault("issue", "handoff")
+        if lease.get("restricted_sandbox") and lease.get("visibility") != "hidden":
+            lease.pop("visibility", None)
+            lease.setdefault("issue", "sandbox_scope")
         try:
             access.persist()
             self._status(req, lease, "cleaning")
         finally:
             try:
                 try:
-                    if lease.get("protected_grading"):
+                    if lease.get("protected_grading") or "grading" in lease:
                         grader_access.release(self.w, self.args.eval_id, lease, access.persist)
                 finally:
                     access.release()
@@ -259,44 +264,50 @@ class Controller:
 
     def start(self, run_id, active, *, timed_out=False):
         req, profile = _authorize(self.w, self.args, run_id)
-        synthetic = profile.get("allow_synthetic_names", False)
+        flags = policy.reader_flags(profile)
+        synthetic, restricted = flags["synthetic"], flags["restricted"]
+        if restricted and not req.preflight:
+            require(profile.get("verified_visibility") == "hidden", "sandbox_scope")
         previous = policy.read(self.w, req.status, optional=True, limit=2048)
         if previous:
             if not req.preflight:
                 return  # Measurement approval is single-use.
             record = policy.decode(previous)
-            prior = record["run"]
+            prior = record.get("run")
             if prior == req.run:
                 return
             require(isinstance(prior, str) and policy.ID.fullmatch(prior)
-                    and record.get("allowSyntheticNames", False) is synthetic, "cleanup")
+                    and record.get("allowSyntheticNames", False) is synthetic
+                    and record.get("restrictedSandbox", False) is restricted
+                    and (not restricted or record.get("visibility") == "hidden"
+                         or ("visibility" not in record and record.get("state") == "blocked")), "cleanup")
             old = replace(req, run=prior)
             seconds, issue = record.get("seconds"), record.get("issue")
             require(type(seconds) is int and 0 <= seconds <= 14400
                     and ((record.get("state") == "blocked" and issue in policy.ISSUES and issue != "cleanup")
                          or (record.get("state") == "released" and not issue
                              and (not synthetic or record.get("visibility") in policy.VISIBILITY))), "cleanup")
-            expected = old.status_record(record["state"], seconds, issue,
-                                         synthetic=synthetic, visibility=record.get("visibility"))
+            expected = old.status_record(record["state"], seconds, issue, **flags, visibility=record.get("visibility"))
             if issue and record.get("side") in policy.SIDES:
                 expected["side"] = record["side"]
             require(policy.encode(record) == policy.encode(expected)
                     and policy.read(self.w, old.activation, optional=True) is None
                     and policy.read(self.w, f"{self.root}/pending/{prior}.json", optional=True) is None, "cleanup")
+        # A retry must have a fresh run ID even after another attempt has
+        # replaced the visible status. Never adopt a prior activation.
+        require(policy.read(self.w, req.activation, optional=True) is None
+                and all(policy.read(self.w, f"{self.root}/{folder}/{req.run}.json", optional=True) is None
+                        for folder in ("pending", "history")), "cleanup")
         if timed_out:
-            # The first wake-up was delayed past the runner's wait. No
-            # journal, activation or prior grant may be inferred from events.
-            require(req.preflight and policy.read(self.w, req.activation, optional=True) is None
-                    and all(policy.read(self.w, f"{self.root}/{folder}/{req.run}.json", optional=True) is None
-                            for folder in ("pending", "history")), "cleanup")
-            policy.write(self.w, req.status, req.status_record("blocked", issue="timeout", synthetic=synthetic), replace=bool(previous))
+            require(req.preflight, "cleanup")
+            policy.write(self.w, req.status, req.status_record("blocked", issue="timeout", **flags), replace=bool(previous))
             return
         if any(spec.get("application_id") in active for spec in profile["readers"]):
-            policy.write(self.w, req.status, req.status_record("blocked", issue="reader", synthetic=synthetic), replace=bool(previous))
+            policy.write(self.w, req.status, req.status_record("blocked", issue="reader", **flags), replace=bool(previous))
             return
         grading = "grading" in profile
         if grading and self.args.eval_id in active:
-            policy.write(self.w, req.status, req.status_record("blocked", issue="grader", synthetic=synthetic), replace=bool(previous))
+            policy.write(self.w, req.status, req.status_record("blocked", issue="grader", **flags), replace=bool(previous))
             return
         now = int(time.time())
         lease = {"request": asdict(req), "started": now, "expires": now + profile["minutes"] * 60, "warehouse": self.args.warehouse,
@@ -305,23 +316,28 @@ class Controller:
             lease["protected_grading"] = True
         if synthetic:
             lease["synthetic"] = True
+        if restricted:
+            lease["restricted_sandbox"] = True
         policy.write(self.w, f"{self.root}/pending/{req.run}.json", lease)
         try:
-            policy.write(self.w, req.status, req.status_record("preparing", synthetic=synthetic), replace=bool(previous))
-            self._prepare(req, profile)
+            policy.write(self.w, req.status, req.status_record("preparing", **flags), replace=bool(previous))
+            # Keep controller-only observations out of the approved profile and journal.
+            prepared = dict(profile)
+            self._prepare(req, prepared)
             policy.arm_watch(self.w, req.catalog)
             access = self._access(req, lease)
-            access.provision(profile)
+            access.provision(prepared)
             if grading:
                 require(not _terminal(self.w, req.run) and time.time() < lease["expires"], "timeout")
                 grader_access.acquire(self.w, profile, self.args.eval_id, lease, access.persist)
             # A cancelled or changed study cannot receive a late activation.
             same, checked = _authorize(self.w, self.args, run_id)
-            self._prepare(same, checked)
             require(same == req and checked == profile and time.time() < lease["expires"])
-            require(not _terminal(self.w, req.run))
+            self._prepare(req, prepared, access)
+            require(not _terminal(self.w, req.run) and time.time() < lease["expires"], "timeout")
             ids = [item["app"] for item in lease["items"]]
-            require(len(set(ids)) == len(ids) == 2)
+            require(len(set(ids)) == len(ids) == 2 and all(
+                spec.get("application_id", app) == app for spec, app in zip(profile["readers"], ids, strict=True)), "identity")
             self._status(req, lease, "checking")
             policy.write(self.w, req.activation, {"version": 1, "run": run_id, "pair": req.pair, "lock": req.lock,
                                                   "expires": lease["expires"], "readers": ids})
@@ -335,15 +351,23 @@ class Controller:
             self.finish(req, lease, issue)
             raise ReaderError(issue) from None
 
-    def _prepare(self, req, profile):
+    def _prepare(self, req, profile, access=None):
+        if access is None:
+            store = policy.reader_metastore(self.w, profile["workspace_id"], restricted=profile.get("restricted_sandbox", False))
+            profile["verified_store"] = (store.metastore_id, store.owner)
         try:
             require(all(self.w.tables.exists(full_name=name).table_exists is True for name in profile["protected"]), "access")
         except Exception:
             raise ReaderError("access") from None
         try:
-            profile["model_group"] = model_group(self.w, req, profile["model"], self.args.kit_folder, self.args.eval_id)
+            role = model_group(self.w, req, profile["model"], self.args.kit_folder, self.args.eval_id)
         except Exception:
             raise ReaderError("model") from None
+        if access is None:
+            profile["model_group"] = role
+        else:
+            require(role == profile["model_group"], "model")
+            access.revalidate(profile)
 
     def process(self):
         for folder in ("pending", "leases", "status", "history", "handoffs"):
@@ -362,18 +386,27 @@ class Controller:
                 req = Request(**lease["request"])
                 require(req.root == self.root and req.run == run and str(self.w.get_workspace_id()) == lease["workspace"])
                 signals = events.get(run, set())
-                if "running" in signals and "ready_seconds" not in lease:
+                issue = next((i for i in policy.ISSUES if i in signals), None)
+                if "running" in signals and not lease.get("closing"):
                     # Unsigned driver timing is display-only. It cannot
                     # select an identity, release a grant or extend access.
+                    restricted = lease.get("restricted_sandbox") is True
+                    verified = False
                     with contextlib.suppress(Exception):
                         marker = policy.decode(policy.read(self.w, f"{self.queue}/running-{run}.json", limit=128))
                         if (type(marker.get("version")) is int and marker["version"] == 1
                                 and type(marker.get("seconds")) is int and 0 <= marker["seconds"] <= 14400):
-                            lease["ready_seconds"] = marker["seconds"]
-                            if (lease.get("synthetic") and set(marker) == {"version", "seconds", "visibility"}
-                                    and marker.get("visibility") in policy.VISIBILITY):
-                                lease["visibility"] = marker["visibility"]
-                issue = next((i for i in policy.ISSUES if i in signals), None)
+                            first = "ready_seconds" not in lease
+                            lease.setdefault("ready_seconds", marker["seconds"])
+                            if set(marker) == {"version", "seconds", "visibility"}:
+                                if restricted and marker["visibility"] == "hidden":
+                                    lease["visibility"] = "hidden"
+                                    verified = True
+                                elif first and lease.get("synthetic") and marker["visibility"] in policy.VISIBILITY:
+                                    lease["visibility"] = marker["visibility"]
+                    if restricted and not verified:
+                        lease.pop("visibility", None)
+                        issue = issue or "sandbox_scope"
                 if req.preflight and issue and not lease.get("closing"):
                     with contextlib.suppress(Exception):
                         notice = policy.decode(policy.read(self.w, f"{self.queue}/{issue}-{run}.json", limit=128))

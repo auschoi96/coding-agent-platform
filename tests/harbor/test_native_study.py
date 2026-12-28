@@ -638,6 +638,51 @@ def test_access_exact_normalized_display_across_301_domains(monkeypatch, capsys,
                         "params": {"name": "ontology_list_domains", "arguments": arguments}}
 
 
+def test_restricted_reader_discovery_and_definition_controls(monkeypatch, capsys):
+    names = ["source.raw.items", "modeled.facts.items", "sealed.grading.expected"]
+    positive = {"isError": False, "structuredContent": {"asset_id": names[0], "table": {"name": "items"}},
+                "content": [{"type": "text", "text": "private fixture"}]}
+    negative = {"isError": True, "content": [{"type": "text", "text": "Unable to read this asset"}]}
+    calls = []
+    def request(method, path, body=None, headers=None):
+        assert headers["Authorization"] == "Bearer synthetic-input"
+        if method == "GET":
+            assert path.startswith("/api/2.1/unity-catalog/") and path.endswith("?include_browse=true")
+            calls.append(path)
+        else:
+            assert method == "POST" and path == ACCESS_PATH
+            calls.append(json.loads(body))
+    conn = Mock()
+    conn.request.side_effect = request
+    monkeypatch.setattr(native_probe.http.client, "HTTPSConnection", Mock(return_value=conn))
+    monkeypatch.setattr(sys, "argv", ["-c", "reader", ACCESS_HOST, ACCESS_PATH, TOOLS, "tools", *names])
+    def check(replies, expected):
+        calls.clear()
+        conn.getresponse.side_effect = [*_discovery(), *replies]
+        monkeypatch.setattr(sys, "stdin", io.StringIO("synthetic-input\n"))
+        with pytest.raises(SystemExit) as info:
+            runpy.run_path(native_probe.__file__, run_name="__main__")
+        assert info.value.code == int(expected != "verified")
+        assert capsys.readouterr() == (expected + "\n", "")
+    def catalog_denials():
+        return [Response(None, status=403) for _ in range(9)]
+    def controls(*responses):
+        return [*catalog_denials(), *(_rpc(i, result) for i, result in enumerate(responses, 3))]
+    check(controls(positive, negative, negative, positive), "verified")
+    assert calls[3:12] == [f"/api/2.1/unity-catalog/{kind}/{target}?include_browse=true"
+                           for name in names for kind, target in (("catalogs", name.partition(".")[0]),
+                                                                 ("schemas", name.rpartition(".")[0]), ("tables", name))]
+    assert [b["params"]["arguments"]["asset_id"] for b in calls[12:]] == [*names, names[0]]
+    assert all(b["params"]["name"] == "ontology_get_asset_info" for b in calls[12:])
+    check([*catalog_denials()[:-1], Response(None, status=200)], "sandbox_scope")
+    check([Response(None, status=401)], "sandbox_scope")
+    check(controls(positive, negative, positive), "definition")
+    check(controls(positive, {**negative, "structuredContent": {}}), "definition")
+    check(controls(positive, negative, negative, negative), "tools_unavailable")
+    check(controls({**positive, "structuredContent": {"asset_id": names[1]}}), "tools_unavailable")
+    check(controls(positive, {"isError": True, "content": [{"type": "text", "text": "retry"}]}), "tools_unavailable")
+
+
 def test_access_empty_page_and_paged_discovery_share_session(monkeypatch, capsys):
     tools = [{"name": name} for name in TOOLS.split(",")]
     replies = [*_discovery()[:2], _rpc(2, {"tools": tools[:1], "nextCursor": "more-tools"}),

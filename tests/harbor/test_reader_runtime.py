@@ -26,6 +26,7 @@ import harbor_job as job
 import test_protected_receipts as protected
 from cap_harbor import reader_checks, reader_controller, reader_runtime
 from cap_harbor import arms, databricks_sandbox as dbx, native_study, reader_policy, results, sandbox_lifecycle, study_receipts
+from cap_harbor.sandbox_identity import DRIVER_SCOPES
 from test_gate import Col, Frame
 from test_native_study import HOST, TASK, fake_sandbox, launch_args, optional_parser as optional_parser, parse
 from test_ontology_lookup import CODEX_HEADER, HITS, SEARCH, _claude, _codex
@@ -37,7 +38,8 @@ PAIR = "a5" * 32
 SPEC = dict(name="modeled-data", mcp_servers=arms.ONTOLOGY_SERVER, mcp_tools=arms.ONTOLOGY_TOOLS, reader_pair=PAIR)
 MODELS = {"codex": "openai/cat.cap_gateway.coding_astra", "claude-code": "anthropic/cat.cap_gateway.coding_default"}
 # Reverse the order to catch accidental positional assignment.
-READERS = {"modeled-data": ("synthetic-reader-b", "private-example-b"), "current": ("synthetic-reader-a", "private-example-a")}
+READERS = {"modeled-data": ("00000000-0000-4000-8000-00000000000b", "private-example-b"),
+           "current": ("00000000-0000-4000-8000-00000000000a", "private-example-a")}
 PRIVATE = ("synthetic-parent", "synthetic-canary", *(s for pair in READERS.values() for s in pair))
 
 
@@ -51,47 +53,120 @@ class Identities(dict):
         }
 
 
+def test_scoped_handoff_matches_each_reader_and_cannot_lose_the_binding(tmp_path, monkeypatch):
+    readers = Identities()
+    readers.restricted_sandbox = True
+    readers.visibility = "hidden"
+    sides = reader_policy.SIDES
+    catalogs = dict(zip(sides, ("original", "modeled"), strict=True))
+    readers.grading = ({
+        "restricted_sandbox": True, "verified_visibility": "hidden", "warehouse_id": "a" * 16,
+        "grading": {"table_id": "12345678-1234-1234-1234-123456789abc"}, "protected": ["private.key.answers"],
+        "readers": [{"tables": [catalogs[name] + ".sales.orders"], "application_id": READERS[name][0]} for name in sides],
+    }, 1)
+    for name, client in readers.clients.items():
+        client.config.client_secret = readers[name][1]
+        client.config.get_scopes = lambda: list(DRIVER_SCOPES)
+    @contextmanager
+    def acquire(*args):
+        yield readers
+    monkeypatch.setattr(reader_runtime, "acquire", acquire)
+    workspace = SimpleNamespace(config=SimpleNamespace(host=HOST))
+    args = SimpleNamespace(protected_questions=["q"], trial_client_id="trial", code_dir=str(tmp_path), agent="codex")
+    arms = [SimpleNamespace(name=name, mcp_tools=SPEC["mcp_tools"], reader_pair=PAIR) for name in sides]
+    plans = []
+    for arm in arms:
+        root = tmp_path / arm.name
+        managed, tier = root / "codex-settings", root / "codex-policy-tier"
+        managed.mkdir(parents=True)
+        tier.mkdir()
+        (managed / "managed_config.toml").write_text(job.codex_managed_config(HOST, dbx.SANDBOX_TOKEN_COMMAND, []))
+        (tier / "requirements.toml").write_text('allowed_sandbox_modes = ["workspace-write"]\n')
+        plans.append(SimpleNamespace(arm=arm, local_out=root, settings_dirs=[str(managed), str(tier)]))
+    paths = []
+    with job._reader_environments(workspace, args, {}, arms, plans, "", {}) as (envs, _, reader):
+        assert all(p.verify_codex_sql for p in plans)
+        assert len({results.digest([Path(d) for d in p.settings_dirs]) for p in plans}) == 1
+        for name, env in envs.items():
+            source = env["CAP_STUDIO_SOURCE"]
+            assert json.loads(source) == {"catalog": catalogs[name], "warehouse": "a" * 16}
+            assert "private.key" not in str(env) and env["CAP_STUDIO_RESTRICTED_SANDBOX"] == "1"
+            marker = Path(env["CAP_READER_LEASE_DIR"]).parent / "restricted-sandbox"
+            assert marker.read_bytes() == source.encode() and marker.stat().st_mode & 0o777 == 0o600
+            paths.append(marker.parent)
+            with pytest.raises(reader_policy.ReaderError, match="sandbox_scope"):
+                reader.check_handoff(name, {k: v for k, v in env.items() if not k.startswith("CAP_STUDIO_")})
+            with pytest.raises(reader_policy.ReaderError, match="reader"):
+                reader.check_handoff(name, envs[next(other for other in sides if other != name)])
+    assert not any(path.exists() for path in paths)
+    readers.clients[sides[0]].config.get_scopes = lambda: ["all-apis"]
+    with pytest.raises(reader_policy.ReaderError, match="sandbox_scope"):
+        with job._reader_environments(workspace, args, {}, arms, [], "", {}):
+            pytest.fail("unexpected authorization")
+
+
 @pytest.fixture
 def synthetic_pilot(installed, monkeypatch):
+    return _protected_pilot(installed, monkeypatch, restricted=False)
+
+
+@pytest.fixture
+def restricted_pilot(installed, monkeypatch):
+    return _protected_pilot(installed, monkeypatch, restricted=True)
+
+
+def _protected_pilot(s, monkeypatch, *, restricted, **window):
     """Reseal the real protected fixture with the new profile bytes, retaining its offline Jobs and grader."""
-    s = installed
+    s.restricted = restricted
     req, files = s.request, s.workspace.files
     path = f"{req.root}/profiles/{req.study}.json"
-    profile = dict(reader_policy.decode(files[path]), allow_synthetic_names=True)
+    profile = reader_policy.decode(files[path])
+    profile.update(window)
+    profile["restricted_sandbox" if restricted else "allow_synthetic_names"] = True
     files[path] = reader_policy.encode(profile)
     pair = reader_policy.sha(files[path])
     s.plan["arms"][0]["reader_pair"] = pair
     lock = s.binding["study_lock_digest"] = protected.reseal(s.row, s.matrix, s.plan)
     s.bind()
     s.request = replace(req, pair=pair, lock=lock)
-    files[s.request.synthetic_approval] = reader_policy.encode(
-        s.request.consent(protected.readers.OWNER, protected=True, synthetic=True))
-    s.visibility = "names_only"
+    approval = s.request.restricted_approval if restricted else s.request.synthetic_approval
+    files[approval] = reader_policy.encode(
+        s.request.consent(protected.readers.OWNER, protected=True, synthetic=not restricted, restricted=restricted))
+    s.visibility = "hidden" if restricted else "names_only"
     s.dispatches = []
 
-    def dispatch(w, spark, request, job_id, key, owner, params, *, protected, synthetic):
-        assert protected is True and synthetic is True and owner == s.row["owner_user"]
+    def dispatch(w, spark, request, job_id, key, owner, params, *, protected, synthetic, restricted):
+        assert protected is True and restricted is s.restricted and synthetic is (not restricted)
+        assert owner == s.row["owner_user"]
         assert request.pair == pair and request.lock == lock
         assert key == ("cap_known_answer" if request.preflight else "cap_harbor_codex")
-        assert "allow_synthetic_names" not in params and "synthetic_names" not in params
+        assert not {"allow_synthetic_names", "synthetic_names", "restricted_sandbox"} & params.keys()
         s.dispatches.append(key)
 
     def provision(access, checked):
         assert checked == (profile if access.lease["request"]["preflight"] else
                            dict(profile, verified_visibility=s.receipted))
+        assert access.lease.get("restricted_sandbox", False) is restricted
         s.events.append("open")
         access.lease["items"] = [{"app": r["application_id"]} for r in checked["readers"]]
         access.persist()
 
+    def clients(w, request, ticket, scoped):
+        assert scoped is restricted and ticket["run"] == request.run
+        assert ticket["readers"] == [r["application_id"] for r in profile["readers"]]
+        return tuple(ticket["readers"]), {}
+
     def check(clients, **kwargs):
         assert clients == (protected.readers.LEFT, protected.readers.RIGHT)
-        assert kwargs["allow_synthetic_names"] is True and kwargs["witnessed_keys"] is True
+        assert kwargs["restricted_sandbox"] is restricted and kwargs["allow_synthetic_names"] is (not restricted)
+        assert kwargs["witnessed_keys"] is True
         assert kwargs["protected"] == tuple(profile["protected"])
         s.events.append("checked")
         return s.visibility
 
     monkeypatch.setattr(reader_controller, "_confirm_dispatch", dispatch)
     monkeypatch.setattr(reader_controller.WorkspaceAccess, "provision", provision)
+    monkeypatch.setattr(reader_runtime, "_clients", clients)
     monkeypatch.setattr(reader_checks, "check_pair", check)
     return s
 
@@ -104,7 +179,8 @@ def _checked_measurement(s, monkeypatch, visibility):
     assert receipt["known_answer_job_run_id"] == int(s.request.run)
     assert s.events == ["open", "grader", "checked", "pinned", "ungrade", "released"]
     assert s.dispatches == ["cap_known_answer"] * 2
-    assert s.request.checked(s.workspace, receipt["known_answer_job_run_id"], synthetic=True) == visibility
+    assert s.request.checked(s.workspace, receipt["known_answer_job_run_id"],
+                             synthetic=not s.restricted, restricted=s.restricted) == visibility
     assert s.request.activation not in s.workspace.files and s.request.measurement_status not in s.workspace.files
     s.events.clear()
     s.dispatches.clear()
@@ -130,6 +206,175 @@ def _checked_measurement(s, monkeypatch, visibility):
     args = SimpleNamespace(trial_client_id=protected.grader.TRIAL,
                            protected_questions=study_receipts.protected_questions(s.matrix))
     return req, args
+
+
+def test_restricted_check_then_measurement_waits_for_its_own_withdrawal(restricted_pilot, monkeypatch):
+    s = restricted_pilot
+    req, args = _checked_measurement(s, monkeypatch, "hidden")
+    files = s.workspace.files
+    preflight = files[req.check_status]
+    with reader_runtime.acquire(s.workspace, args, {}, ()) as readers:
+        assert readers.restricted_sandbox is True
+        assert readers.visibility == readers.grading[0]["verified_visibility"] == "hidden"
+        s.control.process()
+        status = reader_policy.decode(files[req.status])
+        assert status == req.status_record("running", status["seconds"], restricted=True, visibility="hidden")
+        assert req.activation in files
+    assert s.dispatches == ["cap_harbor_codex"] * 2
+    assert s.events == ["open", "grader", "checked", "pinned", "ungrade", "released"]
+    status = reader_policy.decode(files[req.status])
+    assert status == req.status_record("released", status["seconds"], restricted=True, visibility="hidden")
+    assert req.activation not in files and files[req.check_status] == preflight
+    assert s.request.checked(s.workspace, int(s.request.run), restricted=True) == "hidden"
+
+
+@pytest.mark.parametrize("expiry", [None, "before_close", "during_recheck"])
+def test_paid_pair_uses_original_window_until_actual_close(installed, monkeypatch, tmp_path, expiry):
+    now = int(time.time())
+    monkeypatch.setattr(time, "time", lambda: now)
+    s = _protected_pilot(installed, monkeypatch, restricted=True, minutes=120, expires_at=now + 150 * 60)
+    req, args = _checked_measurement(s, monkeypatch, "hidden")
+    files = s.workspace.files
+    binding = reader_runtime._binding
+    args.run_id, args.volume, args.results_table = "job-37", s.volume, "kit.cap_evals.harbor_trials"
+    append = Mock(return_value=2)
+    monkeypatch.setattr(results, "append", append)
+
+    def measure():
+        nonlocal now
+        with reader_runtime.acquire(s.workspace, args, {}, ()) as readers:
+            assert readers.expires_at == now + 120 * 60
+            s.control.process()
+            assert reader_policy.decode(files[req.status])["state"] == "running"
+            now += 40 * 60
+            # A new lease cannot start, but the existing one may still finish.
+            with pytest.raises(reader_policy.ReaderError, match="timeout"):
+                req.profile(s.workspace)
+            if expiry == "before_close":
+                now = readers.expires_at
+            elif expiry == "during_recheck":
+                def expire_during_binding(*args):
+                    nonlocal now
+                    now = readers.expires_at
+                    return binding(*args)
+                monkeypatch.setattr(reader_runtime, "_binding", expire_during_binding)
+        assert s.events[-2:] == ["ungrade", "released"] and req.activation not in files
+        assert reader_policy.decode(files[req.status])["state"] == "released"
+        plans, rows = [], []
+        for name in reader_policy.SIDES:
+            arm = arms.Arm(name, f"job-37-{name}", s.plan["current_model"], (), (), "", reader_pair=req.pair)
+            output = tmp_path / name
+            output.mkdir()
+            plans.append(job.ArmPlan(arm, output, [], [], [], [], []))
+            rows.append(dict(run_id=arm.run_id, labels={"arm_config_digest": "config"}, policy_digest="policy",
+                             model=arm.model, harness_version="test"))
+        job._publish_reader_pair(args, plans, rows, Mock(), s.spark)
+
+    if expiry is None:
+        measure()
+        append.assert_called_once()
+        assert append.call_args.kwargs == {"fresh": True}
+        assert arms.manifest_path(s.volume, args.run_id).exists()
+    else:
+        with pytest.raises(reader_policy.ReaderError, match="timeout"):
+            measure()
+        s.control.process()
+        append.assert_not_called()
+        assert not arms.manifest_path(s.volume, args.run_id).exists()
+        assert req.activation not in files and reader_policy.decode(files[req.status])["issue"] == "timeout"
+
+
+@pytest.mark.parametrize("preflight", [True, False])
+@pytest.mark.parametrize("visibility", [None, "names_only", True])
+def test_restricted_requires_hidden_before_grading_or_launch(restricted_pilot, monkeypatch, preflight, visibility):
+    s = restricted_pilot
+    req = s.request
+    if not preflight:
+        req, args = _checked_measurement(s, monkeypatch, "hidden")
+    s.visibility = visibility
+    with pytest.raises(reader_policy.ReaderError, match="sandbox_scope"):
+        if preflight:
+            protected.ka.main(s.argv)
+        else:
+            with reader_runtime.acquire(s.workspace, args, {}, ()):
+                pytest.fail("unverified reader reached measurement")
+    s.control.process()
+    assert s.events == ["open", "grader", "checked", "ungrade", "released"]
+    assert req.activation not in s.workspace.files
+    status = reader_policy.decode(s.workspace.files[req.status])
+    assert status == req.status_record("blocked", issue="sandbox_scope", restricted=True)
+    if preflight:
+        assert not s.results and not s.spark.records
+
+
+@pytest.mark.parametrize("change", ["v3", "visibility", "activation"])
+def test_restricted_receipt_rechecks_withdrawal_after_controls(restricted_pilot, monkeypatch, change):
+    s = restricted_pilot
+    run = protected.ka.run_known_answer_check
+
+    def drift(**kwargs):
+        report = run(**kwargs)
+        req, files = s.request, s.workspace.files
+        if change == "activation":
+            files[req.activation] = b"{}"
+        elif change == "v3":
+            files[req.status] = reader_policy.encode(req.status_record("released", synthetic=True, visibility="hidden"))
+        else:
+            files[req.status] = reader_policy.encode(dict(reader_policy.decode(files[req.status]), visibility="names_only"))
+        return report
+
+    monkeypatch.setattr(protected.ka, "run_known_answer_check", drift)
+    with pytest.raises(RuntimeError, match="verified grader"):
+        protected.ka.main(s.argv)
+    assert s.results and not s.spark.records
+
+
+@pytest.mark.parametrize("change", ["approval", "receipt", "ticket"])
+def test_restricted_measurement_rechecks_bindings_before_close(restricted_pilot, monkeypatch, change):
+    s = restricted_pilot
+    req, args = _checked_measurement(s, monkeypatch, "hidden")
+    files = s.workspace.files
+    with pytest.raises(reader_policy.ReaderError):
+        with reader_runtime.acquire(s.workspace, args, {}, ()):
+            if change == "approval":
+                del files[req.restricted_approval]
+            elif change == "receipt":
+                files[req.check_status] = reader_policy.encode(
+                    s.request.status_record("released", synthetic=True, visibility="hidden"))
+            else:
+                files[req.activation] = reader_policy.encode(dict(reader_policy.decode(files[req.activation]), version=True))
+    s.control.process()
+    assert req.activation not in files and reader_policy.decode(files[req.status])["state"] == "blocked"
+    assert s.events[-2:] == ["ungrade", "released"]
+
+
+@pytest.mark.parametrize("change", ["v3", "visibility", "activation", "attention", "other-run"])
+def test_restricted_measurement_cannot_publish_on_incomplete_cleanup(restricted_pilot, monkeypatch, change):
+    s = restricted_pilot
+    req, args = _checked_measurement(s, monkeypatch, "hidden")
+    files = s.workspace.files
+    finish = s.control.finish
+
+    def finish_with_bad_evidence(*args):
+        finish(*args)
+        record = reader_policy.decode(files[req.status])
+        if change == "activation":
+            files[req.activation] = b"{}"
+        elif change == "v3":
+            record = req.status_record("released", synthetic=True, visibility="hidden")
+        elif change == "visibility":
+            record["visibility"] = "names_only"
+        elif change == "attention":
+            record.update(state="attention", issue="cleanup")
+        else:
+            record["run"] = s.request.run
+        files[req.status] = reader_policy.encode(record)
+
+    monkeypatch.setattr(s.control, "finish", finish_with_bad_evidence)
+    with pytest.raises(reader_policy.ReaderError, match="cleanup"):
+        with reader_runtime.acquire(s.workspace, args, {}, ()):
+            assert req.activation in files
+    assert s.events[-2:] == ["ungrade", "released"]
 
 
 @pytest.mark.parametrize("visibility", ["hidden", "names_only"])
@@ -290,7 +535,10 @@ def run(tmp_path, monkeypatch):
     @contextmanager
     def acquire(w, a, labels, pair):
         assert w is client and (a, labels, pair) == workspace.call_args.args
-        assert set(labels) == set(reader_policy.FIELDS)
+        if getattr(a, "protected_questions", None):
+            assert labels["study_measurement_mode"] == "pilot"
+        else:
+            assert set(labels) == set(reader_policy.FIELDS)
         assert labels["study_run_kind"] == "measurement" and not a.ontology_access
         assert tuple(arm.name for arm in pair) == reader_policy.SIDES
         assert all(arm.reader_pair == PAIR and not arm.ontology_control for arm in pair)
@@ -378,6 +626,15 @@ def run(tmp_path, monkeypatch):
         assert journal == path.parent / "leases" and journal.stat().st_mode & 0o777 == 0o700
         assert not list(journal.iterdir()) and str(journal) not in str(cmd)
         assert not any(s in str(cmd) or (s != client_id and s in str(env)) for s in PRIVATE)
+        marker = journal.parent / "restricted-sandbox"
+        if getattr(state.readers, "restricted_sandbox", False):
+            assert marker.read_bytes() == env["CAP_STUDIO_SOURCE"].encode("ascii")
+            assert marker.stat().st_mode & 0o777 == 0o600 and marker.stat().st_nlink == 1
+            assert env["CAP_STUDIO_RESTRICTED_SANDBOX"] == "1"
+        else:
+            assert not marker.exists() and "CAP_STUDIO_RESTRICTED_SANDBOX" not in env
+        if not getattr(state.readers, "grading", None):
+            assert "CAP_STUDIO_SOURCE" not in env
         state.calls.append((root.name, kw, resume))
         stdout.write(" ".join(PRIVATE) + f" {journal} untrusted transcript " + SEARCH + "\n")
         stdout.write("sandboxes/harbor-" + "0" * 32 + " harbor-trial-" + "1" * 32 + "\n")
@@ -429,6 +686,11 @@ def _simulate_trial(state, root, kw, agent, task, checksum, resume):
                exc="SandboxBuildFailedError" if invalid else None, message=" ".join(PRIVATE))
     r.config.agent.kwargs = agent
     r.config.environment.kwargs = kw
+    if getattr(state.readers, "grading", None) and not invalid:
+        r.verifier_result.rewards.update({"reward": 1, "metric.answer_correct": 1, "integrity": 1})
+        folder = trial / "artifacts/app"
+        folder.mkdir(parents=True)
+        (folder / "answer.json").write_text('{"question_id":"q","answer":1}')
     if invalid and name == "modeled-data":
         r.config.environment.kwargs.update(state.bad_pin)
     r.agent_info.model_info.name = MODELS[state.harness].split("/")[1]

@@ -6,6 +6,8 @@ import { readOntologyService } from '@app/server/assistant/studio-ontology';
 import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
 import { unchangedSetup } from '@/lib/studio-setup';
 import { setupAlternatives, setupDescription } from '@app/shared/studio-provision';
+import { RESTRICTED_SANDBOX_NOTICE } from '@app/shared/studio-readers';
+import { protectedMatrix } from '../server/protected-reader-fixture';
 import {
   assessStudioReadiness,
   offlineBlocker,
@@ -40,6 +42,78 @@ function fixture(id = 'first_measurement_v1'): StudySpecRevision {
   };
 }
 describe('Studio prepares isolated configurations', () => {
+  it('distinguishes a new protected request, legacy ownership block and an approved Sandbox', () => {
+    const study = fixture('data_comparison_v1');
+    study.claims_matrix = protectedMatrix('envs/prod/suites/demo.yaml', 'C1');
+    const inventory = unavailableStudioInventory();
+    const assess = () => assessStudioReadiness(study, inventory);
+    const base = { protectedGrading: true, broadMetastoreOwner: true } as const;
+    inventory.readers = { ...base, state: 'missing' };
+    expect(assess().nextAction).toContain('--prepare-readers');
+    expect(assess().nextAction).toContain(RESTRICTED_SANDBOX_NOTICE);
+    expect(assess().inventory.readers?.restrictedSandbox).toBeUndefined();
+    inventory.readers = { ...base, state: 'blocked', issue: 'metastore' };
+    expect(assess().nextAction).toContain('eval reuse STUDY_ID --as NEW_ID');
+    expect(assess().nextAction).toContain('eval access NEW_ID --prepare-readers');
+    inventory.readers = { ...base, state: 'approved', allowSyntheticNames: true };
+    expect(assess().nextAction).toContain('eval reuse');
+    inventory.readers = { ...base, state: 'approved', restrictedSandbox: true };
+    expect(assess().nextAction).toContain('model-free known-answer');
+    expect(assess().nextAction.split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(2);
+    expect(assess().environmentChecks?.some((c) => c.status === 'Check released')).toBe(false);
+  });
+
+  it.each(['hidden', 'names_only', undefined] as const)(
+    'requires verified hidden names inside each restricted Sandbox (%s)',
+    (visibility) => {
+      const study = fixture('data_comparison_v1');
+      study.claims_matrix = protectedMatrix('envs/prod/suites/demo.yaml', 'C1');
+      const inventory = unavailableStudioInventory();
+      inventory.readers = {
+        state: 'approved',
+        restrictedSandbox: true,
+        protectedGrading: true,
+        preflight: { state: 'released', seconds: 7, visibility },
+      };
+      const result = assessStudioReadiness(study, inventory);
+      const isolation = result.environmentChecks?.find((c) => c.resource === 'Warehouse and data isolation');
+      expect(isolation?.status).toBe(visibility === 'hidden' ? 'Check released' : 'Review needed');
+      expect(isolation?.detail).toContain('outside the Sandbox');
+      expect(result.inventory.readers?.preflight?.visibility).toBe(visibility === 'hidden' ? 'hidden' : undefined);
+      expect(result.nextAction).toContain(visibility === 'hidden' ? 'grader receipt' : 'could not be matched');
+    }
+  );
+
+  it.each([
+    { state: 'blocked', issue: 'metastore' },
+    { state: 'approved', allowSyntheticNames: true, preflight: { state: 'blocked', issue: 'metastore', seconds: 0 } },
+  ] as const)('explains inherited authority before further reader work ($#)', (review) => {
+    const inventory = unavailableStudioInventory();
+    inventory.readers = review;
+    const result = assessStudioReadiness(fixture('data_comparison_v1'), inventory);
+    expect(result.canPrepare).toBe(false);
+    expect(result.blockers[0]).toBe(result.nextAction);
+    expect(result.nextAction).toMatch(/every service principal/i);
+    expect(result.nextAction).toContain('restricted execution path');
+    expect(result.nextAction).toContain('excludes both readers');
+    expect(result.nextAction).toContain('recheck reader access');
+    expect(result.nextAction).not.toMatch(
+      /retry|eval known-answer|eval reuse|register|prepare-readers|approve temporary/i
+    );
+    const isolation = result.environmentChecks?.find((row) => row.resource === 'Warehouse and data isolation');
+    expect(isolation).toMatchObject({ role: 'Both readers', status: 'Review needed' });
+    expect(isolation?.detail).toContain('object definitions');
+    expect(assessStudioReadiness(fixture(), inventory).nextAction).not.toContain('metastore');
+  });
+
+  it.each(['attention', 'cleaning'] as const)('keeps %s ahead of ownership guidance', (state) => {
+    const inventory = unavailableStudioInventory();
+    inventory.readers = { state, preflight: { state: 'blocked', issue: 'metastore', seconds: 0 } };
+    const result = assessStudioReadiness(fixture('data_comparison_v1'), inventory);
+    expect(result.nextAction).toMatch(/cleanup/i);
+    expect(result.nextAction).not.toMatch(/retry|eval known-answer|metastore/);
+  });
+
   it('derives the environment from the selected workflow without disclosing private settings', () => {
     const study = fixture();
     const inventory = unavailableStudioInventory();

@@ -1,6 +1,7 @@
 import { it, expect } from 'vitest';
 import { makeCalibratedStudy, makeReceipt, SUITE_DIGEST } from '../shared/study-launch-fixture';
 import { launchPreview } from '@app/server/terminal-launch';
+import { readerPlan, RESTRICTED_SANDBOX_NOTICE } from '@app/shared/studio-readers';
 import { protectedMatrix } from './protected-reader-fixture';
 
 it('discloses temporary reader and grader access only for protected checks', () => {
@@ -51,6 +52,31 @@ it('previews a descriptive pilot only against a matching model-free receipt', ()
   }
   delete study.claims_matrix.measurement_mode;
   expect(() => launchPreview(study, [proof], 'demo_cat', 'measurement', undefined)).toThrow();
+});
+
+it('ends both restricted launch previews with exactly one disclosure without changing the requests', () => {
+  const study = makeCalibratedStudy();
+  study.claims_matrix = protectedMatrix('envs/prod/suites/orders.yaml', 'C1');
+  study.value_card!.planned_attempts = 2;
+  study.purpose_brief!.execution = { kind: 'data', verification: 'live_workspace', harness: 'claude-code' };
+  study.arms_plan = readerPlan(study, 'b'.repeat(64), 'anthropic/demo_cat.cap_gateway.coding_default');
+  const proof = makeReceipt({
+    calibration_id: 'pilot-9001',
+    known_answer_job_run_id: 9001,
+    gate_cal_run_id: null,
+    aa_verdict: null,
+    known_bad_verdict: null,
+    known_good_verdict: null,
+    overall_trust_status: 'warn',
+  });
+  for (const kind of ['known_answer', 'measurement']) {
+    const preview = launchPreview(study, [proof], 'demo_cat', kind, undefined, undefined, true);
+    const ordinary = launchPreview(study, [proof], 'demo_cat', kind, undefined);
+    expect(preview.caution).toBe(ordinary.caution + ' ' + RESTRICTED_SANDBOX_NOTICE);
+    expect(preview.caution?.split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(2);
+    expect(preview.request).toEqual(ordinary.request);
+    expect(() => launchPreview(study, [proof], 'demo_cat', kind, undefined, true, true)).toThrow();
+  }
 });
 
 it('terminal previews share web checks, preserve the setup and cannot confirm anything', () => {

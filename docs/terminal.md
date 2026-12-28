@@ -143,6 +143,10 @@ The [operator registration guide](studio-readers.md#prepare-an-existing-pair-fro
 explains who may submit it through `--register-readers`. Keep identities and protected reference names
 out of the conversation. Confirm the benchmark separately before approving temporary access.
 
+For protected questions, the default request uses [restricted Sandboxes](studio-readers.md#restricted-sandboxes-for-protected-questions).
+Review this scope before approving access. If an earlier registration needs different permissions,
+use `eval reuse ORIGINAL --as NEW` and register the readers on the copy. The original stays intact.
+
 For a protected first readout using only synthetic data and two dedicated existing readers, you can
 request [equivalent visibility of known names](studio-readers.md#optional-name-visibility-for-synthetic-studies)
 with `eval access STUDY_ID --prepare-readers --allow-synthetic-names`. The flag applies only during
