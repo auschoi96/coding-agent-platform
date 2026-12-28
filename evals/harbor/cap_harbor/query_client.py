@@ -37,7 +37,7 @@ def _request(operation, text):
             os.link(temp, waiting)
         finally:
             temp.unlink()
-        for _ in range(450):  # Longer than the Job's own limits, so its answer always arrives first.
+        for _ in range(650):  # Longer than the Job's own limits, so its answer always arrives first.
             try:
                 body = response.read_bytes()
             except FileNotFoundError:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import json
 import os
 import re
 import shlex
@@ -32,6 +33,8 @@ PROBE_SECONDS = 10
 # Asset details can describe the other setup's objects to a reader that inherits
 # metadata access. Each setup gets its own columns from this tool instead.
 MCP_TOOLS = ("ontology_list_domains", "ontology_search")
+# Codex records its own resource helpers as MCP calls. They aren't server tools.
+CODEX_HELPERS = ("list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource")
 DENIED = "Use one supported SELECT against the assigned objects. See query.py --tables and --columns."
 
 
@@ -100,14 +103,36 @@ def check_policy(own, forbidden):
             raise ReaderError("isolation")
 
 
+def _check_tools(log):
+    """Codex refuses a disabled tool when it is called (codex-mcp connection_manager.rs, 0.166.0). Confirm it from its event log.
+
+    Every dispatched MCP call is one mcp_tool_call item there, whatever it
+    returned. A missing or unreadable log proves nothing, so it stops too.
+    """
+    require(log.is_file() and not log.is_symlink(), "handoff")
+    events = 0
+    for line in log.read_bytes().splitlines():
+        if not line.startswith(b"{"):
+            continue  # Codex's own stderr shares this file.
+        try:
+            event = json.loads(line)
+        except ValueError:
+            require(b"mcp_tool_call" not in line, "handoff")
+            continue
+        events += 1
+        item = event.get("item") if isinstance(event, dict) else None
+        if isinstance(item, dict) and item.get("type") == "mcp_tool_call" and event.get("type") != "item.started":
+            require(item.get("tool") in MCP_TOOLS + CODEX_HELPERS or item.get("status") == "failed", "sandbox_scope")
+    require(events, "handoff")
+
+
 def check_transcripts(roots, profile):
     """Search ranks what a reader may see, so check what each setup was actually shown before anything is scored.
 
     The catalogs are disjoint. A name from the other setup or the reference in
-    an agent's own log means the comparison was not isolated. A completed call
-    to the removed tool means the narrower settings did not hold.
+    an agent's own log means the comparison was not isolated.
     """
-    from cap_harbor.ontology_lookup import lookup_tools
+    from harbor.models.trial.result import TrialResult
 
     sides = [{t.partition(".")[0] for t in reader["tables"]} for reader in profile["readers"]]
     reference = {t.partition(".")[0] for t in profile["protected"]}
@@ -117,9 +142,9 @@ def check_transcripts(roots, profile):
         require(logs, "handoff")
         for path in logs:
             require(not pattern.search(path.read_bytes()), "isolation")
-        for trial in {p.parent for p in root.glob("*/*/agent")}:
-            used = {name.rsplit("__", 1)[-1] for name in lookup_tools(trial, "codex", completion_only=True)}
-            require(used <= set(MCP_TOOLS), "sandbox_scope")
+        for path in root.glob("*/*/result.json"):
+            if TrialResult.model_validate_json(path.read_bytes()).reward_valid:
+                _check_tools(path.parent / "agent/codex.txt")
 
 
 # These short commands run as the ordinary Sandbox user. No request text is
@@ -179,7 +204,7 @@ class ReaderTool:
 
     def _execute(self, statement, *, checking=False, columns=False):
         cfg = self.client.config
-        require(not self.closed and time.time() + QUERY_SECONDS + PROBE_SECONDS + 10 < self.expires, "timeout")
+        require(not self.closed and time.time() + 2 * QUERY_SECONDS + PROBE_SECONDS + 10 < self.expires, "timeout")
         require(cfg.auth_type == "oauth-m2m" and sorted(cfg.get_scopes()) == sorted(DRIVER_SCOPES), "sandbox_scope")
         reply = self._submit(statement, QUERY_SECONDS)
         require(not self.closed and time.time() < self.expires, "timeout")
@@ -188,10 +213,14 @@ class ReaderTool:
         # service failure is not, and must never be graded as a wrong answer.
         if not checking and status and status.state is sql.StatementState.CANCELED:
             # A queued statement ends the same way as a slow one. Blame the
-            # query only if the warehouse answers something trivial right now.
+            # query only if it times out again on a warehouse that just answered.
             probe = self._submit("SELECT 1", PROBE_SECONDS).status
             require(probe and probe.state is sql.StatementState.SUCCEEDED, "warehouse")
-            return {"error": "The query took too long. Filter or aggregate it further."}
+            reply = self._submit(statement, QUERY_SECONDS)
+            require(not self.closed and time.time() < self.expires, "timeout")
+            status = reply.status
+            if status and status.state is sql.StatementState.CANCELED:
+                return {"error": "The query took too long. Filter or aggregate it further."}
         if (not checking and status and status.state is sql.StatementState.FAILED and
                 status.sql_state and status.sql_state.startswith(("42", "22", "21", "0A")) and status.sql_state != "42501"):
             return {"error": "Check column names, grouping and expressions. Use --columns for an assigned object."}

@@ -16,6 +16,7 @@ from databricks.sdk.service import sql
 from cap_harbor import native_probe, reader_tool as tool
 from cap_harbor.reader_policy import ReaderError, encode, sha
 from cap_harbor.sandbox_identity import DRIVER_SCOPES
+from test_results_rows import result, write
 
 READER = "00000000-0000-4000-8000-00000000000a"
 TABLES = ("original.sales.orders", "original.sales.items")
@@ -143,9 +144,15 @@ def test_query_mistakes_return_guidance_to_the_agent(reply, expected):
 
 
 def test_only_a_responsive_warehouse_makes_a_timeout_the_agents_mistake():
-    served, warehouse = _tool(_reply(state=STATE.CANCELED), _reply([("1",)]))
+    slow, alive = _reply(state=STATE.CANCELED), _reply([("1",)])
+    served, warehouse = _tool(slow, alive, slow)
     assert "too long" in _ask(served, "select", "SELECT id FROM orders")["error"]
-    assert [(c["statement"], c["wait_timeout"]) for c in warehouse.calls][1] == ("SELECT 1", "10s")
+    assert [c["wait_timeout"] for c in warehouse.calls] == ["45s", "10s", "45s"] and warehouse.calls[1]["statement"] == "SELECT 1"
+    # It was only queued: the second attempt answers, or reports its real error.
+    served, _ = _tool(slow, alive, _reply([("7",)]))
+    assert _ask(served, "select", "SELECT id FROM orders")["data"]["rows"] == [["7"]] and served.queries == 1
+    served, _ = _tool(slow, alive, _reply(state=STATE.FAILED, sql_state="42703"))
+    assert "Check column names" in _ask(served, "select", "SELECT id FROM orders")["error"]
     for busy in (_reply(state=STATE.CANCELED), _reply(state=STATE.FAILED), RuntimeError("private-detail")):
         served, _ = _tool(_reply(state=STATE.CANCELED), busy)
         with pytest.raises(ReaderError) as error:
@@ -155,8 +162,9 @@ def test_only_a_responsive_warehouse_makes_a_timeout_the_agents_mistake():
 
 def test_the_client_outlasts_the_job_and_the_lease_covers_a_full_query():
     waits = int(tool.CLIENT.read_text().split("for _ in range(")[1].split(")")[0]) * 0.2
-    assert waits > tool.QUERY_SECONDS + tool.PROBE_SECONDS + 20 and tool.QUERY_SECONDS <= 50
-    served, warehouse = _tool(_reply(), expires=tool.QUERY_SECONDS + tool.PROBE_SECONDS + 5)
+    longest = 2 * tool.QUERY_SECONDS + tool.PROBE_SECONDS
+    assert waits > longest + 20 and tool.QUERY_SECONDS <= 50
+    served, warehouse = _tool(_reply(), expires=longest + 5)
     with pytest.raises(ReaderError):
         _ask(served, "select", "SELECT id FROM orders")
     assert not warehouse.calls
@@ -282,23 +290,42 @@ def test_transcripts_must_not_name_the_other_setup_or_the_reference(tmp_path):
         extra.unlink()
 
 
-@pytest.mark.parametrize("used,accepted", [
-    (set(), True), ({"mcp__system-ai-genie_one_mcp__ontology_search"}, True),
-    ({"mcp__system-ai-genie_one_mcp__ontology_search", "mcp__system-ai-genie_one_mcp__ontology_get_asset_info"}, False),
+def _event(tool_name, status="completed", kind="item.completed", item="mcp_tool_call"):
+    return json.dumps({"type": kind, "item": {"id": "1", "type": item, "server": "ontology", "tool": tool_name, "status": status}})
+
+
+ASSET = "ontology_get_asset_info"
+
+
+@pytest.mark.parametrize("log,issue", [
+    ([_event("ontology_search"), _event("ontology_list_domains")], None),
+    # Codex refused it, or the agent only printed the words.
+    ([_event("ontology_search"), _event(ASSET, "in_progress", "item.started"), _event(ASSET, "failed")], None),
+    ([json.dumps({"type": "item.completed", "item": {"type": "command_execution", "output": _event(ASSET)}})], None),
+    (["warning: mcp_tool_call", _event("ontology_search")], None),
+    ([_event(name) for name in tool.CODEX_HELPERS], None),
+    # The reply shape and log size never matter.
+    ([_event("ontology_search"), _event(ASSET)], "sandbox_scope"),
+    (["{" + "," * 200_000, _event(ASSET)], "sandbox_scope"),
+    ([_event("another_tool")], "sandbox_scope"),
+    ([_event(ASSET)[:-9], _event("ontology_search")], "handoff"),
+    (["no events"], "handoff"), ([], "handoff"), (None, "handoff"),
 ])
-def test_a_completed_asset_details_call_stops_scoring(tmp_path, monkeypatch, used, accepted):
+def test_only_the_enabled_tools_may_have_run(tmp_path, log, issue):
     profile = {"readers": [{"tables": ["shop.raw.a"]}, {"tables": ["shop_modeled.gold.a"]}], "protected": ["shop_key.x.y"]}
     roots = [tmp_path / "current", tmp_path / "modeled"]
     for root in roots:
-        (root / "round-01/trial/agent").mkdir(parents=True)
-        (root / "round-01/trial/agent/log.txt").write_text("ok")
-    seen = []
-    monkeypatch.setattr("cap_harbor.ontology_lookup.lookup_tools",
-                        lambda trial, harness, completion_only: seen.append((trial.name, harness, completion_only)) or used)
-    if accepted:
-        assert tool.check_transcripts(roots, profile) is None and seen == [("trial", "codex", True)] * 2
+        write(root / "round-01" / "trial", result("trial", "work", "aa", reward=0))
+        agent = root / "round-01/trial/agent"
+        agent.mkdir()
+        (agent / "session.jsonl").write_text("{}")
+        lines = [_event("ontology_search")] if root == roots[0] else log
+        if lines is not None:
+            (agent / "codex.txt").write_text("\n".join(lines))
+    if issue is None:
+        assert tool.check_transcripts(roots, profile) is None
     else:
-        with pytest.raises(ReaderError, match="sandbox_scope"):
+        with pytest.raises(ReaderError, match=issue):
             tool.check_transcripts(roots, profile)
 
 

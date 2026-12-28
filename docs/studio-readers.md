@@ -126,7 +126,8 @@ the other side and the reference. It confirms that the trial credential can't su
 Ontology searches don't return the other side's catalog or the reference. Search ranks results, so those
 samples can't prove every search is isolated. A side with no learned knowledge returns no results, which
 passes. Before scoring, Studio also checks each agent's own logs for the other side's catalog name, the
-reference catalog and any completed asset-details call, and stops without scores if it finds one. It can't
+reference catalog and any asset-details call that wasn't refused, and stops without scores if it finds one.
+A missing or unreadable log stops it too. It can't
 recognize a table or column mentioned without its catalog. The saved plan still lists all three Ontology
 tools. The recorded results name the two that were enabled.
 
