@@ -211,7 +211,45 @@ def _domain_access(post, request_id, scope):
     raise ValueError
 
 
-def _reader_controls(host, auth, session, names):
+def _no_sql(host, auth, warehouse):
+    """The controlled trial's own credential must not be able to submit a statement."""
+    if not re.fullmatch(r"[a-f0-9]{16}", warehouse):
+        raise ValueError
+    conn = http.client.HTTPSConnection(host, timeout=5)
+    try:
+        conn.request("POST", "/api/2.0/sql/statements", json.dumps({"warehouse_id": warehouse, "statement": "SELECT 1"}),
+                     {"Authorization": "Bearer " + auth, "Content-Type": "application/json"})
+        with conn.getresponse() as response:
+            return response.status == 403
+    finally:
+        conn.close()
+
+
+def _search_controls(session, names):
+    """Search must work for this reader without returning anything from the other setup or the reference.
+
+    The three catalogs are disjoint, so their names identify each source. A
+    malformed or partial reply proves nothing and stops the check.
+    """
+    post, request_id = session
+    hidden = [re.compile(r"(?<![a-z0-9_])" + re.escape(n.partition(".")[0]) + r"(?![a-z0-9_])") for n in names[1:]]
+    for offset, name in enumerate(names):
+        catalog, schema, table = name.split(".")
+        reply = post("tools/call", {"name": "ontology_search", "arguments": {
+            "user_question": f"What does {name} contain?", "search_query": f"{catalog} {schema} {table} columns and definitions"}},
+            request_id + offset)
+        data = reply.get("structuredContent")
+        if (reply.get("isError") is not False or reply.keys() - {"isError", "content", "structuredContent", "_meta"}
+                or not isinstance(data, dict) or not isinstance(data.get("snippets"), list)
+                or not isinstance(data.get("pages"), list) or data.get("errors") not in (None, [])):
+            return "tools_unavailable"
+        found = json.dumps([data, reply.get("content")], ensure_ascii=False).lower()
+        if any(pattern.search(found) for pattern in hidden):
+            return "definition"
+    return "verified"
+
+
+def _reader_controls(host, auth, session, names, *, warehouse=None):
     """Supplement the full SQL checks with direct API and MCP controls in the scoped Sandbox."""
     if (len(names) != 3 or any(not re.fullmatch(r"[a-z][a-z0-9_]{0,127}(?:\.[a-z][a-z0-9_]{0,127}){2}", n)
                                for n in names) or len({n.partition(".")[0] for n in names}) != 3):
@@ -229,6 +267,8 @@ def _reader_controls(host, auth, session, names):
                         return "sandbox_scope"
             finally:
                 conn.close()
+    if warehouse is not None:
+        return _search_controls(session, names) if _no_sql(host, auth, warehouse) else "sandbox_scope"
     # Gateway access is independent. A successful cross-read vetoes launch.
     # A tool error alone never proves permission denial. Require SQLSTATE
     # 42501, the scope and API checks above, and working controls on both sides
@@ -259,7 +299,7 @@ def _reader_controls(host, auth, session, names):
     return "verified"
 
 
-def check_access(host, path, required, scope, *, auth, reader_controls=None):
+def check_access(host, path, required, scope, *, auth, reader_controls=None, warehouse=None):
     if (len(host) > 253 or not _HOST.fullmatch(host) or path != _ACCESS_PATH or required != _ACCESS_TOOLS
             or not re.fullmatch(r"[!-~]+", auth)
             or (scope != "tools" and not re.fullmatch(r"[0-9a-f]{64}", scope))):
@@ -268,7 +308,7 @@ def check_access(host, path, required, scope, *, auth, reader_controls=None):
     if not session:
         return "tools_unavailable"
     if reader_controls is not None:
-        result = _reader_controls(host, auth, session, reader_controls)
+        result = _reader_controls(host, auth, session, reader_controls, warehouse=warehouse)
         if result != "verified":
             return result
         session = (session[0], session[1] + 4)
@@ -300,12 +340,15 @@ def check_services(host, services, *, auth):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] in (["access"], ["services"], ["reader"]):
+    if sys.argv[1:2] in (["access"], ["services"], ["reader"], ["controlled"]):
         try:
             if sys.argv[1] == "services":
                 marker = check_services(sys.argv[2], sys.argv[3:], auth=sys.stdin.read().strip())
             elif sys.argv[1] == "reader":
                 marker = check_access(*sys.argv[2:6], auth=sys.stdin.read().strip(), reader_controls=sys.argv[6:])
+            elif sys.argv[1] == "controlled":
+                marker = check_access(*sys.argv[2:6], auth=sys.stdin.read().strip(), reader_controls=sys.argv[7:],
+                                      warehouse=sys.argv[6])
             else:
                 marker = check_access(*sys.argv[2:], auth=sys.stdin.read().strip())
         except Exception:

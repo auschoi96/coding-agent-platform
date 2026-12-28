@@ -13,8 +13,9 @@ import {
   requestedSkill,
   suggestInstalledSetup,
 } from './studio-provision';
-import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from './studio-arm-pins';
+import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS, studioArmPinError } from './studio-arm-pins';
 import {
+  CONTROLLED_QUERY_NOTICE,
   RESTRICTED_SANDBOX_NOTICE,
   readerModelPolicyNotice,
   readerRequestCommand,
@@ -34,6 +35,7 @@ type ReaderInventory = Pick<
   | 'allowSyntheticNames'
   | 'protectedGrading'
   | 'restrictedSandbox'
+  | 'controlledQuery'
   | 'broadMetastoreOwner'
   | 'visibility'
 > & {
@@ -41,21 +43,51 @@ type ReaderInventory = Pick<
   unverifiedCheck?: boolean;
 };
 
+const readerPolicyKey = /^(restricted[_-]?sandbox|controlled[_-]?query|(?:allow[_-]?)?synthetic[_-]?names)$/i;
+
 export function validReaderPolicy(review: ReaderInventory) {
-  const { restrictedSandbox, allowSyntheticNames, broadMetastoreOwner } = review;
+  const { restrictedSandbox, controlledQuery, allowSyntheticNames, broadMetastoreOwner } = review;
   return (
-    [restrictedSandbox, allowSyntheticNames, broadMetastoreOwner].every((v) => v === undefined || v === true) &&
+    [restrictedSandbox, controlledQuery, allowSyntheticNames, broadMetastoreOwner].every(
+      (v) => v === undefined || v === true
+    ) &&
+    (!controlledQuery || restrictedSandbox === true) &&
     !(restrictedSandbox && allowSyntheticNames) &&
     !(restrictedSandbox && ['approved', 'available'].includes(review.state) && review.protectedGrading !== true) &&
     !(review.state === 'missing' && (restrictedSandbox || allowSyntheticNames)) &&
     !Object.keys(review).some(
       (key) =>
-        !['restrictedSandbox', 'allowSyntheticNames', 'broadMetastoreOwner'].includes(key) &&
-        /^(restricted_?sandbox|(?:allow_?)?synthetic_?names|broad_?metastore_?owner)$/i.test(key)
+        !['restrictedSandbox', 'controlledQuery', 'allowSyntheticNames', 'broadMetastoreOwner'].includes(key) &&
+        (readerPolicyKey.test(key) || /^broad_?metastore_?owner$/i.test(key))
     ) &&
-    !Object.keys(review.preflight ?? {}).some((key) =>
-      /^(restricted_?sandbox|(?:allow_?)?synthetic_?names)$/i.test(key)
-    )
+    !Object.keys(review.preflight ?? {}).some((key) => readerPolicyKey.test(key))
+  );
+}
+
+// Before sealing, the first-readout choice is still pending. Once sealed,
+// require the pinned Codex/Astra High reader plan even for status-only replies.
+export function controlledQueryStudy(study: StudyScope, review?: ReaderInventory | null) {
+  const execution = study.purpose_brief?.execution;
+  if (
+    execution?.kind !== 'data' ||
+    execution.verification !== 'live_workspace' ||
+    execution.harness !== 'codex' ||
+    !protectedQuestions(study.claims_matrix)
+  )
+    return false;
+  if (!('study_lock_digest' in study && study.study_lock_digest))
+    return (
+      !review?.controlledQuery ||
+      (study.claims_matrix?.measurement_mode === undefined &&
+        !review.preflight &&
+        ['available', 'expired'].includes(review.state))
+    );
+  const plan = study.arms_plan;
+  return (
+    study.claims_matrix?.measurement_mode === 'pilot' &&
+    plan?.job_key === 'cap_harbor_codex' &&
+    !!plan.arms?.[0]?.reader_pair &&
+    !studioArmPinError(plan)
   );
 }
 
@@ -73,6 +105,7 @@ export function readerInventory(review: ReaderInventory): ReaderInventory {
   if (review.protectedGrading === true) result.protectedGrading = true;
   if (review.broadMetastoreOwner === true) result.broadMetastoreOwner = true;
   if (review.restrictedSandbox === true) result.restrictedSandbox = true;
+  if (review.controlledQuery === true) result.controlledQuery = true;
   if (review.allowSyntheticNames === true) result.allowSyntheticNames = true;
   if (review.unverifiedCheck || !validReaderPolicy(review)) result.unverifiedCheck = true;
   if (review.visibility !== undefined || state === 'released') {
@@ -82,6 +115,7 @@ export function readerInventory(review: ReaderInventory): ReaderInventory {
   if (preflight) {
     const { state, seconds, issue, side, visibility } = preflight;
     result.preflight = { state, seconds, issue, side };
+    if (review.controlledQuery && !issue && (side || state === 'blocked')) result.unverifiedCheck = true;
     if (visibility !== undefined || state === 'released') {
       if (validReaderVisibility(review, visibility)) result.preflight.visibility = visibility;
       else result.unverifiedCheck = true;
@@ -113,7 +147,13 @@ export const readerDiagnosis = {
   metadata:
     'Known names were visible outside the approved scope or visibility differed between readers. Review metadata visibility with the data owner. This does not establish access to rows.',
   definition:
-    'Studio could not rule out access to metadata beyond a known name. Review access to object definitions with the data owner before retrying.',
+    'Studio could not rule out access to metadata beyond a known name. Check access to object definitions through SQL, catalog APIs and tools before retrying.',
+  sql_definition:
+    'SQL DESCRIBE succeeded for a restricted object. Read-only SQL permits this command even when reading rows is denied. Review inherited metadata access before retrying.',
+  sql_columns:
+    'The SQL information schema revealed restricted column metadata. Review which columns the reader can discover before retrying.',
+  mcp_definition:
+    'The MCP check could not confirm that restricted definitions were hidden. An Ontology lookup or search can return objects a reader cannot query. Review access through the tool before retrying.',
   access: 'The required data access could not be verified.',
   grader: 'Studio could not verify the protected reference. Check its version, approved table and question IDs.',
   approval: 'The approval is missing or no longer valid for this study.',
@@ -152,7 +192,30 @@ export function readerHoldMessage(review?: ReaderInventory | null, protectedStud
   return readerDiagnosis.metastore;
 }
 
-export function readerCheckMessage(check: ReaderCheck) {
+export function readerIssueMessage(issue: NonNullable<ReaderReview['issue']>, controlledQuery?: true) {
+  return controlledQuery && issue === 'sandbox_scope'
+    ? 'Studio could not verify the Sandbox restrictions. Check that agent commands have only AI Gateway access and that only the trusted runner can query approved tables. Confirm cleanup before proceeding.'
+    : readerDiagnosis[issue];
+}
+
+export function readerDefinitionRecovery(study: StudyScope, review: ReaderInventory, issue: ReaderReview['issue']) {
+  if (
+    !issue ||
+    !review.restrictedSandbox ||
+    review.controlledQuery ||
+    !controlledQueryStudy(study) ||
+    !['definition', 'sql_definition', 'sql_columns', 'mcp_definition'].includes(issue)
+  )
+    return;
+  return (
+    'After confirming cleanup, keep this registration unchanged. Start a fresh study with eval reuse STUDY_ID --as NEW_ID, ' +
+    'then prepare two existing readers with eval access NEW_ID --prepare-readers --controlled-query. ' +
+    'Review the tool change with an administrator, approve access again and confirm each launch separately. ' +
+    CONTROLLED_QUERY_NOTICE
+  );
+}
+
+export function readerCheckMessage(check: ReaderCheck, controlledQuery?: true) {
   if (check.state === 'blocked' && check.issue === 'metastore') return readerDiagnosis.metastore;
   const status = {
     preparing: 'Preparing temporary reader and grader access for the known-answer check.',
@@ -165,7 +228,7 @@ export function readerCheckMessage(check: ReaderCheck) {
     attention: 'Cleanup needs administrator attention. Keep all launches on hold.',
   }[check.state];
   const side = check.side === 'current' ? 'Current data.' : check.side === 'modeled-data' ? 'Modeled data.' : '';
-  return [status, side, check.issue && readerDiagnosis[check.issue]].filter(Boolean).join(' ');
+  return [status, side, check.issue && readerIssueMessage(check.issue, controlledQuery)].filter(Boolean).join(' ');
 }
 
 export interface StudioInventory {
@@ -268,18 +331,22 @@ function environmentChecks(
       status: released ? 'Check released' : ready ? 'Check at runtime' : 'Review needed',
       detail: blocked
         ? 'Metastore administration includes both readers. SQL read denials and the synthetic name exception cannot establish isolation of object definitions.'
-        : readers?.restrictedSandbox
+        : readers?.controlledQuery
           ? released
-            ? 'The restricted Sandbox check reported hidden names and released access. This is setup evidence only. Account permissions outside the Sandbox can be broader.'
-            : 'Verify restricted SQL and AI Gateway access inside each Sandbox, denial of direct catalog API access and hidden restricted names. The reader accounts can have wider permissions outside the Sandbox.'
-          : readers?.allowSyntheticNames
-            ? (released
-                ? readers.preflight?.visibility === 'names_only'
-                  ? 'Both readers could confirm the same categories of known names.'
-                  : 'Both readers were denied visibility of the checked names.'
-                : 'For synthetic inputs only, verify equivalent visibility of already-known names.') +
-              ' Keep opposite-side data, definitions and the answer key inaccessible.'
-            : 'Confirm SQL identity and warehouse use. Each reader must see only its assigned data and have no access to the reference.',
+            ? 'The controlled query and Sandbox checks reported hidden names and released access. This verifies setup only.'
+            : 'Verify AI Gateway access only inside each Sandbox. The trusted runner must query only each reader’s approved tables. Check that restricted names, definitions and answers stay hidden.'
+          : readers?.restrictedSandbox
+            ? released
+              ? 'The restricted Sandbox check reported hidden names and released access. This is setup evidence only. Account permissions outside the Sandbox can be broader.'
+              : 'Verify restricted SQL and AI Gateway access inside each Sandbox, denial of direct catalog API access and hidden restricted names. The reader accounts can have wider permissions outside the Sandbox.'
+            : readers?.allowSyntheticNames
+              ? (released
+                  ? readers.preflight?.visibility === 'names_only'
+                    ? 'Both readers could confirm the same categories of known names.'
+                    : 'Both readers were denied visibility of the checked names.'
+                  : 'For synthetic inputs only, verify equivalent visibility of already-known names.') +
+                ' Keep opposite-side data, definitions and the answer key inaccessible.'
+              : 'Confirm SQL identity and warehouse use. Each reader must see only its assigned data and have no access to the reference.',
     });
   }
   if (
@@ -301,7 +368,9 @@ function environmentChecks(
             ? 'Configured'
             : 'Review needed',
       detail:
-        'Verify the selected services and tool list from the Sandbox. Discovery alone cannot confirm a successful call or access to the underlying data.',
+        paired && inventory.readers?.controlledQuery
+          ? 'Verify read-only Ontology access separately for each reader. A successful query does not prove Ontology access.'
+          : 'Verify the selected services and tool list from the Sandbox. Discovery alone cannot confirm a successful call or access to the underlying data.',
     });
   }
   if (execution.kind === 'sdk' || study.environment?.mode === 'custom_image' || arms.some((arm) => arm.runtime_image)) {
@@ -477,7 +546,11 @@ export function assessStudioReadiness(
   inventory: StudioInventory = unavailableStudioInventory()
 ): StudioReadiness {
   const execution = studioExecution(study);
-  if (inventory.readers) inventory = { ...inventory, readers: readerInventory(inventory.readers) };
+  if (inventory.readers) {
+    const readers = readerInventory(inventory.readers);
+    if (readers.controlledQuery && !controlledQueryStudy(study, readers)) readers.unverifiedCheck = true;
+    inventory = { ...inventory, readers };
+  }
   const rows = study.claims_matrix?.rows ?? [];
   const taskCount = rows.length;
   const attempts = study.value_card?.planned_attempts ?? study.arms_plan?.attempts ?? null;
@@ -500,13 +573,18 @@ export function assessStudioReadiness(
       return 'Restricted Sandboxes require protected questions. Review the saved study and reader registration.';
     if (readers.unverifiedCheck)
       return 'The latest reader check could not be matched to a completed run. Review eval status and wait for confirmed cleanup before continuing.';
-    if (readers.issue) return readerDiagnosis[readers.issue];
+    if (readers.issue) {
+      const recovery = readers.state === 'blocked' && readerDefinitionRecovery(study, readers, readers.issue);
+      return [readerIssueMessage(readers.issue, readers.controlledQuery), recovery].filter(Boolean).join(' ');
+    }
     if (readers.state === 'blocked') return 'Reader setup blocked the measurement. Review access before a new study.';
     if (check && (check.state !== 'released' || check.issue))
       return (
-        readerCheckMessage(check) +
+        readerCheckMessage(check, readers.controlledQuery) +
         (check.state === 'blocked'
-          ? ' Resolve the issue. Only after eval status confirms a failed run and cleanup, review and confirm eval known-answer again on the locked study.'
+          ? ' ' +
+            (readerDefinitionRecovery(study, readers, check.issue) ??
+              'Resolve the issue. Only after eval status confirms a failed run and cleanup, review and confirm eval known-answer again on the locked study.')
           : ' Measurement is on hold.')
       );
     return undefined;
@@ -583,18 +661,20 @@ export function assessStudioReadiness(
     if (readerProblem) return readerProblem;
     if (execution.kind === 'data') {
       if (readers?.restrictedSandbox) {
+        const notice = readers.controlledQuery ? CONTROLLED_QUERY_NOTICE : RESTRICTED_SANDBOX_NOTICE;
         if (readers.state === 'available')
-          return (
-            'Review the registered Sandbox restrictions and approve temporary access separately. ' +
-            RESTRICTED_SANDBOX_NOTICE
-          );
+          return 'Review the registered Sandbox restrictions and approve temporary access separately. ' + notice;
         if (readers.state === 'approved' && !check)
+          return 'Confirm the model-free known-answer check to verify both Sandboxes and the grader. ' + notice;
+        if (readers.controlledQuery && readers.state === 'approved' && check?.state === 'released')
           return (
-            'Confirm the model-free known-answer check to verify both Sandboxes and the grader. ' +
-            RESTRICTED_SANDBOX_NOTICE
+            'Check the matching grader receipt in eval status before separately confirming measurement costs. ' + notice
           );
         if (readers.state === 'released')
-          return 'Measurement access was released. Review the published results separately. Access checks do not score answers.';
+          return (
+            'Measurement access was released. Review the published results separately. Access checks do not score answers.' +
+            (readers.controlledQuery ? ' ' + notice : '')
+          );
       }
       if (readers?.state === 'approved' && (check || protectedQuestions(study.claims_matrix)))
         return check
@@ -609,6 +689,13 @@ export function assessStudioReadiness(
       if (inventory.readers?.state === 'missing') {
         if ('study_lock_digest' in study && study.study_lock_digest)
           return 'Ask an administrator to check the original reader registration for this sealed plan.';
+        if (readers?.protectedGrading && readers.broadMetastoreOwner && controlledQueryStudy(study))
+          return (
+            'Prepare two existing readers with ' +
+            readerRequestCommand() +
+            ' --controlled-query. Review the new registration, approve access and confirm each launch separately. ' +
+            CONTROLLED_QUERY_NOTICE
+          );
         if (readers?.protectedGrading && protectedQuestions(study.claims_matrix))
           return (
             'Prepare two existing readers with ' +

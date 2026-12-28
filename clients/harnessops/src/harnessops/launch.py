@@ -6,7 +6,8 @@ import re
 from .design import (
     READER_POLICY_FIELDS,
     READER_CHECK_NOTICE,
-    RESTRICTED_SANDBOX_NOTICE,
+    READER_NOTICES,
+    RESTRICTED_MODES,
     SYNTHETIC_ATTESTATION,
     SYNTHETIC_NAMES_NOTICE,
     _readers,
@@ -18,6 +19,7 @@ from .design import (
     paired_study,
     protected_study,
     reader_check_released,
+    reader_flags,
     reader_message,
     reader_mode,
     reader_status,
@@ -34,8 +36,11 @@ _INVALID = "Launch details do not match this study. Check status and review the 
 _UNCERTAIN = "Submission outcome is uncertain. Check eval status and launch history before continuing."
 _HEX = re.compile(r"[a-f0-9]{64}")
 _CHECKS = ("known_answer", "calibration", "measurement")
-_READER_MARKERS = {"allowSyntheticNames": "synthetic_names=true", "restrictedSandbox": "restricted_sandbox=true"}
-_READER_NOTICES = {"allowSyntheticNames": SYNTHETIC_NAMES_NOTICE, "restrictedSandbox": RESTRICTED_SANDBOX_NOTICE}
+_READER_MARKERS = {
+    "allowSyntheticNames": "synthetic_names=true", "restrictedSandbox": "restricted_sandbox=true",
+    "controlledQuery": "controlled_query=true",
+}
+_READER_NOTICES = {**READER_NOTICES, "allowSyntheticNames": SYNTHETIC_NAMES_NOTICE}
 
 
 def register(subparsers):
@@ -302,11 +307,11 @@ def _card(prepared, client, study, request, kind, mode):
     _require(
         not READER_POLICY_FIELDS.intersection(card) and not READER_POLICY_FIELDS.intersection(binding)
         and summary == card["params_summary"]
-        and markers == ([_READER_MARKERS[mode]] if mode else [])
+        and markers == [_READER_MARKERS[key] for key in reader_flags(mode)]
         and isinstance(notes, list) and all(isinstance(note, str) for note in notes)
         and all(notes.count(notice) == sum(n.count(notice) for n in notes) == int(mode == key)
                 for key, notice in _READER_NOTICES.items())
-        and (mode != "restrictedSandbox" or notes[-1] == RESTRICTED_SANDBOX_NOTICE)
+        and (mode not in RESTRICTED_MODES or notes[-1] == _READER_NOTICES[mode])
     )
     if protected_study(study):
         pair = study["arms_plan"]["arms"][0]["reader_pair"]
@@ -364,7 +369,7 @@ def _review_details(study, preview, card, access):
             field for field in details["configuration"].split() if not field.startswith("isolated_readers=")
         )
         if mode := reader_mode(access):
-            details[mode] = True
+            details.update(reader_flags(mode))
             if not known:
                 details["readerVisibility"] = reader_message(access)
     if known:
@@ -476,6 +481,13 @@ def launch(args, client):
         )
     history, access = _check_history(client, root, study, preview, suite_digest)
     mode = reader_mode(access)
+    if mode == "controlledQuery":
+        plan = study["arms_plan"]
+        if known:
+            _require(not {"model", "reasoning_effort", "arms"}.intersection(params))
+        else:
+            _require(params.get("model") == plan["current_model"] and params.get("reasoning_effort") == "high"
+                     and params.get("arms") == plan["arms"])
     caution = preview.get("caution") or ""
     _require(
         isinstance(caution, str)

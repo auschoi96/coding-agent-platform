@@ -18,9 +18,14 @@ import { AlertTriangle, Play, ShieldCheck, X } from 'lucide-react';
 import { studioText } from '@/lib/studio-language';
 import { escapeInvisibleChars } from '@/lib/format';
 import type { StudyArmsPlan, StudySpecRevision } from '../../../../shared/study-types';
-import { RESTRICTED_SANDBOX_NOTICE } from '../../../../shared/studio-readers';
+import { CONTROLLED_QUERY_NOTICE, RESTRICTED_SANDBOX_NOTICE } from '../../../../shared/studio-readers';
 import { DataComparisonReview, READER_CALIBRATION_NOTICE } from './Step7ComponentsReview';
-import { ReaderVerification, SyntheticNamesNotice, type ReaderVerificationResult } from './ReaderAccess';
+import {
+  ControlledQueryNotice,
+  ReaderVerification,
+  SyntheticNamesNotice,
+  type ReaderVerificationResult,
+} from './ReaderAccess';
 import { StudioLaunchResult } from './StudioLaunchResult';
 import { REPEATABILITY_NOTICE } from '@/lib/trust-check-actions';
 import type { TrustCheckLaunchKind, UseTrustCheckLaunchResult } from '@/lib/use-trust-check-launch';
@@ -156,8 +161,12 @@ function LaunchCard({
       ? !reader.matchesSummary(card) ||
         state.launchKind !== 'known_answer' ||
         card.action_name !== 'launch_known_answer'
-      : /(?:^|\s)(?:synthetic_names|restricted_sandbox)(?:=|\s|$)/.test(card.params_summary ?? '') ||
-        card.trial_only_model_notes?.some((note) => note.includes(RESTRICTED_SANDBOX_NOTICE))
+      : /(?:^|\s)(?:synthetic_names|restricted[_-]?sandbox|controlled[_-]?query)(?:=|\s|$)/i.test(
+          card.params_summary ?? ''
+        ) ||
+        card.trial_only_model_notes?.some(
+          (note) => note.includes(RESTRICTED_SANDBOX_NOTICE) || note.includes(CONTROLLED_QUERY_NOTICE)
+        )
   ) {
     return (
       <Alert variant="destructive" data-testid="trust-check-launch-error">
@@ -318,9 +327,13 @@ export function StudyLaunchPlan({
   );
   const dataPlan = study?.arms_plan?.arms[0]?.reader_pair ? study.arms_plan : null;
   const protectedStudy = !!dataPlan && study?.claims_matrix?.measurement_mode === 'pilot';
-  const restrictedNotice = protectedStudy && card.trial_only_model_notes?.at(-1) === RESTRICTED_SANDBOX_NOTICE && (
-    <p className="rounded-md border border-border p-3 text-sm">{RESTRICTED_SANDBOX_NOTICE}</p>
-  );
+  const notice = protectedStudy && card.trial_only_model_notes?.at(-1);
+  const restrictedNotice =
+    notice === CONTROLLED_QUERY_NOTICE ? (
+      <ControlledQueryNotice />
+    ) : notice === RESTRICTED_SANDBOX_NOTICE ? (
+      <p className="rounded-md border border-border p-3 text-sm">{RESTRICTED_SANDBOX_NOTICE}</p>
+    ) : null;
   const dataMeasurement = measurement && dataPlan;
   const configurations = card.arms.length + 1;
   const tasks =
@@ -471,6 +484,7 @@ export function StudyLaunchPlan({
           ?.filter(
             (note) =>
               note !== RESTRICTED_SANDBOX_NOTICE &&
+              note !== CONTROLLED_QUERY_NOTICE &&
               (!protectedStudy || !checking || !card.cost_basis_note.includes(note))
           )
           .map((note) => (
@@ -532,7 +546,7 @@ export function StudyLaunchPlan({
       {check}
       <p>{card.spend_counting_note}</p>
       <p className="text-muted-foreground">
-        {restrictedNotice ? card.cost_basis_note.replaceAll(RESTRICTED_SANDBOX_NOTICE, '') : card.cost_basis_note}
+        {restrictedNotice && notice ? card.cost_basis_note.replaceAll(notice, '') : card.cost_basis_note}
       </p>
       <p className="text-muted-foreground">{card.audit_notice}</p>
       {restrictedNotice}

@@ -107,7 +107,8 @@ def test_account_owner_allows_only_missing_protected_or_restricted_role_setup(li
                            readers=[{"mode": "existing"}] * 2, minutes=30, expiresAt=int(time.time()) + 7200)
     link.args.format = "json"
     review = link.run()["review"]
-    assert reader_plan.RESTRICTED_SANDBOX_NOTICE in review.values() and not link.calls
+    expected = reader_plan.RESTRICTED_SANDBOX_NOTICE if registered else reader_plan.CONTROLLED_QUERY_NOTICE
+    assert expected in review.values() and not link.calls
     link.args.format = "text"
     assert link.run()["state"] == "assigned" and len(link.calls) == 1
 

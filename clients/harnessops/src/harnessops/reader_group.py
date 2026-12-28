@@ -92,8 +92,11 @@ class _Assignment(_WorkspaceAdapter):
 
 
 def _inspect(ws, client, study, access):
-    from .design import _review_mode, metastore_blocked, metastore_message, require_protected_study
-    from .reader_plan import RESTRICTED_SANDBOX_NOTICE, _privileges
+    from .design import (
+        READER_NOTICES, RESTRICTED_MODES, _review_mode, default_reader_mode, metastore_blocked, metastore_message,
+        reader_flags, require_protected_study,
+    )
+    from .reader_plan import _privileges
     from .reader_request import _require_operator
 
     if metastore_blocked(access):
@@ -145,8 +148,9 @@ def _inspect(ws, client, study, access):
         "workspace": client.workspace_id, "studyId": sid, "revision": study["revision_num"],
         "groupName": name, "groupId": group_id, "permission": "USER",
         "assigned": assigned(ws, group_id, name),
-        **({"visibilityScope": RESTRICTED_SANDBOX_NOTICE} if mode == "restrictedSandbox" else {}),
-        **({"defaultForProtectedQuestions": RESTRICTED_SANDBOX_NOTICE}
+        **(reader_flags(mode) if mode == "controlledQuery" else {}),
+        **({"visibilityScope": READER_NOTICES[mode]} if mode in RESTRICTED_MODES else {}),
+        **({"defaultForProtectedQuestions": READER_NOTICES[default_reader_mode(study, access)]}
            if access["state"] == "missing" and access.get("protectedGrading") is True else {}),
     }
 

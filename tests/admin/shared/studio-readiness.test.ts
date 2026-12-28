@@ -6,7 +6,7 @@ import { readOntologyService } from '@app/server/assistant/studio-ontology';
 import { STUDIO_MCP_SERVER, STUDIO_MCP_TOOLS } from '@app/shared/studio-arm-pins';
 import { unchangedSetup } from '@/lib/studio-setup';
 import { setupAlternatives, setupDescription } from '@app/shared/studio-provision';
-import { RESTRICTED_SANDBOX_NOTICE } from '@app/shared/studio-readers';
+import { CONTROLLED_QUERY_NOTICE, RESTRICTED_SANDBOX_NOTICE, readerPlan } from '@app/shared/studio-readers';
 import { protectedMatrix } from '../server/protected-reader-fixture';
 import {
   assessStudioReadiness,
@@ -50,8 +50,13 @@ describe('Studio prepares isolated configurations', () => {
     const base = { protectedGrading: true, broadMetastoreOwner: true } as const;
     inventory.readers = { ...base, state: 'missing' };
     expect(assess().nextAction).toContain('--prepare-readers');
-    expect(assess().nextAction).toContain(RESTRICTED_SANDBOX_NOTICE);
+    expect(assess().nextAction).toContain('--controlled-query');
+    expect(assess().nextAction).toContain(CONTROLLED_QUERY_NOTICE);
+    expect(assess().nextAction).not.toContain(RESTRICTED_SANDBOX_NOTICE);
     expect(assess().inventory.readers?.restrictedSandbox).toBeUndefined();
+    expect(assess().inventory.readers?.controlledQuery).toBeUndefined();
+    inventory.readers = { state: 'missing', protectedGrading: true };
+    expect(assess().nextAction).toContain(RESTRICTED_SANDBOX_NOTICE);
     inventory.readers = { ...base, state: 'blocked', issue: 'metastore' };
     expect(assess().nextAction).toContain('eval reuse STUDY_ID --as NEW_ID');
     expect(assess().nextAction).toContain('eval access NEW_ID --prepare-readers');
@@ -61,6 +66,68 @@ describe('Studio prepares isolated configurations', () => {
     expect(assess().nextAction).toContain('model-free known-answer');
     expect(assess().nextAction.split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(2);
     expect(assess().environmentChecks?.some((c) => c.status === 'Check released')).toBe(false);
+  });
+
+  it('discloses controlled query from registration to release without inferring access or a score', () => {
+    const study = fixture('data_comparison_v1');
+    study.claims_matrix = protectedMatrix('envs/prod/suites/demo.yaml', 'C1');
+    study.status = 'study_locked';
+    study.study_lock_digest = 'a'.repeat(64);
+    study.arms_plan = readerPlan(study, 'b'.repeat(64), 'openai/kit.cap_gateway.coding_astra');
+    const inventory = unavailableStudioInventory();
+    const assess = () => assessStudioReadiness(study, inventory);
+    const policy = { restrictedSandbox: true, controlledQuery: true } as const;
+    for (const state of ['available', 'approved'] as const) {
+      inventory.readers = { state, ...policy, protectedGrading: true };
+      const result = assess();
+      expect(result.inventory.readers).toMatchObject(policy);
+      expect(result.nextAction).toContain(CONTROLLED_QUERY_NOTICE);
+      expect(result.nextAction).not.toContain(RESTRICTED_SANDBOX_NOTICE);
+      expect(result.canPrepare).toBe(false);
+      expect(result.environmentChecks?.find((c) => c.resource === 'Warehouse and data isolation')?.detail).toContain(
+        'trusted runner'
+      );
+    }
+    for (const visibility of ['hidden', 'names_only', undefined] as const) {
+      inventory.readers = {
+        state: 'approved',
+        ...policy,
+        protectedGrading: true,
+        preflight: { state: 'released', seconds: 7, visibility },
+      };
+      const result = assess();
+      expect(result.nextAction).toContain(visibility === 'hidden' ? 'grader receipt' : 'could not be matched');
+      expect(result.environmentChecks?.some((c) => c.status === 'Check released')).toBe(visibility === 'hidden');
+      inventory.readers = { state: 'released', ...policy, visibility };
+      expect(assess().nextAction).toContain(visibility === 'hidden' ? CONTROLLED_QUERY_NOTICE : 'could not be matched');
+    }
+    inventory.readers = { state: 'released', ...policy, visibility: 'hidden' };
+    study.purpose_brief!.execution!.harness = 'claude-code';
+    expect(assess().inventory.readers?.unverifiedCheck).toBe(true);
+    expect(assess().nextAction).not.toContain(CONTROLLED_QUERY_NOTICE);
+  });
+
+  it('offers a fresh comparison only for a failed direct SQL Sandbox, after cleanup', () => {
+    const study = fixture('data_comparison_v1');
+    study.claims_matrix = protectedMatrix('envs/prod/suites/demo.yaml', 'C1');
+    const inventory = unavailableStudioInventory();
+    const assess = () => assessStudioReadiness(study, inventory);
+    const review = {
+      state: 'approved',
+      restrictedSandbox: true,
+      protectedGrading: true,
+      preflight: { state: 'blocked', seconds: 20, issue: 'sql_definition' },
+    } as const;
+    inventory.readers = review;
+    expect(assess().nextAction).toContain('SQL DESCRIBE');
+    expect(assess().nextAction).toContain('eval reuse STUDY_ID --as NEW_ID');
+    expect(assess().nextAction).toContain('--prepare-readers --controlled-query');
+    expect(assess().nextAction).not.toContain('eval known-answer');
+    inventory.readers = { ...review, controlledQuery: true };
+    expect(assess().nextAction).not.toContain('eval reuse');
+    inventory.readers = { ...review, state: 'attention' };
+    expect(assess().nextAction).toContain('Cleanup is unverified');
+    expect(assess().nextAction).not.toContain('--controlled-query');
   });
 
   it.each(['hidden', 'names_only', undefined] as const)(
@@ -208,6 +275,15 @@ describe('Studio prepares isolated configurations', () => {
     expect(isolation()?.status).toBe('Review needed');
     inventory.readers = { ...review, preflight: { state: 'blocked', seconds: 20, issue: 'definition' } };
     expect(assess().nextAction).toContain('object definitions');
+    for (const [issue, detail] of [
+      ['sql_definition', 'SQL DESCRIBE'],
+      ['sql_columns', 'SQL information schema'],
+      ['mcp_definition', 'MCP check'],
+    ] as const) {
+      inventory.readers = { ...review, preflight: { state: 'blocked', seconds: 20, issue } };
+      expect(assess().nextAction).toContain(detail);
+      expect(assess().nextAction).not.toContain('eval run');
+    }
   });
 
   it.each(['cleaning', 'attention', 'released'] as const)('never infers a passing check from %s', (state) => {

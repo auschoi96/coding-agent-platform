@@ -440,7 +440,7 @@ class _Interview:
 
     def reader_status(self, *, prepare=False) -> None:
         from .design import _readers, metastore_blocked, metastore_message, protected_study, reader_message, reader_status
-        from .reader_plan import METASTORE_BLOCK, PREPARE_RESTRICTED, RESTRICTED_SANDBOX_NOTICE
+        from .reader_plan import METASTORE_BLOCK, PREPARE_RESTRICTED
         from .reader_request import prepare_readers
 
         study = self.study
@@ -477,7 +477,7 @@ class _Interview:
                 else:
                     _say("No pair is registered. Use /readers for a private request. Keep account details out of chat.")
                     if access.get("protectedGrading"):
-                        _say(RESTRICTED_SANDBOX_NOTICE)
+                        _say(reader_message(reader_status(access, study)))
                 return
             summary = {
                 "missing": "Ask the administrator to check the original registration for this sealed plan.",

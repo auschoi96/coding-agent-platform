@@ -306,8 +306,8 @@ def test_setup_reports_metastore_once_before_model_group_setup(workspace, capsys
     assert "private-error" not in json.dumps(result) and "--connect-group" not in json.dumps(result)
 
 
-@pytest.mark.parametrize("profile", ["missing", "restricted", "legacy", "expired"])
-def test_setup_under_broad_ownership_distinguishes_pending_scope_from_registered_policy(profile):
+@pytest.mark.parametrize("profile", ["missing", "restricted", "controlled", "legacy", "expired"])
+def test_setup_under_broad_ownership_distinguishes_pending_scope_from_registered_policy(profile, codex_reader_plan):
     client = Service()
     original = client.get
     calls = []
@@ -320,9 +320,11 @@ def test_setup_under_broad_ownership_distinguishes_pending_scope_from_registered
             if profile != "missing":
                 access.update(state="available", pair="a"*64, plan={"arms": [{"reader_pair": "a"*64}]},
                               readers=[{"mode": "existing"}]*2)
-            if profile in {"restricted", "expired"}:
+            if profile in {"restricted", "controlled", "expired"}:
                 access.update(restrictedSandbox=True, minutes=30,
-                              expiresAt=int(time.time()) + (7200 if profile == "restricted" else 1200))
+                              expiresAt=int(time.time()) + (1200 if profile == "expired" else 7200))
+            if profile == "controlled":
+                access.update(controlledQuery=True, plan=codex_reader_plan(access["pair"]))
             return access
         result = original(path)
         if "study" in result:
@@ -335,8 +337,9 @@ def test_setup_under_broad_ownership_distinguishes_pending_scope_from_registered
     setup._delegated(report, client, "pilot", "test_kit")
     assert calls.count("/api/cc/studies/pilot/reader-access") == 1
     summary = report.summary()
-    if profile == "restricted":
-        assert setup.RESTRICTED_SANDBOX_NOTICE in summary["scope"]
+    if profile in ("restricted", "controlled"):
+        expected = setup.CONTROLLED_QUERY_NOTICE if profile == "controlled" else setup.RESTRICTED_SANDBOX_NOTICE
+        assert expected in summary["scope"]
         assert summary["state"] == "checked" and "verified Sandbox" not in json.dumps(summary)
     elif profile == "expired":
         assert summary["state"] == "needs_setup" and "expiry" in json.dumps(summary)

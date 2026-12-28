@@ -14,8 +14,9 @@ from databricks.sdk.errors import NotFound, PermissionDenied
 from databricks.sdk.service import jobs
 
 from .design import (
-    READER_NOTICES, READER_POLICY_FIELDS, SYNTHETIC_ATTESTATION, _review_mode, metastore_blocked,
-    metastore_message, reader_mode, reader_setup_message, require_protected_study,
+    READER_NOTICES, READER_POLICY_FIELDS, RESTRICTED_MODES, SYNTHETIC_ATTESTATION, _review_mode,
+    default_reader_mode, metastore_blocked, metastore_message, reader_flags, reader_mode, reader_setup_message,
+    require_controlled_query, require_protected_study,
 )
 from .errors import CliError, safe_text
 from .intake import check_text
@@ -25,6 +26,10 @@ from .transport import _WorkspaceAdapter, _human, _object, _sdk_call, _workspace
 
 _CHANGED = (
     "The study, reader policy or signed-in workspace changed. Reopen the study and check the pair again."
+)
+_FRESH_CONTROLLED = (
+    "Broad ownership requires a fresh controlled query review for a new protected Codex registration. "
+    "Use eval access STUDY_ID --prepare-readers --controlled-query."
 )
 
 
@@ -68,7 +73,7 @@ def _inputs():
     return current, modeled, protected, int(duration)
 
 
-def _plan(args, client, registration, sid, fields, expiry, *, restricted_sandbox=None):
+def _plan(args, client, registration, sid, fields, expiry, *, restricted_sandbox=None, controlled_query=None):
     from .reader_plan import build_reader_plan
 
     with _sdk_call(), closing(_WorkspaceAdapter()) as adapter:
@@ -92,6 +97,7 @@ def _plan(args, client, registration, sid, fields, expiry, *, restricted_sandbox
             now=int(time.time()),
             protected_grading=registration.get("protectedGrading") is True,
             restricted_sandbox=restricted_sandbox,
+            controlled_query=controlled_query,
         )
 
 
@@ -163,17 +169,32 @@ def _review_plan(args, client, study, registration, fields, expiry, mode):
     """Rebuild every field from verified metadata except the explicit human choice."""
     from .reader_plan import _UUID
 
-    restricted = mode == "restrictedSandbox"
+    restricted = mode in RESTRICTED_MODES
     if registration.get("broadMetastoreOwner") and not restricted:
         raise CliError(PREPARE_RESTRICTED)
     if mode:
         require_protected_study(study)
         if registration.get("protectedGrading") is not True:
             raise CliError(_CHANGED)
+    if mode == "controlledQuery":
+        require_controlled_query(study, registration.get("model"))
+    elif restricted and default_reader_mode(study, registration) == "controlledQuery":
+        raise CliError(_FRESH_CONTROLLED)
     profile, report = _plan(args, client, registration, study["study_id"], fields, expiry,
-                            **({"restricted_sandbox": True} if restricted else {}))
-    if reader_mode(profile, private=True) != ("restrictedSandbox" if restricted else None):
+                            **({"restricted_sandbox": True} if restricted else {}),
+                            **({"controlled_query": True} if mode == "controlledQuery" else {}))
+    # Local inventory can discover broad ownership even when Studio had no hint.
+    # A previously saved file must never be rewritten under a new policy.
+    if restricted and default_reader_mode(study, report) == "controlledQuery":
+        if mode != "controlledQuery" and getattr(args, "register_readers", None) is not None:
+            raise CliError(_FRESH_CONTROLLED)
+        mode = "controlledQuery"
+    if reader_mode(profile, private=True) != (mode if restricted else None):
         raise CliError(_CHANGED)
+    if mode == "controlledQuery":
+        require_controlled_query(study, profile.get("model"))
+        if profile["model"] != registration.get("model"):
+            raise CliError(_CHANGED)
     if mode:
         readers = profile["readers"]
         if (len(readers) != 2 or len(profile["protected"]) != 1
@@ -190,6 +211,12 @@ def _review_plan(args, client, study, registration, fields, expiry, mode):
 def prepare_readers(args, client, study, access):
     sid, path, registration = _scope(client, study, access)
     synthetic = getattr(args, "allow_synthetic_names", False)
+    controlled = getattr(args, "controlled_query", False)
+    if controlled is not False and (
+        controlled is not True or synthetic or not getattr(args, "prepare_readers", False)
+        or registration.get("protectedGrading") is not True
+    ):
+        raise CliError("Use --controlled-query only to prepare a protected Codex first readout.")
     if synthetic is not False:
         if synthetic is not True or not getattr(args, "prepare_readers", False) or registration.get("protectedGrading") is not True:
             raise CliError("Use --allow-synthetic-names only to prepare a protected synthetic question study.")
@@ -198,14 +225,18 @@ def prepare_readers(args, client, study, access):
     mode = None
     if registration.get("protectedGrading"):
         require_protected_study(study)
-        mode = "allowSyntheticNames" if synthetic else "restrictedSandbox"
+        mode = "allowSyntheticNames" if synthetic else "controlledQuery" if controlled else default_reader_mode(study, registration)
+        if mode == "controlledQuery":
+            require_controlled_query(study, registration.get("model"))
     if not interactive(args):
         return {
             "state": "review",
             "studyId": sid,
             "revision": study["revision_num"],
+            **reader_flags(mode),
             **({"visibilityScope": READER_NOTICES[mode]} if mode else {}),
-            "next": ("Review --prepare-readers --allow-synthetic-names in an interactive terminal."
+            "next": (f"Review eval access {sid} --prepare-readers --controlled-query in an interactive terminal."
+                     if mode == "controlledQuery" else "Review --prepare-readers --allow-synthetic-names in an interactive terminal."
                      if synthetic else "Open /readers in terminal Studio to review two existing readers, their catalogs and the protected reference."),
         }
 
@@ -213,6 +244,7 @@ def prepare_readers(args, client, study, access):
     _same(client, path, study, access)
     expiry = int(time.time()) + 86400
     profile, report = _review_plan(args, client, study, registration, fields, expiry, mode)
+    mode = reader_mode(profile, private=True)
     body = _canonical(profile)
     digest = hashlib.sha256(body).hexdigest()
     decision = review(
@@ -224,6 +256,7 @@ def prepare_readers(args, client, study, access):
             "modelPolicy": access.get("modelPolicy", "unverified"),
             "limits": "The operator must confirm the intended objects and snapshot. Tool discovery cannot prove domain isolation.",
             "profileDigest": digest,
+            **reader_flags(mode),
             **({"visibilityScope": READER_NOTICES[mode]} if mode else {}),
         },
         "save request " + digest[:12],
@@ -244,7 +277,7 @@ def prepare_readers(args, client, study, access):
         "localRequest": str(file),
         "profileDigest": digest,
         "accessChanged": False,
-        **({mode: True} if mode else {}),
+        **reader_flags(mode),
         "next": (reader_setup_message(sid) if access.get("modelPolicy") != "enabled" else
                  f"Review this file privately with the data owner. A workspace administrator can use eval access {sid} --register-readers REQUEST.json."),
     }
@@ -581,6 +614,7 @@ def register_readers(args, client, study, access):
             "teamReviewedScope": profile,
             "profileDigest": digest,
             "checks": report,
+            **reader_flags(mode),
             **({"visibilityScope": READER_NOTICES[mode]} if mode else {}),
             "limits": "Confirm the scope with the data owner. Registration grants no runtime access, launches no trials and cannot prove data equivalence or metadata isolation.",
         },
@@ -615,6 +649,8 @@ def register_readers(args, client, study, access):
             raise CliError(notice) from None
         if not accepting:
             prepare = f"eval access {sid} --prepare-readers --allow-synthetic-names" if synthetic else "/readers"
+            if mode == "controlledQuery":
+                prepare = f"eval access {sid} --prepare-readers --controlled-query"
             raise CliError(
                 f"Registration run {run} is not accepting a request. Check eval access {sid} and the Job. "
                 f"If the run ended without registration, use {prepare} to prepare and review a fresh request."
@@ -622,13 +658,14 @@ def register_readers(args, client, study, access):
     payload = {"run": str(run), "revision": revision, "profile": profile, "profileDigest": digest}
     try:
         result = client.post(path + "/reader-registration", payload)
-        if result != {
+        if _canonical(result) != _canonical({
             "state": "recorded",
             "studyId": sid,
             "revision": revision,
             "run": str(run),
             "profileDigest": digest,
-        }:
+            **(reader_flags(mode) if mode == "controlledQuery" else {}),
+        }):
             raise CliError(notice)
     except Exception:
         raise CliError(f"Check registration run {run}. No confirmation was repeated. " + notice) from None
@@ -648,6 +685,6 @@ def register_readers(args, client, study, access):
     return {
         **result,
         "state": "registered",
-        **({mode: True} if mode else {}),
+        **reader_flags(mode),
         "next": f"Review the benchmark and eval access {sid}. Temporary access still requires separate approval.",
     }

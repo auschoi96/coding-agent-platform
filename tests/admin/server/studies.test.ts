@@ -5,6 +5,7 @@ import { stagingUserHashOf } from '@app/server/skills-staging';
 import { legacyStudioTaskRepo } from '@app/shared/studio-task-repo';
 import { proofId as fixtureProof } from './studio-operation-fixture';
 import { protectedMatrix } from './protected-reader-fixture';
+import { CONTROLLED_QUERY_NOTICE, RESTRICTED_SANDBOX_NOTICE } from '@app/shared/studio-readers';
 import * as studioDiscovery from '@app/server/assistant/studio-discovery';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFileSync } from 'node:child_process';
@@ -866,11 +867,16 @@ describe('Isolated candidate study plans', () => {
   };
   const plan = { ...makeValidArms(), shipped_components: 'none' as const, arms: [sdk] };
 
-  it.each([1, 2, 3, 4])('binds one reader decision to the owner and seal (v%s)', async (version) => {
+  it.each([1, 2, 3, 4, 5])('binds one reader decision to the owner and seal (v%s)', async (version) => {
     const grading = version >= 2;
     const synthetic = version === 3;
-    const restricted = version === 4;
-    const optIn = restricted ? { restrictedSandbox: true } : synthetic ? { allowSyntheticNames: true } : {};
+    const restricted = version >= 4;
+    const controlled = version === 5;
+    const optIn = {
+      ...(synthetic && { allowSyntheticNames: true }),
+      ...(restricted && { restrictedSandbox: true }),
+      ...(controlled && { controlledQuery: true }),
+    };
     const { app, dispatch } = createFakeApp();
     const owner = 'owner@example.invalid';
     const url = '/api/cc/studies/data-study/reader-access';
@@ -904,8 +910,9 @@ describe('Isolated candidate study plans', () => {
       ...(grading && { grading: { table_id: '12345678-1234-4321-8765-000000000002' } }),
       ...(synthetic && { allow_synthetic_names: true }),
       ...(restricted && { restricted_sandbox: true }),
+      ...(controlled && { controlled_query: true }),
     };
-    const raw = Buffer.from(JSON.stringify(profile));
+    const raw = Buffer.from(controlled ? canonicalJsonStringify(profile) : JSON.stringify(profile));
     const pair = createHash('sha256').update(raw).digest('hex');
     const arms_plan = validateArmsPlan(
       {
@@ -962,6 +969,8 @@ describe('Isolated candidate study plans', () => {
     if (synthetic || restricted)
       files.set(prefix + 'v2-' + lock + '-' + pair + '.json', Buffer.from('previous strict decision'));
     if (restricted) files.set(prefix + 'v3-' + lock + '-' + pair + '.json', Buffer.from('previous synthetic decision'));
+    if (controlled)
+      files.set(prefix + 'v4-' + lock + '-' + pair + '.json', Buffer.from('previous restricted decision'));
     let actor = owner;
     let enabled = true;
     let now = Date.now();
@@ -969,7 +978,8 @@ describe('Isolated candidate study plans', () => {
     const sql: SqlRunner = (st, params) => {
       if (st.includes('INSERT INTO')) {
         expect(st).toContain("'approve_reader_access'");
-        expect(params?.summary).toBe(grading ? 'verify access before launch and one measurement' : 'one measurement');
+        const expected = grading ? 'verify access before launch and one measurement' : 'one measurement';
+        expect(params?.summary).toBe(expected + (controlled ? ' restricted_sandbox=true controlled_query=true' : ''));
         expect(params?.table).toBe('test_cat.cap_obs.app_actions_v1');
         expect(params?.digest).toMatch(/^[a-f0-9]{64}$/);
         audited = true;
@@ -1013,6 +1023,11 @@ describe('Isolated candidate study plans', () => {
     const body = { ...standard, ...optIn };
     const approve = (overrides = {}) => dispatch('POST', url, { headers, body: { ...body, ...overrides } });
     expect((await get()).body).toMatchObject({ state: 'missing' });
+    if (controlled) {
+      files.set(policyPath, Buffer.from(canonicalJsonStringify(profile) + '\n'));
+      expect((await get()).body).toMatchObject({ state: 'unavailable' });
+      expect((await approve()).status).toBe(409);
+    }
     files.set(policyPath, raw);
     service.mockClear();
     actor = 'other@example.invalid';
@@ -1058,6 +1073,16 @@ describe('Isolated candidate study plans', () => {
     if (synthetic || restricted) expect((await dispatch('POST', url, { headers, body: standard })).status).toBe(409);
     if (!synthetic) expect((await approve({ allowSyntheticNames: true })).status).toBe(409);
     if (!restricted) expect((await approve({ restrictedSandbox: true })).status).toBe(409);
+    if (controlled) {
+      for (const stale of [
+        { ...standard, restrictedSandbox: true },
+        { ...standard, controlledQuery: true },
+      ])
+        expect((await dispatch('POST', url, { headers, body: stale })).status).toBe(409);
+    } else expect((await approve({ controlledQuery: true })).status).toBe(409);
+    for (const controlledQuery of [false, null, 1, 'true'])
+      expect((await approve({ controlledQuery })).status).toBe(409);
+    expect((await approve({ controlled_query: true })).status).toBe(409);
     for (const restrictedSandbox of [false, null, 1, 'true'])
       expect((await approve({ restrictedSandbox })).status).toBe(409);
     expect((await approve({ restricted_sandbox: true })).status).toBe(409);
@@ -1081,19 +1106,19 @@ describe('Isolated candidate study plans', () => {
       expect(audited).toBe(false);
     }
     if (restricted) service.mockResolvedValue({ owner: 'account users' });
-    expect((await approve()).body).toMatchObject({ state: 'approved' });
+    expect((await approve()).body).toMatchObject({ state: 'approved', ...optIn });
     service.mockResolvedValue({ owner: 'account users' });
     if (restricted) {
       now = (profile.expires_at - profile.minutes * 60) * 1000;
-      expect((await get()).body).toMatchObject({ state: 'expired', restrictedSandbox: true });
+      expect((await get()).body).toMatchObject({ state: 'expired', ...optIn });
       expect((await approve()).status).toBe(409);
       now -= 1;
-      expect((await get()).body).toMatchObject({ state: 'approved', restrictedSandbox: true });
+      expect((await get()).body).toMatchObject({ state: 'approved', ...optIn });
       const preview = await dispatch('GET', '/api/cc/studies/data-study', { query: { launch: 'known_answer' } });
       expect(preview.status).toBe(200);
       expect(preview.body).toHaveProperty(
         'launch.caution',
-        expect.stringMatching(/restricted SQL and AI Gateway access only/)
+        expect.stringContaining(controlled ? CONTROLLED_QUERY_NOTICE : RESTRICTED_SANDBOX_NOTICE)
       );
     } else
       for (const launch of ['known_answer', 'measurement']) {
@@ -1132,6 +1157,17 @@ describe('Isolated candidate study plans', () => {
         expect(checked).toMatchObject(optIn);
         const released = { version: 1, revision: 3, pair, lock, seconds: 2, state: 'released', ...optIn };
         const measurement = root + '/status/' + lock + '-' + pair + '.json';
+        if (restricted) {
+          const stale = { ...released, controlledQuery: controlled ? undefined : true, visibility: 'hidden' };
+          files.set(checkPath, Buffer.from(JSON.stringify({ ...stale, run: '234' })));
+          expect((await get()).body).toMatchObject({ state: 'changed', issue: 'approval' });
+          expect(
+            (await dispatch('GET', '/api/cc/studies/data-study', { query: { launch: 'known_answer' } })).status
+          ).toBe(409);
+          files.set(measurement, Buffer.from(JSON.stringify(stale)));
+          expect((await get()).body).toMatchObject({ state: 'changed', issue: 'approval' });
+          files.delete(measurement);
+        }
         for (const visibility of restricted ? ['hidden'] : ['hidden', 'names_only']) {
           files.set(checkPath, Buffer.from(JSON.stringify({ ...released, run: '234', visibility })));
           const result = (await get()).body;
@@ -1141,7 +1177,9 @@ describe('Isolated candidate study plans', () => {
           expect((await get()).body).toMatchObject({ ...optIn, state: 'released', visibility });
           files.delete(measurement);
         }
-        for (const issue of restricted ? ['sandbox_scope', 'definition'] : ['metadata', 'definition']) {
+        for (const issue of restricted
+          ? ['sandbox_scope', 'definition', 'sql_definition', 'sql_columns', 'mcp_definition']
+          : ['metadata', 'definition']) {
           files.set(checkPath, Buffer.from(JSON.stringify({ ...status, issue })));
           expect((await get()).body).toMatchObject({ ...optIn, preflight: { issue, state: 'blocked' } });
         }
@@ -1158,6 +1196,10 @@ describe('Isolated candidate study plans', () => {
         { visibility: 'data' },
         { allowSyntheticNames: false },
         { restrictedSandbox: false },
+        { controlledQuery: false },
+        { controlledQuery: 'true' },
+        { controlled_query: true },
+        { controlledQuery: true, restrictedSandbox: undefined },
         ...(restricted ? [{ allowSyntheticNames: true }] : []),
         ...(!synthetic ? [{ visibility: 'names_only' }] : []),
         ...(synthetic || restricted ? [{ state: 'released', issue: undefined, side: undefined }] : []),
@@ -1181,10 +1223,10 @@ describe('Isolated candidate study plans', () => {
         JSON.stringify({ version: 1, revision: 3, pair, lock, state: 'attention', issue: 'cleanup', ...optIn })
       )
     );
-    expect((await get()).body).toMatchObject({ state: 'attention', issue: 'cleanup' });
+    expect((await get()).body).toMatchObject({ ...optIn, state: 'attention', issue: 'cleanup' });
     expect((await approve()).status).toBe(409);
     files.set(policyPath, Buffer.from(JSON.stringify({ ...profile, secret_name: null })));
-    expect((await get()).body).toMatchObject({ state: 'attention', issue: 'cleanup' });
+    expect((await get()).body).toMatchObject({ ...optIn, state: 'attention', issue: 'cleanup' });
     files.delete(root + '/status/' + lock + '-' + pair + '.json');
     expect((await get()).body).toMatchObject({ state: 'unavailable' });
   });

@@ -39,6 +39,11 @@ RESTRICTED_SANDBOX_NOTICE = (
     "boundaries and denies direct catalog API access. For Codex, the managed command proxy allows only this workspace "
     "host, including its private address. The reader accounts can have wider permissions outside the Sandbox."
 )
+CONTROLLED_QUERY_NOTICE = (
+    "Controlled query v1 replaces query.py in both trial environments. Agent commands have no direct SQL or network access. "
+    "The same read-only tool queries each reader’s approved objects. Agents can search Ontology but can’t open asset details. "
+    "Questions and independent grading stay unchanged."
+)
 PREPARE_RESTRICTED = (
     "Use eval access STUDY_ID --prepare-readers without --allow-synthetic-names to prepare a restricted Sandbox request "
     "for the protected questions. Registration, access verification and measurement still require separate review."
@@ -588,6 +593,7 @@ def build_reader_plan(
     now: int | float,
     protected_grading: bool = False,
     restricted_sandbox: bool | None = None,
+    controlled_query: bool | None = None,
 ) -> tuple[dict, dict]:
     """Return a private v1 review profile and a separate aggregate readiness report.
 
@@ -600,6 +606,9 @@ def build_reader_plan(
         _require(type(protected_grading) is bool and (not protected_grading or len(protected) == 1),
                  "Select one managed reference table for protected scoring.")
         _require(restricted_sandbox is None or (restricted_sandbox is True and protected_grading), _INPUT)
+        _require(controlled_query is None or (
+            controlled_query is True and restricted_sandbox is True and service == "coding_astra"
+        ), _INPUT)
         workspace, warehouse = registration["workspace"], registration["warehouse"]
         _require(str(ws.get_workspace_id()) == workspace, _TARGET)
         operator = ws.current_user.me()
@@ -620,6 +629,8 @@ def build_reader_plan(
             broad = store.owner.strip().lower() == "account users"
             if broad:
                 _require(restricted_sandbox is True, PREPARE_RESTRICTED if protected_grading else METASTORE_BLOCK)
+                if service == "coding_astra":
+                    controlled_query = True
             else:
                 _require(store.owner == store.owner.strip() and store.owner.isprintable(), _INVENTORY)
         reserved = _controller(ws, kit, target, warehouse)
@@ -667,6 +678,7 @@ def build_reader_plan(
             "protected": sorted(protected),
             **({"grading": grading} if grading else {}),
             **({"restricted_sandbox": True} if restricted_sandbox else {}),
+            **({"controlled_query": True} if controlled_query else {}),
         }
         return profile, {
             **report,

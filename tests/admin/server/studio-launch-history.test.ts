@@ -15,6 +15,7 @@ import {
   computeKnownAnswerParamsSha256,
   computeParamsSha256,
   EXPECTED_BROKER_JOB_NAMES,
+  type ReaderCheck,
 } from '@app/server/actions/broker';
 import { runSqlStatement, type ApiCall, type SqlRunner } from '@app/server/install-record';
 import { EXPLICIT_COMPONENTS, type LaunchEvalRunInput } from '@app/shared/action-types';
@@ -166,7 +167,8 @@ function launch(
   overrides?: Partial<LaunchEvalRunInput>,
   estimate: number | null = 1,
   allowSyntheticNames?: true,
-  restrictedSandbox?: true
+  restrictedSandbox?: true,
+  controlledQuery?: true
 ) {
   const known = kind === 'known_answer';
   const key: keyof typeof EXPECTED_BROKER_JOB_NAMES = known ? 'cap_known_answer' : (overrides?.job_key ?? plan.job_key);
@@ -183,7 +185,7 @@ function launch(
   };
   const summary = known
     ? buildKnownAnswerParamsSummary(check).summary
-    : buildParamsSummary(evaluation, estimate, allowSyntheticNames, restrictedSandbox).summary;
+    : buildParamsSummary(evaluation, estimate, allowSyntheticNames, restrictedSandbox, controlledQuery).summary;
   const prefix = [
     'a' + run,
     '123',
@@ -191,7 +193,7 @@ function launch(
     key + ':42',
     known
       ? computeKnownAnswerParamsSha256(check)
-      : computeParamsSha256(evaluation, estimate, allowSyntheticNames, restrictedSandbox),
+      : computeParamsSha256(evaluation, estimate, allowSyntheticNames, restrictedSandbox, controlledQuery),
     summary,
   ];
   const rows = [[...prefix, 'started', '', '']];
@@ -1094,11 +1096,7 @@ describe('Paired data readers in verified Studio launch history', () => {
       study_lock_digest: digest,
       value_card_digest: common.value_card_digest,
     };
-    function known(
-      run: string,
-      start: string,
-      readerCheck?: { pair: string; retryAfter?: string; allowSyntheticNames?: true; restrictedSandbox?: true }
-    ) {
+    function known(run: string, start: string, readerCheck?: ReaderCheck) {
       const item = launch('known_answer', 'succeeded', run);
       item.params.study_pilot = pilotJobParameter(id, 2, common.value_card_digest, digest, matrix.sealed_suite_digest!);
       for (const audit of item.rows) {
@@ -1108,7 +1106,8 @@ describe('Paired data readers in verified Studio launch history', () => {
           check,
           readerCheck?.pair,
           readerCheck?.allowSyntheticNames,
-          readerCheck?.restrictedSandbox
+          readerCheck?.restrictedSandbox,
+          readerCheck?.controlledQuery
         ).summary;
       }
       return item;
@@ -1151,23 +1150,64 @@ describe('Paired data readers in verified Studio launch history', () => {
     expect((await read(first, paid)).status).toBe(503);
     expect((await read(opted, paid)).status).toBe(200);
     const scoped = known('98', '120', { pair, restrictedSandbox: true });
-    const scopedPaid = launch(
-      'measurement',
-      'succeeded',
-      '100',
-      {
-        ...common,
-        study_lock_digest: digest,
-        attempts: 2,
-        n_concurrent: 2,
-        arms: [arm],
-        study_suite_digest: matrix.sealed_suite_digest,
-      },
-      1,
-      undefined,
-      true
-    );
-    for (const audit of scopedPaid.rows) audit[3] = scopedPaid.key + ':43';
+    const restrictedMeasurement = (controlledQuery?: true) =>
+      launch(
+        'measurement',
+        'succeeded',
+        '100',
+        {
+          ...common,
+          study_lock_digest: digest,
+          attempts: 2,
+          n_concurrent: 2,
+          arms: [arm],
+          study_suite_digest: matrix.sealed_suite_digest,
+        },
+        1,
+        undefined,
+        true,
+        controlledQuery
+      );
+    const scopedPaid = restrictedMeasurement();
+    const v5 = { pair, restrictedSandbox: true, controlledQuery: true } as const;
+    const controlled = known('98', '120', v5);
+    const controlledPaid = restrictedMeasurement(true);
+    for (const item of [scopedPaid, controlledPaid]) {
+      for (const audit of item.rows) audit[3] = item.key + ':43';
+    }
+    const controlledResult = await read(controlled, controlledPaid);
+    expect(controlledResult.status).toBe(200);
+    expect(JSON.stringify(controlledResult.body)).not.toMatch(/controlled|restricted|isolated_readers/i);
+    expect((await read(controlled, scopedPaid)).status).toBe(503);
+    expect((await read(scoped, controlledPaid)).status).toBe(503);
+    expect((await read(known('98', '120', { pair, controlledQuery: true }))).status).toBe(503);
+    const controlledRetry = known('99', '121', { ...v5, retryAfter: '98' });
+    expect((await read(controlled, controlledRetry)).status).toBe(200);
+    expect((await read(scoped, controlledRetry)).status).toBe(503);
+    expect(
+      (await read(controlled, known('99', '121', { pair, retryAfter: '98', restrictedSandbox: true }))).status
+    ).toBe(503);
+    expect((await read(controlled, known('99', '121'))).status).toBe(503);
+    for (const [item, legacy] of [
+      [controlled, scoped],
+      [controlledPaid, scopedPaid],
+    ]) {
+      const [, , , , hash, summary] = item.rows[0];
+      expect(hash).not.toBe(legacy.rows[0][4]);
+      for (const audit of item.rows) audit[4] = legacy.rows[0][4];
+      expect((await read(controlled, controlledPaid)).status).toBe(503);
+      for (const audit of item.rows) audit[4] = hash;
+      for (const replacement of [
+        '',
+        ' controlledQuery=true',
+        ' controlled_query=false',
+        ' controlled_query=true controlled_query=true',
+      ]) {
+        for (const audit of item.rows) audit[5] = summary.replace(' controlled_query=true', replacement);
+        expect((await read(controlled, controlledPaid)).status).toBe(503);
+      }
+      for (const audit of item.rows) audit[5] = summary;
+    }
     const result = await read(scoped, scopedPaid);
     expect(result.status).toBe(200);
     expect(JSON.stringify(result.body)).not.toMatch(/knownAnswerRestrictedSandbox|restricted_sandbox/);
@@ -1181,6 +1221,8 @@ describe('Paired data readers in verified Studio launch history', () => {
       for (const override of [
         'restrictedSandbox',
         'restricted_sandbox',
+        'controlledQuery',
+        'controlled_query',
         'allow_synthetic_names',
         'broadMetastoreOwner',
       ]) {

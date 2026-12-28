@@ -91,6 +91,45 @@ the Sandbox unchanged. Use dedicated readers and review their other uses and cre
 If verification fails, check the reported boundary before retrying. An administrator may
 need to narrow inherited access or provide another environment.
 
+Read-only SQL permits `DESCRIBE TABLE`. A reader can have no access to rows and still see
+column names or types. Studio distinguishes a successful SQL description, visibility through
+the SQL information schema and an inconclusive or exposed MCP asset lookup. Older checks
+report only that definitions could be visible. Do not infer the specific route from those
+older records. Resolve the exposure before retrying. Neither the name-only exception nor
+another reader with the same inherited permissions fixes it.
+
+### Controlled query for protected questions
+
+Some environments let every reader describe any table, for example when `account users` owns the
+metastore. A reader with no access to rows can then still see the other side's columns through SQL
+or an Ontology asset lookup. For new protected studies that use Codex in such an environment, Studio
+prepares a controlled query request. You can also ask for one with
+`eval access STUDY_ID --prepare-readers --controlled-query`. It applies only to a fresh study with
+Codex and `coding_astra` at High reasoning. An existing registration keeps its original policy.
+
+This changes what both agents can use, so Studio shows it before registration, approval and launch:
+
+- **Queries:** a reviewed client replaces the starter's `query.py` in both temporary trial
+  environments. The evaluation Job checks each query against that reader's registered objects and
+  runs it as that reader. The installed questions, the verifier and the reference stay unchanged.
+- **SQL and network:** the trial has no SQL credential, and the agent's commands have no network access.
+- **Ontology:** agents keep Ontology search and the domain list. They can't open asset details. They
+  get the columns of their own objects from `query.py --columns`.
+
+The query tool accepts one `SELECT` with common joins, CTEs, aggregates, window functions and
+metric-view `MEASURE` expressions. It returns at most 100 rows. It refuses other statements, comments,
+objects outside the registered list and Unity Catalog functions. If one setup depends on a function,
+its agent can't call it, so report that with the results.
+
+The model-free check verifies that each reader can read its own objects and is denied every object on
+the other side and the reference. It confirms that the trial credential can't submit SQL and that sample
+Ontology searches don't return the other side's catalog or the reference. Search ranks results, so those
+samples can't prove every search is isolated. Before scoring, Studio also checks each agent's own logs
+for the other side's catalog and the reference, and stops without scores if it finds either one.
+
+Compare results only with other controlled query studies. A study that used the original helper gave its
+agents different tools.
+
 ### Optional name visibility for synthetic studies
 
 By default, Studio stops if either reader can confirm a restricted name. For a protected first

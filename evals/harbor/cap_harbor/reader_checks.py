@@ -34,6 +34,7 @@ _MEMBERSHIP = "SELECT current_user(), is_account_group_member(:group_name)"
 _MODEL_GROUP = re.compile(rf"cap-study-model-({ID.pattern})-{ENV.pattern}-coding_(?:astra|default)")
 _TIMEOUTS = (TimeoutError, DeadlineExceeded, RequestTimeout)
 _ISSUES = frozenset({"warehouse", "reader", "isolation", "metadata", "definition", "sandbox_scope", "access", "tools", "timeout", "cleanup",
+                     "sql_definition", "sql_columns", "mcp_definition",
                      "model", "membership", "execution", "credential", "identity"})
 
 
@@ -302,7 +303,7 @@ def _restricted_metadata(client, api, warehouse, forbidden, deadline):
         _terminal(client, reply, deadline)
         # One metadata row at most. No table contents, no parsing error strings.
         if reply.status.state is sql.StatementState.SUCCEEDED or _readable(reply):
-            raise ReaderCheckError("definition")
+            raise ReaderCheckError("sql_definition")
     # Check the information schema as well. Only ask about these registered
     # objects. A silent empty result and an explicit SQL denial both hide them.
     for catalog_name in dict.fromkeys(t.split(".")[0] for t in forbidden):
@@ -313,12 +314,12 @@ def _restricted_metadata(client, api, warehouse, forbidden, deadline):
             name="target", value=f"`{catalog_name}`.information_schema.columns"))
         _terminal(client, reply, deadline)
         if reply.result and (reply.result.row_count or reply.result.data_array):
-            raise ReaderCheckError("definition")
+            raise ReaderCheckError("sql_columns")
         _readable(reply)  # Reject missing objects, timeouts and ambiguous errors.
 
 
 def _permissions(client, own, other, *, protected, warehouse_id, deadline, witnessed_keys, allow_synthetic_names=False,
-                 restricted_sandbox=False):
+                 restricted_sandbox=False, controlled_query=False):
     api = sql.StatementExecutionAPI(_short_timeout_api_client(client, timeout_seconds=55))
     # A positive compile as this reader exercises actual warehouse CAN_USE.
     for name in own + other + protected:
@@ -332,6 +333,14 @@ def _permissions(client, own, other, *, protected, warehouse_id, deadline, witne
         if _readable(reply) != (name in own):
             raise ReaderCheckError("access" if name in own else "isolation")
 
+    if controlled_query:
+        # The reader can still describe an object it cannot read. Trials get no
+        # SQL credential, so check the compiler that stands between them.
+        from cap_harbor.reader_tool import check_policy
+
+        check_policy(own, other + protected)
+        _remaining(deadline)
+        return
     if restricted_sandbox:
         _restricted_metadata(client, api, warehouse_id, other + protected, deadline)
         return
@@ -364,7 +373,7 @@ def _permissions(client, own, other, *, protected, warehouse_id, deadline, witne
     _remaining(deadline)
 
 
-def _ontology(client, scope: str, other: str, *, controls=None) -> None:
+def _ontology(client, scope: str, other: str, *, controls=None, warehouse=None) -> None:
     from cap_harbor.sandbox_check import _confirm_removed
 
     def confirm(lease):
@@ -376,13 +385,18 @@ def _ontology(client, scope: str, other: str, *, controls=None) -> None:
     # _probe owns and releases each Sandbox, even on a lost response. A
     # negative scope needs a complete, unambiguous domain listing.
     options = {} if controls is None else {"reader_controls": controls[client.config.client_id]}
-    result = ontology_access._probe(client, scope, confirm_removed=confirm, **options)
-    if result in ("definition", "sandbox_scope") and controls is not None:
-        raise ReaderCheckError(result)
-    if result != "verified":
+    if warehouse is not None:
+        options["warehouse"] = warehouse
+    def probe(target):
+        result = ontology_access._probe(client, target, confirm_removed=confirm, **options)
+        if controls is not None and result in ("definition", "sandbox_scope"):
+            raise ReaderCheckError("mcp_definition" if result == "definition" else "sandbox_scope")
+        return result
+
+    if probe(scope) != "verified":
         raise ReaderCheckError("tools")
     if other != "tools" and other != scope:
-        status = ontology_access._probe(client, other, confirm_removed=confirm, **options)
+        status = probe(other)
         if status != "domain_not_visible":
             raise ReaderCheckError("isolation" if status == "verified" else "tools")
 
@@ -402,7 +416,7 @@ def _both(pool: ThreadPoolExecutor, check, clients, scopes, fallback: str):
         except ReaderCheckError as exc:
             return exc.issue
         except ReaderError as exc:
-            return "sandbox_scope" if exc.issue == "sandbox_scope" else fallback
+            return exc.issue if exc.issue in ("sandbox_scope", "isolation") else fallback
         except Exception:
             return fallback
         return None
@@ -410,7 +424,8 @@ def _both(pool: ThreadPoolExecutor, check, clients, scopes, fallback: str):
     left, right = pool.map(worker, (0, 1))
     if left or right:
         # Never hide a confirmed exposure behind the peer's timeout.
-        issue = next((category for category in ("cleanup", "isolation", "definition", "metadata", "sandbox_scope")
+        issue = next((category for category in ("cleanup", "isolation", "sql_definition", "sql_columns", "mcp_definition",
+                                                "definition", "metadata", "sandbox_scope")
                       if category in (left, right)), left or right)
         side = None if left == right else SIDES[0 if left == issue else 1]
         raise ReaderCheckError(issue, side)
@@ -429,6 +444,7 @@ def check_pair(
     expires_at: int | None = None,
     allow_synthetic_names: bool = False,
     restricted_sandbox: bool = False,
+    controlled_query: bool = False,
 ) -> str | None:
     """Check two already identity-bound readers in a dedicated Job process.
 
@@ -449,7 +465,7 @@ def check_pair(
             if (type(allow_synthetic_names) is not bool or
                     (allow_synthetic_names and (witnessed_keys is not True or len(protected) != 1))):
                 raise ReaderCheckError("metadata")
-            if type(restricted_sandbox) is not bool:
+            if type(restricted_sandbox) is not bool or type(controlled_query) is not bool or (controlled_query and not restricted_sandbox):
                 raise ReaderCheckError("sandbox_scope")
             controls = None
             if restricted_sandbox:
@@ -479,7 +495,7 @@ def check_pair(
                 _both(pool, membership, clients, None, "execution")
                 permissions = partial(_permissions, warehouse_id=warehouse_id, protected=protected, witnessed_keys=witnessed_keys is True,
                                       deadline=min(deadline, sql_deadline()), allow_synthetic_names=allow_synthetic_names,
-                                      restricted_sandbox=restricted_sandbox)
+                                      restricted_sandbox=restricted_sandbox, controlled_query=controlled_query)
                 left, right = _both(pool, permissions, clients, tables, "access")
                 if allow_synthetic_names:
                     if not left or left != right:
@@ -487,7 +503,8 @@ def check_pair(
                     visibility = "names_only" if any(any(scope) for scope in left) else "hidden"
                 if expires_at is not None and time.time() >= expires_at:
                     raise ReaderCheckError("timeout")
-                _both(pool, partial(_ontology, controls=controls), clients, domains, "tools")
+                _both(pool, partial(_ontology, controls=controls, warehouse=warehouse_id if controlled_query else None),
+                      clients, domains, "tools")
                 if restricted_sandbox:
                     if expires_at is not None and time.time() >= expires_at:
                         raise ReaderCheckError("timeout")

@@ -15,6 +15,7 @@ from cap_harbor.sandbox_lifecycle import TrialSandbox, _once
 
 TRIAL_SCOPES: Final = ("sql:restricted-query", "ai-gateway")
 DRIVER_SCOPES: Final = ("sandbox", *TRIAL_SCOPES)
+CONTROLLED_SCOPES: Final = ("ai-gateway",)
 
 
 def private_sdk_call(call, /, *args, **kwargs):
@@ -37,20 +38,21 @@ class _RestrictedSpec(sb.SandboxSpec):
     # SDK 0.168.0's Sandbox.as_dict calls spec.as_dict but lacks IdentitySpec.
     # An explicit empty object requests no credential. Omitting it inherits one.
     verifier: bool
+    controlled: bool
 
     def as_dict(self) -> dict:
-        identity = {} if self.verifier else {"api_scopes": list(TRIAL_SCOPES)}
+        identity = {} if self.verifier else {"api_scopes": list(CONTROLLED_SCOPES if self.controlled else TRIAL_SCOPES)}
         return {**super().as_dict(), "identity": identity}
 
 
-def restricted_spec(spec: sb.SandboxSpec, *, verifier: bool = False) -> sb.SandboxSpec:
+def restricted_spec(spec: sb.SandboxSpec, *, verifier: bool = False, controlled: bool = False) -> sb.SandboxSpec:
     """Keep the requested compute and environment without changing the caller's spec."""
-    if type(verifier) is not bool:
+    if type(verifier) is not bool or type(controlled) is not bool:
         raise ReaderError("sandbox_scope")
-    return _RestrictedSpec(compute=spec.compute, environment=spec.environment, verifier=verifier)
+    return _RestrictedSpec(compute=spec.compute, environment=spec.environment, verifier=verifier, controlled=controlled)
 
 
-def _matches(client: WorkspaceClient, lease: TrialSandbox, verifier: bool) -> bool:
+def _matches(client: WorkspaceClient, lease: TrialSandbox, verifier: bool, controlled: bool) -> bool:
     # The typed GET discards identity. Check ownership and state on the very
     # same response as the credential, using the lifecycle transport's budget.
     raw = _once(client.api_client.do, "GET", f"/api/2.0/{lease.name}")
@@ -65,15 +67,16 @@ def _matches(client: WorkspaceClient, lease: TrialSandbox, verifier: bool) -> bo
     if verifier:
         return included is False and identity.keys() == {"databricks_access_token_included"}
     scopes = identity.get("api_scopes")
+    expected = CONTROLLED_SCOPES if controlled else TRIAL_SCOPES
     return (included is True and identity.keys() == {"api_scopes", "databricks_access_token_included"}
-            and isinstance(scopes, list) and len(scopes) == len(TRIAL_SCOPES)
-            and all(scope in scopes for scope in TRIAL_SCOPES))
+            and isinstance(scopes, list) and len(scopes) == len(expected)
+            and all(scope in scopes for scope in expected))
 
 
-def require_identity(client: WorkspaceClient, lease: TrialSandbox, *, verifier: bool = False) -> None:
+def require_identity(client: WorkspaceClient, lease: TrialSandbox, *, verifier: bool = False, controlled: bool = False) -> None:
     """Fail closed without returning the response or chaining a private SDK error."""
     try:
-        if type(verifier) is bool and private_sdk_call(_matches, client, lease, verifier):
+        if type(verifier) is bool and type(controlled) is bool and private_sdk_call(_matches, client, lease, verifier, controlled):
             return
     except Exception:
         pass

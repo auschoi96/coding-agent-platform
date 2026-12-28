@@ -133,25 +133,28 @@ class UnconfirmedSandboxCleanup(RuntimeError):
 
 
 def _probe(trial: WorkspaceClient, scope: str, *, confirm_removed: Callable[[TrialSandbox], None] | None = None,
-           before_exec: Callable[[], None] | None = None, reader_controls: tuple[str, str, str] | None = None) -> str:
+           before_exec: Callable[[], None] | None = None, reader_controls: tuple[str, str, str] | None = None,
+           warehouse: str | None = None) -> str:
     if not os.environ.get("DATABRICKS_RUNTIME_VERSION") or trial.config.auth_type != "oauth-m2m":
         return "unavailable"
+    if warehouse is not None and reader_controls is None:
+        raise ValueError("A controlled query check needs its reader controls")
     command = shlex.join([
         "/usr/bin/python3", "-I", "-S", "-c", Path(native_probe.__file__).read_text(encoding="utf-8"),
-        "access" if reader_controls is None else "reader",
+        "access" if reader_controls is None else "reader" if warehouse is None else "controlled",
         _host(trial), f"/ai-gateway/mcp-services/{arms.ONTOLOGY_SERVER}", arms.ONTOLOGY_TOOLS, scope,
-        *(reader_controls or ()),
+        *(() if warehouse is None else (warehouse,)), *(reader_controls or ()),
     ])
     # Fence a transparent SDK transport retry. Only one process in this fresh Sandbox
     # can open the pipe, even if the first exec-sync response is lost.
     script = ("set -o pipefail\ncd / || exit 1\nmkdir /tmp/cap-ontology-access || exit 1\n"
               f"{SANDBOX_TOKEN_COMMAND} | {command}")
     return _run_check(trial, script, ontology=True, confirm_removed=confirm_removed, before_exec=before_exec,
-                      restricted=reader_controls is not None)
+                      restricted=reader_controls is not None, controlled=warehouse is not None)
 
 
 def _run_check(trial, script, *, ontology=False, image=None, sdk=False, confirm_removed=None, before_exec=None,
-               journal=None, restricted=False):
+               journal=None, restricted=False, controlled=False):
     """Run a kit-built check in a fresh, identity-bound Sandbox, then release it."""
     if not os.environ.get("DATABRICKS_RUNTIME_VERSION") or trial.config.auth_type != "oauth-m2m":
         return "unavailable"
@@ -162,7 +165,7 @@ def _run_check(trial, script, *, ontology=False, image=None, sdk=False, confirm_
     if restricted:
         from cap_harbor.sandbox_identity import require_identity, restricted_spec
 
-        spec = restricted_spec(spec)
+        spec = restricted_spec(spec, controlled=controlled)
     rejected = False
     try:
         try:
@@ -187,7 +190,7 @@ def _run_check(trial, script, *, ontology=False, image=None, sdk=False, confirm_
         if (actual or None) != image:
             return "unavailable"
         if restricted:
-            require_identity(trial, lease)
+            require_identity(trial, lease, controlled=controlled)
         if before_exec is not None:
             before_exec()
         result = api.execute_command_sync(name, "/bin/bash", args=["-c", script], execution_timeout=Duration(seconds=40))

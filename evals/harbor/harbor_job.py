@@ -833,6 +833,7 @@ class ArmPlan:
     # Out-of-tree local wheelhouse snapshot (staged outside local_out so copy_out never exports private wheels to harbor_runs/).
     wheelhouse_snapshot: Path | None = None
     verify_codex_sql: bool = False
+    controlled_query: bool = False
 
 
 @dataclass
@@ -1609,6 +1610,7 @@ class _ReaderExecution:
         self.journals: dict[str, tuple[Any, int]] = {}
         self.sources: dict[str, str] = {}
         self.restricted_sandbox = False
+        self.controlled: dict[str, bytes] = {}
         self.remaining()
 
     def _access_remaining(self) -> float:
@@ -1654,6 +1656,10 @@ class _ReaderExecution:
         if not self.restricted_sandbox:
             return
         require(source, "sandbox_scope")
+        if self.controlled:
+            from cap_harbor.reader_tool import load_binding
+
+            load_binding(journal.path, json.loads(source), journal.client_id)
         try:
             fd = os.open(directory / "restricted-sandbox", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
             with os.fdopen(fd, "rb") as binding:
@@ -2043,7 +2049,7 @@ def finalize_arm(plan: ArmPlan, a, secrets: tuple[str, ...], model_mismatches, *
     if hasattr(plan.arm, "native_settings") and plan.arm.native_settings():
         from cap_harbor.native_study import check_evidence
 
-        check_evidence(plan.local_out, plan.arm, verify_codex_sql=plan.verify_codex_sql)
+        check_evidence(plan.local_out, plan.arm, verify_codex_sql=plan.verify_codex_sql, controlled_query=plan.controlled_query)
     if paired:
         # The pair owns scrubbing even on interruption. Keep all files local
         # until both arms pass and the access context exits successfully.
@@ -2407,6 +2413,7 @@ def _reader_sources(reader, identities, questions):
     require(isinstance(profile, dict) and "grading" in profile and type(version) is int and version >= 0, "grader")
     flags = policy.reader_flags(profile)
     reader.restricted_sandbox = flags["restricted"]
+    require(getattr(identities, "controlled_query", False) is flags["controlled"], "sandbox_scope")
     require(getattr(identities, "restricted_sandbox", False) is reader.restricted_sandbox, "sandbox_scope")
     if reader.restricted_sandbox:
         require(reader.visibility == profile.get("verified_visibility") == "hidden", "sandbox_scope")
@@ -2424,7 +2431,13 @@ def _reader_sources(reader, identities, questions):
                 and all(policy.IDENT.fullmatch(part) for part in t.split(".")) for t in tables), "reader")
         catalogs = {t.partition(".")[0] for t in tables}
         require(len(catalogs) == 1, "isolation")
-        source = policy.encode({"catalog": catalogs.pop(), "warehouse": warehouse}).decode("ascii")
+        scope = {"catalog": catalogs.pop(), "warehouse": warehouse}
+        if flags["controlled"]:
+            from cap_harbor import reader_tool
+
+            reader.controlled[name] = reader_tool.binding(side["application_id"], tables, reader.expires_at)
+            scope["controlled_query"] = policy.sha(reader.controlled[name])
+        source = policy.encode(scope).decode("ascii")
         require(source not in reader.sources.values(), "isolation")
         reader.sources[name] = source
 
@@ -2464,7 +2477,7 @@ def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
 
                 require(len(plans) == 2 and tuple(p.arm.name for p in plans) == SIDES, "sandbox_scope")
                 for plan in plans:
-                    reader_sql.bind_policy(plan, w.config.host.rstrip("/"))
+                    reader_sql.bind_policy(plan, w.config.host.rstrip("/"), controlled=bool(reader.controlled))
                 native_study.check_matching_settings(*plans)
         envs, reader_ids = {}, {}
         cleanup = ExitStack()
@@ -2495,6 +2508,10 @@ def _reader_environments(w, a, study_labels, arms, plans, token, canary_secrets)
                         # leases/, never among the Sandbox recovery records.
                         _write_private(secret_dir / "restricted-sandbox", source.encode("ascii"))
                         envs[name]["CAP_STUDIO_RESTRICTED_SANDBOX"] = "1"
+                    if reader.controlled:
+                        from cap_harbor.reader_tool import CONTROL_FILE
+
+                        _write_private(secret_dir / CONTROL_FILE, reader.controlled[name])
                 reader.check_handoff(name, envs[name])
                 reader_ids[name] = hashlib.sha256(client_id.encode()).hexdigest()
             yield envs, reader_ids, reader
@@ -2938,7 +2955,8 @@ def main(argv: list[str] | None = None) -> int:
                     try:
                         required = plans if paired else [plans[1]]
                         verified = [observed_lookup(p.local_out, p.arm, a.agent, lookup_targets,
-                                                    verify_codex_sql=p.verify_codex_sql) for p in required]
+                                                    verify_codex_sql=p.verify_codex_sql,
+                                                    controlled_query=p.controlled_query) for p in required]
                         lookup_verified = all(verified)
                     except Exception:
                         # Do not expose logs, model text or customer records.
@@ -2968,6 +2986,10 @@ def main(argv: list[str] | None = None) -> int:
                 from cap_harbor.protected_submissions import grade_submissions
 
                 reader.remaining()
+                if reader.controlled:
+                    from cap_harbor.reader_tool import check_transcripts
+
+                    check_transcripts([plan.local_out for plan in plans], reader.grading[0])
                 grades = grade_submissions(w, reader.grading, a.protected_questions, plans, lookup_targets)
                 reader.remaining()
         if canary_stage_dir is not None:
@@ -3004,6 +3026,11 @@ def main(argv: list[str] | None = None) -> int:
                         provenance_labels["study_reader_visibility"] = reader.visibility
                     if reader.restricted_sandbox:
                         provenance_labels["study_reader_scope"] = "restricted_sandbox"
+                    if plan.controlled_query:
+                        from cap_harbor.reader_tool import MCP_TOOLS, VERSION
+
+                        provenance_labels["study_reader_scope"] = VERSION
+                        provenance_labels["study_enabled_mcp_tools"] = ",".join(MCP_TOOLS)
                 if provenance_labels.get("byo_artifact_pinning") == "unpinned":
                     print(
                         f"{plan.prefix}WARNING: BYO arm has no command_setup_requirements (--require-hashes) lockfile; "

@@ -304,7 +304,12 @@ export function StudioReadinessPanel({ study, readiness }: { study: StudyScope; 
       : 'Eligible for test preparation'
     : blockers[0] || 'Preparation is blocked.';
   const action =
-    execution.kind === 'data' && 'status' in study && !study.study_lock_digest && !inventory.readers?.issue
+    execution.kind === 'data' &&
+    'status' in study &&
+    !study.study_lock_digest &&
+    !inventory.readers?.issue &&
+    !inventory.readers?.controlledQuery &&
+    !(inventory.readers?.protectedGrading && inventory.readers.broadMetastoreOwner)
       ? `Revision ${study.revision_num} is saved. Review the assigned readers and the benchmark before locking the comparison.`
       : heading === nextAction
         ? 'Ask the agent how to adapt these cases or edit the design.'

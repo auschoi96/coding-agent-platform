@@ -259,7 +259,7 @@ def test_restricted_preflight_never_upgrades_unverified_credentials_or_approvals
 def test_restricted_preflight_detects_definitions_independently_of_data_and_gateway(pair):
     options = _restricted(pair)
     pair[0].api_client.responses["model.information_schema.columns"] = _statement(SUCCESS, result={"data_array": [["1"]]})
-    assert _fails(pair, "definition", **options).side == "current"
+    assert _fails(pair, "sql_columns", **options).side == "current"
     # Denial of rows is insufficient if DESCRIBE works.
     pair = _reader(0), _reader(1)
     options = _restricted(pair)
@@ -270,7 +270,16 @@ def test_restricted_preflight_detects_definitions_independently_of_data_and_gate
             return _statement(SUCCESS, result={"row_count": 1, "data_array": [[PRIVATE]]})
         return original(method, path, **kwargs)
     pair[1].api_client.do = request
-    assert _fails(pair, "definition", **options).side == "modeled-data"
+    assert _fails(pair, "sql_definition", **options).side == "modeled-data"
+
+
+def test_mcp_asset_failure_is_not_reported_as_a_sql_or_data_read_failure(pair):
+    options = _restricted(pair)
+    pair[0].sandbox.execute_command_sync.return_value = sb.ExecuteCommandSyncResponse(
+        exit_code=1, stdout="definition\n", status=sb.ExecuteCommandStatus.EXECUTE_COMMAND_STATUS_COMPLETED)
+    assert _fails(pair, "mcp_definition", probed=True, **options).side == "current"
+    for client in pair:
+        client.sandbox.delete_sandbox.assert_called_once()
 
 
 def test_restricted_preflight_rejects_a_scope_mismatch_before_exec_and_joins_both_cleanups(pair):
@@ -773,3 +782,60 @@ def test_probe_failure_joins_both_cleanups_and_suppresses_details(pair, case, ca
             sandbox.delete_sandbox.assert_called_once_with(name)
     assert logging.root.manager.disable == previous and PRIVATE not in caplog.text
     assert capsys.readouterr() == ("", "")
+
+
+def _controlled(pair):
+    options = _restricted(pair)
+    for client in pair:
+        original = client.api_client.do
+
+        def request(method, path, *, original=original, **kwargs):
+            result = original(method, path, **kwargs)
+            if path.startswith("/api/2.0/sandboxes/"):
+                result["spec"]["identity"]["api_scopes"] = ["ai-gateway"]
+            return result
+        client.api_client.do = request
+    return {**options, "controlled_query": True}
+
+
+def test_controlled_readers_check_data_the_compiler_and_a_sandbox_without_sql(pair, capsys):
+    options = _controlled(pair)
+    assert _check(pair, **options) == "hidden"
+    assert capsys.readouterr() == ("", "")
+    for i, client in enumerate(pair):
+        statements = [s["statement"] for s in client.api_client.statements]
+        # Data access is still proved for every object. Metadata the identity inherits is not the trial's boundary.
+        assert statements[0] == checks._MEMBERSHIP and set(statements[1:]) == {checks._SELECT}
+        assert len(statements) == 1 + len(TABLES[0]) + len(TABLES[1]) + 1
+        created = client.sandbox.create_sandbox.call_args.kwargs["sandbox"]
+        assert created.spec.as_dict()["identity"] == {"api_scopes": ["ai-gateway"]}
+        script = client.sandbox.execute_command_sync.call_args.kwargs["args"][1]
+        args = shlex.split(script.split(ontology_access.SANDBOX_TOKEN_COMMAND + " | ", 1)[1])
+        assert args[-9] == "controlled" and args[-4:] == [WAREHOUSE, TABLES[i][0], TABLES[1 - i][0], ANSWERS[0]]
+        client.sandbox.delete_sandbox.assert_called_once()
+
+
+def test_controlled_check_stops_on_sql_scope_data_access_or_policy(pair, monkeypatch):
+    from cap_harbor import reader_tool
+
+    # A Sandbox that still carries SQL is the older policy, never this one.
+    assert _fails(pair, "sandbox_scope", probed=True, **{**_restricted(pair), "controlled_query": True})
+    pair = _reader(0), _reader(1)
+    options = _controlled(pair)
+    pair[0].api_client.responses[TABLES[1][0]] = _statement(SUCCESS)
+    assert _fails(pair, "isolation", **options).side == "current"
+    pair = _reader(0), _reader(1)
+    options = _controlled(pair)
+    monkeypatch.setattr(reader_tool, "select_query", lambda statement, tables: statement)
+    _fails(pair, "isolation", **options)
+    for change in (dict(controlled_query=1), dict(restricted_sandbox=False)):
+        pair = _reader(0), _reader(1)
+        _fails(pair, "sandbox_scope", **{**_controlled(pair), **change})
+        assert not any(c.api_client.statements for c in pair)
+
+
+def test_controlled_search_exposure_is_reported_as_a_definition_failure(pair):
+    options = _controlled(pair)
+    pair[1].sandbox.execute_command_sync.return_value = sb.ExecuteCommandSyncResponse(
+        exit_code=1, stdout="definition\n", status=sb.ExecuteCommandStatus.EXECUTE_COMMAND_STATUS_COMPLETED)
+    assert _fails(pair, "mcp_definition", probed=True, **options).side == "modeled-data"

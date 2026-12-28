@@ -6,7 +6,8 @@ from types import SimpleNamespace
 import pytest
 
 from harnessops.design import (
-    RESTRICTED_SANDBOX_NOTICE, SYNTHETIC_ATTESTATION, SYNTHETIC_SCOPE, access, lock, reuse, seal, design, design_file,
+    CONTROLLED_QUERY_NOTICE, RESTRICTED_SANDBOX_NOTICE, SYNTHETIC_ATTESTATION, SYNTHETIC_SCOPE,
+    access, lock, reuse, seal, design, design_file,
 )
 from harnessops.errors import CliError
 
@@ -316,8 +317,16 @@ def scoped_access(synthetic_access):
     return client
 
 
-def test_restricted_access_rechecks_the_full_window_after_human_review(scoped_access, monkeypatch):
-    client = scoped_access
+@pytest.fixture(params=[False, True], ids=["restricted", "controlled"])
+def sandbox_access(scoped_access, codex_reader_plan, request):
+    if request.param:
+        scoped_access.review["controlledQuery"] = True
+        scoped_access.review["plan"] = scoped_access.study["arms_plan"] = codex_reader_plan(scoped_access.digest)
+    return scoped_access
+
+
+def test_restricted_access_rechecks_the_full_window_after_human_review(sandbox_access, monkeypatch):
+    client = sandbox_access
     deadline = client.review["expiresAt"] - client.review["minutes"] * 60
     monkeypatch.setattr(time, "time", lambda: deadline - 1)
     status = access(settings(approve=False), client)
@@ -338,19 +347,22 @@ def test_restricted_access_rechecks_the_full_window_after_human_review(scoped_ac
 
 
 @pytest.mark.parametrize("broad", [False, True])
-def test_restricted_access_uses_same_human_decision_and_exact_scoped_body(scoped_access, broad, monkeypatch):
-    client = scoped_access
+def test_restricted_access_uses_same_human_decision_and_exact_scoped_body(sandbox_access, broad, monkeypatch):
+    client = sandbox_access
+    controlled = client.review.get("controlledQuery")
     if not broad:
         client.review.pop("broadMetastoreOwner")
     preview = access(settings(approve=True, non_interactive=True), client)
-    assert preview["review"]["visibilityScope"] == RESTRICTED_SANDBOX_NOTICE
+    assert preview["review"]["visibilityScope"] == (CONTROLLED_QUERY_NOTICE if controlled else RESTRICTED_SANDBOX_NOTICE)
     assert not client.posts
     monkeypatch.setattr("builtins.input", lambda: "approve access")
     result = access(settings(approve=True), client)
     assert result["restrictedSandbox"] is True and "known-answer" in result["next"]
+    assert result.get("controlledQuery") is controlled
     assert client.posts == [("/api/cc/studies/original/reader-access", {
         "revision": 4, "pair": client.digest, "approve": True, "protectedGrading": True,
         "verifyBeforeLaunch": True, "restrictedSandbox": True,
+        **({"controlledQuery": True} if controlled else {}),
     })]
 
 
@@ -389,7 +401,9 @@ def test_reuse_keeps_all_seven_questions_without_any_prior_reader_approval(scope
 
 @pytest.mark.parametrize("change", [
     {"restrictedSandbox": x} for x in [False, 1, None, "true"]
-] + [{"restricted_sandbox": True}, {"restricted-sandbox": True}, {"allowSyntheticNames": True},
+] + [{"controlledQuery": x} for x in [False, 1, None, "true"]]
+  + [{"controlled_query": True}, {"controlled-query": True}, {"controlledQuery": True, "allowSyntheticNames": True},
+     {"restricted_sandbox": True}, {"restricted-sandbox": True}, {"allowSyntheticNames": True},
      {"minutes": 14}, {"minutes": True}, {"minutes": 241}, {"expiresAt": "2000000000"}, {"expiresAt": True},
      {"protectedGrading": False}, {"broadMetastoreOwner": False}, {"pair": "4"*64},
      {"readers": [{"mode": "temporary"}, {"mode": "existing"}]}])
@@ -426,8 +440,9 @@ def test_broad_owner_never_upgrades_an_existing_profile_or_approves_drift(scoped
 
 
 @pytest.mark.parametrize("fault", ["none", "scope", "pair", "question"])
-def test_restricted_seal_preserves_questions_and_binds_only_the_digest(scoped_access, monkeypatch, fault):
-    client = scoped_access
+def test_restricted_seal_preserves_questions_and_binds_only_the_digest(sandbox_access, monkeypatch, fault):
+    client = sandbox_access
+    controlled = client.review.get("controlledQuery")
     client.features = {"study_pilot"}
     client.study.update(status="card_locked", study_lock_digest=None, study_locked_by=None, arms_plan=None,
                         value_card={"planned_attempts": 2, "claims": [{"estimand": "fixed_suite"}]})
@@ -440,6 +455,7 @@ def test_restricted_seal_preserves_questions_and_binds_only_the_digest(scoped_ac
         assert path.endswith("/lock-study")
         client.posts.append((path, body))
         assert body["arms_plan"] == client.review["plan"] and "restricted" not in json.dumps(body)
+        assert "controlled" not in json.dumps(body)
         saved = json.loads(json.dumps(client.study))
         saved.update(status="study_locked", revision_num=5, arms_plan=body["arms_plan"], study_lock_digest="f"*64)
         saved["claims_matrix"].update(measurement_mode="pilot", sealed_suite_digest=client.digest)
@@ -450,11 +466,13 @@ def test_restricted_seal_preserves_questions_and_binds_only_the_digest(scoped_ac
         return {"study": saved}
 
     client.post = save
-    assert seal(settings(preview=True), client)["review"]["visibilityScope"] == RESTRICTED_SANDBOX_NOTICE
+    preview = seal(settings(preview=True), client)["review"]
+    assert preview["visibilityScope"] == (CONTROLLED_QUERY_NOTICE if controlled else RESTRICTED_SANDBOX_NOTICE)
+    assert preview.get("controlledQuery") is controlled
 
     def confirm():
         if fault == "scope":
-            client.review.pop("restrictedSandbox")
+            client.review.pop("controlledQuery" if controlled else "restrictedSandbox")
         return "seal plan"
 
     monkeypatch.setattr("builtins.input", confirm)

@@ -114,7 +114,7 @@ def check_matching_settings(control, candidate) -> None:
         raise ValueError("published settings changed between native study arms")
 
 
-def check_evidence(root: Path, arm: arms.Arm, *, verify_codex_sql=False) -> None:
+def check_evidence(root: Path, arm: arms.Arm, *, verify_codex_sql=False, controlled_query=False) -> None:
     """A missing setup receipt must never reach the results table as a valid reward."""
     from harbor.models.trial.result import TrialResult
 
@@ -140,6 +140,10 @@ def check_evidence(root: Path, arm: arms.Arm, *, verify_codex_sql=False) -> None
         expected = {"arm": arm.name, "trial": result.trial_name}
         if verify_codex_sql:
             expected["codex_sql_verified"] = True
+        if controlled_query:
+            from cap_harbor.reader_tool import DIGEST, MCP_TOOLS, VERSION
+
+            expected["controlled_query"] = {"version": VERSION, "client": DIGEST, "enabled_tools": list(MCP_TOOLS)}
         if package := arm.sdk_package or arm.absent_sdk_package:
             expected.update(runtime_image=arm.runtime_image or "default", sdk_package=package,
                             sdk_status="present" if arm.sdk_package else "absent")
@@ -278,7 +282,8 @@ def sealed_lookups(results_table, labels, suite, tagged):
         raise ValueError("could not verify the sealed lookup cases against the installed suite") from None
 
 
-def observed_lookup(root: Path, arm: arms.Arm, harness: str, targets: dict[str, str], *, verify_codex_sql=False) -> bool:
+def observed_lookup(root: Path, arm: arms.Arm, harness: str, targets: dict[str, str], *, verify_codex_sql=False,
+                    controlled_query=False) -> bool:
     """Verify a scored first-round lookup on a tagged case or on either side of a reader comparison."""
     from harbor.models.trial.result import TrialResult
     from cap_harbor.ontology_lookup import lookup_tools
@@ -287,7 +292,7 @@ def observed_lookup(root: Path, arm: arms.Arm, harness: str, targets: dict[str, 
     if (not targets or (arm.name == arms.CURRENT and not arm.reader_pair)
             or arm.mcp_tools != arms.ONTOLOGY_TOOLS or arm.mcp_servers != (arms.ONTOLOGY_SERVER,)):
         return False
-    check_evidence(root, arm, verify_codex_sql=verify_codex_sql)
+    check_evidence(root, arm, verify_codex_sql=verify_codex_sql, controlled_query=controlled_query)
     for path in (root / "round-01").glob("*/result.json"):
         trial = TrialResult.model_validate_json(path.read_text())
         settings = trial.config.environment.kwargs

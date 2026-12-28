@@ -7,6 +7,7 @@ import time
 from .design import (
     _readers,
     can_retry_reader_check,
+    definition_recovery,
     expired_reader_message,
     matched_reader_evidence,
     metastore_blocked,
@@ -634,7 +635,7 @@ def status(args, client: Client, *, verified: set | None = None) -> dict:
                 snapshot["readers"] = matched_reader_evidence(access, launches) if sealed else access
             except CliError:
                 pass
-    snapshot["waitingFor"], snapshot["nextAction"] = _next(snapshot)
+    snapshot["waitingFor"], snapshot["nextAction"] = _next(snapshot, raw)
     if (
         experience and study["status"] == "card_locked" and operations
         and not metastore_blocked(snapshot.get("readers", {}))
@@ -669,7 +670,7 @@ def status(args, client: Client, *, verified: set | None = None) -> dict:
     return snapshot
 
 
-def _reader_next(snapshot, launches):
+def _reader_next(snapshot, launches, study):
     sid = snapshot["studyId"]
     access = snapshot["readers"]
     state = access["state"]
@@ -691,6 +692,10 @@ def _reader_next(snapshot, launches):
             return None
         return None, reader_message(access)
     if state == "blocked":
+        if (snapshot.get("results") or {}).get("state") == "pending" and any(
+            row["kind"] == "measurement" and row["status"] == "failed" for row in launches
+        ) and (recovery := definition_recovery(study, access)):
+            return None, recovery
         return None, f"Reader setup blocked the measurement. Review eval access {sid} with an admin before a new study."
     if not snapshot.get("results") and state == "missing" and not snapshot["operations"] and not snapshot["pendingRuns"]:
         if access.get("protectedGrading"):
@@ -726,6 +731,8 @@ def _reader_next(snapshot, launches):
         return None, f"Review the model-free access and grader check with eval known-answer {sid} --preview."
     if len(launches) == 1 and known:
         if can_retry_reader_check(access, known):
+            if recovery := definition_recovery(study, access):
+                return None, recovery
             return None, (
                 "The known-answer run failed and cleanup is confirmed. Resolve the issue, then review and "
                 f"confirm a new eval known-answer {sid} on this locked study. No measurement was launched."
@@ -735,12 +742,12 @@ def _reader_next(snapshot, launches):
     return None, f"Verify the reader check and cleanup for the exact known-answer run with eval access {sid}. Measurement is on hold."
 
 
-def _next(snapshot: dict) -> tuple[str | None, str]:
+def _next(snapshot: dict, study: dict) -> tuple[str | None, str]:
     sid = snapshot["studyId"]
     operations = snapshot["operations"] or []
     launches = snapshot["launches"] or []
     if snapshot.get("readers"):
-        action = _reader_next(snapshot, launches)
+        action = _reader_next(snapshot, launches, study)
         if action:
             return action
     if any(row["status"] == "running" for row in operations + launches):

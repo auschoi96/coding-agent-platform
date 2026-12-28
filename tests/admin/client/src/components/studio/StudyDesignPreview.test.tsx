@@ -1,7 +1,10 @@
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
-import { StudyDesignPreview } from '@/components/studio/StudyDesignPreview';
+import { StudioReadinessPanel, StudyDesignPreview } from '@/components/studio/StudyDesignPreview';
+import { CONTROLLED_QUERY_NOTICE } from '@app/shared/studio-readers';
+import { assessStudioReadiness, unavailableStudioInventory } from '@app/shared/studio-readiness';
 import type { StudyDesign, StudyMetricTemplateSpec } from '@app/shared/study-types';
+import { protectedMatrix } from '../../../../server/protected-reader-fixture';
 
 const required: StudyMetricTemplateSpec = {
   schema_version: 1,
@@ -79,6 +82,28 @@ function render(changes: Partial<StudyDesign> = {}) {
 }
 
 describe('StudyDesignPreview', () => {
+  it('keeps the new query tool visible in the saved setup before registration', () => {
+    const study = {
+      ...draft,
+      status: 'draft',
+      revision_num: 1,
+      study_lock_digest: null,
+      arms_plan: null,
+      claims_matrix: { ...protectedMatrix('envs/prod/suites/test.yaml', 'C1'), measurement_mode: undefined },
+      purpose_brief: {
+        ...draft.purpose_brief,
+        execution: { kind: 'data', verification: 'live_workspace', harness: 'codex' } as const,
+      },
+    };
+    const readiness = assessStudioReadiness(study, {
+      ...unavailableStudioInventory(),
+      readers: { state: 'missing', protectedGrading: true, broadMetastoreOwner: true },
+    });
+    const html = renderToStaticMarkup(<StudioReadinessPanel study={study} readiness={readiness} />);
+    expect(html).toContain(CONTROLLED_QUERY_NOTICE);
+    expect(html).toContain('--prepare-readers --controlled-query');
+  });
+
   it('leads with the decision, acceptance scope and evidence gaps without assuming a target', () => {
     const outcome = {
       decision: 'Can billing use the export?',

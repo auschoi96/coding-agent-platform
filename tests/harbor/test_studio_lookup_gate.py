@@ -11,7 +11,7 @@ import pytest
 from harbor.models.task.task import Task
 
 import harbor_job as job
-from cap_harbor import native_study, ontology_lookup, results
+from cap_harbor import native_study, ontology_lookup, reader_tool, results
 from conftest import REPO
 from test_codex_nested_lookup import _convert, _receipt, _rollout
 from test_native_study import ONTOLOGY, TASK, optional_parser as optional_parser, parse
@@ -83,6 +83,19 @@ def test_codex_first_round_uses_the_paired_native_reply_and_preserves_the_score(
         native_study.observed_lookup(tmp_path, candidate, "codex", {"work": "aa"}, verify_codex_sql=True)
     receipt.write_text(json.dumps({**proof, "codex_sql_verified": True}))
     assert native_study.observed_lookup(tmp_path, candidate, "codex", {"work": "aa"}, verify_codex_sql=True) is expected
+    # A controlled round also needs the installed client and the narrower tool list on record.
+    scoped = {"verify_codex_sql": True, "controlled_query": True}
+    tool = {"version": reader_tool.VERSION, "client": reader_tool.DIGEST, "enabled_tools": list(reader_tool.MCP_TOOLS)}
+    for recorded, accepted in ((tool, True), (None, False), ({**tool, "client": "0" * 64}, False),
+                               ({**tool, "enabled_tools": candidate.mcp_tools.split(",")}, False)):
+        receipt.write_text(json.dumps({**proof, "codex_sql_verified": True, **({"controlled_query": recorded} if recorded else {})}))
+        if accepted:
+            assert native_study.observed_lookup(tmp_path, candidate, "codex", {"work": "aa"}, **scoped) is expected
+            with pytest.raises(ValueError, match="evidence"):
+                native_study.observed_lookup(tmp_path, candidate, "codex", {"work": "aa"}, verify_codex_sql=True)
+        else:
+            with pytest.raises(ValueError, match="evidence"):
+                native_study.observed_lookup(tmp_path, candidate, "codex", {"work": "aa"}, **scoped)
     receipt.write_text(json.dumps(proof))
     source.unlink()
     assert not native_study.observed_lookup(tmp_path, candidate, "codex", {"work": "aa"})

@@ -357,6 +357,8 @@ def _study(spark, args, packet, owner):
                 all("application_id" in reader for reader in profile["readers"])
                 and protected_questions({**matrix, "measurement_mode": "pilot"}), "grader")
     codex = execution["harness"] == "codex"
+    controlled = policy.reader_flags(profile)["controlled"]
+    require(not controlled or codex, "model")
     expected = f"openai/{args.catalog}.cap_gateway.coding_astra" if codex else f"anthropic/{args.catalog}.cap_gateway.coding_default"
     require(execution["kind"] == "data" and execution["verification"] == "live_workspace"
             and execution["harness"] in ("codex", "claude-code") and profile["model"] == expected)
@@ -365,6 +367,9 @@ def _study(spark, args, packet, owner):
         require(isinstance(claims, list) and claims and all(c["pre_registered_claim"] in ("better", "safe") for c in claims))
     if row["arms_plan_json"] not in (None, ""):
         plan = policy.decode(row["arms_plan_json"])
+        # A new draft need not have a plan yet. Never register an incompatible saved plan.
+        if controlled:
+            require(plan.get("reasoning_effort", "high") == "high", "model")
         require(not plan.get("baseline_only") and plan.get("current_model") in (None, expected)
                 and plan["job_key"] == ("cap_harbor_codex" if codex else "cap_harbor_regression"))
     return codex
@@ -520,6 +525,9 @@ def _register(w, args, argv):
     target = f"{directory}/{profile['study_id']}.json"
     existing = policy.read(w, target, optional=True)
     require(existing is None or existing == encoded)
+    # Match Studio on new enrollment only. Never change a prior pair or infer the operator's choice.
+    if existing is None and approval.codex and (approval.metastore[1] or "").lower() == "account users":
+        require(profile.get("controlled_query") is True, "metastore")
 
     def check_inputs():
         _verified_binding(w, args, argv, expected=binding)

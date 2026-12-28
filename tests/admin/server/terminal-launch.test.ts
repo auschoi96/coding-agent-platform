@@ -1,7 +1,7 @@
 import { it, expect } from 'vitest';
 import { makeCalibratedStudy, makeReceipt, SUITE_DIGEST } from '../shared/study-launch-fixture';
 import { launchPreview } from '@app/server/terminal-launch';
-import { readerPlan, RESTRICTED_SANDBOX_NOTICE } from '@app/shared/studio-readers';
+import { CONTROLLED_QUERY_NOTICE, readerPlan, RESTRICTED_SANDBOX_NOTICE } from '@app/shared/studio-readers';
 import { protectedMatrix } from './protected-reader-fixture';
 
 it('discloses temporary reader and grader access only for protected checks', () => {
@@ -76,7 +76,20 @@ it('ends both restricted launch previews with exactly one disclosure without cha
     expect(preview.caution?.split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(2);
     expect(preview.request).toEqual(ordinary.request);
     expect(() => launchPreview(study, [proof], 'demo_cat', kind, undefined, true, true)).toThrow();
+    expect(() => launchPreview(study, [proof], 'demo_cat', kind, undefined, undefined, true, true)).toThrow();
   }
+  study.purpose_brief!.execution.harness = 'codex';
+  study.arms_plan = readerPlan(study, 'c'.repeat(64), 'openai/demo_cat.cap_gateway.coding_astra');
+  for (const kind of ['known_answer', 'measurement']) {
+    const preview = launchPreview(study, [proof], 'demo_cat', kind, undefined, undefined, true, true);
+    const ordinary = launchPreview(study, [proof], 'demo_cat', kind, undefined);
+    expect(preview.caution).toBe(ordinary.caution + ' ' + CONTROLLED_QUERY_NOTICE);
+    expect(preview.request).toEqual(ordinary.request);
+    expect(() => launchPreview(study, [proof], 'demo_cat', kind, undefined, undefined, undefined, true)).toThrow();
+    expect(() => launchPreview(study, [proof], 'demo_cat', kind, undefined, true, true, true)).toThrow();
+  }
+  delete study.arms_plan.reasoning_effort;
+  expect(() => launchPreview(study, [], 'demo_cat', 'known_answer', undefined, undefined, true, true)).toThrow();
 });
 
 it('terminal previews share web checks, preserve the setup and cannot confirm anything', () => {

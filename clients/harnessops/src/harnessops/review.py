@@ -5,6 +5,7 @@ import re
 import sys
 
 from .errors import CliError, safe_text
+from .reader_plan import CONTROLLED_QUERY_NOTICE
 
 
 def study_id(value: str) -> str:
@@ -54,7 +55,7 @@ def review(args, label: str, details: dict, phrase: str, attestation: str = "") 
     print(label, file=sys.stderr)
     # JSON escaping also prevents terminal controls, direction overrides and fake prompts.
     print(
-        json.dumps(details, allow_nan=False, indent=2, ensure_ascii=True),
+        _review_json(details),
         file=sys.stderr,
     )
     print(
@@ -71,10 +72,16 @@ def review(args, label: str, details: dict, phrase: str, attestation: str = "") 
     return {"state": "declined", "action": label}
 
 
+def _review_json(details):
+    # Keep the shared notice readable without unescaping arbitrary terminal input.
+    text = json.dumps(details, allow_nan=False, indent=2, ensure_ascii=True)
+    return text.replace(json.dumps(CONTROLLED_QUERY_NOTICE)[1:-1], CONTROLLED_QUERY_NOTICE)
+
+
 def render_decision(result: dict) -> str:
     if result.get("state") == "declined":
         return "Stopped at review."
-    return json.dumps(result, ensure_ascii=True, indent=2)
+    return _review_json(result)
 
 
 def text_field(value) -> str:

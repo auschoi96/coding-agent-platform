@@ -649,3 +649,78 @@ def test_codex_model_and_model_mismatches_detect_wrong_model(tmp_path):
     # Matching model produces zero mismatches.
     rollout.write_text(json.dumps({"type": "turn_context", "payload": {"model": "c.cap_gateway.coding_codex"}}) + "\n")
     assert model_mismatches(tmp_path) == []
+
+
+def test_controlled_policy_removes_shell_network_and_asset_details_only(tmp_path):
+    from cap_harbor.arms import ONTOLOGY_SERVER, ONTOLOGY_TOOLS
+    from cap_harbor.reader_tool import MCP_TOOLS
+
+    host = "https://test.workspace.example"
+    servers = harbor_job.trial_mcp(host, [ONTOLOGY_SERVER])
+    settings = tmp_path / "codex-settings"
+    settings.mkdir()
+    managed = settings / "managed_config.toml"
+    managed.write_text(harbor_job.codex_managed_config(host, SANDBOX_TOKEN_COMMAND, servers, mcp_tools=ONTOLOGY_TOOLS))
+    before = tomllib.loads(managed.read_text())
+    tier = harbor_job.write_codex_policy_tier(REPO / "policies/codex/standard", tmp_path / "codex-policy-tier", servers)
+    requirements = tier / "requirements.toml"
+    published = requirements.read_bytes()
+    plan = SimpleNamespace(local_out=tmp_path, settings_dirs=[str(settings), str(tier)])
+    reader_sql.bind_policy(plan, host, controlled=True)
+    assert plan.verify_codex_sql and plan.controlled_query and requirements.read_bytes() == published
+    after = tomllib.loads(managed.read_text())
+    assert after.pop("sandbox_workspace_write") == {"network_access": False}
+    server, = after["mcp_servers"].values()
+    assert server["enabled_tools"] == list(MCP_TOOLS) == sorted(server["tools"])
+    original, = before["mcp_servers"].values()
+    original["enabled_tools"].remove("ontology_get_asset_info")
+    del original["tools"]["ontology_get_asset_info"]
+    assert after == before
+    text = managed.read_text()
+    for changed in (text.replace("network_access = false", "network_access = true"), text.replace("network_access = false", "network_access = 0"),
+                    text.replace('enabled_tools = ["', 'enabled_tools = ["ontology_get_asset_info", "'),
+                    text + '[shell_environment_policy.set]\nX = "1"\n'):
+        managed.write_text(changed)
+        with pytest.raises(ReaderError):
+            reader_sql.verify_policy(host, managed, requirements, controlled=True)
+    managed.write_text(text)
+    with pytest.raises(ReaderError):
+        reader_sql.verify_policy(host, managed, requirements)  # The two policies are never interchangeable.
+    with pytest.raises(ReaderError):
+        reader_sql.bind_policy(plan, host, controlled=True)
+
+
+@pytest.mark.parametrize("answered", [True, False])
+def test_controlled_check_runs_in_the_agent_shell_and_needs_the_trusted_reader(tmp_path, answered):
+    from cap_harbor import reader_tool
+
+    trial = tmp_path / "trial"
+    trial.mkdir()
+    receipt = trial / "runtime-evidence.json"
+    receipt.write_text(json.dumps({"trial": trial.name, "arm": "current", "tools_list_verified": True}))
+    env = object.__new__(DatabricksSandboxEnvironment)
+    env._restricted, env._codex_managed_config, env._trial_arm = True, tmp_path / "settings", "current"
+    env._studio_source = '{"catalog":"original","controlled_query":"' + "a" * 64 + '","warehouse":"0123456789abcdef"}'
+    env._client = SimpleNamespace(config=SimpleNamespace(host="https://workspace.example", client_id="reader-example"))
+    env.trial_paths = SimpleNamespace(trial_dir=trial)
+    env.default_user = reader_sql.READER_USER
+    env._query_client = "/app/query.py"
+    env._reader_tool = SimpleNamespace(verified=answered)
+
+    async def execute(command, **opts):
+        assert opts["timeout_sec"] > 40  # A synchronous command could never be answered.
+        args = shlex.split(command)
+        assert args[:7] == [CAP_CODEX_BIN, "-c", 'sandbox_mode="workspace-write"', "-c", 'approval_policy="never"', "sandbox", "--"]
+        assert args[-4:-1] == ["workspace.example", "/app/query.py", reader_tool.DIGEST] and "reader-example" not in command
+        return ExecResult(stdout="verified\n", stderr="", return_code=0)
+    env.exec = execute
+    check = env.verify_codex_query(CAP_CODEX_BIN, {})
+    if not answered:
+        # The Sandbox printing the marker proves nothing on its own.
+        with pytest.raises(SandboxBuildFailedError):
+            asyncio.run(check)
+        assert "controlled_query" not in receipt.read_text()
+        return
+    asyncio.run(check)
+    assert json.loads(receipt.read_text())["controlled_query"] == {
+        "version": reader_tool.VERSION, "client": reader_tool.DIGEST, "enabled_tools": list(reader_tool.MCP_TOOLS)}

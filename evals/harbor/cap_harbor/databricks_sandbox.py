@@ -193,7 +193,8 @@ def _reader_scope(directory: Path | None) -> tuple[bool, str | None]:
         if marker is not None or source is not None:
             raise ValueError("Missing paired reader settings")
         return False, None
-    if source is not None and not re.fullmatch(r'\{"catalog":"[a-z][a-z0-9_]{0,127}","warehouse":"[a-f0-9]{16}"\}', source):
+    if source is not None and not re.fullmatch(
+            r'\{"catalog":"[a-z][a-z0-9_]{0,127}",("controlled_query":"[a-f0-9]{64}",)?"warehouse":"[a-f0-9]{16}"\}', source):
         raise ValueError("Invalid Studio reader scope")
     # Older protected pairs have a source too. The Job's private sibling of
     # leases/ ensures losing the V4 marker cannot select their legacy behavior.
@@ -626,6 +627,7 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
     _reader_dir: Path | None = None
     _restricted: bool = False
     _studio_source: str | None = None
+    _reader_tool = None  # Only for a controlled reader's agent Sandbox.
 
     def __init__(
         self,
@@ -803,14 +805,15 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 environment=sb.EnvironmentSpec(image_uri=boot_uri) if boot_uri else None,
             )
             if self._restricted:
-                spec = restricted_spec(spec, verifier=not agent)
+                controlled = agent and "controlled_query" in json.loads(self._studio_source)
+                spec = restricted_spec(spec, verifier=not agent, controlled=controlled)
             # Both the verifier and agent create fresh Sandboxes here.
             self._lease = TrialSandbox(self._client.sandbox, reader_dir=self._reader_dir)
             lease = self._lease
             await self._sdk_call(lease.create, spec)
             running = await self._wait_running(lease)
             if self._restricted:
-                await asyncio.to_thread(require_identity, self._client, lease, verifier=not agent)
+                await asyncio.to_thread(require_identity, self._client, lease, verifier=not agent, controlled=controlled)
                 if self._lease is not lease:
                     raise SandboxBuildFailedError("Reader Sandbox no longer active")
             if native:
@@ -845,7 +848,9 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             await self._upload_environment_dir_after_start()
             if native and not agent:
                 return
-            if source := self._studio_source:
+            if self._restricted and controlled:
+                await self._install_query_tool()
+            elif source := self._studio_source:
                 check, _, _ = await self._raw(
                     "python3 -c 'from databricks.sdk import WorkspaceClient' >/dev/null 2>&1"
                     f" && (umask 077; set -C; printf '%s\\n' {shlex.quote(source)} > /tmp/studio-source.json)"
@@ -876,6 +881,30 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             # recorded as DeadlineExceeded.
             img = f" (image {boot_uri})" if boot_uri else ""
             raise SandboxBuildFailedError(f"Sandbox{img} did not get ready: {type(exc).__name__}") from None
+
+    async def _install_query_tool(self) -> None:
+        """Swap the reviewed starter helper for the controlled client. Its queries run in this process, never in the Sandbox."""
+        from cap_harbor import reader_tool
+
+        source = json.loads(self._studio_source)
+        scope = reader_tool.load_binding(self._reader_dir, source, self._client.config.client_id)
+        if not self._workdir:
+            raise SandboxBuildFailedError("Controlled query needs the task's working directory")
+        self._query_client = f"{self._workdir}/query.py"
+        target = shlex.quote(self._query_client)
+        info = json.dumps({"catalog": source["catalog"], "tables": list(scope[0]), "warehouse": source["warehouse"]}, sort_keys=True)
+        # A different starter helper has its own behavior. Never replace one that was not reviewed.
+        before = await self.exec(f"test ! -L {target} && sha256sum < {target}", user="root", timeout_sec=20)
+        if before.return_code != 0 or before.stdout.split()[:1] != [reader_tool.ORIGINAL]:
+            raise SandboxBuildFailedError("The task's query helper is not the reviewed starter")
+        await self.upload_file(reader_tool.CLIENT, self._query_client)
+        folder = shlex.quote(reader_tool.DIRECTORY)
+        ready = await self.exec(f"chmod 0755 {target} && sha256sum < {target}", user="root", timeout_sec=20)
+        code, _, _ = await self._raw(
+            f"(umask 077; mkdir {folder}; set -C; printf '%s\\n' \"$STUDIO_INFO\" > /tmp/studio-source.json)", envs={"STUDIO_INFO": info})
+        if code != 0 or ready.return_code != 0 or ready.stdout.split()[:1] != [reader_tool.DIGEST]:
+            raise SandboxBuildFailedError("Controlled query tool could not be installed")
+        self._reader_tool = reader_tool.ReaderTool(self._client, scope, source)
 
     async def _verify_native(self, native: DatabricksSandboxOptions) -> None:
         """Record only validated observations on the driver outside agent-writable artifacts."""
@@ -1103,9 +1132,16 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             if not self.scoped_codex or not self._studio_source or self.default_user != reader_sql.READER_USER:
                 raise ValueError
             config = self._client.config
-            cmd = reader_sql.check_command(binary, config.host.rstrip("/"), config.client_id, self._studio_source)
-            result = await self.exec(cmd, env=env, timeout_sec=38)
-            if result.return_code == 0 and result.stdout == "verified\n" and not result.stderr:
+            tool = self._reader_tool
+            if tool is not None:
+                # Longer than one synchronous command, so the polling loop can answer it.
+                cmd = reader_sql.controlled_command(binary, config.host.rstrip("/"), self._query_client)
+                result = await self.exec(cmd, env=env, timeout_sec=_SYNC_LIMIT_SEC + 20)
+            else:
+                cmd = reader_sql.check_command(binary, config.host.rstrip("/"), config.client_id, self._studio_source)
+                result = await self.exec(cmd, env=env, timeout_sec=38)
+            if (result.return_code == 0 and result.stdout == "verified\n" and not result.stderr
+                    and (tool is None or tool.verified)):
                 receipt = self.trial_paths.trial_dir / "runtime-evidence.json"
                 if receipt.is_symlink():
                     raise ValueError
@@ -1113,6 +1149,10 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
                 if (evidence["trial"] == self._trial_name() and evidence["arm"] == self._trial_arm
                         and evidence["tools_list_verified"] is True):
                     evidence["codex_sql_verified"] = True
+                    if tool is not None:
+                        from cap_harbor.reader_tool import DIGEST, MCP_TOOLS, VERSION
+
+                        evidence["controlled_query"] = {"version": VERSION, "client": DIGEST, "enabled_tools": list(MCP_TOOLS)}
                     receipt.write_text(json.dumps(evidence, sort_keys=True) + "\n")
                     return
         except Exception:
@@ -1138,7 +1178,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         if self.scoped_codex:
             from cap_harbor.reader_sql import verify_policy
 
-            verify_policy(self._client.config.host.rstrip("/"), self._codex_managed_config, self._codex_requirements)
+            verify_policy(self._client.config.host.rstrip("/"), self._codex_managed_config, self._codex_requirements,
+                          controlled=self._reader_tool is not None)
         with tempfile.TemporaryDirectory(prefix="harbor-codex-attr-") as tmp:
             for src, dst in installed:
                 if dst == _CODEX_MANAGED_CONFIG and getattr(self, "_trial_run_id", None):
@@ -1194,6 +1235,8 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
     @override
     async def stop(self, delete: bool) -> None:
         lease = getattr(self, "_lease", None)
+        if self._reader_tool is not None:
+            self._reader_tool.closed = True
         try:
             if self._sandbox_name is not None and self._mcp_replay_active:
                 await self._collect_replay_log()
@@ -1346,10 +1389,15 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
             f">/dev/null 2>&1 & echo $! > {base}.pid"
         )
         deadline = None if timeout_sec is None else time.monotonic() + timeout_sec
+        tool = self._reader_tool
+        waiting = f"; test ! -e {tool.folder}/request || echo query" if tool is not None else ""
         while True:
-            code, out, _ = await self._raw(f"cat {base}.rc 2>/dev/null")
+            code, out, _ = await self._raw(f"cat {base}.rc 2>/dev/null{waiting}")
+            if tool is not None and out.strip() == "query":
+                await self._serve_query(tool)
+                continue
             if out.strip():
-                return_code = int(out.strip())
+                return_code = int(out.split()[0])
                 break
             if deadline is not None and time.monotonic() > deadline:
                 await self._raw(f"kill -- -$(cat {base}.pid) 2>/dev/null; sudo -n pkill -f {script}")
@@ -1360,6 +1408,15 @@ class DatabricksSandboxEnvironment(BaseEnvironment):
         stderr = (await self._read_bytes(f"{base}.err")).decode(errors="replace")
         await self._raw(f"rm -f {base}.* {script}")
         return ExecResult(stdout=stdout, stderr=stderr, return_code=return_code)
+
+    async def _serve_query(self, tool) -> None:
+        from cap_harbor.reader_policy import ReaderError
+
+        try:
+            await tool.poll(self._raw)
+        except ReaderError:
+            # The channel failed, not the agent. Harbor excludes and re-runs this class instead of grading it.
+            raise HealthcheckError("Reader query channel failed") from None
 
     # ---- file transfer -------------------------------------------------------------
     # A failed transfer is the Sandbox's failure: HealthcheckError, which Harbor excludes and re-runs. Harbor classifies by class name,
