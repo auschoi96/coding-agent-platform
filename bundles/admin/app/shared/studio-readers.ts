@@ -35,6 +35,8 @@ export interface ReaderReview {
   allowSyntheticNames?: true;
   /** Signed scope of a protected comparison. The sandbox still needs live verification. */
   restrictedSandbox?: true;
+  /** Both trials use the same controlled query tool. Requires restrictedSandbox. */
+  controlledQuery?: true;
   broadMetastoreOwner?: true;
   visibility?: 'hidden' | 'names_only';
   preflight?: {
@@ -71,6 +73,9 @@ export interface ReaderReview {
     | 'sandbox_scope'
     | 'metadata'
     | 'definition'
+    | 'sql_definition'
+    | 'sql_columns'
+    | 'mcp_definition'
     | 'grader'
     | 'access'
     | 'approval'
@@ -81,6 +86,9 @@ export interface ReaderReview {
 
 export const RESTRICTED_SANDBOX_NOTICE =
   'Each trial Sandbox gets restricted SQL and AI Gateway access only. Studio checks the registered data boundaries and denies direct catalog API access. For Codex, the managed command proxy allows only this workspace host, including its private address. The reader accounts can have wider permissions outside the Sandbox.';
+
+export const CONTROLLED_QUERY_NOTICE =
+  'Controlled query v1 replaces query.py in both trial environments. Agent commands have no direct SQL or network access. The same read-only tool queries each reader’s approved objects. Agents can search Ontology but can’t open asset details. Questions and independent grading stay unchanged.';
 
 export function readerModelPolicyNotice(policy: ReaderReview['modelPolicy']) {
   if (policy === 'enabled')

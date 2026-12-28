@@ -272,6 +272,7 @@ def test_real_planner_pins_the_single_protected_table_and_scoped_profile(metadat
     table = grading_table(metadata)
     profile, report = metadata.build(protected_grading=True, restricted_sandbox=True)
     assert profile["restricted_sandbox"] is True and "allow_synthetic_names" not in profile
+    assert profile.get("controlled_query") is (True if owner == "  Account Users " else None)
     assert profile["grading"] == {"table_id": table["table_id"]}
     assert [r["application_id"] for r in profile["readers"]] == [LEFT, RIGHT]
     assert report["runtimeCheckRequired"] is True
@@ -280,6 +281,24 @@ def test_real_planner_pins_the_single_protected_table_and_scoped_profile(metadat
     for path in ("metastore_summary", "tables/" + PRIVATE):
         assert sum(resource == UC + path for _, resource, _ in metadata.calls) == 1
     assert_metastore_scope(metadata)
+
+
+@pytest.mark.parametrize("option", [False, 1, "true", [], True])
+def test_controlled_query_requires_literal_true_restricted_grading_and_astra(metadata, option):
+    grading_table(metadata)
+    refuses(metadata, protected_grading=True, controlled_query=option)
+    if option is True:
+        metadata.args["registration"]["model"] = "anthropic/kit.cap_gateway.coding_default"
+    refuses(metadata, protected_grading=True, restricted_sandbox=True, controlled_query=option)
+    assert not metadata.calls
+
+
+def test_explicit_controlled_query_changes_only_the_private_policy(metadata):
+    grading_table(metadata)
+    restricted = metadata.build(protected_grading=True, restricted_sandbox=True)
+    controlled = metadata.build(protected_grading=True, restricted_sandbox=True, controlled_query=True)
+    assert controlled == ({**restricted[0], "controlled_query": True}, restricted[1])
+    assert controlled[0]["version"] == 1 and "controlled_query" not in restricted[0]
 
 
 @pytest.mark.parametrize("options", [
@@ -337,9 +356,16 @@ def test_protected_prepare_runs_the_real_planner_even_without_broad_owner_hint(m
     monkeypatch.setattr(reader_request, "_human", lambda ws: OPERATOR)
     monkeypatch.setattr(reader_request, "_inputs", lambda: (CURRENT, MODELED, [PRIVATE], 30))
     monkeypatch.setattr(reader_request.time, "time", lambda: NOW)
-    monkeypatch.setattr(reader_request, "review", lambda *a: None)
+
+    def confirm(args, label, details, phrase, attestation):
+        assert details["visibilityScope"] == design.CONTROLLED_QUERY_NOTICE
+        assert details["restrictedSandbox"] is details["controlledQuery"] is True
+        assert phrase == "save request " + details["profileDigest"][:12] and not attestation
+
+    monkeypatch.setattr(reader_request, "review", confirm)
     result = design.access(args, client)
     profile = json.loads(Path(result["localRequest"]).read_bytes())
+    assert profile["controlled_query"] is True and result["controlledQuery"] is True
     assert profile["restricted_sandbox"] is True and "grading" in profile and json.dumps(study) == before
     assert sum(path == UC + "metastore_summary" for _, path, _ in metadata.calls) == 2  # before and after review
     args.allow_synthetic_names = True

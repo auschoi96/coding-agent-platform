@@ -12,6 +12,7 @@ import type { ActionConfirmCardData } from '../../../../shared/action-types';
 import { studioArmPinError } from '../../../../shared/studio-arm-pins';
 import { studioLaunchHistory, type StudioLaunchRecord } from '../../../../shared/studio-launch-history';
 import {
+  CONTROLLED_QUERY_NOTICE,
   READER_PERMISSIONS,
   RESTRICTED_SANDBOX_NOTICE,
   readerModelPolicyNotice,
@@ -19,10 +20,13 @@ import {
   type ReaderReview,
 } from '../../../../shared/studio-readers';
 import {
+  controlledQueryStudy,
   metastoreBlocked,
   readerCheckMessage,
-  readerDiagnosis,
+  readerDefinitionRecovery,
   readerHoldMessage,
+  readerInventory,
+  readerIssueMessage,
   studioSetupError,
   validReaderPolicy,
   validReaderVisibility,
@@ -81,6 +85,7 @@ function hasProfile(review: ReaderReview): review is Profile {
     pair &&
     plan?.arms?.[0]?.reader_pair === pair &&
     !studioArmPinError(plan) &&
+    (!review.controlledQuery || plan.job_key === 'cap_harbor_codex') &&
     named(suite) &&
     named(warehouse) &&
     minutes &&
@@ -111,6 +116,7 @@ function hasProfile(review: ReaderReview): review is Profile {
 function matchesSeal(review: Profile, study: StudySpecRevision) {
   return Boolean(
     study.study_lock_digest &&
+      (!review.controlledQuery || controlledQueryStudy(study)) &&
       review.protectedGrading === (protectedQuestions(study.claims_matrix) ? true : undefined) &&
       (!(review.allowSyntheticNames || review.restrictedSandbox) ||
         study.claims_matrix?.measurement_mode === 'pilot') &&
@@ -171,10 +177,34 @@ function RegistrationRequest({ review }: { review: ReaderReview }) {
   );
 }
 
-function VisibilityEvidence({ visibility, restricted }: { visibility: ReaderReview['visibility']; restricted?: true }) {
-  if (!visibility || (restricted ? visibility !== 'hidden' : visibility !== 'hidden' && visibility !== 'names_only'))
+export function ControlledQueryNotice() {
+  return (
+    <div className="space-y-1 rounded-md border border-info-line bg-info-subtle p-3 text-sm">
+      <p className="font-semibold">First readout · Restricted Sandbox · Codex with Astra High</p>
+      <p>{CONTROLLED_QUERY_NOTICE}</p>
+      <p>
+        Each Sandbox gets AI Gateway access only. The trusted runner executes SQL as each verified reader, limited to
+        that reader’s approved tables. The tool adds no permissions. Reader accounts can have wider access outside the
+        Sandbox.
+      </p>
+    </div>
+  );
+}
+
+function VisibilityEvidence({ visibility, review }: { visibility: ReaderReview['visibility']; review?: ReaderReview }) {
+  if (
+    !visibility ||
+    (review ? !validReaderVisibility(review, visibility) : visibility !== 'hidden' && visibility !== 'names_only')
+  )
     return <p role="alert">Visibility evidence is incomplete. Review reader access before continuing.</p>;
-  if (restricted)
+  if (review?.controlledQuery)
+    return (
+      <p>
+        The controlled query tool and Sandbox checks kept restricted names hidden on both sides. This verifies access
+        only. Review answer scores separately.
+      </p>
+    );
+  if (review?.restrictedSandbox)
     return (
       <p>
         Verified inside the trial Sandboxes · Restricted names stayed hidden and direct catalog API access was denied.
@@ -259,7 +289,9 @@ function Scope({ profile }: { profile: Profile }) {
         </ul>
       </div>
       {profile.allowSyntheticNames && <SyntheticNamesNotice />}
-      {profile.restrictedSandbox && profile.state === 'available' && <p>{RESTRICTED_SANDBOX_NOTICE}</p>}
+      {profile.restrictedSandbox && !profile.controlledQuery && profile.state === 'available' && (
+        <p>{RESTRICTED_SANDBOX_NOTICE}</p>
+      )}
       <p>
         Each reader uses dedicated, short-lived credentials. Cleanup revokes these credentials and removes only the
         grants Studio added. Existing readers and preexisting grants are preserved.
@@ -371,6 +403,7 @@ export type ReaderVerificationResult = {
   loading: boolean;
   allowSyntheticNames?: true;
   restrictedSandbox?: true;
+  controlledQuery?: true;
   visibility?: ReaderReview['visibility'];
   matchesSummary: (card: ActionConfirmCardData) => boolean;
   verify: () => Promise<boolean>;
@@ -419,9 +452,13 @@ function useReaderVerification(study: StudySpecRevision, checking: boolean, run?
       check.seconds > 14400
     )
       return 'Reader verification and cleanup could not be matched to this known-answer run. Measurement is on hold.';
-    if (checking && check.state === 'blocked' && check.issue !== 'cleanup') return undefined;
+    if (checking && check.state === 'blocked' && check.issue !== 'cleanup') {
+      if (review.controlledQuery && readerInventory(review).unverifiedCheck)
+        return 'Review the failed reader check and verify cleanup before continuing.';
+      return undefined;
+    }
     if (check.state !== 'released' || check.issue !== undefined || check.side !== undefined)
-      return readerCheckMessage(check) + ' Measurement is on hold.';
+      return readerCheckMessage(check, review.controlledQuery) + ' Measurement is on hold.';
     if (!validReaderVisibility(review, check.visibility))
       return 'The visibility evidence does not match the approved reader policy. Measurement is on hold.';
     return undefined;
@@ -432,12 +469,15 @@ function useReaderVerification(study: StudySpecRevision, checking: boolean, run?
     loading,
     allowSyntheticNames: reason ? undefined : data?.allowSyntheticNames,
     restrictedSandbox: reason ? undefined : data?.restrictedSandbox,
+    controlledQuery: reason ? undefined : data?.controlledQuery,
     visibility: !reason && run && data?.allowSyntheticNames ? data.preflight?.visibility : undefined,
     matchesSummary(card) {
-      const fields = typeof card.params_summary === 'string' ? card.params_summary.split(' ') : [];
+      const fields = typeof card.params_summary === 'string' ? card.params_summary.split(/\s+/) : [];
       if (
         fields.some(
-          (field) => /^restricted[_-]?sandbox(?:=|$)/i.test(field) && !field.startsWith('restricted_sandbox=')
+          (field) =>
+            /^(?:restricted[_-]?sandbox|controlled[_-]?query|(?:allow[_-]?)?synthetic[_-]?names)(?:=|$)/i.test(field) &&
+            !/^(?:restricted_sandbox|controlled_query|synthetic_names)=/.test(field)
         )
       )
         return false;
@@ -447,12 +487,16 @@ function useReaderVerification(study: StudySpecRevision, checking: boolean, run?
       }
       const notes = card.trial_only_model_notes ?? [];
       if (!Array.isArray(notes) || !notes.every((note) => typeof note === 'string')) return false;
-      const noticeCount = notes.join(' ').split(RESTRICTED_SANDBOX_NOTICE).length - 1;
       const restricted = !!url && data?.restrictedSandbox === true;
+      const controlled = !!url && data?.controlledQuery === true;
+      const notice = controlled ? CONTROLLED_QUERY_NOTICE : RESTRICTED_SANDBOX_NOTICE;
+      const joined = notes.join(' ');
       if (
         !matches('restricted_sandbox', restricted ? 'true' : undefined) ||
-        noticeCount !== Number(restricted) ||
-        (restricted && notes.at(-1) !== RESTRICTED_SANDBOX_NOTICE)
+        !matches('controlled_query', controlled ? 'true' : undefined) ||
+        joined.split(RESTRICTED_SANDBOX_NOTICE).length - 1 !== Number(restricted && !controlled) ||
+        joined.split(CONTROLLED_QUERY_NOTICE).length - 1 !== Number(controlled) ||
+        (restricted && notes.at(-1) !== notice)
       )
         return false;
       if (!url) return matches('synthetic_names');
@@ -482,6 +526,7 @@ function useReaderVerification(study: StudySpecRevision, checking: boolean, run?
           if (
             !problem(next, Date.now()) &&
             next.restrictedSandbox === data?.restrictedSandbox &&
+            next.controlledQuery === data?.controlledQuery &&
             next.allowSyntheticNames === data?.allowSyntheticNames &&
             next.preflight?.visibility === data?.preflight?.visibility
           )
@@ -603,16 +648,20 @@ function ReaderPanel(props: Props) {
   const stale = snapshot && (snapshot.studyId !== study.study_id || snapshot.revision !== study.revision_num);
   const review = stale ? null : snapshot;
   const protectedStudy = protectedQuestions(study.claims_matrix);
+  const supportsControlledQuery = controlledQueryStudy(study, review);
+  const controlledDefault = supportsControlledQuery && review?.protectedGrading && review.broadMetastoreOwner;
   const blocked = metastoreBlocked(review);
   const profile = review && hasProfile(review) ? review : null;
   const invalidScope =
     review &&
     (!validReaderPolicy(review) ||
+      (review.controlledQuery && !supportsControlledQuery) ||
       (review.restrictedSandbox &&
         (!protectedStudy || (['approved', 'available'].includes(review.state) && !profile))));
+  const unverified = !!review && !!readerInventory(review).unverifiedCheck;
   useLayoutEffect(() => {
-    if (review) onLaunchHold?.(blocked || !!invalidScope);
-  }, [review, blocked, invalidScope, onLaunchHold]);
+    if (review) onLaunchHold?.(blocked || !!invalidScope || unverified);
+  }, [review, blocked, invalidScope, unverified, onLaunchHold]);
   const check = protectedStudy ? review?.preflight : undefined;
   const sealed = study.status === 'study_locked';
   const deadline =
@@ -663,6 +712,7 @@ function ReaderPanel(props: Props) {
     (known?.status === 'running' || known?.status === 'pending') &&
     (!check || (['blocked', 'released'].includes(check.state) && check.issue !== 'cleanup'));
   const retry =
+    !unverified &&
     matchingCheck &&
     known?.status === 'failed' &&
     ((check?.state === 'blocked' && check.issue !== 'cleanup') ||
@@ -671,6 +721,9 @@ function ReaderPanel(props: Props) {
         !check.side &&
         review &&
         validReaderVisibility(review, check.visibility)));
+  const recovery =
+    review &&
+    readerDefinitionRecovery(study, review, state === 'blocked' ? review.issue : retry ? check?.issue : undefined);
   // Pin the first verified run on resume. A refresh can discover cleanup
   // after it ends, but cannot revive the old submission.
   if (run && run.status !== observed?.status) setObserved(run);
@@ -764,6 +817,7 @@ function ReaderPanel(props: Props) {
           ...(available.protectedGrading && { protectedGrading: true, verifyBeforeLaunch: true }),
           ...(available.allowSyntheticNames && { allowSyntheticNames: true }),
           ...(available.restrictedSandbox && { restrictedSandbox: true }),
+          ...(available.controlledQuery && { controlledQuery: true }),
         }),
         signal: controller.signal,
       });
@@ -787,7 +841,8 @@ function ReaderPanel(props: Props) {
       }
       if (
         next.allowSyntheticNames !== available.allowSyntheticNames ||
-        next.restrictedSandbox !== available.restrictedSandbox
+        next.restrictedSandbox !== available.restrictedSandbox ||
+        next.controlledQuery !== available.controlledQuery
       ) {
         setFailure(STALE);
         return;
@@ -846,18 +901,16 @@ function ReaderPanel(props: Props) {
               </p>
               {review?.issue && (
                 <p className={review.issue === 'sandbox_scope' ? scopeWarning : undefined}>
-                  {readerDiagnosis[review.issue]}
+                  {readerIssueMessage(review.issue, review.controlledQuery)}
                 </p>
               )}
               {state === 'released' &&
                 !review?.issue &&
                 (review?.allowSyntheticNames || review?.restrictedSandbox || review?.visibility !== undefined) && (
                   <VisibilityEvidence
-                    restricted={review.restrictedSandbox}
+                    review={review}
                     visibility={
-                      protectedStudy &&
-                      study.claims_matrix?.measurement_mode === 'pilot' &&
-                      (review.allowSyntheticNames || review.restrictedSandbox)
+                      protectedStudy && study.claims_matrix?.measurement_mode === 'pilot'
                         ? review.visibility
                         : undefined
                     }
@@ -869,21 +922,15 @@ function ReaderPanel(props: Props) {
                   role={check.issue || check.state === 'blocked' || check.state === 'attention' ? 'alert' : 'status'}
                 >
                   <p className={check.issue === 'sandbox_scope' ? scopeWarning : undefined}>
-                    {readerCheckMessage(check)}
+                    {readerCheckMessage(check, review?.controlledQuery)}
                   </p>
                   {matchingCheck &&
                     check.state === 'released' &&
                     !check.issue &&
                     !check.side &&
-                    (review?.allowSyntheticNames || review?.restrictedSandbox || check.visibility !== undefined) && (
-                      <VisibilityEvidence
-                        restricted={review?.restrictedSandbox}
-                        visibility={
-                          approved && (review?.allowSyntheticNames || review?.restrictedSandbox)
-                            ? check.visibility
-                            : undefined
-                        }
-                      />
+                    review &&
+                    (review.allowSyntheticNames || review.restrictedSandbox || check.visibility !== undefined) && (
+                      <VisibilityEvidence review={review} visibility={approved ? check.visibility : undefined} />
                     )}
                   {matchingCheck &&
                     check.state === 'released' &&
@@ -896,7 +943,9 @@ function ReaderPanel(props: Props) {
                     )}
                 </div>
               )}
-              {retry ? (
+              {recovery ? (
+                <p className={scopeWarning}>{recovery}</p>
+              ) : retry ? (
                 <p>
                   The known-answer run failed and cleanup is confirmed. Resolve the issue, then review and confirm
                   <code> eval known-answer {study.study_id}</code> again on this locked study. Measurement remains on
@@ -940,6 +989,7 @@ function ReaderPanel(props: Props) {
                 <p>Automatic updates paused. Refresh access for the latest status.</p>
               )}
             </div>
+            {review?.controlledQuery && <ControlledQueryNotice />}
             {review && requestable && (
               <div className="space-y-2">
                 <h4 className="font-semibold">Prepare a private reader request</h4>
@@ -949,7 +999,16 @@ function ReaderPanel(props: Props) {
                   </p>
                 )}
                 <p>{readerModelPolicyNotice(review.modelPolicy)}</p>
-                {protectedStudy && review.protectedGrading && (
+                {controlledDefault ? (
+                  <>
+                    <p>
+                      Broad metastore ownership makes controlled query the default for this new request. An
+                      administrator must review and register two existing readers. Registration alone cannot verify
+                      isolation.
+                    </p>
+                    <ControlledQueryNotice />
+                  </>
+                ) : protectedStudy && review.protectedGrading ? (
                   <>
                     <p>
                       New protected studies use two existing readers and restricted Sandboxes by default. Prepare the
@@ -957,13 +1016,16 @@ function ReaderPanel(props: Props) {
                     </p>
                     <p>{RESTRICTED_SANDBOX_NOTICE}</p>
                   </>
-                )}
+                ) : null}
                 <p>
                   Use <code>/readers</code> in terminal Studio to inspect the two existing reader identities and prepare
                   a private proposal for operator review. Or run this command, replacing <code>PROFILE</code> with your
                   Databricks profile.
                 </p>
-                <code className="block select-all rounded bg-muted p-2">{readerRequestCommand(study.study_id)}</code>
+                <code className="block select-all rounded bg-muted p-2">
+                  {readerRequestCommand(study.study_id)}
+                  {controlledDefault && ' --controlled-query'}
+                </code>
                 {!protectedStudy && <RegistrationRequest review={review} />}
                 <p>
                   Preparing a request grants no access. After registration and plan sealing, approve temporary access
@@ -1025,6 +1087,7 @@ function ReaderPanel(props: Props) {
                     onChange={(event) => setChecked(event.target.checked)}
                   />
                   <span>
+                    {available.controlledQuery && 'I reviewed the switch to controlled query v1 for both readers. '}
                     {available.protectedGrading
                       ? 'I approve temporary reader and grader access, including live verification and cleanup for each confirmed known-answer check and one measurement.'
                       : 'I reviewed both readers, their data scopes, temporary permissions and cleanup for this one measurement.'}

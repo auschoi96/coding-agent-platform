@@ -19,7 +19,12 @@ import {
   Skeleton,
 } from '@databricks/appkit-ui/react';
 import { AlertTriangle, Play, RefreshCw, ShieldCheck } from 'lucide-react';
-import { ReaderVerification, SyntheticNamesNotice, type ReaderVerificationResult } from './ReaderAccess';
+import {
+  ControlledQueryNotice,
+  ReaderVerification,
+  SyntheticNamesNotice,
+  type ReaderVerificationResult,
+} from './ReaderAccess';
 import { ActivityNotice, StudioLaunchResult, TrialAccess } from './StudioLaunchResult';
 import { MeasurementProgress, MeasurementStopped, MeasurementSubmitted } from './MeasurementProgress';
 import { incompleteLaunch, useStudyActivity, useStudioOnce } from '@/lib/study-submission';
@@ -368,10 +373,13 @@ function MeasurementPanel({
       )}
       {dataPlan && !isConfirmStep && <ReaderMeasurementPlan plan={dataPlan} protectedStudy={protectedStudy} />}
       {reader.restrictedSandbox && !isConfirmStep && (
-        <p>
-          The known-answer check verified hidden names inside the Sandboxes and released access. Answer quality still
-          needs measurement. {RESTRICTED_SANDBOX_NOTICE}
-        </p>
+        <>
+          <p>
+            The known-answer check verified hidden names inside the Sandboxes and released access. Answer quality still
+            needs measurement. {!reader.controlledQuery && RESTRICTED_SANDBOX_NOTICE}
+          </p>
+          {reader.controlledQuery && <ControlledQueryNotice />}
+        </>
       )}
       {reader.visibility && !isConfirmStep && <SyntheticNamesNotice visibility={reader.visibility} />}
     </div>

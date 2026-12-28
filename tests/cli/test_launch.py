@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from harnessops.design import RESTRICTED_SANDBOX_NOTICE, SYNTHETIC_ATTESTATION, SYNTHETIC_NAMES_NOTICE
+from harnessops.design import CONTROLLED_QUERY_NOTICE, RESTRICTED_SANDBOX_NOTICE, SYNTHETIC_ATTESTATION, SYNTHETIC_NAMES_NOTICE
 from harnessops.launch import launch
 from harnessops.errors import CliError
 
@@ -210,6 +210,96 @@ def scoped_broker(kind):
     return broker
 
 
+def controlled_broker(kind, codex_reader_plan):
+    broker = scoped_broker(kind)
+    broker.access["controlledQuery"] = True
+    plan = codex_reader_plan(broker.access["pair"])
+    broker.access["plan"] = broker.study["arms_plan"] = plan
+    broker.preview["caution"] = "Check the controls. " + CONTROLLED_QUERY_NOTICE
+    card = broker.card
+    card["params_summary"] += " controlled_query=true"
+    card["trial_only_model_notes"][-1] = CONTROLLED_QUERY_NOTICE
+    if kind == "measurement":
+        broker.preview["request"]["params"].update(
+            model=plan["current_model"], arms=deepcopy(plan["arms"]), n_concurrent=2, shipped_components="none",
+        )
+        card.update(arms=deepcopy(plan["arms"]), n_concurrent=2)
+        card["params_summary"] += " model=" + plan["current_model"] + " shipped_components=none"
+    return broker
+
+
+@pytest.mark.parametrize("kind", ["known_answer", "measurement"])
+def test_controlled_launch_requires_both_markers_one_notice_and_separate_decisions(kind, codex_reader_plan, monkeypatch, capsys):
+    broker = controlled_broker(kind, codex_reader_plan)
+    original = deepcopy(broker.preview["request"])
+    details = launch(args(kind, unattended=True), broker)["review"]
+    assert details["restrictedSandbox"] is details["controlledQuery"] is True
+    assert details["modelNotes"] == ["Other scope.", CONTROLLED_QUERY_NOTICE]
+    assert details["caution"].endswith(CONTROLLED_QUERY_NOTICE)
+    assert "restricted_sandbox=true controlled_query=true" in details["configuration"]
+    assert RESTRICTED_SANDBOX_NOTICE not in str(details) and broker.access["pair"] not in str(details)
+    assert ("readerVisibility" in details) == (kind == "measurement")
+    phrase = "launch " + kind.replace("_", " ")
+    monkeypatch.setattr("builtins.input", lambda: phrase if kind == "measurement" else "")
+    assert launch(args(kind), broker)["state"] == "declined"
+    assert all(path.endswith("/prepare") for path, _ in broker.posts)
+    choices = iter([phrase, "accept unknown cost"])
+    monkeypatch.setattr("builtins.input", lambda: next(choices))
+    assert launch(args(kind), broker)["state"] == "submitted"
+    assert broker.posts[-2][1] == original and broker.posts[-1][0].endswith("/confirm")
+    assert ("acknowledge_unknown_cost" in broker.posts[-1][1]) == (kind == "measurement")
+    assert "controlled" not in str(broker.posts) and "restricted" not in str(broker.posts)
+    assert CONTROLLED_QUERY_NOTICE in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("kind", ["known_answer", "measurement"])
+@pytest.mark.parametrize("fault", [
+    "unrestricted", "synthetic", "missing", "duplicate", "alias", "false", "order", "v4-note", "additional",
+    "not-last", "v4-caution", "in-params", "drift", "model", "effort", "v4-access",
+])
+def test_controlled_launch_rejects_unbound_or_ambiguous_policy(kind, codex_reader_plan, monkeypatch, fault):
+    broker = controlled_broker(kind, codex_reader_plan)
+    card = broker.card
+    marker = "controlled_query=true"
+    if fault == "unrestricted":
+        del broker.access["restrictedSandbox"]
+    elif fault == "synthetic":
+        broker.access["allowSyntheticNames"] = True
+    elif fault in ("missing", "duplicate", "alias", "false"):
+        replacement = {"missing": "", "duplicate": marker + " " + marker, "alias": "controlledQuery=true",
+                       "false": "controlled_query=false"}[fault]
+        card["params_summary"] = card["params_summary"].replace(marker, replacement).strip()
+    elif fault == "order":
+        card["params_summary"] = card["params_summary"].replace(
+            "restricted_sandbox=true controlled_query=true", "controlled_query=true restricted_sandbox=true")
+    elif fault == "v4-note":
+        card["trial_only_model_notes"][-1] = RESTRICTED_SANDBOX_NOTICE
+    elif fault == "additional":
+        card["trial_only_model_notes"].insert(0, RESTRICTED_SANDBOX_NOTICE)
+    elif fault == "not-last":
+        card["trial_only_model_notes"].append("Other note")
+    elif fault == "v4-caution":
+        broker.preview["caution"] = RESTRICTED_SANDBOX_NOTICE
+    elif fault == "in-params":
+        broker.preview["request"]["params"]["controlled_query"] = True
+    elif fault in ("model", "effort"):
+        params = broker.preview["request"]["params"]
+        params["model" if fault == "model" else "reasoning_effort"] = "other"
+    elif fault == "v4-access":
+        del broker.access["controlledQuery"]
+
+    def decide():
+        if fault == "drift":
+            broker.access.pop("controlledQuery", None)
+        return next(choices)
+
+    choices = iter(["launch " + kind.replace("_", " "), "accept unknown cost"])
+    monkeypatch.setattr("builtins.input", decide)
+    with pytest.raises(CliError):
+        launch(args(kind), broker)
+    assert not any(path.endswith("/confirm") for path, _ in broker.posts)
+
+
 @pytest.mark.parametrize("kind", ["known_answer", "measurement"])
 @pytest.mark.parametrize("broad", [False, True])
 def test_restricted_launch_discloses_scope_but_never_sends_it_as_a_job_parameter(kind, broad, monkeypatch):
@@ -279,8 +369,9 @@ def test_scoped_launch_fails_closed_on_conflicting_card_preview_or_access(kind, 
 
 
 @pytest.mark.parametrize("fault", ["names_only", "missing", "unknown", "run", "cleanup", "scope", "side"])
-def test_restricted_measurement_needs_hidden_matching_release(fault):
-    broker = scoped_broker("measurement")
+@pytest.mark.parametrize("controlled", [False, True])
+def test_restricted_measurement_needs_hidden_matching_release(fault, controlled, codex_reader_plan):
+    broker = controlled_broker("measurement", codex_reader_plan) if controlled else scoped_broker("measurement")
     check = broker.access["preflight"]
     if fault == "missing":
         check.pop("visibility")
@@ -298,8 +389,9 @@ def test_restricted_measurement_needs_hidden_matching_release(fault):
 
 
 @pytest.mark.parametrize("kind", ["known_answer", "measurement"])
-def test_restricted_launch_cannot_confirm_when_the_access_window_closes(kind, monkeypatch):
-    broker = scoped_broker(kind)
+@pytest.mark.parametrize("controlled", [False, True])
+def test_restricted_launch_cannot_confirm_when_the_access_window_closes(kind, monkeypatch, controlled, codex_reader_plan):
+    broker = controlled_broker(kind, codex_reader_plan) if controlled else scoped_broker(kind)
     deadline = broker.access["expiresAt"] - broker.access["minutes"] * 60
     monkeypatch.setattr(time, "time", lambda: deadline - 1)
     choices = iter(["launch " + kind.replace("_", " "), "accept unknown cost"])

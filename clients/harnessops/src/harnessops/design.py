@@ -6,7 +6,7 @@ import re
 import time
 
 from .errors import CliError, safe_text
-from .reader_plan import METASTORE_BLOCK, RESTRICTED_SANDBOX_NOTICE
+from .reader_plan import CONTROLLED_QUERY_NOTICE, METASTORE_BLOCK, RESTRICTED_SANDBOX_NOTICE
 from .review import checked_study, render_decision, review, study_id, text_field
 from .studio_design import checked_outcome, outcome_lines, same
 
@@ -55,7 +55,13 @@ def register(subparsers):
                 action="store_true",
                 help="Check existing readers and prepare a private request. Protected questions use restricted Sandboxes by default",
             )
-            p.add_argument(
+            policy = p.add_mutually_exclusive_group()
+            policy.add_argument(
+                "--controlled-query",
+                action="store_true",
+                help="Use the same read-only query tool for both protected Codex setups. Default under broad ownership",
+            )
+            policy.add_argument(
                 "--allow-synthetic-names",
                 action="store_true",
                 help="Legacy synthetic option with --prepare-readers only. Requires narrow ownership and explicit attestation",
@@ -385,12 +391,19 @@ SYNTHETIC_SCOPE = (
     "equivalent visibility. Neither may see data or definitions from the other side, or the answer key."
 )
 SYNTHETIC_ATTESTATION = "for synthetic data with equivalent known names only"
-_PROFILE_MODES = {"allow_synthetic_names": "allowSyntheticNames", "restricted_sandbox": "restrictedSandbox"}
+_PROFILE_MODES = {
+    "allow_synthetic_names": "allowSyntheticNames", "restricted_sandbox": "restrictedSandbox",
+    "controlled_query": "controlledQuery",
+}
 READER_POLICY_FIELDS = frozenset({
     *_PROFILE_MODES, *_PROFILE_MODES.values(), "synthetic_names", "restricted-sandbox", "allow-synthetic-names",
-    "broadMetastoreOwner", "broad_metastore_owner",
+    "controlled-query", "broadMetastoreOwner", "broad_metastore_owner",
 })
-READER_NOTICES = {"allowSyntheticNames": SYNTHETIC_SCOPE, "restrictedSandbox": RESTRICTED_SANDBOX_NOTICE}
+READER_NOTICES = {
+    "allowSyntheticNames": SYNTHETIC_SCOPE, "restrictedSandbox": RESTRICTED_SANDBOX_NOTICE,
+    "controlledQuery": CONTROLLED_QUERY_NOTICE,
+}
+RESTRICTED_MODES = ("restrictedSandbox", "controlledQuery")
 _READER_ISSUES = {
     "metastore": METASTORE_BLOCK,
     "sandbox_scope": "Studio could not verify the restricted Sandbox scope. Check Sandbox support for restricted "
@@ -407,7 +420,14 @@ _READER_ISSUES = {
     "isolation": "Check that each reader can see only its side and neither can see protected answers.",
     "metadata": "Known names were visible outside the approved scope or visibility differed between readers. "
                 "Review metadata visibility with the data owner. No data read is implied.",
-    "definition": "A reader could see metadata beyond a known name. Review definition access with the data owner.",
+    "definition": "Studio could not rule out access to metadata beyond a known name. "
+                  "Check access to object definitions through SQL, catalog APIs and tools before retrying.",
+    "sql_definition": "SQL DESCRIBE succeeded for a restricted object. Read-only SQL permits this command even when "
+                      "reading rows is denied. Review inherited metadata access before retrying.",
+    "sql_columns": "The SQL information schema revealed restricted column metadata. "
+                   "Review which columns the reader can discover before retrying.",
+    "mcp_definition": "The MCP check could not confirm that restricted definitions were hidden. An Ontology lookup or search "
+                      "can return objects a reader cannot query. Review access through the tool before retrying.",
     "grader": "Check the grader’s access to the registered reference and its version.",
     "access": "Check each reader’s approved data access and parent usage.",
     "approval": "Check the owner’s approval for this locked study.",
@@ -484,7 +504,7 @@ def _window_expired(data):
 
 
 def require_protected_study(study):
-    """Studio validates the question schema. Both special profiles require the protected pilot."""
+    """Studio validates the question schema. Scoped profiles require the protected pilot."""
     execution = (study.get("purpose_brief") or {}).get("execution") or {}
     matrix = study.get("claims_matrix") or {}
     rows = matrix.get("rows") if isinstance(matrix.get("rows"), list) else []
@@ -504,17 +524,62 @@ def require_protected_study(study):
         raise CliError("This reader policy requires a data pilot with protected questions.")
 
 
+def default_reader_mode(study, metadata):
+    """Recommendation for a new protected request only. Never infer an existing policy."""
+    execution = (study.get("purpose_brief") or {}).get("execution") or {}
+    if metadata.get("broadMetastoreOwner") is True and execution.get("harness") == "codex":
+        return "controlledQuery"
+    return "restrictedSandbox"
+
+
+def require_controlled_query(study, model):
+    execution = (study.get("purpose_brief") or {}).get("execution") or {}
+    saved = study.get("arms_plan") or {}
+    if (execution.get("harness") != "codex" or not isinstance(model, str)
+            or saved.get("reasoning_effort", "high") != "high" or saved.get("current_model", model) != model
+            or saved.get("job_key", "cap_harbor_codex") != "cap_harbor_codex"
+            or not re.fullmatch(r"openai/[a-z0-9_]{1,255}\.cap_gateway\.coding_astra", model)):
+        raise CliError("Controlled query requires a protected Codex first readout with coding_astra and High reasoning.")
+
+
+def reader_flags(mode):
+    if mode == "controlledQuery":
+        return {"restrictedSandbox": True, "controlledQuery": True}
+    return {mode: True} if mode else {}
+
+
 def reader_mode(data, *, private=False):
-    """Return just the selected public policy field. Never infer it from ownership."""
+    """Recognize exact policy combinations only. A controlled query always requires a restricted Sandbox."""
     keys = READER_POLICY_FIELDS.intersection(data)
     if not private and data.get("broadMetastoreOwner") is True:
         keys = keys - {"broadMetastoreOwner"}
     if not keys:
         return None
-    key = next(iter(keys))
-    if len(keys) != 1 or key not in (_PROFILE_MODES if private else READER_NOTICES) or data[key] is not True:
-        raise CliError("Check the reader policy. Supply only one supported option, with its exact name and value.")
-    return _PROFILE_MODES[key] if private else key
+    if keys <= (_PROFILE_MODES.keys() if private else READER_NOTICES.keys()) and all(data[k] is True for k in keys):
+        public = {_PROFILE_MODES[k] for k in keys} if private else keys
+        if public == set(RESTRICTED_MODES):
+            return "controlledQuery"
+        if len(public) == 1 and "controlledQuery" not in public:
+            return next(iter(public))
+    raise CliError("Check the reader policy. Use the exact supported fields and values for one scope.")
+
+
+def _controlled_plan(study, plan):
+    from .studio_setup import _SERVER, _TOOLS
+
+    plan = plan if isinstance(plan, dict) else {}
+    require_controlled_query(study, plan.get("current_model"))
+    arms = plan.get("arms")
+    if (
+        plan.get("job_key") != "cap_harbor_codex" or plan.get("reasoning_effort") != "high"
+        or set(plan) - {"job_key", "current_model", "reasoning_effort", "attempts", "n_concurrent", "shipped_components", "arms"}
+        or plan.get("shipped_components", "none") != "none"
+        or not isinstance(arms, list) or len(arms) != 1 or not isinstance(arms[0], dict)
+        or not isinstance(arms[0].get("reader_pair"), str) or not re.fullmatch("[0-9a-f]{64}", arms[0]["reader_pair"])
+        or arms[0] != {"name": "modeled-data", "reader_pair": arms[0]["reader_pair"],
+                        "mcp_servers": _SERVER, "mcp_tools": _TOOLS}
+    ):
+        raise CliError("Verify the controlled query reader pair, Ontology tools and Codex High setup.")
 
 
 def _review_mode(data, study):
@@ -526,6 +591,8 @@ def _review_mode(data, study):
     if not mode:
         return None
     require_protected_study(study)
+    if mode == "controlledQuery":
+        _controlled_plan(study, study.get("arms_plan") if study.get("study_lock_digest") else plan)
     if data.get("state") == "missing" and not data.get("preflight"):
         raise CliError("A missing registration cannot establish the reader policy.")
     # A controller status can outlive the registered profile. Only a full
@@ -559,14 +626,16 @@ def reader_status(data, study):
     if data["state"] == "missing" and data.get("protectedGrading") is True:
         require_protected_study(study)
         result["protectedGrading"] = True
+        if not mode and not study.get("study_lock_digest"):
+            result["defaultForProtectedQuestions"] = READER_NOTICES[default_reader_mode(study, data)]
         if data.get("modelPolicy") in ("enabled", "not_enabled", "unverified"):
             result["modelPolicy"] = data["modelPolicy"]
-    if mode == "restrictedSandbox" and data["state"] in ("available", "approved"):
+    if mode in RESTRICTED_MODES and data["state"] in ("available", "approved"):
         if _window_expired(data):
             result["state"] = "expired"
         result.update(minutes=data["minutes"], expiresAt=data["expiresAt"])
     if mode:
-        result[mode] = True
+        result.update(reader_flags(mode))
         if "seconds" in data:
             if type(data["seconds"]) is not int or not 0 <= data["seconds"] <= 14400:
                 raise CliError("Could not verify reader preparation time.")
@@ -598,7 +667,7 @@ def reader_status(data, study):
     for row in (data, result.get("preflight", {})):
         if "visibility" in row and (
             not mode or row["state"] not in _CHECK_STATES or row["visibility"] not in ("hidden", "names_only")
-            or mode == "restrictedSandbox" and row["visibility"] != "hidden"
+            or mode in RESTRICTED_MODES and row["visibility"] != "hidden"
         ):
             raise CliError("Could not verify reader visibility. Check reader access before continuing.")
         if mode and row.get("state") == "released" and (
@@ -615,7 +684,7 @@ def reader_status(data, study):
     if result["state"] in _CHECK_STATES and result.get("preflight", {}).get("issue") == "metastore":
         del result["preflight"]
     if metastore_blocked(data):
-        if data.get("broadMetastoreOwner") is True and mode != "restrictedSandbox":
+        if data.get("broadMetastoreOwner") is True and mode not in RESTRICTED_MODES:
             result.update(state="blocked", issue="metastore")
         if protected_study(study):
             result["protectedGrading"] = True
@@ -663,9 +732,9 @@ def reader_message(access):
     check = access.get("preflight") or {}
     parts = []
     if access.get("restrictedSandbox"):
-        parts.append(RESTRICTED_SANDBOX_NOTICE)
-    elif access.get("state") == "missing" and access.get("protectedGrading"):
-        parts.append(RESTRICTED_SANDBOX_NOTICE)
+        parts.append(READER_NOTICES[reader_mode(access)])
+    elif access.get("defaultForProtectedQuestions"):
+        parts.append(access["defaultForProtectedQuestions"])
     if access.get("allowSyntheticNames"):
         parts.append("The owner attested to synthetic data. Only equivalent visibility of known names is allowed. "
                      "Data and definitions from the other side and the answer key remain restricted.")
@@ -685,8 +754,30 @@ def reader_message(access):
             if access.get("restrictedSandbox"):
                 parts.append("Access verification and cleanup do not measure answer quality.")
         if row.get("issue"):
-            parts.append(_READER_ISSUES[row["issue"]])
+            if access.get("controlledQuery") and row["issue"] == "sandbox_scope":
+                parts.append("Studio could not verify the restricted Sandbox scope. Check that agent commands have "
+                             "only AI Gateway access and only the trusted runner can query approved tables. Confirm cleanup.")
+            else:
+                parts.append(_READER_ISSUES[row["issue"]])
     return " ".join(parts)
+
+
+def definition_recovery(study, access):
+    """Offer a separate review only after a blocked, matched V4 check or measurement."""
+    check = access.get("preflight") or {}
+    blocked = access if access["state"] == "blocked" else check
+    if (not access.get("restrictedSandbox") or access.get("controlledQuery")
+            or (study.get("purpose_brief") or {}).get("execution", {}).get("harness") != "codex"
+            or access["state"] not in ("approved", "blocked") or blocked.get("state") != "blocked"
+            or check.get("state") not in (None, "blocked") or "cleanup" in (check.get("issue"), access.get("issue"))
+            or blocked.get("issue") not in ("definition", "sql_definition", "sql_columns", "mcp_definition")):
+        return None
+    return (
+        f"After confirming cleanup, keep the original study intact. Use eval reuse {study['study_id']} --as NEW_ID, "
+        "then eval access NEW_ID --prepare-readers --controlled-query. Review the tool change and register the "
+        "readers again. Lock and seal the new study, approve access and confirm each launch separately. "
+        + CONTROLLED_QUERY_NOTICE
+    )
 
 
 def reader_check_released(access, run):
@@ -726,12 +817,21 @@ def _readers(client, study):
     return access
 
 
-def access(args, client):
-    if getattr(args, "allow_synthetic_names", False) and (
+def check_reader_options(args):
+    synthetic = getattr(args, "allow_synthetic_names", False)
+    controlled = getattr(args, "controlled_query", False)
+    if synthetic and controlled:
+        raise CliError("Choose only one reader policy with --prepare-readers.", code=2)
+    if (synthetic or controlled) and (
         not getattr(args, "prepare_readers", False) or getattr(args, "approve", False)
         or getattr(args, "connect_group", False) or getattr(args, "register_readers", None) is not None
     ):
-        raise CliError("Use --allow-synthetic-names only with --prepare-readers.", code=2)
+        option = "--controlled-query" if controlled else "--allow-synthetic-names"
+        raise CliError(f"Use {option} only with --prepare-readers.", code=2)
+
+
+def access(args, client):
+    check_reader_options(args)
     root = path_for(args.study_id)
     study = checked_study(client.get(root), args.study_id)
     data = _readers(client, study)
@@ -754,7 +854,7 @@ def access(args, client):
         return prepare_readers(args, client, study, data)
     status = current_reader_status(client, data, study)
     mode = reader_mode(status)
-    if mode == "restrictedSandbox" and status["state"] == "expired" and args.approve:
+    if mode in RESTRICTED_MODES and status["state"] == "expired" and args.approve:
         raise CliError(expired_reader_message(args.study_id))
     if not args.approve:
         message = metastore_message(study) if metastore_blocked(status) else reader_message(status)
@@ -762,7 +862,9 @@ def access(args, client):
             raise CliError("Could not match reader access to this study and its latest run. Review eval status before continuing.")
         public = ({"studyId": args.study_id, "revision": data["revision"], **status}
                   if mode or metastore_blocked(status) else data)
-        if mode == "restrictedSandbox" and not status.get("issue") and not status.get("preflight"):
+        if recovery := definition_recovery(study, status):
+            public["next"] = recovery
+        if mode in RESTRICTED_MODES and not status.get("issue") and not status.get("preflight"):
             if status["state"] == "expired":
                 public["next"] = expired_reader_message(args.study_id)
             elif status["state"] == "available" and study["status"] == "study_locked":
@@ -799,9 +901,9 @@ def access(args, client):
         current = checked_study(client.get(root), args.study_id, study["revision_num"])
         if not same(current, study) or not same(_readers(client, current), data):
             raise CliError("The reader review changed. Reopen the study and review access again.")
-        if mode == "restrictedSandbox" and _window_expired(data):
+        if mode in RESTRICTED_MODES and _window_expired(data):
             raise CliError(expired_reader_message(args.study_id))
-    choice = {mode: True} if mode else {}
+    choice = reader_flags(mode)
     result = client.post(
         root + "/reader-access",
         {"revision": study["revision_num"], "pair": data["pair"], "approve": True,
@@ -906,6 +1008,7 @@ def seal(args, client):
             "setup": plan,
             "provenCases": len(installed),
             "suiteDigest": digest,
+            **(reader_flags(mode) if mode == "controlledQuery" else {}),
             **({"visibilityScope": READER_NOTICES[mode]} if mode else {}),
             **({
                 "measurementMode": "pilot",
@@ -924,7 +1027,7 @@ def seal(args, client):
     )
     if pause:
         return pause
-    if mode == "restrictedSandbox" and not same(_readers(client, study), readers):
+    if mode in RESTRICTED_MODES and not same(_readers(client, study), readers):
         raise CliError("The restricted reader profile changed. Review the registered pair before sealing.")
     result = client.post(
         root + "/lock-study",
@@ -939,7 +1042,7 @@ def seal(args, client):
         client, result, args.study_id, study["revision_num"] + 1, "study_locked"
     )
     sealed = result["study"].get("claims_matrix") or {}
-    if mode == "restrictedSandbox" and (
+    if mode in RESTRICTED_MODES and (
         not same(result["study"].get("arms_plan"), plan)
         or not same(sealed.get("rows"), study["claims_matrix"]["rows"])
     ):

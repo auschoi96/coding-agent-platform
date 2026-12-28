@@ -15,6 +15,7 @@ where they differ from it.
 | Agent Bricks CLI (`agentbricks`) | 0.7.1 | `uv tool install databricks-agentbricks` (Beta) |
 | MLflow | 3.17.2 (latest at writing) | eval APIs verified in 3.14.0 |
 | uv | 0.9.16 | Python packaging and tool installs |
+| SQLGlot | 30.41.0 | Controlled reader queries in the Harbor Job. The Python wheel SHA-256 is `fe974bf4560d68a748c2defe14eba2873af6308a16fb43aa482d7539d86ae502`. |
 | Docker runtime | Colima, Docker 29.5.2 (Ubuntu 24.04 aarch64 VM) | E2E "developer machine" container |
 | Claude Code | 2.1.312 | `claude_code` in `client.json`; copied to `clients/Dockerfile` (`CLAUDE_CODE_VERSION`), the evals bundle (`claude_code_version`) and `evals/harbor/harbor_job.py` (`--agent-version`) |
 | Codex CLI | 0.166.0 | `codex` in `client.json`; copied to `clients/Dockerfile` (`CODEX_VERSION`) and the evals bundle (`codex_version`); the Codex policy files were checked against it |

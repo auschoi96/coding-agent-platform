@@ -283,8 +283,11 @@ def test_metastore_checks_include_the_universal_row_even_on_a_principal_filter()
         grants._metastore_grants(workspace, STORE, LEFT)
 
 
-def test_v4_issues_only_driver_scopes_to_the_pair_and_cleanup_needs_no_metastore(restricted):
+@pytest.mark.parametrize("controlled", [False, True], ids=["v4", "v5"])
+def test_restricted_issues_only_driver_scopes_to_the_pair_and_cleanup_needs_no_metastore(restricted, controlled):
     w = restricted
+    if controlled:
+        w.profile["controlled_query"] = w.lease["controlled_query"] = True
     w.sp["101"]["groups"] = [{"display": "users"}]
     w.effective.add(("account users", "metastore/" + STORE, "USE_MARKETPLACE_ASSETS"))
     w.access().provision(w.profile)
@@ -302,6 +305,9 @@ def test_v4_issues_only_driver_scopes_to_the_pair_and_cleanup_needs_no_metastore
 
 
 @pytest.mark.parametrize("change", [
+    lambda w: w.lease.update(controlled_query=True),
+    lambda w: w.profile.update(controlled_query=True),
+    lambda w: w.lease.update(controlled_query=False),
     lambda w: w.lease.pop("restricted_sandbox"),
     lambda w: w.profile.pop("restricted_sandbox"),
     lambda w: w.profile.update(restricted_sandbox=1),

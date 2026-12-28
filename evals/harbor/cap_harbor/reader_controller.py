@@ -83,14 +83,16 @@ def _verify_authors(w, req, owner, versions, history):
     ))
 
 
-def _confirm_dispatch(w, spark, req, job_id, job_key, owner, params, *, protected=False, synthetic=False, restricted=False):
+def _confirm_dispatch(w, spark, req, job_id, job_key, owner, params, *, protected=False, synthetic=False, restricted=False,
+                      controlled=False):
     from pyspark.sql import functions as F
 
     table = req.catalog + ".cap_obs.app_actions_v1"
     audit = spark.table(table).select("action_name", "action_id", "target_resource", "status", "params_summary",
                                       "params_sha256", "clicked_by", "result_run_id",
                                       F.col("_metadata.row_commit_version").alias("commit"))
-    digest = policy.sha(policy.encode(req.consent(owner, protected=protected, synthetic=synthetic, restricted=restricted)))
+    consent = req.consent(owner, protected=protected, synthetic=synthetic, restricted=restricted, controlled=controlled)
+    digest = policy.sha(policy.encode(consent))
     action = "launch_known_answer" if req.preflight else "launch_eval_run"
     approval, = (audit.where((F.col("action_id") == digest) & (F.col("params_sha256") == digest)
                              & (F.col("action_name") == "approve_reader_access")
@@ -108,8 +110,14 @@ def _confirm_dispatch(w, spark, req, job_id, job_key, owner, params, *, protecte
     history = spark.sql(f"DESCRIBE HISTORY `{req.catalog}`.cap_obs.app_actions_v1").where(F.col("version").isin(versions)).limit(4).collect()
     _verify_authors(w, req, owner, versions, history)
     fields = launch.params_summary.split()
-    require([f for f in fields if f.startswith("synthetic_names=")] == (["synthetic_names=true"] if synthetic else []))
-    require([f for f in fields if f.startswith("restricted_sandbox=")] == (["restricted_sandbox=true"] if restricted else []))
+    # Legacy approvals had no policy markers. V5 requires both decisions to disclose the tool change.
+    if controlled:
+        require(approval.params_summary ==
+                "verify access before launch and one measurement restricted_sandbox=true controlled_query=true")
+    else:
+        require(not any(f.startswith("controlled_query=") for f in (approval.params_summary or "").split()))
+    for key, enabled in (("synthetic_names", synthetic), ("restricted_sandbox", restricted), ("controlled_query", controlled)):
+        require([f for f in fields if f.startswith(key + "=")] == ([key + "=true"] if enabled else []))
     operation = ({"verify_before_launch": "true", "dry_run": "false"} if req.preflight else
                  {"study_run_kind": "measurement", "study_suite": params["study_suite_digest"][:12],
                   "arms": "current,modeled-data", "model": params["model"]})
@@ -210,7 +218,7 @@ class Controller:
     def _status(self, req, lease, state, issue=None):
         status = req.status_record(state, lease.get("ready_seconds", 0), issue,
                                    synthetic=lease.get("synthetic", False), visibility=lease.get("visibility"),
-                                   restricted=lease.get("restricted_sandbox", False))
+                                   restricted=lease.get("restricted_sandbox", False), controlled=lease.get("controlled_query", False))
         if req.preflight and issue and issue == lease.get("issue") and lease.get("side") in policy.SIDES:
             status["side"] = lease["side"]
         if not req.preflight and len(lease["items"]) == 2 and all("needed" in item for item in lease["items"]):
@@ -279,6 +287,7 @@ class Controller:
             require(isinstance(prior, str) and policy.ID.fullmatch(prior)
                     and record.get("allowSyntheticNames", False) is synthetic
                     and record.get("restrictedSandbox", False) is restricted
+                    and record.get("controlledQuery", False) is flags["controlled"]
                     and (not restricted or record.get("visibility") == "hidden"
                          or ("visibility" not in record and record.get("state") == "blocked")), "cleanup")
             old = replace(req, run=prior)
@@ -318,6 +327,8 @@ class Controller:
             lease["synthetic"] = True
         if restricted:
             lease["restricted_sandbox"] = True
+        if flags["controlled"]:
+            lease["controlled_query"] = True
         policy.write(self.w, f"{self.root}/pending/{req.run}.json", lease)
         try:
             policy.write(self.w, req.status, req.status_record("preparing", **flags), replace=bool(previous))
@@ -340,7 +351,8 @@ class Controller:
                 spec.get("application_id", app) == app for spec, app in zip(profile["readers"], ids, strict=True)), "identity")
             self._status(req, lease, "checking")
             policy.write(self.w, req.activation, {"version": 1, "run": run_id, "pair": req.pair, "lock": req.lock,
-                                                  "expires": lease["expires"], "readers": ids})
+                                                  "expires": lease["expires"], "readers": ids,
+                                                  **(policy.CONTROLLED_MARKERS if flags["controlled"] else {})})
             active.update(ids)
             if grading:
                 active.add(self.args.eval_id)
@@ -398,7 +410,9 @@ class Controller:
                                 and type(marker.get("seconds")) is int and 0 <= marker["seconds"] <= 14400):
                             first = "ready_seconds" not in lease
                             lease.setdefault("ready_seconds", marker["seconds"])
-                            if set(marker) == {"version", "seconds", "visibility"}:
+                            markers = policy.CONTROLLED_MARKERS if lease.get("controlled_query") else {}
+                            if (set(marker) == {"version", "seconds", "visibility", *markers}
+                                    and all(marker[k] is True for k in markers)):
                                 if restricted and marker["visibility"] == "hidden":
                                     lease["visibility"] = "hidden"
                                     verified = True

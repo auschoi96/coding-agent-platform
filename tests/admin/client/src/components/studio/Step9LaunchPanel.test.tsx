@@ -16,7 +16,7 @@ import React, { act } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { installTestDom, mountReact } from '../../lib/test-dom';
 import { protectedMatrix } from '../../../../server/protected-reader-fixture';
-import { RESTRICTED_SANDBOX_NOTICE } from '@app/shared/studio-readers';
+import { CONTROLLED_QUERY_NOTICE, RESTRICTED_SANDBOX_NOTICE } from '@app/shared/studio-readers';
 import type { StudyArmsPlan, StudyCalibrationReceipt, StudySpecRevision } from '@app/shared/study-types';
 
 vi.mock('@databricks/appkit-ui/react', () => {
@@ -314,6 +314,13 @@ describe('Step9LaunchPanel', () => {
   });
 
   const protectedStudy = makeStudy({
+    purpose_brief: {
+      execution: { kind: 'data', verification: 'live_workspace', harness: 'codex' },
+      summary: 'Compare the same questions.',
+      citations: [],
+      pillars: [],
+      out_of_scope: [],
+    },
     arms_plan: { ...DATA_PLAN, attempts: 2 },
     claims_matrix: protectedMatrix('envs/prod/suites/demo.yaml', 'C1'),
   });
@@ -425,9 +432,13 @@ describe('Step9LaunchPanel', () => {
     [false, 'synthetic'],
     [true, 'restricted'],
     [false, 'restricted'],
+    [true, 'controlled'],
+    [false, 'controlled'],
   ] as const)('reviews the signed model-free check (guided=%s, policy=%s)', async (guided, policy) => {
     const synthetic = policy === 'synthetic';
-    const restricted = policy === 'restricted';
+    const controlled = policy === 'controlled';
+    const restricted = policy === 'restricted' || controlled;
+    const notice = controlled ? CONTROLLED_QUERY_NOTICE : RESTRICTED_SANDBOX_NOTICE;
     vi.stubGlobal('fetch', () =>
       Promise.resolve(
         Response.json({
@@ -435,15 +446,13 @@ describe('Step9LaunchPanel', () => {
           preflight: undefined,
           allowSyntheticNames: synthetic || undefined,
           restrictedSandbox: restricted || undefined,
+          controlledQuery: controlled || undefined,
           broadMetastoreOwner: restricted || undefined,
         })
       )
     );
     const { card } = (await prepareResponse().json()) as PrepareActionResponse;
-    const render = (
-      params_summary: string,
-      notes = restricted ? [RESTRICTED_SANDBOX_NOTICE] : synthetic ? [syntheticNote] : []
-    ) => (
+    const render = (params_summary: string, notes = restricted ? [notice] : synthetic ? [syntheticNote] : []) => (
       <TrustCheckLaunchCard
         guided={guided}
         study={protectedStudy}
@@ -479,7 +488,10 @@ describe('Step9LaunchPanel', () => {
     );
     const pin = 'isolated_readers=' + reader.pair;
     const base = pin + ' verify_before_launch=true';
-    const summary = base + (restricted ? ' restricted_sandbox=true' : synthetic ? ' synthetic_names=true' : '');
+    const summary =
+      base +
+      (restricted ? ' restricted_sandbox=true' : synthetic ? ' synthetic_names=true' : '') +
+      (controlled ? ' controlled_query=true' : '');
     const mounted = mountReact(render(summary), dom.container);
     await settled();
     const confirm = () => findByTestId(dom.container, 'trust-check-confirm-btn');
@@ -488,12 +500,17 @@ describe('Step9LaunchPanel', () => {
     expect(dom.container.textContent).toContain('Compute charges may apply');
     expect(dom.container.textContent).not.toContain(pin);
     expect(dom.container.textContent.includes('Synthetic study only')).toBe(synthetic);
-    expect(dom.container.textContent.split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(restricted ? 2 : 1);
+    expect(dom.container.textContent.split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(policy === 'restricted' ? 2 : 1);
+    expect(dom.container.textContent.split(CONTROLLED_QUERY_NOTICE)).toHaveLength(controlled ? 2 : 1);
     for (const invalid of [
       pin,
       'isolated_readers=other verify_before_launch=true',
       summary + ' synthetic_names=true',
       summary + ' restricted_sandbox=true',
+      summary + ' controlled_query=true',
+      summary + ' controlledQuery=true',
+      summary + ' controlled_query=false',
+      base + ' controlled_query=true',
       base + ' restricted_sandbox=false',
       synthetic ? base : base + ' synthetic_names=false',
     ]) {
@@ -506,14 +523,20 @@ describe('Step9LaunchPanel', () => {
     }
     if (restricted) {
       for (const notes of [
-        [RESTRICTED_SANDBOX_NOTICE, 'extra'],
-        [RESTRICTED_SANDBOX_NOTICE, RESTRICTED_SANDBOX_NOTICE],
+        [notice, 'extra'],
+        [notice, notice],
+        [controlled ? RESTRICTED_SANDBOX_NOTICE : CONTROLLED_QUERY_NOTICE],
+        [controlled ? RESTRICTED_SANDBOX_NOTICE : CONTROLLED_QUERY_NOTICE, notice],
       ]) {
         mounted.rerender(render(summary, notes));
         expect(confirm()).toBeUndefined();
       }
       mounted.rerender(render(base));
       expect(confirm()).toBeUndefined();
+      if (controlled) {
+        mounted.rerender(render(base + ' restricted_sandbox=true'));
+        expect(confirm()).toBeUndefined();
+      }
     }
     mounted.unmount();
     vi.stubGlobal('fetch', () =>
@@ -546,6 +569,11 @@ describe('Step9LaunchPanel', () => {
     { restrictedSandbox: true },
     { restrictedSandbox: false },
     { restricted_sandbox: true },
+    { controlledQuery: true, preflight: { ...reader.preflight, visibility: 'hidden' } },
+    { controlledQuery: true, restrictedSandbox: true },
+    { controlledQuery: true, restrictedSandbox: true, preflight: { ...reader.preflight, visibility: 'names_only' } },
+    { restrictedSandbox: true, preflight: { ...reader.preflight, visibility: 'hidden', controlledQuery: true } },
+    { controlled_query: true, restrictedSandbox: true, preflight: { ...reader.preflight, visibility: 'hidden' } },
     { restrictedSandbox: true, preflight: { ...reader.preflight, visibility: 'names_only' } },
     { restrictedSandbox: true, allowSyntheticNames: true, preflight: { ...reader.preflight, visibility: 'hidden' } },
     { allowSyntheticNames: true },
@@ -576,14 +604,21 @@ describe('Step9LaunchPanel', () => {
     'restricted drift',
     'restricted no marker',
     'restricted no note',
+    'controlled',
+    'controlled drift',
+    'controlled no marker',
+    'controlled no note',
   ])('rechecks approved policy and exact release before paid confirmation (%s)', async (scenario) => {
-    const restricted = scenario.startsWith('restricted');
+    const controlled = scenario.startsWith('controlled');
+    const restricted = scenario.startsWith('restricted') || controlled;
+    const notice = controlled ? CONTROLLED_QUERY_NOTICE : RESTRICTED_SANDBOX_NOTICE;
     const synthetic = !restricted && !['strict', 'cleaning', 'extra marker'].includes(scenario);
     const marked = synthetic ? scenario !== 'no marker' : scenario === 'extra marker';
     const access = restricted
       ? {
           ...reader,
           restrictedSandbox: true,
+          controlledQuery: controlled || undefined,
           broadMetastoreOwner: true,
           preflight: { ...reader.preflight, visibility: 'hidden' },
         }
@@ -606,10 +641,11 @@ describe('Step9LaunchPanel', () => {
           ? ' restricted_sandbox=true'
           : marked
             ? ' synthetic_names=true'
-            : ''),
+            : '') +
+        (controlled && scenario !== 'controlled no marker' ? ' controlled_query=true' : ''),
       trial_only_model_notes:
-        restricted && scenario !== 'restricted no note'
-          ? [RESTRICTED_SANDBOX_NOTICE]
+        restricted && !scenario.endsWith('no note')
+          ? [notice]
           : marked && scenario !== 'no note'
             ? [syntheticNote]
             : [],
@@ -633,6 +669,8 @@ describe('Step9LaunchPanel', () => {
         if (checks > 1 && scenario === 'cleaning')
           return Promise.resolve(Response.json({ ...reader, preflight: { ...reader.preflight, state: 'cleaning' } }));
         if (checks > 1 && scenario === 'policy changed') return Promise.resolve(Response.json(reader));
+        if (checks > 1 && scenario === 'controlled drift')
+          return Promise.resolve(Response.json({ ...access, controlledQuery: undefined }));
         if (checks > 1 && scenario === 'restricted drift')
           return Promise.resolve(
             Response.json({
@@ -652,6 +690,10 @@ describe('Step9LaunchPanel', () => {
     await settled();
     const get = (id: string) => findByTestId(dom.container, id);
     expect(get('prepare-step9-launch-btn'), dom.container.textContent).toBeDefined();
+    if (controlled) {
+      expect(dom.container.textContent).toContain(CONTROLLED_QUERY_NOTICE);
+      expect(dom.container.textContent).not.toContain(RESTRICTED_SANDBOX_NOTICE);
+    }
     act(() => reactPropsOf(get('prepare-step9-launch-btn')!)?.onClick?.({}));
     await settled();
     if (scenario.endsWith('marker') || scenario.endsWith('no note')) {
@@ -662,7 +704,8 @@ describe('Step9LaunchPanel', () => {
       return;
     }
     expect(get('step9-confirm-card')?.textContent).toContain('Only the grader');
-    expect(dom.container.textContent.split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(restricted ? 2 : 1);
+    expect(dom.container.textContent.split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(restricted && !controlled ? 2 : 1);
+    expect(dom.container.textContent.split(CONTROLLED_QUERY_NOTICE)).toHaveLength(controlled ? 2 : 1);
     if (restricted) expect(dom.container.textContent).not.toContain('Synthetic study only');
     if (synthetic) {
       expect(get('step9-confirm-card')?.textContent).toContain('equivalent visibility');
@@ -676,7 +719,7 @@ describe('Step9LaunchPanel', () => {
     await settled();
     expect(checks).toBeGreaterThanOrEqual(2);
     expect(broker.mock.calls.map(([url]) => url)).toEqual(
-      ['cleaning', 'policy changed', 'visibility changed', 'restricted drift'].includes(scenario)
+      ['cleaning', 'policy changed', 'visibility changed', 'restricted drift', 'controlled drift'].includes(scenario)
         ? ['/api/cc/actions/prepare']
         : ['/api/cc/actions/prepare', '/api/cc/actions/confirm']
     );

@@ -10,6 +10,7 @@
 // - Zero `cap-admin` SP SQL warehouse access: every query runs inside `asUser(req, ...)`.
 
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { getExecutionContext } from '@databricks/appkit';
 import type { Application, Request, Response } from 'express';
 import { z } from 'zod';
@@ -121,6 +122,7 @@ import {
 import { errorMessage, type KitEnv } from './kit';
 import { readStudyEvidence } from './study-readout';
 import {
+  CONTROLLED_QUERY_APPROVAL,
   matchingReaderPlan,
   readerApproval,
   readerProfile,
@@ -1988,6 +1990,13 @@ export function registerStudyRoutes(
     if (!row || row[0] !== studyId || row[4] !== user)
       throw new StudyRefused('Only the study owner can submit a reader registration.', 403);
     const study = registrationStudy(row, revision, profile.suite, profile.model);
+    if (
+      profile.controlled_query &&
+      study.arms_plan &&
+      'reasoning_effort' in study.arms_plan &&
+      study.arms_plan.reasoning_effort !== 'high'
+    )
+      throw new StudyRefused('Review the Codex High setup before registering controlled queries.', 409);
     // Match the registration Job before recording an operator decision. Only sealing sets the pilot mode.
     const matrix = study.claims_matrix;
     if (
@@ -2012,11 +2021,14 @@ export function registerStudyRoutes(
     );
     const review = await reviewReaders(env, study, files, Date.parse(nowIso()));
     checkReaderAuthority(review);
-    if (review.broadMetastoreOwner && !profile.restricted_sandbox)
+    const codex = study.purpose_brief?.execution?.harness === 'codex';
+    if (review.broadMetastoreOwner && (codex ? !profile.controlled_query : !profile.restricted_sandbox))
       throw new StudyRefused(
         readerDiagnosis.metastore,
         409,
-        'Use --prepare-readers for a new restricted Sandbox registration.'
+        codex
+          ? 'Review a fresh request with --prepare-readers --controlled-query.'
+          : 'Use --prepare-readers for a new restricted Sandbox registration.'
       );
     if (
       review.state !== 'missing' ||
@@ -2064,7 +2076,14 @@ export function registerStudyRoutes(
     } catch {
       throw new StudyRefused('Could not confirm the request was recorded. Check the run in terminal Studio.', 409);
     }
-    return { state: 'recorded', studyId, revision, run, profileDigest };
+    return {
+      state: 'recorded',
+      studyId,
+      revision,
+      run,
+      profileDigest,
+      ...(profile.controlled_query && { restrictedSandbox: true, controlledQuery: true }),
+    };
   }
 
   app.post('/api/cc/studies/:id/reader-registration', (req, res) =>
@@ -2107,18 +2126,18 @@ export function registerStudyRoutes(
     const review = await reviewReaders(env, study, read, Date.parse(nowIso()));
     if (!approving) return review;
     checkReaderAuthority(review);
+    const consent = {
+      approve: true,
+      revision: study.revision_num,
+      pair: review.pair,
+      ...(review.protectedGrading && { protectedGrading: true, verifyBeforeLaunch: true }),
+      ...(review.allowSyntheticNames && { allowSyntheticNames: true }),
+      ...(review.restrictedSandbox && { restrictedSandbox: true }),
+      ...(review.controlledQuery && { controlledQuery: true }),
+    };
     if (
-      !isPlainObject(req.body) ||
-      Object.keys(req.body).length !==
-        (review.allowSyntheticNames || review.restrictedSandbox ? 6 : review.protectedGrading ? 5 : 3) ||
-      req.body.protectedGrading !== review.protectedGrading ||
-      req.body.verifyBeforeLaunch !== review.protectedGrading ||
-      req.body.allowSyntheticNames !== review.allowSyntheticNames ||
-      req.body.restrictedSandbox !== review.restrictedSandbox ||
-      req.body.approve !== true ||
-      req.body.revision !== study.revision_num ||
       !review.pair ||
-      review.pair !== req.body.pair ||
+      !isDeepStrictEqual(req.body, consent) ||
       study.status !== 'study_locked' ||
       study.study_locked_by !== user ||
       !study.value_card ||
@@ -2138,7 +2157,14 @@ export function registerStudyRoutes(
       !matchingReaderPlan(review, study.arms_plan, study.claims_matrix.suite_name)
     )
       throw new StudyRefused('The reader plan changed or has already been reviewed. Refresh this study.', 409);
-    const approval = readerApproval(env, study, review.pair, review.allowSyntheticNames, review.restrictedSandbox);
+    const approval = readerApproval(
+      env,
+      study,
+      review.pair,
+      review.allowSyntheticNames,
+      review.restrictedSandbox,
+      review.controlledQuery
+    );
     try {
       // The volume is shared by approvers. The immutable audit commit's
       // author, checked by the operator Job, is the authority for this click.
@@ -2152,7 +2178,11 @@ export function registerStudyRoutes(
         {
           table: env.catalog + '.cap_obs.app_actions_v1',
           digest,
-          summary: review.protectedGrading ? 'verify access before launch and one measurement' : 'one measurement',
+          summary: review.controlledQuery
+            ? CONTROLLED_QUERY_APPROVAL
+            : review.protectedGrading
+              ? 'verify access before launch and one measurement'
+              : 'one measurement',
         }
       );
       await putReaderDecision(req, approval.path, approval.body);
@@ -2320,6 +2350,8 @@ export function registerStudyRoutes(
           ? await reviewReaders(env, latest, readerFiles(req), Date.parse(nowIso()))
           : undefined;
       checkReaderAuthority(readers);
+      if (readers && protectedQuestions(latest.claims_matrix) && ['changed', 'unavailable'].includes(readers.state))
+        throw new StudyRefused('Refresh the reader review before preparing this first readout.', 409);
       return {
         study: latest,
         calibrations,
@@ -2333,7 +2365,8 @@ export function registerStudyRoutes(
             intent,
             req.query.workers,
             readers?.allowSyntheticNames,
-            readers?.restrictedSandbox
+            readers?.restrictedSandbox,
+            readers?.controlledQuery
           ),
         }),
         canEdit: isApprover,

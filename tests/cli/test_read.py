@@ -14,7 +14,9 @@ if str(SRC) not in sys.path:
 
 from harnessops import cli, read  # noqa: E402
 from harnessops.errors import CliError  # noqa: E402
-from harnessops.design import LEGACY_METASTORE_BLOCK, METASTORE_BLOCK, RESTRICTED_SANDBOX_NOTICE  # noqa: E402
+from harnessops.design import (  # noqa: E402
+    CONTROLLED_QUERY_NOTICE, LEGACY_METASTORE_BLOCK, METASTORE_BLOCK, RESTRICTED_SANDBOX_NOTICE,
+)
 from harnessops.transport import HttpError  # noqa: E402
 
 LIST = "/api/cc/studies"
@@ -531,7 +533,14 @@ def restricted(synthetic):
 
 
 @pytest.mark.parametrize("measurement", [True, False])
-def test_only_verified_hidden_visibility_for_restricted_sandboxes(studies, restricted, measurement, capsys):
+@pytest.mark.parametrize("controlled", [True, False])
+def test_only_verified_hidden_visibility_for_restricted_sandboxes(
+    studies, restricted, measurement, controlled, codex_reader_plan, capsys,
+):
+    if controlled:
+        studies.row["purpose_brief"]["execution"]["harness"] = "codex"
+        restricted["plan"] = studies.row["arms_plan"] = codex_reader_plan(restricted["pair"])
+        restricted["controlledQuery"] = True
     if measurement:
         studies.launches.append({"kind": "measurement", "runId": "51", "status": "succeeded"})
         studies.publish()
@@ -539,6 +548,7 @@ def test_only_verified_hidden_visibility_for_restricted_sandboxes(studies, restr
         studies.routes[STUDY + "/reader-access"] = {
             "studyId": "pilot", "revision": 3, "state": "released", "restrictedSandbox": True,
             "visibility": "hidden", "seconds": 23,
+            **({"controlledQuery": True} if controlled else {}),
         }
     snapshot = json.loads(run("status pilot --format json", capsys).out)
     current = snapshot["readers"]
@@ -546,7 +556,9 @@ def test_only_verified_hidden_visibility_for_restricted_sandboxes(studies, restr
     assert ("eval results" if measurement else "eval run") in snapshot["nextAction"]
     text = run("status pilot", capsys).out
     assert "stayed hidden" in text and "do not measure answer quality" in text
-    assert RESTRICTED_SANDBOX_NOTICE in text
+    assert ("controlledQuery" in current) == controlled
+    assert (CONTROLLED_QUERY_NOTICE in text) == controlled
+    assert (RESTRICTED_SANDBOX_NOTICE in text) != controlled
     assert "private" not in text.replace(RESTRICTED_SANDBOX_NOTICE, "")
     assert all(r["label"] not in json.dumps(snapshot) for r in restricted["readers"])
     record = studies.routes[STUDY + "/reader-access"]
@@ -556,15 +568,55 @@ def test_only_verified_hidden_visibility_for_restricted_sandboxes(studies, restr
     assert not measurement or "eval results" in text
 
 
-@pytest.mark.parametrize("issue", ["sandbox_scope", "definition"])
-def test_restricted_diagnostics_only_offer_a_matching_clean_retry(studies, restricted, capsys, issue):
+@pytest.mark.parametrize("issue", ["definition", "sql_definition", "sql_columns", "mcp_definition"])
+def test_codex_definition_recovery_requires_a_matched_clean_v4_failure(studies, restricted, codex_reader_plan, capsys, issue):
+    studies.row["purpose_brief"]["execution"]["harness"] = "codex"
+    restricted["plan"] = studies.row["arms_plan"] = codex_reader_plan(restricted["pair"])
+    studies.launches[0]["status"] = "failed"
+    check = restricted["preflight"]
+    del check["visibility"]
+    check.update(state="blocked", issue=issue)
+    for command in ("status pilot", "access pilot"):
+        text = run(command, capsys).out
+        assert "eval reuse pilot --as NEW_ID" in text and "eval access NEW_ID --prepare-readers --controlled-query" in text
+        assert CONTROLLED_QUERY_NOTICE in text and "eval run" not in text and "eval known-answer" not in text
+        assert "private-current" not in text and restricted["pair"] not in text
+    check.update(state="attention", issue="cleanup")
+    assert "eval reuse" not in run("status pilot", capsys).out
+    check.update(state="blocked", issue=issue, run="42")
+    assert CONTROLLED_QUERY_NOTICE not in run("status pilot", capsys).out
+    check.update(run="41")
+    restricted["controlledQuery"] = True
+    assert "eval reuse" not in run("status pilot", capsys).out
+    check.update(issue="sandbox_scope")
+    text = run("status pilot", capsys).out
+    assert "trusted runner" in text and "restricted SQL" not in text and "eval run" not in text
+
+
+def test_controlled_status_requires_the_pinned_plan_even_after_retirement(studies, restricted, codex_reader_plan, capsys):
+    studies.row["purpose_brief"]["execution"]["harness"] = "codex"
+    studies.row["arms_plan"] = codex_reader_plan(restricted["pair"])
+    studies.routes[STUDY + "/reader-access"] = {
+        "studyId": "pilot", "revision": 3, "state": "released", "restrictedSandbox": True,
+        "controlledQuery": True, "visibility": "hidden",
+    }
+    studies.row["arms_plan"]["reasoning_effort"] = "medium"
+    text = run("status pilot", capsys).out
+    assert "stayed hidden" not in text and "eval run" not in text and CONTROLLED_QUERY_NOTICE not in text
+
+
+@pytest.mark.parametrize("issue,diagnosis", [
+    ("sandbox_scope", "could not verify the restricted Sandbox scope"), ("definition", "beyond a known name"),
+    ("sql_definition", "SQL DESCRIBE"), ("sql_columns", "SQL information schema"), ("mcp_definition", "MCP check"),
+])
+def test_restricted_diagnostics_only_offer_a_matching_clean_retry(studies, restricted, capsys, issue, diagnosis):
     studies.launches[0]["status"] = "failed"
     check = restricted["preflight"]
     check.pop("visibility")
     check.update(state="blocked", issue=issue, side="modeled-data")
     text = run("status pilot", capsys).out
     assert "Modeled data" in text and "eval known-answer pilot" in text and "eval run" not in text
-    assert ("could not verify the restricted Sandbox scope" if issue == "sandbox_scope" else "beyond a known name") in text
+    assert diagnosis in text
     check.update(state="attention", issue="cleanup")
     text = run("status pilot", capsys).out
     assert "Cleanup is unverified" in text and "eval known-answer" not in text and "eval reuse" not in text

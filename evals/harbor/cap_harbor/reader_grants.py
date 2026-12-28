@@ -448,7 +448,8 @@ class WorkspaceAccess:
 
     def _check_lease(self, profile):
         flags = policy.reader_flags(profile)
-        for key, enabled in (("restricted_sandbox", flags["restricted"]), ("synthetic", flags["synthetic"]),
+        for key, enabled in (("restricted_sandbox", flags["restricted"]), ("controlled_query", flags["controlled"]),
+                             ("synthetic", flags["synthetic"]),
                              ("protected_grading", "grading" in profile)):
             require(self.lease.get(key) is True if enabled else key not in self.lease, "sandbox_scope")
         require(profile["workspace_id"] == self.lease["workspace"] and profile["model"] == self.lease["model"]

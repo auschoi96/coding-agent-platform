@@ -382,6 +382,7 @@ function sameSetups(plan: StudyArmsPlan, run: VerifiedRun, params: Record<string
     const arms: unknown = JSON.parse(params.arms || '[]');
     if (!matchesPlanArms(arms, plan, calibration)) return false;
     const price = action.estimate === 'unknown' ? null : Number(action.estimate);
+    const policy = [action.allowSyntheticNames, action.restrictedSandbox, action.controlledQuery] as const;
     // An omitted setting in the sealed plan inherits the Job default at launch.
     // The effective value alone cannot distinguish that default from an override.
     const inherited = (key: string) => {
@@ -418,8 +419,7 @@ function sameSetups(plan: StudyArmsPlan, run: VerifiedRun, params: Record<string
       );
       if (
         !isDeepStrictEqual(actual, buildJobParameters(submitted)) ||
-        action.summary !==
-          buildParamsSummary(submitted, price, action.allowSyntheticNames, action.restrictedSandbox).summary
+        action.summary !== buildParamsSummary(submitted, price, ...policy).summary
       )
         return false;
     }
@@ -440,7 +440,7 @@ function sameSetups(plan: StudyArmsPlan, run: VerifiedRun, params: Record<string
       !params.skills &&
       !params.mcp_servers &&
       !params.subagents_dir &&
-      computeParamsSha256(submitted, price, action.allowSyntheticNames, action.restrictedSandbox) === action.hash
+      computeParamsSha256(submitted, price, ...policy) === action.hash
     );
   } catch {
     return false;
@@ -463,6 +463,7 @@ type Audit = {
   readerCheck?: ReaderCheck;
   allowSyntheticNames?: true;
   restrictedSandbox?: true;
+  controlledQuery?: true;
   replacesChecks?: string[];
 };
 
@@ -551,11 +552,13 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
     const verification = fields.filter((field) => field.startsWith('verify_before_launch='));
     const names = fields.filter((field) => field.startsWith('synthetic_names='));
     const scopes = fields.filter((field) => field.startsWith('restricted_sandbox='));
+    const queries = fields.filter((field) => /^controlled[_-]?query(?:=|$)/i.test(field));
     const allowSyntheticNames = names.length ? (true as const) : undefined;
     const restrictedSandbox = scopes.length ? (true as const) : undefined;
+    const controlledQuery = queries.length ? (true as const) : undefined;
     const readerCheck =
       known && protectedPair && verification.length
-        ? { pair: protectedPair, allowSyntheticNames, restrictedSandbox }
+        ? { pair: protectedPair, allowSyntheticNames, restrictedSandbox, controlledQuery }
         : undefined;
     const expectedPair = paired && kind === 'measurement' ? arms_plan.arms[0].reader_pair : readerCheck?.pair;
     if (
@@ -568,6 +571,10 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
         (!protectedPair || !(readerCheck || kind === 'measurement') || (allowSyntheticNames && restrictedSandbox))) ||
       !isDeepStrictEqual(names, allowSyntheticNames ? ['synthetic_names=true'] : []) ||
       !isDeepStrictEqual(scopes, restrictedSandbox ? ['restricted_sandbox=true'] : []) ||
+      (controlledQuery &&
+        (!restrictedSandbox ||
+          arms_plan.job_key !== 'cap_harbor_codex' ||
+          !isDeepStrictEqual(queries, ['controlled_query=true']))) ||
       !isDeepStrictEqual(readerPins, expectedPair ? ['isolated_readers=' + expectedPair] : []) ||
       !matchesStudioEffort(summary, known ? undefined : arms_plan.reasoning_effort)
     )
@@ -590,6 +597,7 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
         readerCheck,
         allowSyntheticNames,
         restrictedSandbox,
+        controlledQuery,
       });
     } else if (
       prev &&
@@ -618,7 +626,12 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
       continue;
     }
     const prior = latest.get(action.kind);
-    if (prior && (prior.start === action.start || prior.terminal !== 'succeeded'))
+    if (
+      prior &&
+      (prior.start === action.start ||
+        prior.terminal !== 'succeeded' ||
+        prior.controlledQuery !== action.controlledQuery)
+    )
       throw new Error('Conflicting launches');
     if (prior && action.readerCheck) {
       if (
@@ -639,7 +652,8 @@ async function receipts(sql: SqlRunner, env: Env, id: string) {
     if (
       action.kind === 'measurement' &&
       (action.allowSyntheticNames !== known?.allowSyntheticNames ||
-        action.restrictedSandbox !== known?.restrictedSandbox)
+        action.restrictedSandbox !== known?.restrictedSandbox ||
+        action.controlledQuery !== known?.controlledQuery)
     )
       throw new Error('Mismatched reader visibility policy');
     latest.set(action.kind, action);
@@ -731,6 +745,8 @@ async function statusOf(
     [
       'restricted_sandbox',
       'restrictedSandbox',
+      'controlled_query',
+      'controlledQuery',
       'synthetic_names',
       'allow_synthetic_names',
       'allowSyntheticNames',
@@ -770,7 +786,8 @@ async function statusOf(
           check,
           action.readerCheck.pair,
           action.allowSyntheticNames,
-          action.restrictedSandbox
+          action.restrictedSandbox,
+          action.controlledQuery
         ).summary !== action.summary) ||
       (history.paired &&
         (params.arms ||
@@ -948,6 +965,7 @@ export async function readStudioLaunchHistory(req: Request, asUser: AsUser, env:
     ...studioLaunchHistory.parse({ ...history.identity, launches }),
     ...(history.latest.get('known_answer')?.allowSyntheticNames && { knownAnswerSyntheticNames: true as const }),
     ...(history.latest.get('known_answer')?.restrictedSandbox && { knownAnswerRestrictedSandbox: true as const }),
+    ...(history.latest.get('known_answer')?.controlledQuery && { knownAnswerControlledQuery: true as const }),
   };
 }
 
@@ -959,6 +977,7 @@ export function registerStudioLaunchHistory(app: Application, asUser: AsUser, en
       const {
         knownAnswerSyntheticNames: _policy,
         knownAnswerRestrictedSandbox: _sandbox,
+        knownAnswerControlledQuery: _controlledQuery,
         ...history
       } = await readStudioLaunchHistory(req, asUser, env, id, deps);
       res.json(history);

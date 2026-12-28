@@ -6,7 +6,7 @@ from contextlib import closing
 from databricks.sdk.errors import NotFound, PermissionDenied
 
 from .design import current_reader_status, metastore_blocked, metastore_message, paired_study, reader_message
-from .reader_plan import PREPARE_RESTRICTED, RESTRICTED_SANDBOX_NOTICE
+from .reader_plan import CONTROLLED_QUERY_NOTICE, PREPARE_RESTRICTED, RESTRICTED_SANDBOX_NOTICE
 from .errors import CliError, safe_text
 from .review import study_id
 from .transport import (
@@ -437,7 +437,9 @@ def _delegated(report, client, study, catalog, ws=None, trial=None):
             if checked and metastore_blocked(checked):
                 report.add("study", "Reader isolation under metastore ownership", False, metastore_message(saved))
                 return services
-            if checked and checked.get("restrictedSandbox"):
+            if checked and (checked.get("controlledQuery") or checked.get("defaultForProtectedQuestions") == CONTROLLED_QUERY_NOTICE):
+                report.reader_notice = " " + CONTROLLED_QUERY_NOTICE
+            elif checked and checked.get("restrictedSandbox"):
                 report.reader_notice = " " + RESTRICTED_SANDBOX_NOTICE
             if state in {"preparing", "checking", "running"}:
                 report.add("study", "Reader access already in use", None,

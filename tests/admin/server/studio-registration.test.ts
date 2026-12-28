@@ -544,13 +544,18 @@ describe('existing reader registration', () => {
     );
   });
 
-  it.each(['account users', 'narrow group'])(
-    'binds a restricted registration to the exact protected profile under %s',
-    async (owner) => {
+  it.each([
+    ['account users', true],
+    ['narrow group', false],
+    ['narrow group', true],
+  ] as const)(
+    'binds a restricted registration to the exact protected profile under %s (controlled query %s)',
+    async (owner, controlled) => {
       const f = fixture();
       f.sp.mockResolvedValue({ owner });
       const grading = { table_id: '12345678-1234-4321-8765-000000000003' };
-      const payload = request({ grading, restricted_sandbox: true });
+      const restricted = { grading, restricted_sandbox: true };
+      const payload = request({ ...restricted, ...(controlled && { controlled_query: true }) });
       expect((await f.post(payload)).status).toBe(409);
       expect((await f.post(request({ grading }))).status).toBe(409);
       const { rows } = protectedMatrix(profile.suite, 'orders');
@@ -558,6 +563,11 @@ describe('existing reader registration', () => {
       expect((await f.post(payload)).status).toBe(409);
       f.row.claims_matrix_json = JSON.stringify({ suite_name: profile.suite, rows });
       expect((await f.post(request())).status).toBe(409);
+      if (controlled) {
+        f.row.arms_plan_json = JSON.stringify({ job_key: 'cap_harbor_codex', reasoning_effort: 'medium' });
+        expect((await f.post(payload)).status).toBe(409);
+        f.row.arms_plan_json = JSON.stringify({ job_key: 'cap_harbor_codex', reasoning_effort: 'high' });
+      }
       for (const invalid of [
         request({ restricted_sandbox: true }),
         request({ grading: { table_id: '00000000-0000-0000-0000-000000000000' }, restricted_sandbox: true }),
@@ -566,18 +576,56 @@ describe('existing reader registration', () => {
         request({ grading, restricted_sandbox: 1 }),
         request({ grading, restricted_sandbox: 'true' }),
         request({ grading, restricted_sandbox: true, allow_synthetic_names: true }),
+        request({ ...restricted, controlledQuery: true }),
+        request({ ...restricted, controlled_query: false }),
+        request({ ...restricted, controlled_query: 1 }),
+        request({ ...restricted, controlled_query: 'true' }),
+        request({ ...restricted, controlled_query: true, allow_synthetic_names: true }),
+        request({
+          ...restricted,
+          controlled_query: true,
+          readers: [
+            profile.readers[0],
+            {
+              label: 'Second',
+              temporary_group_id: '321',
+              tables: ['modeled.sales.items'],
+              domain: 'tools',
+            },
+          ],
+        }),
+        request({ ...restricted, controlled_query: true, model: 'anthropic/kit.cap_gateway.coding_default' }),
+        request({ grading, controlled_query: true }),
+        request({ restricted_sandbox: true, controlled_query: true }),
+        {
+          ...payload,
+          profileDigest: request({ ...restricted, ...(!controlled && { controlled_query: true }) }).profileDigest,
+        },
         { ...payload, profileDigest: request({ grading }).profileDigest },
       ])
         expect((await f.post(invalid)).status).toBe(400);
       if (owner === 'account users') {
-        for (const legacy of [request({ grading }), request({ grading, allow_synthetic_names: true })]) {
+        for (const legacy of [
+          request({ grading }),
+          request({ grading, allow_synthetic_names: true }),
+          request(restricted),
+        ]) {
           const result = await f.post(legacy);
           expect(result.status).toBe(409);
           expect(result.body).toHaveProperty('error', expect.stringMatching(/metastore/i));
         }
       }
       expect(f.effects).toEqual([]);
-      expect((await f.post(payload)).status).toBe(200);
+      const result = await f.post(payload);
+      expect(result.status).toBe(200);
+      expect(result.body).toEqual({
+        state: 'recorded',
+        studyId,
+        revision,
+        run,
+        profileDigest: payload.profileDigest,
+        ...(controlled && { restrictedSandbox: true, controlledQuery: true }),
+      });
       expect(f.files.get(path)).toEqual(
         Buffer.from(canonicalJsonStringify({ version: 1, run, revision, owner: sha(user), profile: payload.profile }))
       );

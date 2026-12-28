@@ -9,6 +9,8 @@ import { parseErrorFromResponse } from '@databricks/sdk-experimental/dist/apierr
 import { getStudyTemplateAsset } from '@app/server/assistant/study-templates';
 import { benchmarkPatterns, benchmarkPrompt } from '@app/shared/benchmark-patterns';
 import { unavailableStudioInventory } from '@app/shared/studio-readiness';
+import { CONTROLLED_QUERY_NOTICE, type ReaderReview } from '@app/shared/studio-readers';
+import { protectedMatrix } from '../protected-reader-fixture';
 import * as studioReaders from '@app/server/studio-readers';
 import * as studioHistory from '@app/server/studio-launch-history';
 import { createDefaultReadDenylistObo } from '@app/server/studies';
@@ -4528,6 +4530,197 @@ describe('Assistant cost footer 3-tier resolution (observed SSE model -> UC prim
 describe('Studio checks the current workspace before making promises', () => {
   const scope = { workspaceId: '123456' };
   const headers = { 'x-forwarded-email': 'reader@example.com' };
+
+  describe('saved comparison evidence in chat', () => {
+    afterEach(() => vi.restoreAllMocks());
+
+    function comparison() {
+      const studio = { studyId: 'delivery', revision: 3, step: 8 };
+      const row: Record<string, string> = {
+        study_id: studio.studyId,
+        revision_num: '3',
+        status: 'study_locked',
+        current_step: '8',
+        owner_user: studioOwner,
+        study_locked_by: studioOwner,
+        study_lock_digest: 'd'.repeat(64),
+        value_card_digest: 'b'.repeat(64),
+        purpose_brief_json: JSON.stringify({
+          execution: { kind: 'data', verification: 'live_workspace', harness: 'codex' },
+        }),
+        claims_matrix_json: JSON.stringify(protectedMatrix('envs/prod/suites/private-suite.yaml', 'C1')),
+        arms_plan_json: JSON.stringify({
+          job_key: 'cap_harbor_codex',
+          current_model: 'openai/cap_cat.cap_gateway.coding_astra',
+          reasoning_effort: 'high',
+          shipped_components: 'none',
+          attempts: 2,
+          n_concurrent: 2,
+          arms: [
+            {
+              name: 'modeled-data',
+              reader_pair: 'e'.repeat(64),
+              mcp_servers: 'system.ai.genie_one_mcp',
+              mcp_tools: 'ontology_get_asset_info,ontology_list_domains,ontology_search',
+            },
+          ],
+        }),
+      };
+      const check = { run: '888876542', state: 'blocked', issue: 'definition', side: 'current', seconds: 30 } as const;
+      const access: ReaderReview = {
+        studyId: studio.studyId,
+        revision: studio.revision,
+        state: 'approved',
+        protectedGrading: true,
+        restrictedSandbox: true,
+        broadMetastoreOwner: true,
+        pair: 'e'.repeat(64),
+        handoff: 'private-handoff',
+        preflight: check,
+      };
+      const latest: Awaited<ReturnType<typeof studioHistory.readStudioLaunchHistory>> = {
+        studyId: studio.studyId,
+        revision: studio.revision,
+        studyLockDigest: row.study_lock_digest,
+        valueCardDigest: row.value_card_digest,
+        knownAnswerRestrictedSandbox: true,
+        launches: [{ kind: 'known_answer', status: 'failed', runId: check.run }],
+      };
+      const review = vi.spyOn(studioReaders, 'reviewReaders').mockResolvedValue(access);
+      const history = vi.spyOn(studioHistory, 'readStudioLaunchHistory').mockResolvedValue(latest);
+      const discoverAssets = vi.fn(() => Promise.resolve(unavailableStudioInventory()));
+      const reads = vi.fn(() => [STUDY_SPECS_EXPLICIT_COLUMNS.map((k) => row[k] ?? '')]);
+      let prompt = '';
+      let system = '';
+      let readHistory: AssistantToolDeps['readLaunchHistory'];
+      const app = makeTestApp(
+        {
+          getOboToken: () => Promise.resolve('synthetic'),
+          loadPrices: () => Promise.resolve({}),
+          readDenylistObo: () => Promise.resolve([]),
+          discoverAssets,
+          runSql: (sql, params) => {
+            expect(app.getCurrentAsUserEmail()).toBe(studioOwner);
+            if (sql.includes('is_account_group_member')) return Promise.resolve([['true']]);
+            if (sql === 'SELECT current_user()') return Promise.resolve([[studioOwner]]);
+            if (params?.tbl === 'cap_cat.cap_evals.study_specs_v1') return Promise.resolve(reads());
+            return Promise.resolve([]);
+          },
+          createMcpServer: (deps) => {
+            readHistory = deps.readLaunchHistory;
+            return createAssistantMcpServer(deps);
+          },
+          queryFn: async function* (request): AsyncGenerator<SDKMessage> {
+            prompt = request.prompt;
+            system = String(request.options.systemPrompt);
+            yield await Promise.resolve(makeSuccessResult({}, 'Review the saved check.'));
+          },
+        },
+        scope
+      );
+      async function ask(message: string) {
+        const response = await app.invoke('POST', '/api/cc/assistant/chat', {
+          headers: { ...headers, 'user-agent': 'harnessops/test' },
+          body: { message, pageContext: { pathname: '/evals', studio } },
+        });
+        expect(response.sseEvents.filter((event) => event.type === 'error')).toEqual([]);
+        expect(response.sseEvents[response.sseEvents.length - 1]?.type).toBe('done');
+        expect(prompt).not.toMatch(/private-|88887654|[a-f0-9]{64}|"run":|"pair":|day-0/);
+        return { prompt, system, readHistory };
+      }
+      return { ask, history, latest, review, access, check, row, discoverAssets, reads };
+    }
+
+    it('explains the matched failure on a fresh CLI status question and follow-ups with one history read per turn', async () => {
+      const { ask, history, review, discoverAssets, reads } = comparison();
+      for (const message of [
+        'What happened to my study? Can I run it now? If not, what needs to change?',
+        'What should I do next?',
+        'What about the readers?',
+      ]) {
+        const { prompt, system, readHistory } = await ask(message);
+        expect(prompt.match(/source="studio-inventory"/g)).toHaveLength(1);
+        expect(prompt).toContain('"issue":"definition"');
+        expect(prompt).toContain('Current data.');
+        expect(prompt).toContain('Studio could not rule out access to metadata beyond a known name.');
+        expect(prompt).toContain('The known-answer run failed and cleanup is confirmed.');
+        expect(prompt).toContain('No measurement was launched.');
+        expect(prompt).toContain('eval reuse STUDY_ID --as NEW_ID');
+        expect(prompt).toContain('eval access NEW_ID --prepare-readers --controlled-query');
+        expect(prompt).toContain(CONTROLLED_QUERY_NOTICE);
+        expect(system).toContain('The older definition code does not identify the path.');
+        await readHistory!();
+      }
+      expect(reads).toHaveBeenCalledTimes(3);
+      expect(review).toHaveBeenCalledTimes(3);
+      expect(history).toHaveBeenCalledTimes(3);
+      expect(discoverAssets).toHaveBeenCalledTimes(1);
+    });
+
+    const finished = 'cleanup is confirmed. No measurement was launched.';
+    type Comparison = ReturnType<typeof comparison>;
+
+    it.each<[string, (c: Comparison) => unknown]>([
+      ['another revision', (c) => (c.latest.revision = 2)],
+      ['another lock', (c) => (c.latest.studyLockDigest = 'f'.repeat(64))],
+      ['changed criteria', (c) => (c.latest.valueCardDigest = 'f'.repeat(64))],
+      ['another run', (c) => (c.latest.launches[0].runId = '888876543')],
+      ['a retry already running', (c) => (c.latest.launches[0].status = 'running')],
+      ['a different reader policy', (c) => (c.latest.knownAnswerControlledQuery = true)],
+      ['no launch record', (c) => (c.latest.launches = [])],
+      ['unreadable history', (c) => c.history.mockRejectedValue(new Error('private-detail'))],
+    ])('never reports a finished check from %s', async (_, change) => {
+      const c = comparison();
+      change(c);
+      const { prompt } = await c.ask('What happened to my study?');
+      expect(prompt).not.toContain(finished);
+      expect(prompt).not.toContain('"issue":"definition"');
+      expect(prompt).not.toContain('Recorded measurement launch status');
+      expect(c.history).toHaveBeenCalledTimes(1);
+    });
+
+    it.each<[string, (c: Comparison) => unknown]>([
+      ['pending cleanup', (c) => c.review.mockResolvedValue({ ...c.access, state: 'attention', issue: 'cleanup' })],
+      [
+        'a check that needs cleanup',
+        (c) =>
+          c.review.mockResolvedValue({ ...c.access, preflight: { ...c.check, state: 'attention', issue: 'cleanup' } }),
+      ],
+      ['an environment cleanup warning', (c) => (c.latest.launches[0].environmentIssue = 'cleanup')],
+    ])('gives no all-clear with %s', async (_, change) => {
+      const c = comparison();
+      change(c);
+      expect((await c.ask('Can I run it again now?')).prompt).not.toContain(finished);
+    });
+
+    it.each([
+      ['running', '888876999', 'Recorded measurement launch status is running. This does not verify scores.'],
+      ['succeeded', '888876999', 'Recorded measurement launch status is succeeded. This does not verify scores.'],
+      ['unknown', undefined, 'Measurement activity is unresolved. Do not recommend a duplicate launch.'],
+    ] as const)('reports a %s measurement without claiming that none exists', async (status, runId, expected) => {
+      const c = comparison();
+      c.latest.launches.push({ kind: 'measurement', status, runId } as Comparison['latest']['launches'][number]);
+      const { prompt } = await c.ask('What should I do next?');
+      expect(prompt).toContain(expected);
+      expect(prompt).not.toContain(finished);
+    });
+
+    it('explains a controlled check only when the saved launch used the same policy', async () => {
+      const c = comparison();
+      const preflight = { ...c.check, issue: 'mcp_definition' } as const;
+      c.review.mockResolvedValue({ ...c.access, controlledQuery: true, preflight });
+      expect((await c.ask('What happened to my study?')).prompt).not.toContain(finished);
+      c.latest.knownAnswerControlledQuery = true;
+      const { prompt, system } = await c.ask('What happened to my study?');
+      expect(prompt).toContain('"issue":"mcp_definition"');
+      expect(prompt).toContain('An Ontology lookup or search can return objects a reader cannot query.');
+      expect(prompt).toContain(finished);
+      // It already uses the controlled tool, so a fresh controlled copy is no remedy.
+      expect(prompt).not.toContain('--controlled-query');
+      expect(system).toContain(CONTROLLED_QUERY_NOTICE);
+    });
+  });
+
   it('warns on a general saved data follow-up after owner verification, using only fixed service metadata', async () => {
     const row: Record<string, string> = {
       study_id: 'delivery',

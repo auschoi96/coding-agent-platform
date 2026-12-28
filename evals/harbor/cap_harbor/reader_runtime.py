@@ -16,8 +16,9 @@ from cap_harbor.sandbox_lifecycle import SandboxTransport
 class ReaderIdentities(dict):
     """The dispatcher must apply this wall-clock deadline to every child."""
 
-    def __init__(self, identities, expires_at, clients):
+    def __init__(self, identities, expires_at, clients, *, controlled_query=False):
         super().__init__(identities)
+        self.controlled_query = controlled_query
         self.expires_at = expires_at
         self.clients = dict(zip(policy.SIDES, clients, strict=True))
 
@@ -68,7 +69,7 @@ def job_workspace(a, study_labels, arms):
         raise ReaderError() from None
 
 
-def _ready(w, req, started):
+def _ready(w, req, started, *, controlled=False):
     # The operator Job serializes leases. A stale status or another run's
     # successful preflight can never substitute for our run-specific receipt.
     deadline = started + 300
@@ -76,7 +77,9 @@ def _ready(w, req, started):
         raw = policy.read(w, req.activation, optional=True, limit=2048)
         if raw:
             ticket = policy.decode(raw)
-            require(set(ticket) == {"version", "run", "pair", "lock", "expires", "readers"}
+            markers = policy.CONTROLLED_MARKERS if controlled else {}
+            require(set(ticket) == {"version", "run", "pair", "lock", "expires", "readers", *markers}
+                    and all(ticket[k] is True for k in markers)
                     and type(ticket["version"]) is int and ticket["version"] == 1 and ticket["run"] == req.run
                     and ticket["lock"] == req.lock and ticket["pair"] == req.pair)
             return ticket
@@ -159,6 +162,9 @@ def acquire(w, a, study_labels, arms):
     try:
         req, params, runner = _binding(w, a, study_labels, arms)
         profile = _verify(w, req, params)
+        flags = policy.reader_flags(profile)
+        if flags["controlled"]:
+            require(a.agent == "codex" and a.agent_kwarg == ["reasoning_effort=high"], "model")
         require(policy.read(w, req.status, optional=True, limit=2048) is None)
     except Exception:
         raise ReaderError() from None
@@ -169,10 +175,10 @@ def acquire(w, a, study_labels, arms):
 
     with _access(w, a, req, runner, profile, getattr(a, "protected_questions", None), started, recheck) as readers:
         yield readers
-    if readers.restricted_sandbox:
+    if flags["restricted"]:
         # The controller has a separate, single-use status for measurement.
         # A successful preflight alone cannot certify this lease's cleanup.
-        _wait_released(w, req, readers.visibility, restricted=True)
+        _wait_released(w, req, readers.visibility, restricted=True, controlled=flags["controlled"])
 
 
 def preflight_binding(pilot, a, *, admitted_at=None):
@@ -188,7 +194,7 @@ def preflight_binding(pilot, a, *, admitted_at=None):
     return req, profile
 
 
-def _wait_released(w, req, visibility=None, restricted=False):
+def _wait_released(w, req, visibility=None, restricted=False, controlled=False):
     # Publication is blocked until the controller has withdrawn the temporary rights.
     deadline = time.monotonic() + 600
     while time.monotonic() < deadline:
@@ -203,13 +209,13 @@ def _wait_released(w, req, visibility=None, restricted=False):
             if status["state"] == "released":
                 if req.preflight:
                     observed = req.checked(w, int(req.run), synthetic=visibility is not None and not restricted,
-                                           restricted=restricted)
+                                           restricted=restricted, controlled=controlled)
                     require(observed == visibility, "sandbox_scope" if restricted else "metadata")
                 else:
                     require(restricted is True and visibility == "hidden", "sandbox_scope")
                     seconds = status.get("seconds")
                     require(type(seconds) is int and 0 <= seconds <= 14400, "cleanup")
-                    expected = req.status_record("released", seconds, restricted=True, visibility="hidden")
+                    expected = req.status_record("released", seconds, restricted=True, controlled=controlled, visibility="hidden")
                     # The controller can include display-only grant diagnostics on measurements.
                     status.pop("needed", None)
                     require(policy.encode(status) == policy.encode(expected), "cleanup")
@@ -226,7 +232,7 @@ def preflight(pilot, a):
     try:
         started = time.monotonic()
         req, profile = preflight_binding(pilot, a)
-        restricted = policy.reader_flags(profile)["restricted"]
+        flags = policy.reader_flags(profile)
 
         def recheck(admitted_at):
             require(preflight_binding(pilot, a, admitted_at=admitted_at) == (req, profile))
@@ -238,9 +244,9 @@ def preflight(pilot, a):
             # Keep the signed parent live for a delayed controller to verify
             # the timeout and record whether temporary access was issued.
             if error.issue == "timeout":
-                _wait_released(pilot.workspace, req, restricted=restricted)
+                _wait_released(pilot.workspace, req, restricted=flags["restricted"], controlled=flags["controlled"])
             raise
-        _wait_released(pilot.workspace, req, visibility, restricted=restricted)
+        _wait_released(pilot.workspace, req, visibility, restricted=flags["restricted"], controlled=flags["controlled"])
         print("CAP_READER_ACCESS_V1 preflight_released", flush=True)
         return
     except ReaderError as error:
@@ -258,12 +264,12 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
     try:
         try:
             flags = policy.reader_flags(profile)
-            restricted, synthetic = flags["restricted"], flags["synthetic"]
+            restricted, synthetic, controlled = flags["restricted"], flags["synthetic"], flags["controlled"]
             require(bool(questions) == ("grading" in profile), "grader")
             if restricted and not req.preflight:
                 require(profile.get("verified_visibility") == "hidden", "sandbox_scope")
             req.notice(w, "open")
-            ticket = _ready(w, req, started)
+            ticket = _ready(w, req, started, controlled=controlled)
             event = "reader"
             _check_ticket(ticket, profile, {runner, a.trial_client_id})
             # Controller.start fixes expiry at admission plus the sealed duration.
@@ -277,6 +283,7 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
                 group=role, expires_at=ticket["expires"], allow_synthetic_names=synthetic, restricted_sandbox=restricted,
                 tables=tuple(tuple(r["tables"]) for r in profile["readers"]),
                 protected=tuple(profile["protected"]), domains=tuple(r["domain"] for r in profile["readers"]),
+                **({"controlled_query": True} if controlled else {}),
             )
             if restricted:
                 require(visibility == "hidden", "sandbox_scope")
@@ -298,7 +305,7 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
             recheck(admitted_at)
             require(policy.encode(policy.decode(policy.read(w, req.activation))) == policy.encode(ticket))
             require(time.time() < ticket["expires"], "timeout")
-            req.notice(w, "running", seconds=time.monotonic() - started, visibility=visibility)
+            req.notice(w, "running", seconds=time.monotonic() - started, visibility=visibility, controlled=controlled)
         except (ReaderError, ReaderCheckError) as exc:
             event, side = exc.issue, getattr(exc, "side", None)
             raise ReaderError(event, side) from None
@@ -307,7 +314,7 @@ def _access(w, a, req, runner, profile, questions, started, recheck):
         print(f"CAP_READER_ACCESS_V1 verified seconds={int(time.monotonic() - started)}", flush=True)
         event = "close"
         try:
-            identities = ReaderIdentities(creds, ticket["expires"], clients)
+            identities = ReaderIdentities(creds, ticket["expires"], clients, controlled_query=controlled)
             identities.grading = grading
             identities.visibility = visibility
             identities.restricted_sandbox = restricted

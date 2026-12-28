@@ -44,8 +44,7 @@ class _Parser(argparse.ArgumentParser):
 
     def parse_args(self, args=None, namespace=None):
         parsed = super().parse_args(args, namespace)
-        if getattr(parsed, "allow_synthetic_names", False) and not getattr(parsed, "prepare_readers", False):
-            raise CliError("Use --allow-synthetic-names only with --prepare-readers.", code=2)
+        design.check_reader_options(parsed)
         return parsed
 
     def error(self, message):

@@ -207,16 +207,25 @@ def test_operator_review_and_runtime_authorization_are_mutually_exclusive():
 
 
 @pytest.mark.parametrize("other", [[], ["--register-readers", "request.json"], ["--approve"], ["--connect-group"]])
-def test_synthetic_names_flag_is_only_a_private_preparation_choice(other):
+@pytest.mark.parametrize("option", ["--controlled-query", "--allow-synthetic-names"])
+def test_policy_flag_is_only_a_private_preparation_choice(other, option):
     with pytest.raises(CliError, match="only with --prepare-readers"):
-        build_parser().parse_args(["--profile", "team", "eval", "access", "sample", "--allow-synthetic-names", *other])
+        build_parser().parse_args(["--profile", "team", "eval", "access", "sample", option, *other])
+
+
+def test_controlled_query_cannot_mix_with_a_synthetic_exception():
+    with pytest.raises(CliError):
+        build_parser().parse_args(["--profile", "team", "eval", "access", "sample", "--prepare-readers",
+                                   "--controlled-query", "--allow-synthetic-names"])
 
 
 def synthetic_pair(p):
     p.study["purpose_brief"]["execution"].update(verification="live_workspace", harness="codex")
     p.study["claims_matrix"]["rows"] = [{"protected_answer": {"question_id": "q"}}]
     p.access["protectedGrading"] = True
+    p.access["registration"]["model"] = "openai/kit.cap_gateway.coding_astra"
     p.profile.update(
+        model=p.access["registration"]["model"], version=1,
         grading={"table_id": "10000000-0000-4000-8000-000000000003"},
         readers=[{"label": label, "application_id": f"10000000-0000-4000-8000-00000000000{i}", "tables": [table]}
                  for i, (label, table) in enumerate([
@@ -282,20 +291,64 @@ def test_synthetic_preview_never_saves_or_requests_reader_names(pair):
     assert not pair.planner.called and not request.review.called and not list(pair.home.iterdir())
 
 
-@pytest.mark.parametrize("broad", [False, True])
-def test_protected_questions_default_to_restricted_sandbox_without_an_extra_choice(pair, broad):
+@pytest.mark.parametrize("broad,explicit", [(False, False), (True, False), (False, True), (True, True)])
+def test_protected_codex_preparation_selects_the_reviewed_policy(pair, broad, explicit):
     synthetic_pair(pair)
     if broad:
         pair.access["broadMetastoreOwner"] = True
+    if explicit:
+        pair.args = build_parser().parse_args([
+            "--profile", "team", "eval", "access", "portfolio", "--prepare-readers", "--controlled-query",
+        ])
     pair.profile["restricted_sandbox"] = True
+    expected = {"restricted_sandbox": True}
+    if broad or explicit:
+        pair.profile["controlled_query"] = expected["controlled_query"] = True
     saved = design.access(pair.args, pair.client)
     assert Path(saved["localRequest"]).read_bytes() == request._canonical(pair.profile)
     assert "allowSyntheticNames" not in saved and "allow_synthetic_names" not in pair.profile
     assert saved["restrictedSandbox"] is True and "broadMetastoreOwner" not in pair.profile
     assert "model opt-in" in saved["next"] and "setup --study portfolio" in saved["next"]
-    assert all(call.kwargs == {"restricted_sandbox": True} for call in pair.planner.call_args_list)
-    assert request.review.call_args.args[2]["visibilityScope"] == design.RESTRICTED_SANDBOX_NOTICE
+    assert ("controlledQuery" in saved) == (broad or explicit)
+    assert all(call.kwargs == expected for call in pair.planner.call_args_list)
+    notice = design.CONTROLLED_QUERY_NOTICE if broad or explicit else design.RESTRICTED_SANDBOX_NOTICE
+    assert request.review.call_args.args[2]["visibilityScope"] == notice
     assert not request.review.call_args.args[4]
+
+
+@pytest.mark.parametrize("fault", ["harness", "model", "grading", "effort", "temporary", "downgrade"])
+def test_only_eligible_controlled_queries_reach_human_review(pair, fault):
+    synthetic_pair(pair)
+    pair.args.controlled_query = True
+    pair.profile.update(restricted_sandbox=True, controlled_query=True)
+    if fault == "harness":
+        pair.study["purpose_brief"]["execution"]["harness"] = "claude-code"
+    elif fault == "model":
+        pair.access["registration"]["model"] = "openai/kit.cap_gateway.coding_default"
+    elif fault == "grading":
+        pair.study["claims_matrix"]["rows"].clear()
+        del pair.access["protectedGrading"]
+    elif fault == "effort":
+        pair.study["arms_plan"] = {"reasoning_effort": "medium"}
+    elif fault == "temporary":
+        pair.profile["readers"][0]["temporary_group_id"] = "123"
+    else:
+        del pair.profile["controlled_query"]
+    with pytest.raises(CliError):
+        design.access(pair.args, pair.client)
+    assert not request.review.called and not pair.client.post.called and not list(pair.home.iterdir())
+
+
+def test_controlled_preview_and_studio_never_bind_the_missing_registration(pair, capsys):
+    synthetic_pair(pair)
+    pair.access["broadMetastoreOwner"] = True
+    pair.args.preview = True
+    result = design.access(pair.args, pair.client)
+    assert result["visibilityScope"] == design.CONTROLLED_QUERY_NOTICE and "--controlled-query" in result["next"]
+    assert result["restrictedSandbox"] is result["controlledQuery"] is True
+    _Interview(pair.args, pair.client, [], study=pair.study).reader_status()
+    assert design.CONTROLLED_QUERY_NOTICE in capsys.readouterr().err
+    assert "controlledQuery" not in pair.access and not pair.planner.called and not list(pair.home.iterdir())
 
 
 def test_legacy_synthetic_choice_rejected_on_broad_ownership_before_inventory(pair):
@@ -415,7 +468,10 @@ def test_synthetic_request_allows_only_literal_true(enrollment, flag):
 
 @pytest.mark.parametrize("patch", [
     {"restricted_sandbox": value} for value in [False, None, 1, "true", []]
-] + [{"restrictedSandbox": True}, {"restricted-sandbox": True},
+] + [{"restricted_sandbox": True, "controlled_query": value} for value in [False, None, 1, "true", []]]
+  + [{"controlled_query": True}, {"controlledQuery": True}, {"controlled-query": True},
+     {"restricted_sandbox": True, "controlled_query": True, "allow_synthetic_names": True},
+     {"restrictedSandbox": True}, {"restricted-sandbox": True},
      {"restricted_sandbox": True, "allow_synthetic_names": True}, {"broadMetastoreOwner": True}])
 def test_restricted_profile_rejects_aliases_conflicts_and_nonliteral_flags(enrollment, patch):
     p = enrollment
@@ -426,6 +482,72 @@ def test_restricted_profile_rejects_aliases_conflicts_and_nonliteral_flags(enrol
     assert not p.planner.called and not p.fire.called and not p.client.post.called
 
 
+@pytest.mark.parametrize("source", ["studio", "inventory"])
+def test_broad_owner_cannot_register_a_new_codex_v4_file_or_upgrade_it_in_place(enrollment, source):
+    p = enrollment
+    synthetic_pair(p)
+    p.profile.update(restricted_sandbox=True)
+    original = request._canonical(p.profile)
+    p.file.write_bytes(original)
+    if source == "studio":
+        p.access["broadMetastoreOwner"] = True
+    else:
+        p.planner.return_value = ({**p.profile, "controlled_query": True}, {"broadMetastoreOwner": True})
+    with pytest.raises(CliError, match="--prepare-readers --controlled-query"):
+        design.access(p.args, p.client)
+    assert p.file.read_bytes() == original and not p.fire.called and not p.client.post.called
+
+
+@pytest.mark.parametrize("fault", ["none", "tamper", "record", "boolean", "profile", "model", "closed"])
+def test_registration_binds_controlled_query_to_both_receipts(enrollment, codex_reader_plan, monkeypatch, capsys, fault):
+    p = enrollment
+    synthetic_pair(p)
+    p.profile.update(restricted_sandbox=True, controlled_query=True)
+    p.access["broadMetastoreOwner"] = True
+    raw = request._canonical(p.profile)
+    digest = hashlib.sha256(raw).hexdigest()
+    p.file.write_bytes(raw)
+    original = p.client.post.side_effect
+    if fault == "closed":
+        p.run.update(end_time=100)
+
+    def post(path, body):
+        assert set(body) == {"profile", "profileDigest", "run", "revision"}
+        assert request._canonical(body["profile"]) == raw and body["profileDigest"] == digest
+        result = original(path, body)
+        plan = codex_reader_plan(digest)
+        if fault == "model":
+            plan["current_model"] = "openai/kit.cap_gateway.coding_default"
+        p.access.update(restrictedSandbox=True, readers=[{"mode": "existing"}] * 2, plan=plan,
+                        expiresAt=p.profile["expires_at"], minutes=p.profile["minutes"])
+        if fault != "profile":
+            p.access["controlledQuery"] = True
+        if fault != "record":
+            result.update(restrictedSandbox=True, controlledQuery=1 if fault == "boolean" else True)
+        return result
+
+    def confirm():
+        if fault == "tamper":
+            p.file.write_bytes(request._canonical({k: v for k, v in p.profile.items() if k != "controlled_query"}))
+        return "register readers " + digest[:12]
+
+    p.client.post.side_effect = post
+    monkeypatch.setattr(request, "review", review.review)
+    monkeypatch.setattr("builtins.input", confirm)
+    if fault == "none":
+        result = design.access(p.args, p.client)
+        assert result["state"] == "registered" and result["restrictedSandbox"] is result["controlledQuery"] is True
+        assert "hidden.ref" not in json.dumps(result) and "separate approval" in result["next"]
+    else:
+        with pytest.raises(CliError) as refused:
+            design.access(p.args, p.client)
+        if fault == "closed":
+            assert "--prepare-readers --controlled-query" in str(refused.value)
+    assert design.CONTROLLED_QUERY_NOTICE in capsys.readouterr().err
+    assert p.fire.call_count == int(fault != "tamper")
+    assert p.client.post.call_count == int(fault not in ("tamper", "closed"))
+
+
 @pytest.mark.parametrize("mode", ["restricted", "legacy", "legacy-broad", "mismatch", "temporary", "tamper"])
 def test_private_registration_uses_file_policy_and_verifies_digest_and_receipt(enrollment, monkeypatch, capsys, mode):
     p = enrollment
@@ -433,7 +555,7 @@ def test_private_registration_uses_file_policy_and_verifies_digest_and_receipt(e
     restricted = not mode.startswith("legacy")
     if restricted:
         p.profile["restricted_sandbox"] = True
-    if mode != "legacy":
+    if mode == "legacy-broad":
         p.access["broadMetastoreOwner"] = True
     if mode == "temporary":
         p.profile["readers"][1]["temporary_group_id"] = "900"

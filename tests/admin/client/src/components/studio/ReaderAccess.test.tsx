@@ -7,6 +7,7 @@ import type { ContextView } from '@/lib/types';
 import { plannedMetrics } from '@app/shared/studio-metrics';
 import { readerDiagnosis } from '@app/shared/studio-readiness';
 import {
+  CONTROLLED_QUERY_NOTICE,
   READER_PERMISSIONS,
   RESTRICTED_SANDBOX_NOTICE,
   readerPlan,
@@ -129,6 +130,7 @@ const restricted = {
   restrictedSandbox: true,
   readers: synthetic.readers,
 };
+const controlled = { ...restricted, controlledQuery: true };
 const task = {
   taskRelPath: 'tasks/logistics/arrival',
   taskSlug: row.task_slug,
@@ -652,8 +654,10 @@ it.each([true, undefined])(
   'explains the default before protected registration (broad owner=%s)',
   async (broadMetastoreOwner) => {
     fetchMock.mockResolvedValueOnce(Response.json({ ...missing, protectedGrading: true, broadMetastoreOwner }));
-    await mount({ ...draft, claims_matrix: protectedStudy.claims_matrix });
-    expect(content().split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(2);
+    await mount({ ...draft, claims_matrix: { ...protectedStudy.claims_matrix, measurement_mode: undefined } });
+    expect(content().split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(broadMetastoreOwner ? 1 : 2);
+    expect(content().split(CONTROLLED_QUERY_NOTICE)).toHaveLength(broadMetastoreOwner ? 2 : 1);
+    expect(content().includes('--controlled-query')).toBe(!!broadMetastoreOwner);
     expect(content()).toContain('eval access delivery-study --prepare-readers');
     expect(content()).not.toMatch(/eval reuse|allow-synthetic-names|Verified ·/);
     expect(accessRequest()).toBeUndefined();
@@ -661,18 +665,31 @@ it.each([true, undefined])(
   }
 );
 
-it.each([true, false])(
-  'binds the ordinary approval click to the exact Sandbox policy (matches=%s)',
-  async (matches) => {
+it.each([
+  [restricted, restricted, true],
+  [restricted, { ...restricted, restrictedSandbox: undefined }, false],
+  [restricted, controlled, false],
+  [controlled, restricted, false],
+  [controlled, controlled, true],
+] as const)(
+  'binds approval to the registered Sandbox and query tool without new grants ($#)',
+  async (review, response, matches) => {
+    const usesTool = 'controlledQuery' in review;
     fetchMock
-      .mockResolvedValueOnce(Response.json({ ...restricted, broadMetastoreOwner: true }))
-      .mockResolvedValueOnce(
-        Response.json({ ...restricted, state: 'approved', restrictedSandbox: matches || undefined })
-      );
+      .mockResolvedValueOnce(Response.json({ ...review, broadMetastoreOwner: true }))
+      .mockResolvedValueOnce(Response.json({ ...response, state: 'approved' }));
     await mount(protectedStudy);
-    expect(content().split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(2);
+    expect(content().split(RESTRICTED_SANDBOX_NOTICE)).toHaveLength(usesTool ? 1 : 2);
+    expect(content().split(CONTROLLED_QUERY_NOTICE)).toHaveLength(usesTool ? 2 : 1);
+    expect(content().includes('I reviewed the switch to controlled query v1')).toBe(usesTool);
+    if (usesTool) {
+      expect(content()).toContain('AI Gateway access only');
+      expect(content()).toContain('trusted runner executes SQL');
+    }
+    for (const permission of READER_PERMISSIONS) expect(content()).toContain(permission);
     expect(content()).not.toContain('Verified ·');
     expect(control('synthetic-attestation')).toBeUndefined();
+    expect(control(approve)?.disabled).toBe(true);
     check();
     expect(posts()).toEqual([]);
     await click(approve, true);
@@ -684,12 +701,21 @@ it.each([true, false])(
       protectedGrading: true,
       verifyBeforeLaunch: true,
       restrictedSandbox: true,
+      ...(usesTool && { controlledQuery: true }),
     });
     expect(onApproved).toHaveBeenCalledTimes(matches ? 1 : 0);
+    expect(content()).toContain(matches ? 'Confirm each launch separately' : 'changed');
   }
 );
 
 it.each([
+  { controlledQuery: false },
+  { controlledQuery: 'true' },
+  { controlled_query: true },
+  { controlledQuery: true, restrictedSandbox: undefined },
+  { controlledQuery: true, allowSyntheticNames: true },
+  { controlledQuery: true, readers: profile.readers },
+  { controlledQuery: true, protectedGrading: undefined },
   { restrictedSandbox: false },
   { restrictedSandbox: 'true' },
   { restrictedSandbox: undefined, restricted_sandbox: true },
@@ -703,22 +729,66 @@ it.each([
   expect(posts()).toEqual([]);
 });
 
-it.each(['hidden', 'names_only', undefined])(
-  'reports restricted measurement release only with hidden names (%s)',
-  async (visibility) => {
+it.each([
+  [undefined, 'hidden'],
+  [undefined, 'names_only'],
+  [undefined, undefined],
+  [true, 'hidden'],
+  [true, 'names_only'],
+  [true, undefined],
+] as const)(
+  'reports restricted measurement release only with hidden names (controlled=%s, visibility=%s)',
+  async (controlledQuery, visibility) => {
+    const hold = vi.fn();
     fetchMock.mockResolvedValueOnce(
       Response.json({
         studyId: sealed.study_id,
         revision: 3,
         state: 'released',
         restrictedSandbox: true,
+        controlledQuery,
         visibility,
       })
     );
-    await mount(protectedStudy);
+    await mount(protectedStudy, { onLaunchHold: hold });
+    expect(hold).toHaveBeenLastCalledWith(visibility !== 'hidden');
     expect(content()).toContain('Temporary access released');
-    expect(content()).toContain(visibility === 'hidden' ? 'Verified inside the trial Sandboxes' : 'incomplete');
+    const verified = controlledQuery
+      ? 'tool and Sandbox checks kept restricted names hidden'
+      : 'Verified inside the trial Sandboxes';
+    expect(content()).toContain(visibility === 'hidden' ? verified : 'incomplete');
+    expect(content().includes(verified)).toBe(visibility === 'hidden');
+    expect(content().includes(CONTROLLED_QUERY_NOTICE)).toBe(!!controlledQuery);
     expect(content()).not.toMatch(/Synthetic study only|confirm known names only/);
+  }
+);
+
+it.each(['sql_definition', 'sql_columns', 'mcp_definition', 'definition'] as const)(
+  'explains a fresh controlled comparison after a matched restricted %s failure',
+  async (issue) => {
+    fetchMock
+      .mockResolvedValueOnce(
+        Response.json({
+          ...restricted,
+          state: 'approved',
+          preflight: { state: 'blocked', seconds: 7, issue, side: 'current', run: '811' },
+        })
+      )
+      .mockResolvedValueOnce(
+        Response.json({
+          ...launchHistory('failed'),
+          launches: [{ kind: 'known_answer', runId: '811', status: 'failed' }],
+        })
+      );
+    await mount(protectedStudy);
+    expect(content()).toContain(readerDiagnosis[issue]);
+    expect(content()).toContain('After confirming cleanup');
+    expect(content()).toContain('eval reuse STUDY_ID --as NEW_ID');
+    expect(content()).toContain('eval access NEW_ID --prepare-readers --controlled-query');
+    expect(content()).toContain(CONTROLLED_QUERY_NOTICE);
+    expect(content()).not.toContain('eval known-answer');
+    expect(control(approve)).toBeUndefined();
+    expect(posts()).toEqual([]);
   }
 );
 

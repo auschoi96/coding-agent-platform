@@ -1,6 +1,7 @@
 """Offline wire, ownership and startup checks for restricted Studio readers."""
 
 import asyncio
+import base64
 import json
 import logging
 import time
@@ -21,7 +22,7 @@ from harbor.models.trial.paths import TrialPaths
 
 from cap_harbor import arms, databricks_sandbox as provider, sandbox_lifecycle as lifecycle
 from cap_harbor.reader_policy import ReaderError
-from cap_harbor.sandbox_identity import DRIVER_SCOPES, TRIAL_SCOPES, require_identity, restricted_spec
+from cap_harbor.sandbox_identity import CONTROLLED_SCOPES, DRIVER_SCOPES, TRIAL_SCOPES, require_identity, restricted_spec
 
 HOST = "https://workspace.example.invalid"
 MARKER = "CAP_STUDIO_RESTRICTED_SANDBOX"
@@ -328,3 +329,159 @@ def test_ordinary_trial_keeps_job_auth_and_default_spec(tmp_path, driver, monkey
     assert "identity" not in driver.sandbox.create_sandbox.call_args.kwargs["sandbox"].spec.as_dict()
     driver.api_client.do.assert_not_called()
     asyncio.run(env.stop(True))
+
+
+GATEWAY = {INCLUDED: True, "api_scopes": list(CONTROLLED_SCOPES)}
+
+
+def test_controlled_trial_requests_and_accepts_the_gateway_only():
+    assert CONTROLLED_SCOPES == ("ai-gateway",)
+    base = sb.SandboxSpec()
+    assert restricted_spec(base, controlled=True).as_dict()["identity"] == {"api_scopes": ["ai-gateway"]}
+    assert restricted_spec(base, verifier=True, controlled=True).as_dict()["identity"] == {}
+    client = Mock()
+    lease = lifecycle.TrialSandbox(client.sandbox)
+    for identity, controlled, accepted in ((GATEWAY, True, True), (AGENT, True, False), (GATEWAY, False, False), (VERIFIER, True, False)):
+        client.api_client.do.return_value = dict(name=lease.name, display_name=lease.label, status=RUNNING, spec={"identity": identity})
+        if accepted:
+            assert require_identity(client, lease, controlled=controlled) is None
+        else:
+            with pytest.raises(ReaderError):
+                require_identity(client, lease, controlled=controlled)
+    with pytest.raises(ReaderError):
+        restricted_spec(base, controlled=1)
+
+
+@pytest.fixture
+def controlled(driver, monkeypatch):
+    from cap_harbor import reader_tool
+
+    monkeypatch.setattr(reader_tool.policy, "is_uuid", lambda value: value == "trial")
+    raw = reader_tool.binding("trial", ["assigned.sales.orders"], int(time.time()) + 600)
+    source = reader_tool.policy.encode({"catalog": "assigned", "controlled_query": reader_tool.policy.sha(raw),
+                                        "warehouse": "0123456789abcdef"}).decode()
+    path = driver.binding.with_name(reader_tool.CONTROL_FILE)
+    path.write_bytes(raw)
+    path.chmod(0o600)
+    driver.binding.write_bytes(source.encode())
+    monkeypatch.setenv("CAP_STUDIO_SOURCE", source)
+    driver.identity = GATEWAY
+    driver.control = path
+    driver.config = SimpleNamespace(client_id="trial", host=HOST)
+    return driver
+
+
+def _prepared(env, before=None):
+    from cap_harbor import reader_tool
+
+    env._replay = AsyncMock(side_effect=lambda plan: setattr(env, "_workdir", "/app"))
+    env.upload_file = AsyncMock()
+    replies = iter([before or reader_tool.ORIGINAL, reader_tool.DIGEST])
+    async def execute(command, **kwargs):
+        text = next(replies) + "  -\n" if "sha256sum" in command else ""
+        return provider.ExecResult(stdout=text, stderr="", return_code=0)
+    env.exec = AsyncMock(side_effect=execute)
+    return env
+
+
+def test_controlled_start_swaps_only_the_reviewed_helper_and_tells_the_agent_its_tables(tmp_path, controlled):
+    from cap_harbor import reader_tool
+
+    env = _prepared(_environment(tmp_path))
+    asyncio.run(env.start(True))
+    assert controlled.sandbox.create_sandbox.call_args.kwargs["sandbox"].spec.as_dict()["identity"] == {"api_scopes": ["ai-gateway"]}
+    env.upload_file.assert_awaited_once_with(reader_tool.CLIENT, "/app/query.py")
+    info = next(c.kwargs["envs"]["STUDIO_INFO"] for c in env._raw.call_args_list if c.kwargs.get("envs"))
+    assert json.loads(info) == {"catalog": "assigned", "tables": ["assigned.sales.orders"], "warehouse": "0123456789abcdef"}
+    served = env._reader_tool
+    assert served.tables == ("assigned.sales.orders",) and not served.verified and not served.closed
+    asyncio.run(env.stop(False))
+    assert served.closed
+
+
+@pytest.mark.parametrize("issue,reason", [
+    ("helper", "not the reviewed starter"), ("missing", "ReaderError"), ("changed", "ReaderError"), ("reader", "ReaderError"),
+    ("sql_scope", "ReaderError"), ("upload", "could not be installed"),
+])
+def test_controlled_start_fails_closed(tmp_path, controlled, issue, reason):
+    if issue == "missing":
+        controlled.control.unlink()
+    elif issue == "changed":
+        controlled.control.write_bytes(controlled.control.read_bytes().replace(b"orders", b"others"))
+    elif issue == "sql_scope":
+        controlled.identity = AGENT
+    elif issue == "reader":
+        controlled.config.client_id = "other"
+    env = _prepared(_environment(tmp_path), before="0" * 64 if issue == "helper" else None)
+    if issue == "upload":
+        env._raw = AsyncMock(side_effect=lambda script, **kw: (int("studio-query" in script), "", ""))
+    with pytest.raises(SandboxBuildFailedError, match=reason):
+        asyncio.run(env.start(True))
+    assert env._reader_tool is None and env.upload_file.await_count == int(issue == "upload")
+    env._verify_native.assert_not_called()
+    controlled.sandbox.delete_sandbox.assert_called_once()
+
+
+def test_controlled_verifier_has_no_credential_or_query_tool(tmp_path, controlled):
+    controlled.identity = VERIFIER
+    env = _prepared(_environment(tmp_path, verifier=True))
+    asyncio.run(env.start(True))
+    assert controlled.sandbox.create_sandbox.call_args.kwargs["sandbox"].spec.as_dict()["identity"] == {}
+    assert env._reader_tool is None
+    env.upload_file.assert_not_called()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_running_command_is_served_and_a_broken_channel_is_never_an_answer(tmp_path, controlled, fails):
+    env = _environment(tmp_path)
+    served = SimpleNamespace(folder="/tmp/studio-query", polls=0)
+
+    async def poll(raw):
+        assert raw == env._raw
+        served.polls += 1
+        if fails:
+            raise ReaderError("handoff")
+    served.poll = poll
+    env._reader_tool = served
+    states = iter(["query\n", "", "query\n", "7\nquery\n"])
+
+    async def raw(script, **kwargs):
+        if ".rc 2>/dev/null" in script:
+            assert script.endswith("; test ! -e /tmp/studio-query/request || echo query")
+            return 0, next(states), ""
+        return 0, base64.b64encode(b"").decode(), ""
+    env._raw = raw
+    env._write_text = AsyncMock()
+    env._read_bytes = AsyncMock(return_value=b"done")
+    call = provider.DatabricksSandboxEnvironment.exec(env, "codex exec")
+    if fails:
+        with pytest.raises(provider.HealthcheckError) as error:
+            asyncio.run(call)
+        assert error.value.__cause__ is None and "handoff" not in str(error.value)
+    else:
+        result = asyncio.run(call)
+        assert (result.return_code, result.stdout, served.polls) == (7, "done", 2)
+
+
+def test_endless_queries_cannot_outlive_the_command_timeout(tmp_path, controlled, monkeypatch):
+    env = _environment(tmp_path)
+    clock = SimpleNamespace(now=0.0)
+    monkeypatch.setattr(provider, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    served = SimpleNamespace(folder="/tmp/studio-query", polls=0)
+
+    async def poll(raw):
+        served.polls += 1
+        clock.now += 20
+    served.poll = poll
+    env._reader_tool = served
+    stopped = []
+
+    async def raw(script, **kwargs):
+        if script.startswith("kill"):
+            stopped.append(script)
+        return 0, "query\n" if ".rc 2>/dev/null" in script else base64.b64encode(b"").decode(), ""
+    env._raw = raw
+    env._write_text = AsyncMock()
+    env._read_bytes = AsyncMock(return_value=b"")
+    result = asyncio.run(provider.DatabricksSandboxEnvironment.exec(env, "loop", timeout_sec=60))
+    assert result.return_code == 124 and len(stopped) == 1 and served.polls == 4

@@ -566,7 +566,7 @@ def test_registration_checks_other_group_grants_even_if_the_reader_filter_is_emp
 def test_metastore_grants_are_checked_for_both_readers_regardless_of_owner(world, owner):
     world.store["owner"] = owner
     if owner and owner.lower() == "account users":
-        protected_profile(world, restricted_sandbox=True)
+        protected_profile(world, restricted_sandbox=True, controlled_query=True)
     world.direct[("metastore/" + STORE, RIGHT)] = ["USE_MARKETPLACE_ASSETS"]
     world.effective[("metastore/" + STORE, RIGHT)] = ["USE_MARKETPLACE_ASSETS"]
     world.register()
@@ -622,10 +622,36 @@ def test_broad_metastore_owner_blocks_all_legacy_registrations(world, owner, opt
     assert not world.writes and not world.metastore_reads and not world.direct_metastore_reads
 
 
+def test_broad_codex_needs_an_explicit_new_decision_and_cannot_replace_an_existing_pair(world):
+    world.store["owner"] = "Account Users"
+    protected_profile(world, restricted_sandbox=True)
+    original = encode(world.profile)
+    with pytest.raises(policy.ReaderError, match="metastore"):
+        world.register()
+    assert not world.writes and PROFILE not in world.blobs and encode(world.profile) == original
+    # The same study may already have an immutable strict enrollment.
+    world.blobs.pop(PACKET)
+    world.blobs[PROFILE] = original
+    world.register()
+    assert not world.writes and world.blobs[PROFILE] == original
+    world.blobs.pop(PACKET)
+    protected_profile(world, restricted_sandbox=True, controlled_query=True)
+    refused(world)
+    assert world.blobs[PROFILE] == original
+
+
+@pytest.mark.parametrize("world", ["codex", "claude-code"], indirect=True)
+def test_controlled_requires_codex_and_compatible_draft_settings(world):
+    protected_profile(world, restricted_sandbox=True, controlled_query=True)
+    if world.leaf == "coding_astra":
+        world.study["arms_plan_json"] = '{"job_key":"cap_harbor_codex","reasoning_effort":"medium"}'
+    refused(world)
+
+
 @pytest.mark.parametrize("admin", [False, True])
 def test_restricted_sandbox_is_not_authority_to_delegate_a_managed_reference(world, admin):
     world.store["owner"] = "Account Users"
-    protected_profile(world, restricted_sandbox=True).owner = "different"
+    protected_profile(world, restricted_sandbox=True, controlled_query=True).owner = "different"
     if admin:
         world.account_user["roles"] = [{"value": "account_admin"}]
         world.register()
@@ -876,7 +902,7 @@ def test_no_upload_after_cancellation_retry_or_expiry_while_creating_parent(worl
 @pytest.mark.parametrize("owner", [OWNER, None])
 def test_removing_broad_ownership_invalidates_registration_without_a_broad_owner_warning(world, read, owner):
     world.store["owner"] = "account users"
-    protected_profile(world, restricted_sandbox=True)
+    protected_profile(world, restricted_sandbox=True, controlled_query=True)
     summary = world.metastores.summary
     calls = 0
 
