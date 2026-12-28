@@ -297,7 +297,10 @@ def _privileges(ws, kind, name, principal, groups=(), *, direct=False, schema_se
     seen, rights = set(), set()
     for entry in _uc_rows(ws, path, "privilege_assignments", _ACCESS, principal=principal):
         source = entry["principal"]
-        _require(source == principal or (not direct and source.lower() in groups), _ACCESS)
+        # The metastore endpoints may include the built-in account grant
+        # even with a principal filter. Count its privileges on both reads.
+        universal = kind == "metastore" and source == "account users"
+        _require(source == principal or universal or (not direct and source.lower() in groups), _ACCESS)
         items = entry["privileges"]
         _require(source.lower() not in seen and isinstance(items, list) and items, _ACCESS)
         seen.add(source.lower())

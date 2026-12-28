@@ -37,16 +37,23 @@ def _assignments(w, kind, name, principal, effective):
         require(result.keys() <= {"privilege_assignments", "next_page_token", "has_more"} and isinstance(rows, list)
                 and all(isinstance(row, dict) and isinstance(row.get("principal"), str) and row["principal"]
                         and isinstance(row.get("privileges"), list) for row in rows), issue)
+        if kind == "metastore":
+            # A filtered metastore response can still include the universal
+            # account assignment. Keep it in the same least-privilege check.
+            require(len({r["principal"] for r in rows}) == len(rows)
+                    and all(r["principal"] == principal or (r["principal"] == "account users" and r["privileges"])
+                            for r in rows), issue)
+        elif not effective:
+            require(len(rows) <= 1 and all(row["principal"] == principal for row in rows), issue)
         if not effective:
-            require(len(rows) <= 1 and all(row["principal"] == principal
-                    and len(set(row["privileges"])) == len(row["privileges"]) for row in rows), issue)
+            require(all(len(set(row["privileges"])) == len(row["privileges"]) for row in rows), issue)
     return rows
 
 
 def _uc(w, kind, name, app_id, *, effective=False, group=None):
     grants = set()
     for assignment in _assignments(w, kind, name, app_id, effective):
-        if not effective and assignment["principal"] != app_id:
+        if not effective and assignment["principal"] != app_id and kind != "metastore":
             continue
         for item in assignment["privileges"]:
             if kind == "model_service" and group and item["privilege"] == "EXECUTE":
